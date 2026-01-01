@@ -55,8 +55,14 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - &setup-bell
-        uses: ./.github/actions/setup-bell
+      - uses: ./.github/actions/setup-bell
+      # The toolchain the pin of tests/rattlebell.json names, which every example shares; on a miss, bell toolchain
+      # install in the check fetches it.
+      - &toolchain
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.rattlebell/toolchains
+          key: rattle-toolchain-${{ runner.os }}-${{ hashFiles('tests/rattlebell.lock') }}
       - run: scripts/check.sh
       - run: scripts/check-databases.sh
         env:
@@ -83,68 +89,97 @@ jobs:
         image: valkey/valkey:9
     steps:
       - *checkout
-      - *setup-bell
+      - uses: ./.github/actions/setup-bell
+      - *toolchain
       - run: scripts/check-redis.sh
         env:
           CONTAINERS: ${{ join(job.services.*.id, ' ') }}
 
-  # The proof of the test program, which every package takes part in, with a share of the tests in each job. With ten
-  # shares each of the seven largest modules of tests has a job of its own, and the others share three. The log says
-  # what each proof took of the 13 GB it gets. GitHub runs 20 jobs of the owner at a time, over all repositories, and a
-  # run has 14 beside each other, so a second one waits for a part of them: take fewer shares where the memory allows
-  # it. A new module of tests joins by itself.
-  verified-build-tests:
-    name: verified-build (tests ${{ matrix.share }})
+  # The packages and examples of the checkout, dealt out to jobs. GitHub runs 20 jobs of the owner at a time, over all
+  # repositories: eight jobs, which start once the list has ended, with the jobs check and redis make ten, so the run of
+  # a merge to main and the one of the next pull request have room side by side.
+  verified-build-jobs:
     runs-on: ubuntu-latest
-    # The most minutes GitHub gives a job, so that the programs behind a proof that hangs get their verdict too.
-    timeout-minutes: 360
+    timeout-minutes: 5
+    outputs:
+      jobs: ${{ steps.jobs.outputs.jobs }}
+    steps:
+      - *checkout
+      - id: jobs
+        run: |
+          lines=$(scripts/check-verified-build.sh jobs 8)
+          jobs=$(jq --raw-input --null-input --compact-output '[inputs]' <<<"$lines")
+          echo "jobs=$jobs" >> "$GITHUB_OUTPUT"
+
+  # --timeout bounds each of two runs of Bazel per bell check at 3,600 seconds: the probe of the version of Bazel, which
+  # takes seconds, and the build. A proof of the packages from nothing takes 1,800 to some 2,800 seconds, as fast as the
+  # runner is, since bell decides each library through a program that links it. The first job on main makes one each
+  # time, and every job does once pnpm-lock.yaml changed. A job makes one check of the packages, one of each module of
+  # their tests, and two of each example. Its limit holds five checks of an hour, as many as a job has today, and
+  # 30 minutes for the pull of the image, the installs, and the cache, so the job does not end before bell reports.
+  # GitHub ends every job after 360 minutes, so deal the parts out to more jobs once one has a sixth check.
+  verified-build-part:
+    name: verified-build (${{ matrix.parts }})
+    needs: verified-build-jobs
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
     strategy:
       fail-fast: false
       matrix:
-        share: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
+        parts: ${{ fromJSON(needs.verified-build-jobs.outputs.jobs) }}
     env:
-      SHARE: tests ${{ matrix.share }}/${{ strategy.job-total }}
-    steps: &verified-build-steps
-      # The proof of the 33 packages of an application takes 15 GB of disk, and the test program has 61. So the two
-      # largest tools of the image of the runner that no step here uses make room, and the log shows how much there is.
+      # The folder of the cache of Bazel. A run for a tag has none and proves everything anew. A tag that takes the
+      # verdict of main has no such run: its publish rests on the run of main, with the cache that one took.
+      BAZEL_DISK_CACHE: ${{ github.ref_type != 'tag' && '/tmp/bazel-disk-cache' || '' }}
+      # The first job on main proves everything anew too, and stores it, so no entry rests on an older one. Every other
+      # job takes the newest entry and stores none.
+      IS_CACHE_WRITER: ${{ github.ref == 'refs/heads/main' && strategy.job-index == 0 }}
+    steps:
+      # The disk of a runner filled up once a job held the cache of main beside the new proof of every package, and that
+      # ends the job in the middle of a check. So the two largest tools of its image that no step here uses make room, and
+      # the log shows how much there is. Some of it is the swap that the script lets a check take beside its memory, up
+      # to a fifth of the 16 GB of the runner.
       - run: |
           sudo rm -rf /usr/local/lib/android /opt/hostedtoolcache/CodeQL
-          df --human-readable /
+          sudo fallocate --length 4G /swap-of-the-proofs
+          sudo chmod 600 /swap-of-the-proofs
+          sudo mkswap /swap-of-the-proofs
+          sudo swapon /swap-of-the-proofs
+          df --human-readable / /tmp
       - *checkout
-      - *setup-bell
-      # The proofs get 13 of the 16 GB of the runner, in a control group. The compiler reads that bound and holds its jobs
-      # back below it. A proof that takes more all the same ends alone, and bell names its package and step, while a
-      # runner out of memory can be lost with its log. --timeout bounds the check of each program at two hours, so that
-      # bell reports on one that hangs.
-      - run: |
-          group=/sys/fs/cgroup/proofs
-          sudo mkdir "$group"
-          echo 13G | sudo tee "$group/memory.max"
-          echo $$ | sudo tee "$group/cgroup.procs"
-          scripts/check-verified-build.sh $SHARE --timeout 7200
-
-  # The proof of each example. Two jobs, since toolshed is built on every package and takes as long as the others do
-  # together.
-  verified-build-examples:
-    name: verified-build (examples ${{ matrix.share }})
-    runs-on: ubuntu-latest
-    timeout-minutes: 360
-    strategy:
-      fail-fast: false
-      matrix:
-        share: [1, 2]
-    env:
-      SHARE: examples ${{ matrix.share }}/${{ strategy.job-total }}
-    steps: *verified-build-steps
+      - uses: ./.github/actions/setup-bell
+      # The key names pnpm-lock.yaml, which pins the bell that names the image, then the toolchain and the dependencies,
+      # which the locks pin. An entry of other locks of the programs hides no failure: Bazel takes a result only where
+      # the command and each file it reads are the same, and keeps none of a step that failed. The image alone it does
+      # not compare, so an entry of another pnpm-lock.yaml never fits. So each change of that file has everything proven
+      # anew once, also one that keeps the image. The writer takes nothing from this step but the key.
+      - id: cache
+        if: env.BAZEL_DISK_CACHE
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ env.BAZEL_DISK_CACHE }}
+          lookup-only: ${{ env.IS_CACHE_WRITER }}
+          key: proofs-${{ hashFiles('pnpm-lock.yaml') }}-${{ hashFiles('**/rattlebell.lock') }}-${{ github.sha }}
+          restore-keys: |
+            proofs-${{ hashFiles('pnpm-lock.yaml') }}-${{ hashFiles('**/rattlebell.lock') }}-
+            proofs-${{ hashFiles('pnpm-lock.yaml') }}-
+      - run: scripts/check-verified-build.sh $PARTS --timeout 3600
+        env:
+          PARTS: ${{ matrix.parts }}
+      - if: env.IS_CACHE_WRITER == 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ env.BAZEL_DISK_CACHE }}
+          key: ${{ steps.cache.outputs.cache-primary-key }}
 
   # The one check a reader of the checks waits for. It runs whatever became of the others, since GitHub counts a job it
-  # skips as passed, and passes only when every job of both did: a failed or cancelled one fails it.
+  # skips as passed, and passes only when every job of the matrix did: a failed, cancelled, or empty matrix fails it.
   verified-build:
-    needs: [verified-build-tests, verified-build-examples]
+    needs: verified-build-part
     if: always()
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
-      - run: test "$RESULTS" = "success success"
+      - run: test "$RESULT" = success
         env:
-          RESULTS: ${{ join(needs.*.result, ' ') }}
+          RESULT: ${{ needs.verified-build-part.result }}
