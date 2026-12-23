@@ -89,10 +89,11 @@ does not compile, write text that a database reads, and have so many modules tha
     others, so that one can be read, tested, and changed without what is built on it. A module may use the one that
     lists it, such as `extract::path` the trait of `extract`. The compiler takes a circle of modules without a word, so
     `scripts/check-modules.mjs`, which `scripts/check.sh` runs, refuses it. It reads the paths, so each starts with
-    `crate::` and the name of a module, never with `super::`, nor with a type that `src/lib.rt` gives on. Only a parent
-    that gives a name on from a child it lists may write the child alone, as `pub use path::Path;` in `extract` does. A
-    child names through its parent only an item that the parent declares itself, and every other thing by the path of
-    the module that holds it.
+    `crate::` and the name of a module, never with `super::`, nor with a type that `src/lib.rt` gives on. A macro with
+    `#[macro_export]` stands at the root of its crate, so its path is `crate::` and its name, and counts as a use of
+    the module that declares it. Only a parent that gives a name on from a child it lists may write the child alone, as
+    `pub use path::Path;` in `extract` does. A child names through its parent only an item that the parent declares
+    itself, and every other thing by the path of the module that holds it.
 
     **Differs:** the packages here have some thirty modules each, where those of `rattlebell/io` have a few.
 
