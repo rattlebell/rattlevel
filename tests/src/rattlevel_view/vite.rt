@@ -1,0 +1,158 @@
+//! `Vite`: what a page loads for an entry of a frontend, and what is wrong with a build.
+
+use std::fs;
+
+use rattlebell__rattlevel_app::FileFault;
+use rattlebell__rattlevel_http::Faults;
+use rattlebell__rattlevel_view::{Views, Vite, ViteFault};
+
+use super::support::Home;
+use crate::folder::Folder;
+use crate::lawful::holds_laws;
+
+/// Two entries that share a chunk, whose import leads back to the first entry, and an entry of styles alone.
+const MANIFEST: &str = r#"{
+    "src/main.tsx": {
+        "file": "assets/main.js", "src": "src/main.tsx", "isEntry": true,
+        "imports": ["_shared.js", "_other.js"], "css": ["assets/main.css"]
+    },
+    "src/admin.tsx": { "file": "assets/admin.js", "isEntry": true, "imports": ["_shared.js"] },
+    "_shared.js": { "file": "assets/shared.js", "imports": ["_deep.js", "src/main.tsx"], "css": ["assets/shared.css"] },
+    "_deep.js": { "file": "assets/deep.js" },
+    "_other.js": { "file": "assets/other.js", "css": ["assets/shared.css"] },
+    "src/print.scss": { "file": "assets/print.css", "isEntry": true },
+    "src/broken.tsx": { "file": "assets/main.js", "imports": ["_missing.js"] },
+    "src/lost.tsx": { "file": "assets/lost.js" }
+}"#;
+
+pub fn run() {
+    built();
+    addresses();
+    versions();
+    dev_server();
+    faults();
+    laws();
+}
+
+fn build(name: &str, manifest: &str) -> Folder {
+    let folder = Folder::new(name);
+    fs::create_dir_all(folder.path.join(".vite")).unwrap();
+    fs::create_dir_all(folder.path.join("assets")).unwrap();
+    fs::write(folder.path.join(".vite/manifest.json"), manifest).unwrap();
+    for file in ["main.js", "main.css", "admin.js", "shared.js", "shared.css", "deep.js", "other.js", "print.css"] {
+        fs::write(folder.path.join("assets").join(file), "alert(1)").unwrap();
+    }
+    folder
+}
+
+/// The elements of the entry.
+fn write(vite: Vite, entry: &str) -> String {
+    let text = format!("{{{{ vite[\"{}\"] }}}}", entry);
+    Views::builder().texts(&[("home", &text)]).vite(vite).read().unwrap().view(Home).render().unwrap()
+}
+
+/// Each element with `integrity` in place of the one of the files.
+fn expect(elements: &[&str]) -> String {
+    // `printf 'alert(1)' | openssl dgst -sha384 -binary | base64`
+    let hash = "integrity=\"sha384-HT2E9NfWiuQ/w1PRai+hTyqW16NIoCGA/m8VQDUopfAtcz6YQjtsMmQd5uRbVDpW\"";
+    elements.iter().map(|element| element.replace("integrity", hash)).collect::<Vec<String>>().join("\n")
+}
+
+fn built() {
+    let folder = build("vite", MANIFEST);
+    let entries = ["src/main.tsx", "src/admin.tsx", "src/print.scss"];
+    let vite = Vite::built(&folder.path, "/build", &entries).unwrap();
+    let expected = expect(&[
+        "<link rel=\"stylesheet\" integrity crossorigin href=\"/build/assets/main.css\">",
+        "<link rel=\"stylesheet\" integrity crossorigin href=\"/build/assets/shared.css\">",
+        "<link rel=\"modulepreload\" integrity crossorigin href=\"/build/assets/shared.js\">",
+        "<link rel=\"modulepreload\" integrity crossorigin href=\"/build/assets/other.js\">",
+        "<link rel=\"modulepreload\" integrity crossorigin href=\"/build/assets/deep.js\">",
+        "<script type=\"module\" integrity crossorigin src=\"/build/assets/main.js\"></script>",
+    ]);
+    assert_eq!(write(vite.clone(), "src/main.tsx"), expected);
+    let print = expect(&["<link rel=\"stylesheet\" integrity crossorigin href=\"/build/assets/print.css\">"]);
+    assert_eq!(write(vite, "src/print.scss"), print);
+}
+
+fn addresses() {
+    let folder = build("vite_addresses", MANIFEST);
+    let first = |base: &str| {
+        let vite = Vite::built(&folder.path, base, &["src/print.scss"]).unwrap();
+        let elements = write(vite, "src/print.scss");
+        elements.rsplit_once("href=\"").unwrap().1.trim_end_matches("\">").to_string()
+    };
+    assert_eq!(first("/"), "/assets/print.css");
+    assert_eq!(first("/build/"), "/build/assets/print.css");
+    assert_eq!(first("https://cdn.example.com/shop"), "https://cdn.example.com/shop/assets/print.css");
+}
+
+fn versions() {
+    let folder = build("vite_versions", MANIFEST);
+    let version = |entries: &[&str]| Vite::built(&folder.path, "/", entries).unwrap().version().to_string();
+    let first = version(&["src/main.tsx"]);
+    assert_eq!(first.len(), 44);
+    assert_eq!(version(&["src/admin.tsx"]), first);
+    fs::write(folder.path.join(".vite/manifest.json"), MANIFEST.replace("main.js", "admin.js")).unwrap();
+    assert_ne!(version(&["src/main.tsx"]), first);
+}
+
+fn dev_server() {
+    let vite = Vite::dev_server("http://localhost:5173/", &["src/main.tsx", "src/print.scss"]).unwrap();
+    assert_eq!(vite.version(), "");
+    let client = "<script type=\"module\" crossorigin src=\"http://localhost:5173/@vite/client\"></script>\n";
+    let main = "<script type=\"module\" crossorigin src=\"http://localhost:5173/src/main.tsx\"></script>";
+    let print = "<link rel=\"stylesheet\" crossorigin href=\"http://localhost:5173/src/print.scss\">";
+    assert_eq!(write(vite.clone(), "src/main.tsx"), [client, main].concat());
+    assert_eq!(write(vite, "src/print.scss"), [client, print].concat());
+    let refused = Vite::dev_server("localhost:5173", &[]).err().unwrap();
+    assert_eq!(refused.faults(), [ViteFault::Address("localhost:5173".to_string())]);
+}
+
+fn faults() {
+    let faults = |built: Result<Vite, Faults<ViteFault>>| built.err().unwrap().faults().to_vec();
+    let folder = build("vite_faults", MANIFEST);
+    let show = |file: &str| folder.path.join(file).display().to_string();
+    let missing = |file: &str| ViteFault::File {
+        path: show(file),
+        fault: FileFault::Unreadable(std::io::ErrorKind::NotFound),
+    };
+    let entries = ["src/main.ts", "src/broken.tsx", "src/lost.tsx"];
+    let expected = [
+        ViteFault::Address("//evil.example".to_string()),
+        ViteFault::NoEntry("src/main.ts".to_string()),
+        ViteFault::NoChunk { entry: "src/broken.tsx".to_string(), chunk: "_missing.js".to_string() },
+        missing("assets/lost.js"),
+    ];
+    assert_eq!(faults(Vite::built(&folder.path, "//evil.example", &entries)), expected);
+    fs::write(folder.path.join(".vite/manifest.json"), "[]").unwrap();
+    assert!(matches!(faults(Vite::built(&folder.path, "/", &entries)).as_slice(), [ViteFault::Manifest(_)]));
+    fs::remove_file(folder.path.join(".vite/manifest.json")).unwrap();
+    assert_eq!(faults(Vite::built(&folder.path, "/", &entries)), [missing(".vite/manifest.json")]);
+    let cases = [
+        (
+            ViteFault::File { path: "a.js".to_string(), fault: FileFault::NotUtf8 },
+            "the file `a.js` of the build of Vite is no UTF-8",
+        ),
+        (ViteFault::Manifest("why".to_string()), "the manifest of Vite does not read: why"),
+        (ViteFault::NoEntry("a".to_string()), "the manifest of Vite has no entry `a`"),
+        (
+            ViteFault::NoChunk { entry: "a".to_string(), chunk: "b".to_string() },
+            "the manifest of Vite leads from `a` to `b`, which it does not have",
+        ),
+        (
+            ViteFault::Address("a".to_string()),
+            "the address `a` of the assets is neither a path nor a URL of http or https",
+        ),
+    ];
+    for (fault, text) in cases {
+        assert_eq!(fault.to_string(), text);
+    }
+}
+
+fn laws() {
+    let vite = |entry: &str| Vite::dev_server("http://localhost:5173", &[entry]).unwrap();
+    assert!(holds_laws(&vite("a"), &vite("a"), &vite("b")));
+    let fault = |entry: &str| ViteFault::NoEntry(entry.to_string());
+    assert!(holds_laws(&fault("a"), &fault("a"), &fault("b")));
+}
