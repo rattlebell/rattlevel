@@ -54,6 +54,9 @@ does not compile, write text that a database reads, and have so many modules tha
    this repository by path and by version, such as `{ "path": "../rattlevel_http", "version": "^0.1.0" }`, since a
    publish needs the version. `beasync` belongs to another owner, so it is pinned to the exact version `0.1.0`: read
    what a newer one changes before you raise it, here and in `scripts/check.sh`, which holds this rule.
+
+   **Differs:** a core package depends neither on a driver nor on a package that an application adds. "The packages" in
+   the README names both kinds, with the reason.
 6. **No `unsafe`.** **Differs:** `rattlebell/io` admits a small block where `std` leaves no other way to the operating
    system. Here `http_async`, `secure_random`, and `beasync` stand between a package and the system, so that reason
    does not hold.
@@ -100,8 +103,7 @@ Every public item has a doc comment.
 
 ## The rules of the framework
 
-These have no counterpart in `rattlebell/io`, whose packages stand alone. Here one package builds on the other, and many
-are still to come.
+These have no counterpart in `rattlebell/io`, whose packages stand alone. Here one package builds on the other.
 
 1. **No ambient state.** No package holds a global, a thread-local, or a value set for the time of a task. What a
    function needs is an argument, and what a handler needs is an argument it takes from the request. A signature then
@@ -194,7 +196,8 @@ A package is the parts below. `scripts/check.sh` holds those its header names; t
 rest. Beside them, the verified build has to accept the package: see "The verified build" above.
 
 - `packages/<name>/`, where `rattlebell__<name>` is a package name bell takes, which `scripts/check.sh` checks, with
-  `rattlebell.json` (name `rattlebell__<name>`, version `0.1.0`, license `Apache-2.0`, the repository, keywords),
+  `rattlebell.json` (name `rattlebell__<name>`, version `0.1.0`, or that of the other core packages for one of them,
+  license `Apache-2.0`, the repository, keywords),
   `README.md`, `src/lib.rt`, and `LICENSE` and `proofs/Lib.antt` with the bytes of those at the root.
 - In `tests/rattlebell.json`, the dependency `"rattlebell__<name>": { "path": "../packages/<name>" }`, then
   `bell install` in `tests/` to renew the lock.

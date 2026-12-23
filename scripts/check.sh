@@ -1,14 +1,16 @@
 #!/usr/bin/env bash
 # The check of the repository that builds and tests, the same on a machine and in CI, with no
-# argument: the tests of the scripts pass; every package has its row in README.md, is wired into the test
-# program, depends on nothing but packages of the scope rattlebell and beasync at its one version, carries the
-# root LICENSE and proofs/Lib.antt, starts each module but src/lib.rt with the dialect line, holds no unsafe and
-# no circle of modules, and passes the local rules of a publish; then each example pins the toolchain of the
-# test program, builds, and passes the check it runs on itself with the argument test, the test program builds
-# and runs, on x86-64 Linux both start and end as processes of their own as scripts/check-processes.mjs asks,
-# and each program in tests/refused is refused. Exit 0 is a pass. scripts/check-verified-build.sh and
-# scripts/check-databases.sh are the other checks.
+# argument: the tests of the scripts pass; every package is linked under "The packages" in README.md, is wired
+# into the test program, depends on nothing but packages of the scope rattlebell and beasync at its one version,
+# carries the root LICENSE and proofs/Lib.antt, starts each module but src/lib.rt with the dialect line, holds
+# no unsafe and no circle of modules, and passes the local rules of a publish; then each example pins the
+# toolchain of the test program, builds, and passes the check it runs on itself with the argument test, the test
+# program builds and runs, on x86-64 Linux both start and end as processes of their own as
+# scripts/check-processes.mjs asks, and each program in tests/refused is refused. Exit 0 is a pass.
+# scripts/check-verified-build.sh and scripts/check-databases.sh are the other checks.
 set -eu
+# A loop over a folder that holds nothing runs not once, in place of once for the pattern itself.
+shopt -s nullglob
 
 # Without the CDPATH of the caller, under which cd may find another folder and print it.
 root=$(CDPATH= cd -- "$(dirname "$0")/.." && pwd)
@@ -35,16 +37,10 @@ step="find bell"
 [ -x "$bell" ] || fail "no bell at node_modules/.bin/bell: run pnpm install --frozen-lockfile"
 
 step="name every package in README.md"
-for dir in "$root"/packages/*/; do
-  [ -d "$dir" ] || continue
-  name=$(basename "$dir")
-  grep -Fq "](packages/$name/README.md)" "$root/README.md" ||
-    fail "packages/$name: no row under \"The packages\" in README.md links packages/$name/README.md"
-done
+node "$root/scripts/check-package-links.mjs" "$root" || fail "README.md does not link the packages named above"
 
 step="wire every package into the test program"
 for dir in "$root"/packages/*/; do
-  [ -d "$dir" ] || continue
   name=$(basename "$dir")
   node -e '
     const [manifest, name] = process.argv.slice(1);
@@ -60,7 +56,6 @@ done
 
 step="hold each package to the dependencies CONTRIBUTING.md allows"
 for dir in "$root"/packages/*/; do
-  [ -d "$dir" ] || continue
   refused=$(node -e '
     // bell publishes the entries of both keys as the dependencies of the package.
     const { dependencies = {}, unsafeDependencies = {} } = require(process.argv[1]);
@@ -77,7 +72,6 @@ done
 
 step="compare the files every package carries with those of the root"
 for dir in "$root"/packages/*/; do
-  [ -d "$dir" ] || continue
   for file in LICENSE proofs/Lib.antt; do
     cmp -s "$root/$file" "$dir/$file" ||
       fail "packages/$(basename "$dir")/$file is missing or differs from the root $file"
@@ -110,12 +104,10 @@ node "$root/scripts/check-modules.mjs" "$root" ||
 # Packs each package in memory and checks it by the rules of a publish, with no login, no request, and no file.
 step="check each package as a publish would"
 for dir in "$root"/packages/*/; do
-  [ -d "$dir" ] || continue
   (cd "$dir" && "$bell" publish --dry-run)
 done
 
 for dir in "$root"/examples/*/; do
-  [ -d "$dir" ] || continue
   program=${dir#"$root/"}
   program=${program%/}
   step="hold $program to the toolchain of the test program"
