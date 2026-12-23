@@ -60,6 +60,7 @@ hold applies to it here. What a package takes from the registry is held, which r
 | `proofs/Lib.antt`                 | the default tactic of the verified build, which each package carries a copy of         |
 | `scripts/check.sh`                | the check that builds and tests, the same on a machine and in CI                       |
 | `scripts/check-verified-build.sh` | the verified build of every package and every program, the same on a machine and in CI |
+| `scripts/check-modules.mjs`       | the check that refuses a circle of modules in a package, with its test                |
 | `scripts/release`                 | the changelog and the title check of a pull request, with their tests                  |
 | `package.json`                    | pins the bell that builds, tests, and publishes, on every machine and in CI            |
 | `.tool-versions`                  | pins Node.js and pnpm                                                                  |

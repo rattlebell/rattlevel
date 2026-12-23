@@ -77,7 +77,10 @@ repository. Mend a fault of one there too.
 10. **The modules of a package have an order.** Each uses only modules that do not use it, by themselves or through
     others, so that one can be read, tested, and changed without what is built on it. A module may use the one that
     lists it, such as `extract::path` the trait of `extract`. The compiler takes a circle of modules without a word, so
-    `scripts/check.sh` refuses it.
+    `scripts/check-modules.mjs`, which `scripts/check.sh` runs, refuses it. It reads the paths, so each starts with
+    `crate::` and the name of a module, never with `super::`, nor with a type that `src/lib.rt` gives on. A child names
+    through its parent only what the parent declares itself: a name that the parent gives on from a child, or lists, is
+    named by the path of the child that holds it. So a parent gives on each name of a child and no `*`.
 
     **Differs:** the packages here have some thirty modules each, where those of `rattlebell/io` have a few.
 

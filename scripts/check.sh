@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 # The check of the repository that builds and tests, the same on a machine and in CI, with no
-# argument: the tests of the release scripts in scripts/release pass; every package is wired into the
-# test program, depends on nothing but packages of the scope rattlebell and beasync at its one version,
-# carries the root LICENSE and proofs/Lib.antt, starts each module but src/lib.rt with the dialect line,
-# holds no unsafe and no circle of modules, and passes the local rules of a publish; then each example pins
+# argument: the tests of the release scripts in scripts/release and of scripts/check-modules.mjs pass; every
+# package is wired into the test program, depends on nothing but packages of the scope rattlebell and beasync at
+# its one version, carries the root LICENSE and proofs/Lib.antt, starts each module but src/lib.rt with the dialect
+# line, holds no unsafe and no circle of modules, and passes the local rules of a publish; then each example pins
 # the toolchain of the test program and builds, and the test program builds and runs. Exit 0 is a pass.
 # scripts/check-verified-build.sh is the other check.
 set -eu
@@ -31,8 +31,8 @@ fail() {
   exit 1
 }
 
-step="test the release scripts"
-node --test "$root"/scripts/release/*.test.mjs
+step="test the release scripts and scripts/check-modules.mjs"
+node --test "$root"/scripts/release/*.test.mjs "$root"/scripts/check-modules.test.mjs
 
 step="find bell"
 [ -x "$bell" ] || fail "no bell at node_modules/.bin/bell: run pnpm install --frozen-lockfile"
@@ -83,52 +83,28 @@ for dir in "$root"/packages/*/; do
   done
 done
 
-step="hold each module of a package to the dialect, to no unsafe, and to no circle"
+step="hold each module of a package to the dialect and to no unsafe"
 faults=$(node -e '
   const { globSync, readFileSync } = require("node:fs");
-  const { dirname, join } = require("node:path");
+  const { join } = require("node:path");
   const root = process.argv[1];
   const unsafeUse = /\bunsafe\s*(?:[{(]|fn\b|impl\b|trait\b|extern\b)/;
-  const modulesInOneUse = /\buse crate::(?:\{|[\w:]*\{[^}]*::)/;
-  const files = globSync("packages/*/src/**/*.rt", { cwd: root }).sort();
   const found = [];
-  // The file of the module a path below `crate` lies in: the longest start of the path that is a file.
-  const findModule = (source, path) => {
-    const names = path.split("::");
-    while (names.length > 0 && !files.includes(`${source}/${names.join("/")}.rt`)) names.pop();
-    return `${source}/${names.join("/")}.rt`;
-  };
-  const usedBy = new Map();
-  for (const file of files) {
+  for (const file of globSync("packages/*/src/**/*.rt", { cwd: root }).sort()) {
     const text = readFileSync(join(root, file), "utf8");
     // The plain root is src/lib.rt alone; every other module starts with the dialect line.
     const plainRoot = file.split("/").slice(2).join("/") === "src/lib.rt";
     if (!plainRoot && text.split("\n", 1)[0].replace(/\r$/, "") !== "#![dialect(Rust)]")
       found.push(`${file}: does not start with #![dialect(Rust)], which rule 1 asks of every module but src/lib.rt`);
     if (unsafeUse.test(text)) found.push(`${file}: holds unsafe, which rule 6 forbids`);
-    if (modulesInOneUse.test(text))
-      found.push(`${file}: names several modules in one use line, where rule 10 asks for a line each`);
-    const source = file.split("/").slice(0, 3).join("/");
-    const paths = [...text.matchAll(/(?<!\$)\bcrate::([\w:]+)/g)].map((match) => match[1]);
-    const modules = new Set(paths.map((path) => findModule(source, path)));
-    // A module may use the one that lists it, which stands beside its folder.
-    usedBy.set(file, [...modules].filter((module) => module !== file && module !== `${dirname(file)}.rt`));
   }
-  const done = new Set();
-  const follow = (file, trail) => {
-    if (trail.includes(file)) {
-      const circle = [...trail.slice(trail.indexOf(file)), file];
-      found.push(`${circle.join(" uses ")}, a circle, which rule 10 forbids`);
-      return;
-    }
-    if (done.has(file)) return;
-    for (const module of usedBy.get(file) ?? []) follow(module, [...trail, file]);
-    done.add(file);
-  };
-  for (const file of files) follow(file, []);
   console.log(found.join("\n"));
 ' "$root")
-[ -z "$faults" ] || { printf "%s\n" "$faults" >&2; fail "the modules named above break rules 1, 6, and 10 of CONTRIBUTING.md"; }
+[ -z "$faults" ] || { printf "%s\n" "$faults" >&2; fail "the modules named above break rules 1 and 6 of CONTRIBUTING.md"; }
+
+step="refuse a circle of modules"
+node "$root/scripts/check-modules.mjs" "$root" ||
+  fail "the modules named above break rule 10 of CONTRIBUTING.md"
 
 # Packs each package in memory and checks it by the rules of a publish, with no login, no request, and no file.
 step="check each package as a publish would"
