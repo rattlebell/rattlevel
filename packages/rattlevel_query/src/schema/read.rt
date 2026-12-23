@@ -4,11 +4,10 @@ use std::lang::rust::native::{Eq, Hash, Ord, PartialEq, PartialOrd};
 
 use crate::dialect::Dialect;
 use crate::error::BuildError;
+use crate::expression::{value, Expr};
 use crate::name::{quote_part, IntoName, Name};
-use crate::row::{FromRow, Row, RowError};
 use crate::schema::foreign_key::ReferenceAction;
-use crate::value::Value;
-use crate::writer::{Statement, Writer};
+use crate::writer::Statement;
 
 /// Declares the rows that the statements here answer, each with the type a field has and how its function reads
 /// it.
@@ -17,7 +16,7 @@ macro_rules! schema_rows {
         $($(#[doc = $field_doc:literal])* $field:ident: $stored:ty, $read:ident -> $answer:ty;)*
     })*) => {
         $($(#[doc = $doc])*
-        #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+        #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, $crate::FromRow)]
         pub struct $row {
             $($field: $stored,)*
         }
@@ -27,12 +26,6 @@ macro_rules! schema_rows {
             pub fn $field(&self) -> $answer {
                 self.$field.$read()
             })*
-        }
-
-        impl FromRow for $row {
-            fn from_row(row: &Row) -> Result<$row, RowError> {
-                Ok($row { $($field: row.get::<$stored>(stringify!($field))?,)* })
-            }
         })*
     };
 }
@@ -97,30 +90,30 @@ schema_rows! {
 /// The statement that answers the names of the tables in the schema of the connection, in the column `name`.
 pub fn tables(dialect: Dialect) -> Result<Statement, BuildError> {
     let sql = match dialect {
-        Dialect::Postgres => {
+        Dialect::Postgres => crate::sql!(
             "select relname::text as name from pg_catalog.pg_class \
              where relnamespace = pg_catalog.to_regnamespace(quote_ident(current_schema())) \
              and relkind in ('r', 'p') order by relname"
-        }
-        Dialect::MySql | Dialect::MariaDb => {
+        ),
+        // MariaDB alone has the second type, for a table that keeps its old rows.
+        Dialect::MySql | Dialect::MariaDb => crate::sql!(
             "select table_name as name from information_schema.tables \
-             where table_type = 'BASE TABLE' and table_schema = database() order by table_name"
-        }
-        Dialect::Sqlite => {
+             where table_type in ('BASE TABLE', 'SYSTEM VERSIONED') and table_schema = database() \
+             order by table_name"
+        ),
+        Dialect::Sqlite => crate::sql!(
             "select name from sqlite_schema \
              where type = 'table' and name not like 'sqlite!_%' escape '!' order by name"
-        }
+        ),
     };
-    Statement::build(dialect, |writer| {
-        writer.push(sql);
-        Ok(())
-    })
+    sql.build(dialect)
 }
 
 /// The statement that answers a `ColumnRow` for each column of `table`, in their order.
 pub fn columns(table: impl IntoName, dialect: Dialect) -> Result<Statement, BuildError> {
+    let table = table.into_name();
     let sql = match dialect {
-        Dialect::Postgres => {
+        Dialect::Postgres => crate::sql!(
             "select a.attname::text as name, pg_catalog.format_type(a.atttypid, a.atttypmod) as type_name, \
              not a.attnotnull as is_nullable, \
              case when a.attgenerated = '' then pg_catalog.pg_get_expr(d.adbin, d.adrelid) end as default_value, \
@@ -128,37 +121,46 @@ pub fn columns(table: impl IntoName, dialect: Dialect) -> Result<Statement, Buil
              pg_catalog.col_description(a.attrelid, a.attnum) as comment \
              from pg_catalog.pg_attribute a \
              left join pg_catalog.pg_attrdef d on d.adrelid = a.attrelid and d.adnum = a.attnum \
-             where a.attrelid = pg_catalog.to_regclass({relation}) and a.attnum > 0 and not a.attisdropped \
-             order by a.attnum"
-        }
+             where a.attrelid = pg_catalog.to_regclass(" {quote_relation(&table)?} ") \
+             and a.attnum > 0 and not a.attisdropped order by a.attnum"
+        ),
         Dialect::MySql | Dialect::MariaDb => {
-            "select c.column_name as name, c.column_type as type_name, c.is_nullable = 'YES' as is_nullable, \
-             c.column_default as default_value, c.extra like '%auto_increment%' as is_numbered, \
-             coalesce(c.generation_expression, '') <> '' as is_generated, \
-             nullif(c.column_comment, '') as comment \
-             from information_schema.columns c \
-             where c.table_schema = {schema} and c.table_name = {table} order by c.ordinal_position"
+            // MariaDB answers the text NULL for a nullable column without a default, and puts quotes around a
+            // default that is a text.
+            let default_value = match dialect {
+                Dialect::MariaDb => crate::sql!("nullif(c.column_default, 'NULL')"),
+                _ => crate::sql!("c.column_default"),
+            };
+            crate::sql!(
+                "select c.column_name as name, c.column_type as type_name, c.is_nullable = 'YES' as is_nullable, "
+                {default_value} " as default_value, c.extra like '%auto_increment%' as is_numbered, \
+                 coalesce(c.generation_expression, '') <> '' as is_generated, \
+                 nullif(c.column_comment, '') as comment \
+                 from information_schema.columns c \
+                 where c.table_schema = " {build_schema(&table, dialect)} " and c.table_name = " {table.last()}
+                " order by c.ordinal_position"
+            )
         }
-        // The one integer that is the primary key of a table with row ids gets a number, whatever its type says
-        // about NULL.
-        Dialect::Sqlite => {
+        // The integer that is the row id gets a number, whatever its type says about NULL. Every other primary
+        // key has an index.
+        Dialect::Sqlite => crate::sql!(
             "with c as (select *, pk = 1 and type = 'integer' collate nocase \
-             and not exists (select 1 from pragma_table_xinfo({table}, {schema}) where pk > 1) \
-             and not exists (select 1 from pragma_table_list({table}) \
-             where schema = {schema} collate nocase and wr) as is_numbered \
-             from pragma_table_xinfo({table}, {schema})) \
+             and not exists (select 1 from pragma_index_list(" {table.last()} ", " {build_schema(&table, dialect)} ") \
+             where origin = 'pk') as is_numbered \
+             from pragma_table_xinfo(" {table.last()} ", " {build_schema(&table, dialect)} ")) \
              select name, type as type_name, not (is_numbered or \"notnull\") as is_nullable, \
              dflt_value as default_value, is_numbered, hidden in (2, 3) as is_generated, null as comment \
              from c where hidden <> 1 order by cid"
-        }
+        ),
     };
-    build_about(table.into_name(), sql, dialect)
+    sql.build(dialect)
 }
 
 /// The statement that answers an `IndexRow` for each column of each index of `table`.
 pub fn indexes(table: impl IntoName, dialect: Dialect) -> Result<Statement, BuildError> {
+    let table = table.into_name();
     let sql = match dialect {
-        Dialect::Postgres => {
+        Dialect::Postgres => crate::sql!(
             "select i.relname::text as name, a.attname::text as column_name, k.position, \
              x.indisunique as is_unique, x.indisprimary as is_primary, m.amname::text as method \
              from pg_catalog.pg_index x \
@@ -167,31 +169,32 @@ pub fn indexes(table: impl IntoName, dialect: Dialect) -> Result<Statement, Buil
              cross join lateral unnest(x.indkey::int2[]) with ordinality as k (number, position) \
              left join pg_catalog.pg_attribute a \
              on a.attrelid = x.indrelid and a.attnum = k.number and k.number > 0 \
-             where x.indrelid = pg_catalog.to_regclass({relation}) and k.position <= x.indnkeyatts \
-             order by i.relname, k.position"
-        }
-        Dialect::MySql | Dialect::MariaDb => {
+             where x.indrelid = pg_catalog.to_regclass(" {quote_relation(&table)?} ") \
+             and k.position <= x.indnkeyatts order by i.relname, k.position"
+        ),
+        Dialect::MySql | Dialect::MariaDb => crate::sql!(
             "select c.index_name as name, c.column_name as column_name, c.seq_in_index as position, \
              c.non_unique = 0 as is_unique, c.index_name = 'PRIMARY' as is_primary, \
              lower(c.index_type) as method \
              from information_schema.statistics c \
-             where c.table_schema = {schema} and c.table_name = {table} \
-             order by c.index_name, c.seq_in_index"
-        }
-        Dialect::Sqlite => {
+             where c.table_schema = " {build_schema(&table, dialect)} " and c.table_name = " {table.last()}
+            " order by c.index_name, c.seq_in_index"
+        ),
+        Dialect::Sqlite => crate::sql!(
             "select l.name as name, i.name as column_name, i.seqno + 1 as position, \
              l.\"unique\" as is_unique, l.origin = 'pk' as is_primary, 'btree' as method \
-             from pragma_index_list({table}, {schema}) as l \
-             join pragma_index_info(l.name, {schema}) as i order by l.name, i.seqno"
-        }
+             from pragma_index_list(" {table.last()} ", " {build_schema(&table, dialect)} ") as l \
+             join pragma_index_info(l.name, " {build_schema(&table, dialect)} ") as i order by l.name, i.seqno"
+        ),
     };
-    build_about(table.into_name(), sql, dialect)
+    sql.build(dialect)
 }
 
 /// The statement that answers a `ForeignKeyRow` for each column of each foreign key of `table`.
 pub fn foreign_keys(table: impl IntoName, dialect: Dialect) -> Result<Statement, BuildError> {
+    let table = table.into_name();
     let sql = match dialect {
-        Dialect::Postgres => {
+        Dialect::Postgres => crate::sql!(
             "select c.conname::text as name, a.attname::text as column_name, k.position, \
              n.nspname::text as foreign_schema, f.relname::text as foreign_table, \
              b.attname::text as foreign_column, \
@@ -205,10 +208,10 @@ pub fn foreign_keys(table: impl IntoName, dialect: Dialect) -> Result<Statement,
              cross join lateral unnest(c.conkey, c.confkey) with ordinality as k (own, other, position) \
              join pg_catalog.pg_attribute a on a.attrelid = c.conrelid and a.attnum = k.own \
              join pg_catalog.pg_attribute b on b.attrelid = c.confrelid and b.attnum = k.other \
-             where c.conrelid = pg_catalog.to_regclass({relation}) and c.contype = 'f' \
+             where c.conrelid = pg_catalog.to_regclass(" {quote_relation(&table)?} ") and c.contype = 'f' \
              order by c.conname, k.position"
-        }
-        Dialect::MySql | Dialect::MariaDb => {
+        ),
+        Dialect::MySql | Dialect::MariaDb => crate::sql!(
             "select c.constraint_name as name, c.column_name as column_name, c.ordinal_position as position, \
              c.referenced_table_schema as foreign_schema, c.referenced_table_name as foreign_table, \
              c.referenced_column_name as foreign_column, \
@@ -217,48 +220,30 @@ pub fn foreign_keys(table: impl IntoName, dialect: Dialect) -> Result<Statement,
              join information_schema.referential_constraints r \
              on r.constraint_schema = c.constraint_schema and r.constraint_name = c.constraint_name \
              and r.table_name = c.table_name \
-             where c.table_schema = {schema} and c.table_name = {table} \
-             and c.referenced_table_name is not null order by c.constraint_name, c.ordinal_position"
-        }
-        Dialect::Sqlite => {
+             where c.table_schema = " {build_schema(&table, dialect)} " and c.table_name = " {table.last()}
+            " and c.referenced_table_name is not null order by c.constraint_name, c.ordinal_position"
+        ),
+        Dialect::Sqlite => crate::sql!(
             "select null as name, \"from\" as column_name, seq + 1 as position, null as foreign_schema, \
              \"table\" as foreign_table, \"to\" as foreign_column, \
              lower(on_delete) as on_delete, lower(on_update) as on_update \
-             from pragma_foreign_key_list({table}, {schema}) order by id, seq"
-        }
+             from pragma_foreign_key_list(" {table.last()} ", " {build_schema(&table, dialect)} ") order by id, seq"
+        ),
     };
-    build_about(table.into_name(), sql, dialect)
+    sql.build(dialect)
 }
 
-/// The statement `sql` about `table`, whose names stand in it as `{table}`, `{schema}`, and `{relation}`, both
-/// in one quoted name.
-fn build_about(table: Name, sql: &str, dialect: Dialect) -> Result<Statement, BuildError> {
-    Statement::build(dialect, |writer| {
-        for piece in sql.split('}') {
-            match piece.split_once('{') {
-                Some((text, place)) => {
-                    writer.push(text);
-                    write_place(place, &table, writer)?;
-                }
-                None => writer.push(piece),
-            }
-        }
-        Ok(())
-    })
+/// The name of `table` as the text that PostgreSQL looks a relation up by.
+fn quote_relation(table: &Name) -> Result<String, BuildError> {
+    let parts = table.parts().iter().map(|part| quote_part(part, Dialect::Postgres));
+    Ok(parts.collect::<Result<Vec<String>, BuildError>>()?.join("."))
 }
 
-fn write_place(place: &str, table: &Name, writer: &mut Writer) -> Result<(), BuildError> {
-    let dialect = writer.dialect();
-    match (place, table.owner().last()) {
-        ("relation", _) => {
-            let parts = table.parts().iter().map(|part| quote_part(part, dialect));
-            writer.push_value(&Value::Text(parts.collect::<Result<Vec<String>, BuildError>>()?.join(".")))
-        }
-        ("schema", Some(schema)) => writer.push_value(&Value::Text(schema.clone())),
-        ("schema", None) => {
-            writer.push(if dialect == Dialect::Sqlite { "'main'" } else { "database()" });
-            Ok(())
-        }
-        _ => writer.push_value(&Value::Text(String::from(table.last()))),
+/// The schema of `table` on a database other than PostgreSQL: the one its name has, or that of the connection.
+fn build_schema(table: &Name, dialect: Dialect) -> Expr {
+    match table.owner().last() {
+        Some(schema) => value(schema),
+        None if dialect == Dialect::Sqlite => value("main"),
+        None => crate::sql!("database()").as_expr(),
     }
 }
