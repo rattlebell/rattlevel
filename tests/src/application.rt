@@ -1,0 +1,104 @@
+//! What the tests of each package share that run a whole application: a runtime, an output of a log that a test reads
+//! back, and what the application answers.
+
+use std::future::Future;
+use std::io::{self, Write};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use beasync::time::timeout;
+use beasync::{block_on, Handle, Runtime};
+use rattlebell__rattlevel_app::{Application, Logger, Started};
+use rattlebell__rattlevel_http::{Client, Method, Reply, Request, RequestBuilder, Router, Routes};
+
+/// How long a test waits for what has to come before it fails.
+const PATIENCE_SECS: u64 = 20;
+
+/// Runs the test on this thread, with the handle of a runtime that ends with it.
+pub fn with_runtime<F: Future, T: FnOnce(Handle) -> F>(test: T) -> F::Output {
+    let runtime = Runtime::new().unwrap();
+    let handle = runtime.handle().clone();
+    block_on(test(handle))
+}
+
+/// The output of the future, which has to come.
+pub async fn soon<F: Future>(handle: &Handle, what: &str, future: F) -> F::Output {
+    match timeout(handle, Duration::from_secs(PATIENCE_SECS), future).await {
+        Ok(output) => output,
+        Err(_) => panic!("the test waited too long for {}", what),
+    }
+}
+
+/// An output of a log that a test reads back. A clone is the same output.
+#[derive(Clone)]
+pub struct Output {
+    bytes: Arc<Mutex<Vec<u8>>>,
+}
+
+impl Output {
+    pub fn new() -> Output {
+        Output { bytes: Arc::new(Mutex::new(Vec::new())) }
+    }
+
+    /// A logger that writes here.
+    pub fn logger(&self) -> Logger {
+        Logger::to(self.clone())
+    }
+
+    /// Everything that was written.
+    pub fn text(&self) -> String {
+        String::from_utf8(self.bytes.lock().unwrap().clone()).unwrap()
+    }
+
+    /// The lines without their time, which stands first in each.
+    pub fn lines(&self) -> Vec<String> {
+        self.text().lines().map(|line| line.split_once(' ').unwrap().1.to_string()).collect()
+    }
+}
+
+impl Write for Output {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.bytes.lock().unwrap().extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+/// An application with the routes that `define` writes down, whose log goes to `output`.
+pub fn application<F: FnOnce(&mut Routes)>(output: &Output, define: F) -> Application {
+    Application::new(Router::new().routes(define)).log(output.logger())
+}
+
+/// The application at work, whose start has to succeed.
+pub async fn start(handle: &Handle, application: Application) -> Started {
+    match application.start(handle).await {
+        Ok(started) => started,
+        Err(fault) => panic!("the application does not start: {}", fault),
+    }
+}
+
+/// A client of the started application.
+pub fn client_of(started: &Started) -> Client {
+    Client::new(started.dispatcher().clone())
+}
+
+/// The request for a page, to which a test adds what it needs.
+pub fn get(target: &str) -> RequestBuilder {
+    Request::builder(Method::Get, target)
+}
+
+/// What the application answers to the requests, sent one after the other. It is dropped after them, without a stop.
+pub fn replies_of(application: Application, requests: Vec<RequestBuilder>) -> Vec<Reply> {
+    with_runtime(|handle| async move {
+        let started = start(&handle, application).await;
+        let client = client_of(&started);
+        let mut replies = Vec::new();
+        for request in requests {
+            replies.push(client.send(request.build().unwrap()).await);
+        }
+        replies
+    })
+}
