@@ -79,8 +79,9 @@ repository. Mend a fault of one there too.
     lists it, such as `extract::path` the trait of `extract`. The compiler takes a circle of modules without a word, so
     `scripts/check-modules.mjs`, which `scripts/check.sh` runs, refuses it. It reads the paths, so each starts with
     `crate::` and the name of a module, never with `super::`, nor with a type that `src/lib.rt` gives on. A child names
-    through its parent only what the parent declares itself: a name that the parent gives on from a child, or lists, is
-    named by the path of the child that holds it. So a parent gives on each name of a child and no `*`.
+    through its parent only what the parent declares itself: a name that the parent lists or brings in by a use line is
+    named by the path of the module that holds it, and the parent is never named as a whole. No use line holds a `*`,
+    which hides what it brings in.
 
     **Differs:** the packages here have some thirty modules each, where those of `rattlebell/io` have a few.
 

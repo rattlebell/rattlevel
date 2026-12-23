@@ -49,6 +49,11 @@ const throughListerFault = (path, name) =>
   `${inSource(path)}: names ${name} through the module that lists it, ` +
   'where rule 10 asks for the path of the module that holds it';
 
+const starFault = (path) => `${inSource(path)}: brings in names by a *, where rule 10 asks for each name`;
+
+const wholeListerFault = (path) =>
+  `${inSource(path)}: names the module that lists it as a whole, where rule 10 asks for a name of it`;
+
 describe('check-modules.mjs', () =>
 {
   it('refuses a call without the root of the checkout', () =>
@@ -150,9 +155,7 @@ describe('check-modules.mjs', () =>
         'r/q.rt': 'use crate::r::P;\n',
       });
 
-      assertRefused(runCheckModules(repositoryFolder), [
-        `${inSource('r.rt')}: gives on p::*, where rule 10 asks for each name`,
-      ]);
+      assertRefused(runCheckModules(repositoryFolder), [starFault('r.rt')]);
     });
   });
 
@@ -168,6 +171,132 @@ describe('check-modules.mjs', () =>
       });
 
       assertRefused(runCheckModules(repositoryFolder), [throughListerFault('r/p.rt', 'q')]);
+    });
+  });
+
+  it('refuses a module that gives on a child by a star in a longer path', async () =>
+  {
+    await withTestRepository(async (repositoryFolder) =>
+    {
+      await writeSource(repositoryFolder, {
+        'lib.rt': 'mod r;\n',
+        'r.rt': 'mod p;\npub use crate::r::p::*;\n',
+        'r/p.rt': 'pub struct P;\n',
+      });
+
+      assertRefused(runCheckModules(repositoryFolder), [starFault('r.rt')]);
+    });
+  });
+
+  const givenOnCases = [
+    { name: 'a path from crate', line: 'pub use crate::r::p::P;' },
+    { name: 'a path from self', line: 'pub use self::p::P;' },
+    { name: 'a group over lines', line: 'pub(crate) use crate::r::p::{\n    P,\n};' },
+  ];
+
+  for (const testCase of givenOnCases)
+  {
+    it(`refuses a child that names a name its parent gives on, for ${testCase.name}`, async () =>
+    {
+      await withTestRepository(async (repositoryFolder) =>
+      {
+        await writeSource(repositoryFolder, {
+          'lib.rt': 'mod r;\n',
+          'r.rt': `mod p;\nmod q;\n${testCase.line}\n`,
+          'r/p.rt': 'pub struct P;\n',
+          'r/q.rt': 'use crate::r::P;\n',
+        });
+
+        assertRefused(runCheckModules(repositoryFolder), [throughListerFault('r/q.rt', 'P')]);
+      });
+    });
+  }
+
+  const childStarCases = [
+    { name: 'a star', line: 'use crate::r::*;' },
+    { name: 'a star in a group', line: 'use crate::r::{*};' },
+    { name: 'a star in a group over lines', line: 'use crate::r::{\n    *,\n};' },
+  ];
+
+  for (const testCase of childStarCases)
+  {
+    it(`refuses a child that brings in names of its parent by a star, for ${testCase.name}`, async () =>
+    {
+      await withTestRepository(async (repositoryFolder) =>
+      {
+        await writeSource(repositoryFolder, {
+          'lib.rt': 'mod r;\n',
+          'r.rt': 'mod p;\nmod q;\npub use p::P;\n',
+          'r/p.rt': 'pub struct P;\n',
+          'r/q.rt': `${testCase.line}\n`,
+        });
+
+        assertRefused(runCheckModules(repositoryFolder), [starFault('r/q.rt')]);
+      });
+    });
+  }
+
+  const wholeListerCases = [
+    { name: 'a path', line: 'use crate::r;' },
+    { name: 'a path under an alias', line: 'use crate::r as parent;' },
+    { name: 'a group that holds self', line: 'use crate::r::{self};' },
+    { name: 'a group that holds self under an alias', line: 'use crate::r::{self as parent};' },
+  ];
+
+  for (const testCase of wholeListerCases)
+  {
+    it(`refuses a child that names the module that lists it as a whole, for ${testCase.name}`, async () =>
+    {
+      await withTestRepository(async (repositoryFolder) =>
+      {
+        await writeSource(repositoryFolder, {
+          'lib.rt': 'mod r;\n',
+          'r.rt': 'mod p;\nmod q;\n',
+          'r/p.rt': `${testCase.line}\n`,
+          'r/q.rt': '',
+        });
+
+        assertRefused(runCheckModules(repositoryFolder), [wholeListerFault('r/p.rt')]);
+      });
+    });
+  }
+
+  const privateImportCases = [
+    { name: 'a path', line: 'use crate::s::S;' },
+    { name: 'a group', line: 'use crate::s::{S};' },
+    { name: 'a group under an alias', line: 'use crate::s::{T as S};' },
+  ];
+
+  for (const testCase of privateImportCases)
+  {
+    it(`refuses a child that names a name its parent brings in by a private use, for ${testCase.name}`, async () =>
+    {
+      await withTestRepository(async (repositoryFolder) =>
+      {
+        await writeSource(repositoryFolder, {
+          'lib.rt': 'mod r;\nmod s;\n',
+          'r.rt': `mod p;\n${testCase.line}\n`,
+          'r/p.rt': 'use crate::r::S;\n',
+          's.rt': 'pub struct S;\npub struct T;\nuse crate::r::p::P;\n',
+        });
+
+        assertRefused(runCheckModules(repositoryFolder), [throughListerFault('r/p.rt', 'S')]);
+      });
+    });
+  }
+
+  it('passes a child that names an item its parent declares, beside other use lines of the parent', async () =>
+  {
+    await withTestRepository(async (repositoryFolder) =>
+    {
+      await writeSource(repositoryFolder, {
+        'lib.rt': 'mod r;\nmod s;\n',
+        'r.rt': 'mod p;\nuse crate::s::S;\npub use crate::s::T as U;\npub trait Own {}\n',
+        'r/p.rt': 'use crate::r::Own;\n',
+        's.rt': 'pub struct S;\npub struct T;\n',
+      });
+
+      assertAccepted(runCheckModules(repositoryFolder));
     });
   });
 

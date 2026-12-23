@@ -11,8 +11,11 @@ const groupedNamesPattern = /crate::([\w:]*?)::\{([^{}]*)\}/gu;
 const superPathPattern = /\bsuper::/u;
 // A child module, which the module that lists it names by a line of its own.
 const childPattern = /^(?:pub(?:\([^)]*\))? )?mod (\w+);/gmu;
-// A use line that starts with a path of a child, such as `pub use p::P;`.
-const childUsePattern = /^(?:pub(?:\([^)]*\))? )?use (\w+)::([^;]*);/gmu;
+// A use statement from its `use` to its `;`, which may run over several lines and start indented.
+const useStatementPattern = /^[ \t]*(?:pub(?:\([^)]*\))?\s+)?use\s[^;]*;/gmu;
+// The last name of an item or its alias, such as `B` of `a::B` and `D` of `{C as D}`. It runs over a whole statement,
+// since the `;` of the statement ends the last name. `self` names the module of its group, so it binds no name.
+const boundNamePattern = /\b(?!self\b)(\w+)(?=\s*[,};]|::\{[^}]*\bself\s*[,}])/gu;
 
 // The file of the module that a path below `crate` lies in: the longest start of the path that is a module file.
 // Undefined when no start is one, as for a name that src/lib.rt gives on from another module.
@@ -28,28 +31,34 @@ const findModuleFile = (moduleFiles, source, path) =>
   return names.length > 0 ? `${source}/${names.join('/')}.rt` : undefined;
 };
 
-// The names that a module lists as a child, and those that it gives on from a child by a use line. A child reaches
-// such a name only through the module that lists it, which leaves no edge to the module that holds the name.
-const findChildNames = (text) =>
+const findUseStatements = (text) => [...text.matchAll(useStatementPattern)].map((match) => match[0]);
+
+const findBoundNames = (statement) => [...statement.matchAll(boundNamePattern)].map((match) => match[1]);
+
+// The names a module holds beside its own items: each child it lists, and each name one of its use lines binds.
+// A child reaches such a name only through the module that lists it, which leaves no edge to the module that holds it.
+const findNamesInScope = (text) =>
 {
   const childNames = [...text.matchAll(childPattern)].map((match) => match[1]);
-  const givenOn = [...text.matchAll(childUsePattern)]
-    .filter((match) => childNames.includes(match[1]))
-    .flatMap((match) => match[2].match(/\w+/gu) ?? []);
+  const boundNames = findUseStatements(text).flatMap(findBoundNames);
 
-  return new Set([...childNames, ...givenOn]);
+  return new Set([...childNames, ...boundNames]);
 };
+
+// The first word of each item of a group of names: `a` for `a`, and `B` for `B as C`.
+const findGroupItemNames = (group) => group.split(',').map((item) => item.trim().split(/\s+/u)[0]);
 
 const formatThroughListerFault = (file, name) =>
   `${file}: names ${name} through the module that lists it, ` +
   'where rule 10 asks for the path of the module that holds it';
 
 // The faults of one module file, and the module files that it uses: those that its paths name, and those it lists.
-const judgeModuleFile = (moduleFiles, childNamesByFile, file, text) =>
+const judgeModuleFile = (moduleFiles, namesInScopeByFile, file, text) =>
 {
   const source = file.split('/').slice(0, 3).join('/');
   const moduleFileOf = (path) => findModuleFile(moduleFiles, source, path);
   const paths = [...text.matchAll(cratePathPattern)].map((match) => match[1]);
+  const groups = [...text.matchAll(groupedNamesPattern)];
   const faults = [];
 
   if (bracedSeveralPattern.test(text))
@@ -70,26 +79,30 @@ const judgeModuleFile = (moduleFiles, childNamesByFile, file, text) =>
     faults.push(`${file}: names super::, where rule 10 asks for the path of a module`);
   }
 
-  // By a `*` nobody can tell which names the module gives on from a child.
-  for (const [, child, names] of text.matchAll(childUsePattern))
+  if (findUseStatements(text).some((statement) => statement.includes('*')))
   {
-    if (names.includes('*') && moduleFiles.has(`${file.slice(0, -'.rt'.length)}/${child}.rt`))
-    {
-      faults.push(`${file}: gives on ${child}::*, where rule 10 asks for each name`);
-    }
+    faults.push(`${file}: brings in names by a *, where rule 10 asks for each name`);
   }
 
-  // The module that lists this one, and the names that it lists or gives on from a child.
+  // The module that lists this one, which stands beside its folder. A file at the top of src has none, and its
+  // listerPath is empty, which no path below `crate` equals.
   const lister = `${dirname(file)}.rt`;
-  const listerNames = childNamesByFile.get(lister) ?? new Set();
+  const listerNames = namesInScopeByFile.get(lister) ?? new Set();
   const listerPath = lister.slice(source.length + 1, -'.rt'.length).split('/').join('::');
+  const groupsOfLister = groups.filter((match) => match[1] === listerPath);
+  const namesListerAsWhole =
+    paths.includes(listerPath) || groupsOfLister.some((match) => findGroupItemNames(match[2]).includes('self'));
+
+  if (namesListerAsWhole)
+  {
+    faults.push(`${file}: names the module that lists it as a whole, where rule 10 asks for a name of it`);
+  }
+
   const namesThroughLister = [
     ...paths
       .filter((path) => path.startsWith(`${listerPath}::`) && moduleFileOf(path) === lister)
       .map((path) => path.slice(listerPath.length + 2).split('::')[0]),
-    ...[...text.matchAll(groupedNamesPattern)]
-      .filter((match) => match[1] === listerPath)
-      .flatMap((match) => match[2].split(',').map((item) => item.trim().split(/\s+/u)[0])),
+    ...groupsOfLister.flatMap((match) => findGroupItemNames(match[2])),
   ];
 
   for (const name of namesThroughLister.filter((candidate) => listerNames.has(candidate)))
@@ -157,10 +170,10 @@ const findModuleFaults = (root) =>
       .map((file) => [file, readFileSync(join(root, file), 'utf8')]),
   );
   const moduleFiles = new Set(textsByFile.keys());
-  const childNamesByFile = new Map([...textsByFile].map(([file, text]) => [file, findChildNames(text)]));
+  const namesInScopeByFile = new Map([...textsByFile].map(([file, text]) => [file, findNamesInScope(text)]));
   const judgements = [...textsByFile].map(([file, text]) => ({
     file,
-    ...judgeModuleFile(moduleFiles, childNamesByFile, file, text),
+    ...judgeModuleFile(moduleFiles, namesInScopeByFile, file, text),
   }));
   const usedBy = new Map(
     judgements.map(({ file, usedFiles }) => [file, usedFiles.filter((moduleFile) => isJudgedUse(file, moduleFile))]),
