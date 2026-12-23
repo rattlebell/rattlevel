@@ -69,7 +69,8 @@ config! {
   text`. A program reads its configuration first, before it builds its router, and hands it on as an argument.
 - `Env::load` reads the variables of the process and below them those of the file `.env` in the folder the process runs
   in. The process wins. An empty variable counts as one that is not set.
-- In a `.env` file nothing is expanded: a `$` stands for itself. The doc of `Env` says the whole format.
+- In a `.env` file nothing is expanded: a `$` stands for itself. Its faulty lines come at once too, by their numbers,
+  and one of more than a mebibyte is refused. The doc of `Env` says the whole format.
 - `Secret<T>` shows its value to `expose` alone. A debug print, an error, and a log write `[redacted]`. It has no
   comparison, since one that stops at the first difference tells a client the value by its time.
 - A test gives its own variables by `Env::of`.
@@ -90,7 +91,7 @@ tick. The order in the list never counts:
 ```rust
 async fn connect(address: DatabaseAddress, log: Log) -> Result<Database> { … }
 
-async fn find_visitor(context: Context, database: Database) -> Result<Visitor> { … }
+async fn find_visitor(parts: RequestParts, database: Database) -> Result<Visitor> { … }
 
 let services = Services::new().value(address).single(connect).scoped(find_visitor);
 ```
@@ -101,7 +102,9 @@ none is a fault of the start, and all of them come at once with the faults of th
 A service is a plain struct with a `Clone`, without type parameters, as a value of the state is. It is cloned for each
 use, so it holds what is shared behind an `Arc`.
 
-Three are there without a word: the `Handle` of the runtime, the `Log`, and in a request its `Context`.
+Four are there without a word: the `Handle` of the runtime, the `Log`, and in a request its `Context` and its
+`RequestParts`. Those are the head of the request, with its headers and with what the middleware put into its extensions
+until the service is made, such as who signed in.
 
 ## The log
 
@@ -119,17 +122,22 @@ log.with("order", 7).info("the order is paid");
   Of an error it holds the detail of a 5xx alone. So the text of an error that an application turns into a 500 by `?`
   goes to the log: keep personal values out of the `Display` of an error type.
 - A request that brings a `traceparent` goes on with that trace, and `context.span().traceparent()` hands it to the
-  next service. `Application::on_span` gives the span of each request to a function, for an exporter.
+  next service, with `context.span().state()` as `tracestate` where it is not empty.
+- `Application::on_span` gives the span of each request to a function, for an exporter. The crate
+  `rattlebell__tracing`, which this package gives on, writes the spans as OTLP by `otlp_traces`.
 - A line is written whole, before the call returns. An output that is slow slows the request down, and one that is
   closed drops the line.
 
 ## Start and stop
 
-`run` takes the address and does the rest: it binds, builds the services, runs the hooks of `on_start` in their order,
+`run` takes the address and does the rest: it builds the services, runs the hooks of `on_start` in their order, binds,
 and serves until `SIGTERM` or `SIGINT`. Then it takes no more connections, lets the running requests end within
-`deadlines.stop` of its settings, runs each tick a last time, and then the hooks of `on_stop` in reverse. A second
-signal ends every wait at once. No deadline stands around a tick or a hook, and a signal during the start counts once
-the start has ended.
+`deadlines.stop` of its settings, runs each tick a last time, and then the hooks of `on_stop` in reverse. An address
+that is taken is told after the start, and the application is stopped in the same order. No deadline stands around a
+tick or a hook, and a signal during the start counts once the start has ended.
+
+A second signal ends `run` at once with `RunError::Cut`, also where a factory, a hook, or a task holds its thread. The
+end of `main` then ends the process, with all that still runs.
 
 - The hooks form one list. One of `on_stop` runs if what stands before it in the list ran, also where the start fails
   later.
@@ -158,16 +166,17 @@ started.stop().await?;
   holds for a factory, a hook, and a tick too.
 - A handler that blocks its thread holds up every request of that thread. Give such work to `handle.spawn_blocking`.
 - `run` is the last call of `main`: it takes the signals before it starts a thread, and gives an error where the
-  program has started one before.
+  program has started one before. The application runs and is dropped on threads of its own, never on that of `main`.
 - `sockets!(Listening, Stream)` stands once in the program, since the verified build of bell refuses a library that
   names a socket of `beasync`.
 - The line of a request is written when its handler has answered. A body that streams and breaks later cuts the
   connection, and the line does not say so. A request that is cut at the deadline of the stop has no line.
 - `server(settings)` sets the deadlines and the number of connections. `limits.body` counts for nothing there: the
   limit of a body is that of `rattlevel_http`, with its middleware `BodyLimit`.
-- `Env` has no `Debug`, since it holds secrets, and `Secret` one that shows none. The types that hold tasks, closures,
-  or an output, such as `Application`, `Services`, and `Log`, are no values, so they derive neither that nor a
-  comparison.
+- `Env` has no `Debug`, since it holds secrets, and `Secret` one that shows none and no comparison. `StartFault`,
+  `StopFault`, and `RunError` have no comparison either, since they hold an `Error` of `rattlevel_http`, which has
+  none, and `Context` has neither, since its clones share what is added to it. The types that hold tasks, closures, or
+  an output, such as `Application`, `Services`, and `Log`, are no values, so they have neither.
 
 ## Not here
 

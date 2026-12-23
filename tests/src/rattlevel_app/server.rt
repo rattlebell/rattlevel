@@ -1,21 +1,21 @@
 //! The server of an application, over sockets of this machine.
 
 use std::error;
-use std::future::{pending, Future};
+use std::future::Future;
 use std::io;
 use std::net::{Ipv4Addr, SocketAddr};
-use std::sync::{Arc, Mutex};
+use std::sync::Mutex;
 use std::time::Duration;
 
 use beasync::net::TcpStream;
-use beasync::sync::{oneshot, Semaphore};
+use beasync::sync::oneshot;
 use beasync::time::sleep;
 use beasync::{block_on, join, Handle, Runtime};
 use rattlebell__rattlevel_app::rattlebell__http_async::Listener;
 use rattlebell__rattlevel_app::{sockets, AppListener, Application, RunError, Service, Services, Settings};
 use rattlebell__rattlevel_http::{BodyLimit, Bytes, RequestParts, Result, Router};
 
-use super::support::{application, soon, until, Mark, Output, Steps};
+use super::support::{application, soon, until, wait_for_ever, Gate, Output, Steps};
 
 sockets!(Listening, Stream);
 
@@ -102,7 +102,7 @@ where
     let runtime = Runtime::new().unwrap();
     let handle = runtime.handle();
     let listener = Listening::bind(handle, any_port()).unwrap();
-    let address = listener.local_addr().unwrap();
+    let address = listener.0.local_addr().unwrap();
     let (stop, stopped) = oneshot::channel::<()>();
     let visiting = client(Visit { handle: handle.clone(), address, stop });
     let serving = soon(handle, "the stop", application.serve(handle, wrap(listener), stopped));
@@ -182,29 +182,19 @@ fn body_limit() {
     .unwrap();
 }
 
-/// Lets a test hold a handler.
-#[derive(Clone)]
-struct Gate {
-    permits: Arc<Semaphore>,
-}
-
-impl Gate {
-    fn new() -> Gate {
-        Gate { permits: Arc::new(Semaphore::new(0)) }
-    }
-}
-
 async fn pass_gate(gate: Service<Gate>, steps: Service<Steps>) -> Result<&'static str> {
-    steps.0.add("begin");
-    gate.0.permits.acquire().await?.forget();
-    steps.0.add("end");
+    gate.0.pass(&steps.0).await?;
     Ok("passed")
+}
+
+async fn never_answer(steps: Service<Steps>) {
+    wait_for_ever(&steps.0, "cut").await;
 }
 
 fn gated(output: &Output, steps: &Steps, gate: &Gate) -> Application {
     application(output, |routes| {
         routes.get("/", pass_gate);
-        routes.get("/never", wait_for_ever);
+        routes.get("/never", never_answer);
     })
     .services(Services::new().value(steps.clone()).value(gate.clone()))
     .on_stop(|steps: Steps| async move {
@@ -225,9 +215,9 @@ fn connections_in_turn() {
         until(&visit.handle, "the first request", || seen.count() == 1).await;
         let second = visit.connect().await;
         second.write_all(get("/", true).as_bytes()).await.unwrap();
-        gate.permits.add_permits(1);
+        gate.open(1);
         sleep(&visit.handle, Duration::from_millis(5)).await;
-        gate.permits.add_permits(1);
+        gate.open(1);
         assert!(visit.read_all(&first).await.ends_with("passed"));
         assert!(visit.read_all(&second).await.ends_with("passed"));
     })
@@ -268,7 +258,7 @@ fn request_under_way_at_the_stop() {
         };
         soon(&handle, "the end of the listener", waiting).await;
         assert_eq!(seen.text(), "begin");
-        gate.permits.add_permits(1);
+        gate.open(1);
         let visit = Visit { handle, address, stop: oneshot::channel::<()>().0 };
         let answer = visit.read_all(&stream).await;
         assert!(answer.starts_with("HTTP/1.1 200 OK\r\n") && answer.ends_with("passed"));
@@ -277,12 +267,6 @@ fn request_under_way_at_the_stop() {
     .unwrap();
     assert_eq!(steps.text(), "begin end stop");
     assert!(output.lines()[0].contains("http.response.status_code=200"));
-}
-
-async fn wait_for_ever(steps: Service<Steps>) {
-    steps.0.add("begin");
-    let _mark = Mark::new(&steps.0, "cut");
-    pending::<()>().await;
 }
 
 fn past_the_deadline() {
@@ -328,10 +312,6 @@ impl Listener for Faulty {
 impl AppListener for Faulty {
     fn bind(handle: &Handle, address: SocketAddr) -> io::Result<Faulty> {
         Ok(Faulty { inner: Listening::bind(handle, address)?, errors: Mutex::new(Vec::new()) })
-    }
-
-    fn local_addr(&self) -> io::Result<SocketAddr> {
-        self.inner.local_addr()
     }
 
     fn peer_of(socket: &Stream) -> io::Result<SocketAddr> {

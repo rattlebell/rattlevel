@@ -4,8 +4,9 @@
 # package is wired into the test program, depends on nothing but packages of the scope rattlebell and beasync at
 # its one version, carries the root LICENSE and proofs/Lib.antt, starts each module but src/lib.rt with the dialect
 # line, holds no unsafe and no circle of modules, and passes the local rules of a publish; then each example pins
-# the toolchain of the test program, builds, and passes the check it runs on itself with the argument test, and the
-# test program builds and runs. Exit 0 is a pass. scripts/check-verified-build.sh is the other check.
+# the toolchain of the test program, builds, and passes the check it runs on itself with the argument test, the test
+# program builds and runs, and on x86-64 Linux both start and end as processes of their own as
+# scripts/check-processes.mjs asks. Exit 0 is a pass. scripts/check-verified-build.sh is the other check.
 set -eu
 
 # Without the CDPATH of the caller, under which cd may find another folder and print it.
@@ -113,13 +114,18 @@ for dir in "$root"/packages/*/; do
   (cd "$dir" && "$bell" publish --dry-run)
 done
 
+# The programs bell builds are for x86-64 Linux; elsewhere they run in a container.
+runs_without_container() {
+  [ "$(uname -s)" = Linux ] && [ "$(uname -m)" = x86_64 ]
+}
+
 # Runs the program that bell built in the folder $1, with the other arguments. It reaches no host but the loopback
 # interface, which stands without a network too.
 run_program() {
   build="$1/.rattlebell/build"
   name=$(node -p 'require(process.argv[1]).name' "$1/rattlebell.json")
   shift
-  if [ "$(uname -s)" = Linux ] && [ "$(uname -m)" = x86_64 ]; then
+  if runs_without_container; then
     "$build/$name" "$@"
   else
     docker run --rm --platform linux/amd64 --network none \
@@ -154,4 +160,12 @@ done
 
 step="run the test program"
 run_program "$root/tests"
+
+step="start and end the programs as processes"
+if runs_without_container; then
+  node "$root/scripts/check-processes.mjs" "$root/examples/hello/.rattlebell/build/hello" \
+    "$root/tests/.rattlebell/build/rattlevel_tests"
+else
+  echo "check.sh: left out scripts/check-processes.mjs, which needs x86-64 Linux: CI runs it"
+fi
 echo "check.sh: every package passed"

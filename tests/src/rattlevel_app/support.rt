@@ -1,15 +1,16 @@
 //! What the tests of the package share: a runtime, an output of a log that a test reads back, a list of what ran, and
-//! the start of an application.
+//! what an application answers.
 
-use std::future::Future;
+use std::future::{pending, Future};
 use std::io::{self, Write};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use beasync::sync::Semaphore;
 use beasync::time::{sleep, timeout};
 use beasync::{block_on, Handle, Runtime};
 use rattlebell__rattlevel_app::{Application, Logger, StartFault, Started};
-use rattlebell__rattlevel_http::{Client, Router, Routes};
+use rattlebell__rattlevel_http::{Client, Method, Reply, Request, RequestBuilder, Result, Router, Routes};
 
 /// How long a test waits for what has to come before it fails.
 const PATIENCE_SECS: u64 = 20;
@@ -120,6 +121,39 @@ impl Drop for Mark {
     }
 }
 
+/// Lets a test hold what runs. A clone is the same gate.
+#[derive(Clone)]
+pub struct Gate {
+    permits: Arc<Semaphore>,
+}
+
+impl Gate {
+    /// A gate that lets nothing through yet.
+    pub fn new() -> Gate {
+        Gate { permits: Arc::new(Semaphore::new(0)) }
+    }
+
+    /// Lets `count` more through.
+    pub fn open(&self, count: usize) {
+        self.permits.add_permits(count);
+    }
+
+    /// Adds the step `begin`, waits until the gate lets it through, and adds `end`.
+    pub async fn pass(&self, steps: &Steps) -> Result<()> {
+        steps.add("begin");
+        self.permits.acquire().await?.forget();
+        steps.add("end");
+        Ok(())
+    }
+}
+
+/// Adds the step `begin`, never ends by itself, and adds `end` once it is dropped.
+pub async fn wait_for_ever(steps: &Steps, end: &'static str) {
+    steps.add("begin");
+    let _mark = Mark::new(steps, end);
+    pending::<()>().await;
+}
+
 /// An application with the routes that `define` writes down, whose log goes to `output`.
 pub fn application<F: FnOnce(&mut Routes)>(output: &Output, define: F) -> Application {
     Application::new(Router::new().routes(define)).log(output.logger())
@@ -134,14 +168,34 @@ pub async fn start(handle: &Handle, application: Application) -> Started {
 }
 
 /// The fault of an application, whose start has to fail.
-pub async fn refuse(handle: &Handle, application: Application) -> StartFault {
-    match application.start(handle).await {
-        Ok(_) => panic!("the application starts"),
-        Err(fault) => fault,
-    }
+pub fn refuse(application: Application) -> StartFault {
+    with_runtime(|handle| async move {
+        match application.start(&handle).await {
+            Ok(_) => panic!("the application starts"),
+            Err(fault) => fault,
+        }
+    })
 }
 
 /// A client of the started application.
 pub fn client_of(started: &Started) -> Client {
     Client::new(started.dispatcher().clone())
+}
+
+/// The request for a page, to which a test adds what it needs.
+pub fn get(target: &str) -> RequestBuilder {
+    Request::builder(Method::Get, target)
+}
+
+/// What the application answers to the requests, sent one after the other. It is dropped after them, without a stop.
+pub fn replies_of(application: Application, requests: Vec<RequestBuilder>) -> Vec<Reply> {
+    with_runtime(|handle| async move {
+        let started = start(&handle, application).await;
+        let client = client_of(&started);
+        let mut replies = Vec::new();
+        for request in requests {
+            replies.push(client.send(request.build().unwrap()).await);
+        }
+        replies
+    })
 }
