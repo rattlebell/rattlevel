@@ -1,0 +1,287 @@
+//! The one line of each request, its place in a trace, and what neither ever shows.
+
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::sync::{Arc, Mutex};
+
+use rattlebell__rattlevel_app::{Application, Context, EndedSpan, Log};
+use rattlebell__rattlevel_http::{
+    AssignRequestId, Client, Error, Extract, Method, Next, Path, Request, RequestBuilder, Response, Result, Router,
+    Status,
+};
+use rattlebell__tracing::{SpanKind, Status as SpanStatus};
+
+use super::support::{application, client_of, start, with_runtime, Output};
+
+pub fn run() {
+    line_of_a_success();
+    nothing_of_the_client();
+    unknown_methods();
+    errors_of_the_server();
+    without_a_route();
+    request_ids();
+    values_of_the_context();
+    callers();
+    broken_callers();
+    spans();
+}
+
+const CALLER: &str = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01";
+
+/// The lines of the application after it answered the requests, without their time, their duration, and their ids.
+fn lines_after(output: &Output, application: Application, requests: Vec<RequestBuilder>) -> Vec<String> {
+    with_runtime(|handle| async move {
+        let started = start(&handle, application).await;
+        let client = client_of(&started);
+        for request in requests {
+            client.send(request.build().unwrap()).await;
+        }
+    });
+    output.lines().iter().map(|line| blank(line)).collect()
+}
+
+/// The line with an `_` for its duration, and without the ids of its trace.
+fn blank(line: &str) -> String {
+    let line = line.split(" trace_id=").next().unwrap();
+    let Some((before, after)) = line.split_once("duration_ms=") else {
+        return line.to_string();
+    };
+    let end = after.find([' ', '}']).unwrap();
+    assert!(after[..end].parse::<f64>().unwrap() >= 0.0);
+    format!("{}duration_ms=_{}", before, &after[end..])
+}
+
+fn get(target: &str) -> RequestBuilder {
+    Request::builder(Method::Get, target)
+}
+
+fn line_of_a_success() {
+    let output = Output::new();
+    let application = application(&output, |routes| {
+        routes.get("/users/{id:int}", |Path(id): Path<u32>| async move { id.to_string() });
+    });
+    assert_eq!(
+        lines_after(&output, application, vec![get("/users/7")]),
+        ["INFO  http: request {http.request.method=GET http.route=\"/users/{id:int}\" \
+          http.response.status_code=200 duration_ms=_}"],
+    );
+}
+
+/// A text that stands nowhere but in what a client sent.
+const PERSONAL: &str = "hunter2";
+
+async fn refuse(mut request: Request) -> Result<()> {
+    let body = request.take_body()?.bytes().await?;
+    let sent = String::from_utf8(body)?;
+    Err(Error::new(Status::UNPROCESSABLE_CONTENT, &format!("no {}", sent)).with_detail(&format!("bad {}", sent)))
+}
+
+fn nothing_of_the_client() {
+    let output = Output::new();
+    let application = application(&output, |routes| {
+        routes.post("/users/{name}", refuse);
+    });
+    let peer = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 9)), 4711);
+    let request = |target: &str| {
+        Request::builder(Method::Post, target)
+            .header("host", "hunter2.example")
+            .header("authorization", "Bearer hunter2")
+            .header("user-agent", PERSONAL)
+            .header("x-request-id", PERSONAL)
+            .header("traceparent", PERSONAL)
+            .peer(peer)
+            .body(PERSONAL)
+    };
+    let requests = vec![request("/users/hunter2?token=hunter2"), request("/hunter2"), request("/users/%FFhunter2")];
+    let lines = lines_after(&output, application, requests);
+    assert_eq!(lines.len(), 3);
+    assert!(lines[0].contains("http.response.status_code=422"));
+    assert!(lines.iter().all(|line| line.starts_with("INFO  http: request {http.request.method=POST ")));
+    assert!(!output.text().contains(PERSONAL));
+    assert!(!output.text().contains("203.0.113.9") && !output.text().contains("4711}"));
+}
+
+fn unknown_methods() {
+    let output = Output::new();
+    let application = application(&output, |routes| {
+        routes.get("/", || async { "home" });
+    });
+    let request = Request::builder(Method::parse("HUNTER2").unwrap(), "/");
+    assert_eq!(
+        lines_after(&output, application, vec![request]),
+        ["INFO  http: request {http.request.method=_OTHER http.response.status_code=405 duration_ms=_}"],
+    );
+}
+
+async fn fail() -> Result<()> {
+    Err(Error::internal("the disk is full\nand so on"))
+}
+
+async fn give_up() -> Status {
+    Status::SERVICE_UNAVAILABLE
+}
+
+fn errors_of_the_server() {
+    let output = Output::new();
+    let application = application(&output, |routes| {
+        routes.get("/fail", fail);
+        routes.get("/give-up", give_up);
+    });
+    assert_eq!(
+        lines_after(&output, application, vec![get("/fail"), get("/give-up")]),
+        [
+            "ERROR http: request {http.request.method=GET http.route=/fail http.response.status_code=500 \
+             duration_ms=_ error=\"the disk is full\\nand so on\"}",
+            // Without a detail, the line has what the client is told.
+            "ERROR http: request {http.request.method=GET http.route=/give-up http.response.status_code=503 \
+             duration_ms=_ error=\"Service Unavailable\"}",
+        ],
+    );
+}
+
+fn without_a_route() {
+    let output = Output::new();
+    let application = application(&output, |_| {});
+    assert_eq!(
+        lines_after(&output, application, vec![get("/none")]),
+        ["INFO  http: request {http.request.method=GET http.response.status_code=404 duration_ms=_}"],
+    );
+}
+
+fn request_ids() {
+    let output = Output::new();
+    let router = Router::new().global(AssignRequestId::keeping_sent()).routes(|routes| {
+        routes.get("/", || async { "home" });
+    });
+    let application = Application::new(router).log(output.logger());
+    assert_eq!(
+        lines_after(&output, application, vec![get("/").header("x-request-id", "of-the-proxy")]),
+        ["INFO  http: request {http.request.method=GET http.route=/ http.response.status_code=200 \
+          request_id=of-the-proxy duration_ms=_}"],
+    );
+}
+
+async fn add_tenant(mut request: Request, next: Next) -> Result<Response> {
+    Context::extract(&mut request).await?.add("tenant", 3);
+    Ok(next.run(request).await)
+}
+
+async fn add_user(context: Context, log: Log) -> &'static str {
+    log.info("before");
+    context.add("user", 7);
+    context.add("tenant", 4);
+    // A line keeps its own value of a key.
+    context.add("http.route", "none");
+    log.with("user", 8).info("after");
+    "done"
+}
+
+fn values_of_the_context() {
+    let output = Output::new();
+    let application = application(&output, |routes| {
+        routes.get("/", add_user).middleware(add_tenant);
+        routes.get("/other", || async { "other" });
+    });
+    assert_eq!(
+        lines_after(&output, application, vec![get("/"), get("/other")]),
+        [
+            "INFO  app: before {tenant=3}",
+            "INFO  app: after {user=8 tenant=4 http.route=none}",
+            "INFO  http: request {http.request.method=GET http.route=/ http.response.status_code=200 \
+             duration_ms=_ tenant=4 user=7}",
+            // Nothing of it stays for the next request.
+            "INFO  http: request {http.request.method=GET http.route=/other http.response.status_code=200 \
+             duration_ms=_}",
+        ],
+    );
+}
+
+async fn show_span(context: Context) -> String {
+    context.span().traceparent()
+}
+
+/// What `show_span` gives for a request with each of the headers.
+async fn ask(client: &Client, headers: &[&str]) -> String {
+    let mut request = get("/");
+    for value in headers {
+        request = request.header("traceparent", value);
+    }
+    let reply = client.send(request.build().unwrap()).await;
+    reply.text().unwrap().to_string()
+}
+
+fn callers() {
+    let output = Output::new();
+    let application = application(&output, |routes| {
+        routes.get("/", show_span);
+    });
+    with_runtime(|handle| async move {
+        let started = start(&handle, application).await;
+        let client = client_of(&started);
+        let first = ask(&client, &[CALLER]).await;
+        let second = ask(&client, &[CALLER]).await;
+        assert!(first.starts_with("00-4bf92f3577b34da6a3ce929d0e0e4736-") && first.ends_with("-01"));
+        // The request is a span of its own below that of the caller.
+        assert!(!first.contains("00f067aa0ba902b7"));
+        assert_ne!(first, second);
+        let unsampled = ask(&client, &["00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-00"]).await;
+        assert!(unsampled.ends_with("-00"));
+    });
+    assert_eq!(output.lines().len(), 3);
+    assert!(output.lines().iter().all(|line| line.contains("trace_id=4bf92f3577b34da6a3ce929d0e0e4736 ")));
+}
+
+fn broken_callers() {
+    let output = Output::new();
+    let application = application(&output, |routes| {
+        routes.get("/", show_span);
+    });
+    with_runtime(|handle| async move {
+        let started = start(&handle, application).await;
+        let client = client_of(&started);
+        let broken: Vec<Vec<&str>> = vec![
+            vec![],
+            vec![""],
+            vec!["00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7"],
+            vec!["00-4BF92F3577B34DA6A3CE929D0E0E4736-00f067aa0ba902b7-01"],
+            vec!["00-00000000000000000000000000000000-00f067aa0ba902b7-01"],
+            vec!["ff-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"],
+            // One of the two is wrong, and nothing tells which.
+            vec![CALLER, CALLER],
+        ];
+        let mut seen: Vec<String> = Vec::new();
+        for headers in broken {
+            let span = ask(&client, &headers).await;
+            let trace = span.split('-').nth(1).unwrap().to_string();
+            assert!(trace.len() == 32 && !trace.eq_ignore_ascii_case("4bf92f3577b34da6a3ce929d0e0e4736"));
+            assert!(!seen.contains(&trace));
+            seen.push(trace);
+        }
+    });
+}
+
+fn spans() {
+    let (output, spans) = (Output::new(), Arc::new(Mutex::new(Vec::<EndedSpan>::new())));
+    let taken = spans.clone();
+    let application = application(&output, |routes| {
+        routes.get("/fail", fail);
+    })
+    .on_span(move |span| taken.lock().unwrap().push(span));
+    lines_after(&output, application, vec![get("/fail").header("traceparent", CALLER), get("/hunter2")]);
+    let spans = spans.lock().unwrap();
+    assert_eq!(spans.len(), 2);
+
+    let failed = spans[0].span();
+    assert_eq!(failed.name(), "GET /fail");
+    assert_eq!(failed.target(), "http");
+    assert_eq!(failed.kind(), SpanKind::Server);
+    assert_eq!(failed.parent().unwrap().traceparent(), CALLER);
+    assert_eq!(*failed.status(), SpanStatus::Error("the disk is full\nand so on".to_string()));
+    assert!(output.text().contains(&format!("span_id={}", failed.context().span_id())));
+
+    let missing = spans[1].span();
+    assert_eq!(missing.name(), "GET");
+    assert!(missing.parent().is_none());
+    // The fault of a client is none of the server.
+    assert_eq!(*missing.status(), SpanStatus::Unset);
+    assert!(!spans[1].to_line().contains(PERSONAL));
+}
