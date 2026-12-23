@@ -1,0 +1,486 @@
+//! `Cache`: what it keeps and for how long, one maker for many, stale values, tags, and that no key of a client reaches
+//! further than it should.
+
+use std::future::Future;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use beasync::time::{sleep, timeout};
+use beasync::{join, join_all, Handle};
+use rattlebell__rattlevel_app::{
+    Background, Cache, CacheStore, Held, KeyPrefix, Life, MemoryStore, StoreFuture, StoreKey, TimeToLive,
+};
+use rattlebell__rattlevel_http::{Error, Result};
+
+use crate::lawful::holds_laws;
+use crate::support::{soon, with_background, Gate, Output, Steps};
+
+pub fn run() {
+    values();
+    ends();
+    made_once();
+    failed_make();
+    maker_that_leaves();
+    stale_value();
+    failed_refresh();
+    views();
+    tags();
+    tag_forgotten_meanwhile();
+    keys_of_clients();
+    misfits();
+    broken_store();
+    laws();
+}
+
+const HOUR: Duration = Duration::from_secs(3600);
+
+/// Runs the test with a cache in memory.
+fn with_cache<F: Future<Output = ()>, T: FnOnce(Handle, Cache) -> F>(output: &Output, test: T) {
+    with_background(output, |handle, background| test(handle, Cache::new(MemoryStore::new(), background)));
+}
+
+async fn text_of(cache: &Cache, key: &str) -> Option<String> {
+    cache.get::<String>(key).await.unwrap()
+}
+
+async fn put_text(cache: &Cache, key: &str, text: &str) {
+    cache.put(key, &text.to_string(), HOUR).await.unwrap();
+}
+
+fn values() {
+    let output = Output::new();
+    with_cache(&output, |_, cache| async move {
+        assert_eq!(text_of(&cache, "name").await, None);
+        put_text(&cache, "name", "Ada").await;
+        put_text(&cache, "name", "Bea \u{e4}\n\"").await;
+        assert_eq!(text_of(&cache.clone(), "name").await.as_deref(), Some("Bea \u{e4}\n\""));
+        cache.put("list", &vec![Some(1u8), None], HOUR).await.unwrap();
+        assert_eq!(cache.get("list").await.unwrap(), Some(vec![Some(1u8), None]));
+        // What is there and none is not the same as nothing there.
+        cache.put("none", &None::<u8>, HOUR).await.unwrap();
+        assert_eq!(cache.get::<Option<u8>>("none").await.unwrap(), Some(None));
+
+        assert_eq!(cache.remove("name").await.unwrap(), true);
+        assert_eq!(cache.remove("name").await.unwrap(), false);
+        assert_eq!(text_of(&cache, "name").await, None);
+        // JSON has no such number, and the fault does not end up as a value.
+        assert!(cache.put("nan", &f64::NAN, HOUR).await.is_err());
+        assert_eq!(cache.get::<f64>("nan").await.unwrap(), None);
+    });
+    assert_eq!(output.text(), "");
+}
+
+fn ends() {
+    with_cache(&Output::new(), |handle, cache| async move {
+        let short = Duration::from_millis(2);
+        cache.put("short", &1u8, short).await.unwrap();
+        cache.put("stale", &1u8, Life::fresh(short).stale(HOUR)).await.unwrap();
+        cache.put("both", &1u8, Life::fresh(Duration::from_millis(1)).stale(Duration::from_millis(1))).await.unwrap();
+        cache.put("longest", &1u8, Life::fresh(Duration::MAX).stale(Duration::MAX)).await.unwrap();
+        sleep(&handle, Duration::from_millis(10)).await;
+        assert_eq!(cache.get::<u8>("short").await.unwrap(), None);
+        assert_eq!(cache.get::<u8>("both").await.unwrap(), None);
+        assert_eq!(cache.get::<u8>("stale").await.unwrap(), Some(1));
+        assert_eq!(cache.get::<u8>("longest").await.unwrap(), Some(1));
+        // A later value has its own end.
+        cache.put("short", &2u8, HOUR).await.unwrap();
+        sleep(&handle, Duration::from_millis(10)).await;
+        assert_eq!(cache.get::<u8>("short").await.unwrap(), Some(2));
+    });
+}
+
+/// Gives the number once the gate lets it through, and leaves the steps `begin` and `end`.
+async fn make(steps: Steps, gate: Gate, number: u32) -> Result<u32> {
+    gate.pass(&steps).await?;
+    Ok(number)
+}
+
+async fn make_at_once(steps: Steps, number: u32) -> Result<u32> {
+    steps.add("made");
+    Ok(number)
+}
+
+fn made_once() {
+    with_cache(&Output::new(), |handle, cache| async move {
+        let (steps, gate) = (Steps::new(), Gate::new());
+        let asking = (1..=5).map(|number| cache.get_or_make("k", HOUR, make(steps.clone(), gate.clone(), number)));
+        let other = cache.get_or_make("other", HOUR, make_at_once(steps.clone(), 9));
+        let opening = async {
+            sleep(&handle, Duration::from_millis(5)).await;
+            assert_eq!(steps.text(), "begin made");
+            gate.open(5);
+        };
+        let (numbers, _) = soon(&handle, "the values", join(join_all(asking.collect()), join(other, opening))).await;
+        let numbers: Vec<u32> = numbers.into_iter().map(|number| number.unwrap()).collect();
+        assert_eq!(numbers, [1, 1, 1, 1, 1]);
+        assert_eq!(steps.text(), "begin made end");
+        // A value that is there makes nothing.
+        assert_eq!(cache.get_or_make("k", HOUR, make_at_once(steps.clone(), 6)).await.unwrap(), 1);
+        assert_eq!(steps.text(), "begin made end");
+    });
+}
+
+async fn fail_at_the_gate(steps: Steps, gate: Gate) -> Result<u32> {
+    gate.pass(&steps).await?;
+    Err(Error::internal("the database is gone"))
+}
+
+/// Who waited gets the error too, and the next one tries again.
+fn failed_make() {
+    let output = Output::new();
+    with_cache(&output, |handle, cache| async move {
+        let (steps, gate) = (Steps::new(), Gate::new());
+        let asking = (0..3).map(|_| cache.get_or_make("k", HOUR, fail_at_the_gate(steps.clone(), gate.clone())));
+        let opening = async {
+            sleep(&handle, Duration::from_millis(5)).await;
+            gate.open(3);
+        };
+        let (numbers, _) = soon(&handle, "the errors", join(join_all(asking.collect()), opening)).await;
+        for number in numbers {
+            assert_eq!(number.unwrap_err().detail(), Some("the database is gone"));
+        }
+        assert_eq!(steps.text(), "begin end");
+        assert_eq!(cache.get_or_make("k", HOUR, make_at_once(steps.clone(), 7)).await.unwrap(), 7);
+    });
+    assert_eq!(output.text(), "");
+}
+
+/// A client that leaves takes its request along, and with it the maker of the value.
+fn maker_that_leaves() {
+    with_cache(&Output::new(), |handle, cache| async move {
+        let (steps, never) = (Steps::new(), Gate::new());
+        let leaving = cache.get_or_make("k", HOUR, make(steps.clone(), never.clone(), 1));
+        let staying = cache.get_or_make("k", HOUR, make_at_once(steps.clone(), 2));
+        let both = join(timeout(&handle, Duration::from_millis(5), leaving), staying);
+        let (left, stayed) = soon(&handle, "the second maker", both).await;
+        assert!(left.is_err());
+        assert_eq!(stayed.unwrap(), 2);
+        assert_eq!(steps.text(), "begin made");
+    });
+}
+
+/// The value of the key, once it is the expected one.
+async fn until_value(handle: &Handle, cache: &Cache, key: &str, expected: u32) {
+    let waiting = async {
+        while cache.get::<u32>(key).await.unwrap() != Some(expected) {
+            sleep(handle, Duration::from_millis(1)).await;
+        }
+    };
+    soon(handle, "the new value", waiting).await
+}
+
+fn stale_value() {
+    with_cache(&Output::new(), |handle, cache| async move {
+        let (steps, gate) = (Steps::new(), Gate::new());
+        let life = Life::fresh(Duration::ZERO).stale(HOUR);
+        cache.put("k", &1u32, life).await.unwrap();
+        // Nobody waits for the new one, and one alone makes it.
+        for _ in 0..3 {
+            let making = make(steps.clone(), gate.clone(), 2);
+            assert_eq!(soon(&handle, "the stale value", cache.get_or_make("k", life, making)).await.unwrap(), 1);
+        }
+        gate.open(3);
+        until_value(&handle, &cache, "k", 2).await;
+        assert_eq!(steps.text(), "begin end");
+        // One that is fresh is not made anew.
+        cache.put("fresh", &1u32, Life::fresh(HOUR).stale(HOUR)).await.unwrap();
+        let making = make_at_once(steps.clone(), 2);
+        assert_eq!(cache.get_or_make("fresh", Life::fresh(HOUR).stale(HOUR), making).await.unwrap(), 1);
+        sleep(&handle, Duration::from_millis(5)).await;
+        assert_eq!(steps.text(), "begin end");
+    });
+}
+
+fn failed_refresh() {
+    let output = Output::new();
+    with_cache(&output, |handle, cache| async move {
+        let (steps, gate) = (Steps::new(), Gate::new());
+        gate.open(1);
+        let life = Life::fresh(Duration::ZERO).stale(HOUR);
+        cache.put("k", &1u32, life).await.unwrap();
+        let failing = fail_at_the_gate(steps.clone(), gate);
+        assert_eq!(cache.get_or_make("k", life, failing).await.unwrap(), 1);
+        // The stale value stays, and the next one who asks has it made again.
+        let retry = async {
+            while cache.get::<u32>("k").await.unwrap() == Some(1) {
+                let making = make_at_once(steps.clone(), 2);
+                cache.get_or_make("k", life, making).await.unwrap();
+                sleep(&handle, Duration::from_millis(1)).await;
+            }
+        };
+        soon(&handle, "the second try", retry).await;
+    });
+    let expected = "ERROR background: work in the background failed \
+                    {work=\"refresh of a cached value\" error=\"the database is gone\"}";
+    assert_eq!(output.lines(), [expected]);
+}
+
+fn views() {
+    with_cache(&Output::new(), |_, cache| async move {
+        let (users, posts) = (cache.prefixed("users"), cache.prefixed("posts"));
+        let (nested, longer) = (users.prefixed("a"), cache.prefixed("users2"));
+        for view in [&cache, &users, &posts, &nested, &longer] {
+            assert_eq!(text_of(view, "k").await, None);
+            put_text(view, "k", "v").await;
+        }
+        // The text of a prefix and a key says nothing of where one ends.
+        assert_eq!(text_of(&cache, "users:k").await, None);
+        assert_eq!(text_of(&cache.prefixed("users:a"), "k").await, None);
+        assert_eq!(text_of(&cache.prefixed("users").prefixed("a"), "k").await.as_deref(), Some("v"));
+
+        let visits = users.counters("visits");
+        visits.add("k", 1, HOUR).await.unwrap();
+        users.clear().await.unwrap();
+        for (view, is_there) in [(&cache, true), (&users, false), (&posts, true), (&nested, false), (&longer, true)] {
+            assert_eq!(text_of(view, "k").await.is_some(), is_there);
+        }
+        assert_eq!(visits.look("k").await.unwrap().unwrap().into_value(), 1);
+        cache.clear().await.unwrap();
+        assert_eq!(text_of(&posts, "k").await, None);
+        assert_eq!(visits.look("k").await.unwrap().unwrap().into_value(), 1);
+    });
+}
+
+fn tags() {
+    with_cache(&Output::new(), |_, cache| async move {
+        let (both, one, other) = (cache.tagged(&["a", "b"]), cache.tagged(&["a"]), cache.tagged(&["c"]));
+        for view in [&both, &one, &other, &cache] {
+            put_text(view, "k", "v").await;
+        }
+        assert_eq!(text_of(&cache.tagged(&["b", "a", "b"]), "k").await.as_deref(), Some("v"));
+        assert_eq!(text_of(&cache.tagged(&["b"]), "k").await, None);
+        assert_eq!(text_of(&cache.tagged(&["a.b"]), "k").await, None);
+        assert_eq!(text_of(&cache.tagged(&[]), "k").await.as_deref(), Some("v"));
+
+        cache.forget_tag("b").await.unwrap();
+        for (view, is_there) in [(&both, false), (&one, true), (&other, true), (&cache, true)] {
+            assert_eq!(text_of(view, "k").await.is_some(), is_there);
+        }
+        put_text(&both, "k", "w").await;
+        assert_eq!(text_of(&both, "k").await.as_deref(), Some("w"));
+        one.clear().await.unwrap();
+        for (view, is_there) in [(&both, true), (&one, false), (&other, true), (&cache, true)] {
+            assert_eq!(text_of(view, "k").await.is_some(), is_there);
+        }
+
+        // A tag belongs to its prefix, and what is narrower than a tagged view has the tag too.
+        let users = cache.prefixed("users");
+        let (tagged, narrow) = (users.tagged(&["c"]), users.tagged(&["c"]).prefixed("x"));
+        put_text(&tagged, "k", "v").await;
+        put_text(&narrow, "k", "v").await;
+        cache.forget_tag("c").await.unwrap();
+        assert_eq!(text_of(&other, "k").await, None);
+        assert_eq!(text_of(&tagged, "k").await.as_deref(), Some("v"));
+        users.forget_tag("c").await.unwrap();
+        assert_eq!(text_of(&tagged, "k").await, None);
+        assert_eq!(text_of(&narrow, "k").await, None);
+
+        // The whole cache holds the tagged values too.
+        put_text(&both, "k", "w").await;
+        cache.clear().await.unwrap();
+        assert_eq!(text_of(&both, "k").await, None);
+    });
+}
+
+/// A value that rests on what was true before the tag was forgotten is never found after it.
+fn tag_forgotten_meanwhile() {
+    with_cache(&Output::new(), |handle, cache| async move {
+        let (steps, gate) = (Steps::new(), Gate::new());
+        let view = cache.tagged(&["a"]);
+        let forgetting = async {
+            sleep(&handle, Duration::from_millis(5)).await;
+            cache.forget_tag("a").await.unwrap();
+            // Who asks now does not wait for the old value either.
+            let new = view.get_or_make("k", HOUR, make_at_once(steps.clone(), 2)).await.unwrap();
+            gate.open(1);
+            new
+        };
+        let old = view.get_or_make("k", HOUR, make(steps.clone(), gate.clone(), 1));
+        assert_eq!(soon(&handle, "both values", join(old, forgetting)).await.0.unwrap(), 1);
+        assert_eq!(view.get::<u32>("k").await.unwrap(), Some(2));
+    });
+}
+
+/// A store that writes down each key it is asked for, and that a test breaks.
+#[derive(Clone)]
+struct Spy {
+    inner: MemoryStore,
+    asked: Arc<Mutex<Vec<String>>>,
+    is_broken: Arc<AtomicBool>,
+    reads: Arc<AtomicU32>,
+}
+
+impl Spy {
+    fn new() -> Spy {
+        Spy {
+            inner: MemoryStore::new(),
+            asked: Arc::new(Mutex::new(Vec::new())),
+            is_broken: Arc::new(AtomicBool::new(false)),
+            reads: Arc::new(AtomicU32::new(0)),
+        }
+    }
+
+    fn note(&self, key: &str) -> Result<()> {
+        self.asked.lock().unwrap().push(key.to_string());
+        if self.is_broken.load(Ordering::SeqCst) {
+            return Err(Error::internal("the store is gone"));
+        }
+        Ok(())
+    }
+
+    fn last(&self) -> String {
+        self.asked.lock().unwrap().last().unwrap().clone()
+    }
+}
+
+impl CacheStore for Spy {
+    fn read<'a>(&'a self, key: &'a StoreKey) -> StoreFuture<'a, Option<Held<String>>> {
+        Box::pin(async move {
+            self.reads.fetch_add(1, Ordering::SeqCst);
+            self.note(key.as_str())?;
+            self.inner.read(key).await
+        })
+    }
+
+    fn write<'a>(&'a self, key: &'a StoreKey, text: &'a str, life: TimeToLive) -> StoreFuture<'a, ()> {
+        Box::pin(async move {
+            self.note(key.as_str())?;
+            self.inner.write(key, text, life).await
+        })
+    }
+
+    fn remove<'a>(&'a self, key: &'a StoreKey) -> StoreFuture<'a, bool> {
+        Box::pin(async move {
+            self.note(key.as_str())?;
+            self.inner.remove(key).await
+        })
+    }
+
+    fn clear<'a>(&'a self, prefix: &'a KeyPrefix) -> StoreFuture<'a, ()> {
+        Box::pin(async move {
+            self.note(prefix.as_str())?;
+            self.inner.clear(prefix).await
+        })
+    }
+
+    fn count<'a>(&'a self, key: &'a StoreKey, by: i64, life: TimeToLive) -> StoreFuture<'a, Held<i64>> {
+        Box::pin(async move {
+            self.note(key.as_str())?;
+            self.inner.count(key, by, life).await
+        })
+    }
+}
+
+/// Runs the test with a cache over the store.
+fn with_spy<F: Future<Output = ()>, T: FnOnce(Handle, Spy, Cache) -> F>(output: &Output, test: T) {
+    let spy = Spy::new();
+    with_background(output, |handle, background: Background| {
+        test(handle, spy.clone(), Cache::new(spy, background))
+    });
+}
+
+fn keys_of_clients() {
+    with_spy(&Output::new(), |_, spy, cache| async move {
+        let cases = [
+            ("plain-._~", "value:plain-._~"),
+            ("", "value:"),
+            ("a:b", "value:a%3Ab"),
+            ("*?[]^%_ \n\0", "value:%2A%3F%5B%5D%5E%25_%20%0A%00"),
+            ("=ab", "value:%3Dab"),
+            ("\u{e4}", "value:%C3%A4"),
+        ];
+        for (key, expected) in cases {
+            cache.get::<u8>(key).await.unwrap();
+            assert_eq!(spy.last(), expected, "{:?}", key);
+        }
+        cache.get::<u8>(&"a".repeat(128)).await.unwrap();
+        assert_eq!(spy.last(), ["value:", &"a".repeat(128)].concat());
+        // In the place of a part that is longer, before or after it is escaped, stands its SHA-256.
+        let long_ones = [
+            ("a", 129, "c12cb024a2e5551cca0e08fce8f1c5e314555cc3fef6329ee994a3db752166ae"),
+            ("\u{e4}", 64, "2dd2100f486e1bf01009b41718d38014db17695d8316ea4abc314da1b8322f37"),
+            ("x", 1_000_000, "1b977e9f84f1b26b6ed7f68b0498faee2385ea4125bd29adce4a7d9106ba3134"),
+        ];
+        for (text, count, digest) in long_ones {
+            cache.get::<u8>(&text.repeat(count)).await.unwrap();
+            assert_eq!(spy.last(), ["value:=", digest].concat());
+        }
+
+        // No prefix, no tag, and no name of a counter leaves its kind.
+        cache.prefixed("a").prefixed("b:c").get::<u8>("k").await.unwrap();
+        assert_eq!(spy.last(), "value:a:b%3Ac:k");
+        cache.prefixed("a").clear().await.unwrap();
+        assert_eq!(spy.last(), "value:a:");
+        cache.prefixed("a").counters("x:y").look("k").await.unwrap();
+        assert_eq!(spy.last(), "count:x%3Ay:a:k");
+        cache.prefixed("a").forget_tag("t:u").await.unwrap();
+        assert_eq!(spy.last(), "tag:a:t%3Au");
+    });
+}
+
+/// A value that a former version of the program kept is made anew.
+fn misfits() {
+    let output = Output::new();
+    with_cache(&output, |_, cache| async move {
+        put_text(&cache, "k", "secret text").await;
+        assert_eq!(cache.get::<u32>("k").await.unwrap(), None);
+        assert_eq!(cache.get_or_make("k", HOUR, async { Ok(7u32) }).await.unwrap(), 7);
+        assert_eq!(cache.get::<u32>("k").await.unwrap(), Some(7));
+    });
+    let lines = output.lines();
+    assert!(lines.len() >= 2);
+    for line in lines {
+        assert_eq!(line, "WARN  cache: a value in the cache has another type than the one asked for");
+    }
+}
+
+fn broken_store() {
+    let output = Output::new();
+    with_spy(&output, |handle, spy, cache| async move {
+        spy.is_broken.store(true, Ordering::SeqCst);
+        assert_eq!(cache.get::<u8>("k").await.unwrap_err().detail(), Some("the store is gone"));
+        assert!(cache.put("k", &1u8, HOUR).await.is_err());
+        assert!(cache.remove("k").await.is_err());
+        assert!(cache.clear().await.is_err());
+        assert!(cache.forget_tag("a").await.is_err());
+        assert!(cache.counters("c").add("k", 1, HOUR).await.is_err());
+
+        // It still has each value made once, by the tags of the caller too.
+        let (steps, gate) = (Steps::new(), Gate::new());
+        let (german, english) = (cache.tagged(&["de"]), cache.tagged(&["en"]));
+        let first = german.get_or_make("k", HOUR, make(steps.clone(), gate.clone(), 1));
+        let second = german.get_or_make("k", HOUR, make(steps.clone(), gate.clone(), 2));
+        let third = english.get_or_make("k", HOUR, make_at_once(steps.clone(), 3));
+        let opening = async {
+            sleep(&handle, Duration::from_millis(5)).await;
+            gate.open(2);
+        };
+        let all = join(join(first, second), join(third, opening));
+        let ((first, second), (third, _)) = soon(&handle, "the values", all).await;
+        assert_eq!((first.unwrap(), second.unwrap(), third.unwrap()), (1, 1, 3));
+        assert_eq!(steps.text(), "begin made end");
+        // What was made without the versions of its tags is kept nowhere.
+        let keys = spy.asked.lock().unwrap().clone();
+        assert!(!keys.iter().any(|key| key.contains("%20") || key.contains("tag%3A")), "{:?}", keys);
+
+        spy.is_broken.store(false, Ordering::SeqCst);
+        assert_eq!(german.get::<u32>("k").await.unwrap(), None);
+    });
+    let lines = output.lines();
+    assert!(!lines.is_empty());
+    for line in lines {
+        assert_eq!(line, "WARN  cache: the cache cannot be read {error=\"the store is gone\"}");
+    }
+}
+
+fn laws() {
+    let (second, minute) = (Duration::from_secs(1), Duration::from_secs(60));
+    assert_eq!(Life::from(second), Life::fresh(second));
+    assert_eq!(Life::fresh(second).stale(minute).stale(Duration::ZERO), Life::fresh(second));
+    assert!(holds_laws(&Life::fresh(second), &Life::fresh(second), &Life::fresh(second).stale(minute)));
+    assert!(holds_laws(&Held::new(1, second), &Held::new(1, second), &Held::new(1, minute)));
+    let held = Held::new("a".to_string(), second);
+    assert_eq!((held.value().as_str(), held.left()), ("a", second));
+    assert_eq!(held.into_value(), "a");
+}

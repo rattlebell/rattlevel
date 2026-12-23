@@ -1,0 +1,140 @@
+#![dialect(Rust)]
+
+//! Locks by which one of many does something, also across processes.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use beasync::time::sleep;
+use beasync::Handle;
+use rattlebell__rattlevel_http::Result;
+
+use crate::clock::Stopwatch;
+use crate::store::key::{KeyPath, Kind, StoreKey};
+use crate::store::{LockOwner, LockStore, TimeToLive};
+
+/// How long whoever waits for a lock pauses after the first look.
+const FIRST_PAUSE_MILLIS: u64 = 10;
+
+/// The longest pause. Each is twice as long as the one before, up to this.
+const MAX_PAUSE_MILLIS: u64 = 250;
+
+/// Gives locks out of a `LockStore`. An application makes it by a factory of its `Services`:
+///
+/// ```
+/// async fn open_locks(handle: Handle) -> Result<Locks> {
+///     Ok(Locks::new(MemoryLocks::new(), handle))
+/// }
+///
+/// async fn send_report(Service(locks): Service<Locks>, Service(reports): Service<Reports>) -> Result<&'static str> {
+///     let Some(lock) = locks.take("report", Duration::from_secs(60)).await? else {
+///         return Ok("Another one sends it.");
+///     };
+///     reports.send().await?;
+///     lock.release().await?;
+///     Ok("Sent.")
+/// }
+/// ```
+///
+/// A lock has a name, an owner, and an end. The end frees it where its owner is gone, so work that may last longer
+/// extends it in time: whoever is past the end may no longer be alone. A name can hold what a client sent.
+///
+/// A clone gives the same locks.
+#[derive(Clone)]
+pub struct Locks {
+    store: Arc<dyn LockStore>,
+    handle: Handle,
+}
+
+impl Locks {
+    /// The locks of the store.
+    #[unconfined]
+    pub fn new(store: impl LockStore, handle: Handle) -> Locks {
+        Locks { store: Arc::new(store), handle }
+    }
+
+    /// Takes the lock for the time, or gives none where somebody has it.
+    #[unconfined]
+    pub async fn take(&self, name: &str, life: Duration) -> Result<Option<Lock>> {
+        let (key, owner, life) = (key_of(name), LockOwner::draw()?, TimeToLive::of(life));
+        // It counts from before the store does, so the lock never ends earlier than its owner thinks.
+        let since = Stopwatch::start();
+        let is_free = self.store.lock(&key, &owner, life).await?;
+        Ok(is_free.then(|| Lock { store: self.store.clone(), key, owner, since, life }))
+    }
+
+    /// Takes the lock for the time as soon as it is free, or gives none where that takes longer than `patience`.
+    ///
+    /// It asks again and again, at first each few milliseconds and then four times in a second, and those who wait have
+    /// no order.
+    #[unconfined]
+    pub async fn wait(&self, name: &str, life: Duration, patience: Duration) -> Result<Option<Lock>> {
+        let waited = Stopwatch::start();
+        let mut pause_millis = FIRST_PAUSE_MILLIS;
+        loop {
+            if let Some(lock) = self.take(name, life).await? {
+                return Ok(Some(lock));
+            }
+            let rest = patience.saturating_sub(waited.elapsed());
+            if rest.is_zero() {
+                return Ok(None);
+            }
+            sleep(&self.handle, rest.min(Duration::from_millis(pause_millis))).await;
+            pause_millis = pause_millis.saturating_mul(2).min(MAX_PAUSE_MILLIS);
+        }
+    }
+
+    /// Frees the lock for its owner, whose text another process got, such as the one that ends what this one began.
+    /// Says whether the owner still had it.
+    #[unconfined]
+    pub async fn release(&self, name: &str, owner: &LockOwner) -> Result<bool> {
+        self.store.unlock(&key_of(name), owner).await
+    }
+}
+
+fn key_of(name: &str) -> StoreKey {
+    KeyPath::default().prefix(Kind::Lock).key(name)
+}
+
+/// A lock that somebody holds. It stays until it is released or ends: its drop frees nothing, since a drop cannot wait
+/// for a store.
+pub struct Lock {
+    store: Arc<dyn LockStore>,
+    key: StoreKey,
+    owner: LockOwner,
+    /// Since when the lock lives, at the latest.
+    since: Stopwatch,
+    life: TimeToLive,
+}
+
+impl Lock {
+    /// Who holds it, by which `Locks::release` frees it in another process.
+    pub fn owner(&self) -> &LockOwner {
+        &self.owner
+    }
+
+    /// How long it stays for sure, by the clock of this process.
+    #[unconfined]
+    pub fn left(&self) -> Duration {
+        self.life.as_duration().saturating_sub(self.since.elapsed())
+    }
+
+    /// Has the lock end after the time from now on. It gives `false` where it has ended before, and somebody else may
+    /// have it.
+    #[unconfined]
+    pub async fn extend(&mut self, life: Duration) -> Result<bool> {
+        let (since, life) = (Stopwatch::start(), TimeToLive::of(life));
+        let is_held = self.store.extend(&self.key, &self.owner, life).await?;
+        if is_held {
+            self.since = since;
+            self.life = life;
+        }
+        Ok(is_held)
+    }
+
+    /// Frees the lock. It gives `false` where it has ended before.
+    #[unconfined]
+    pub async fn release(self) -> Result<bool> {
+        self.store.unlock(&self.key, &self.owner).await
+    }
+}
