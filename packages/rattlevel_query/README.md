@@ -328,9 +328,10 @@ The modifiers are `nullable`, `default`, `default_now`, `generated_stored`, `gen
 `collation`, and in a change `first` and `after`.
 
 - A definition takes no parameter, so a value in it stands in the text as a literal, in a form that means the same in
-  each quoting mode of the server. MySQL and MariaDB write the expression of a check, a generated column, or a default
-  of a long value anew, and read it in the mode of whoever opens the table. There a text with a quote, a backslash,
-  or a line break stands in hexadecimal digits. What raw SQL quotes itself stays as it is: hand it a value instead,
+  each quoting mode of the server. On PostgreSQL a number in an expression has the type its parameter would have, such
+  as `cast(2 as numeric)`. MySQL and MariaDB write the expression of a check, a generated column, or a default of a
+  long value anew, and read it in the mode of whoever opens the table. There a text with a quote, a backslash, or a
+  line break stands in hexadecimal digits. What raw SQL quotes itself stays as it is: hand it a value instead,
   `sql!("lower(" {"it's"} ")")`.
 - What a database would change is an `Err`: on MySQL and MariaDB a comment with a backslash, which has no form that
   each mode reads alike, and a text of an enum with a blank at its end, which they cut off.
@@ -340,19 +341,23 @@ The modifiers are `nullable`, `default`, `default_now`, `generated_stored`, `gen
 
 - `change(column)` states the whole column: a default, a comment, or a `nullable` it does not name again is gone. The
   database converts the present values as an assignment does, so PostgreSQL refuses a text that becomes an integer.
-  `sql!` carries a change with `using`.
+  `sql!` carries a change with `using`. A stored column that becomes a plain one keeps its values; MySQL and MariaDB
+  refuse that change of a virtual one.
 - A new column needs `nullable` or a default where the table has rows. PostgreSQL and SQLite refuse it without; MySQL
   and MariaDB fill in 0 or an empty text.
 - Each step is a statement of its own. MySQL and MariaDB commit each, so a change that fails there leaves the steps
   before the failure.
-- `rename` keeps the names of the indexes and constraints. So `drop_primary_key` of PostgreSQL, which drops
-  `<table>_pkey`, and a `change` of an enum, which drops `<table>_<column>_enum`, do not find them after it:
-  `drop_constraint` does, by the old name.
-- SQLite makes in place what it can: a new column that is nullable or has a plain value as its default, a new name,
-  and what `drop_column` and `drop_index` remove. For the rest the plan builds the table anew beside the old one,
-  copies the rows, drops the old one, and gives the new one its name, as the documents of SQLite tell it. Every
-  definition no step names stays word for word, also one of another tool, and so do the indexes, the triggers, the
-  views, and the last number of `id`. The table that is built is `<table>_rebuilt`, so none may have that name.
+- `rename` and `rename_column` keep the names of the indexes and constraints. So `drop_primary_key` of PostgreSQL,
+  which drops `<table>_pkey`, does not find the key after a `rename`, and a `change` of an enum, which drops
+  `<table>_<column>_enum`, does not find the check after either: `drop_constraint` does, by the old name. Within one
+  `alter` a `change` behind a `rename_column` finds it.
+- SQLite makes in place what it can: a new index, a new column that is nullable or has a plain value as its default, a
+  new name, and what `drop_column` and `drop_index` remove. For the rest the plan builds the table anew beside the old
+  one, copies the rows, drops the old one, and gives the new one its name, as the documents of SQLite tell it. Each
+  index keeps its place among the steps. Every definition no step names stays word for word, also one of another tool,
+  but for the name of the table before a column, as in `check (users.age > 0)`: it goes, since the table that is built
+  has another one. The indexes, the triggers, the views, and the last number that `autoincrement` gave out stay. The
+  table that is built is `<table>_rebuilt`, so none may have that name.
 - An `Err` there is: a constraint in the definition of a column itself, such as `unique`, where a `change` would lose
   it (`InlineConstraint`); a name the table does not have (`NotInPresentTable`); and a step that builds the table anew
   behind a `rename_column`, whose new name the kept definitions do not know. Put the new name last.
