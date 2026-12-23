@@ -337,6 +337,47 @@ describe('check-modules.mjs', () =>
     [],
   );
 
+  const exportedMacroCases = [
+    { name: 'the attribute alone', attributes: '#[macro_export]' },
+    { name: 'an attribute after it', attributes: '#[macro_export]\n#[macro_derive(attributes(database))]' },
+    { name: 'an attribute before it', attributes: '/// Makes it.\n#[doc(hidden)]\n#[macro_export]' },
+  ];
+
+  for (const testCase of exportedMacroCases)
+  {
+    const macroText = `${testCase.attributes}\nmacro_rules! Make {\n    () => {};\n}\n`;
+
+    itJudges(
+      `passes the path of a macro that a module exports, for ${testCase.name}`,
+      {
+        'lib.rt': 'mod a;\nmod m;\n',
+        'a.rt': '#[derive(crate::Make)]\npub struct A;\n',
+        'm.rt': macroText,
+      },
+      [],
+    );
+
+    itJudges(
+      `refuses a circle through a macro that a module exports, for ${testCase.name}`,
+      {
+        'lib.rt': 'mod a;\nmod m;\n',
+        'a.rt': 'crate::Make!();\n',
+        'm.rt': `use crate::a::A;\n${macroText}`,
+      },
+      [circleOf('a.rt', 'm.rt', 'a.rt')],
+    );
+  }
+
+  itJudges(
+    'refuses the path of a macro without #[macro_export], beside one that has it',
+    {
+      'lib.rt': 'mod a;\nmod m;\n',
+      'a.rt': 'crate::make!();\n',
+      'm.rt': '#[macro_export]\nmacro_rules! other {\n    () => {};\n}\nmacro_rules! make {\n    () => {};\n}\n',
+    },
+    [noModuleFault('a.rt', 'crate::make')],
+  );
+
   itJudges(
     'passes a brace group of items of one module',
     {

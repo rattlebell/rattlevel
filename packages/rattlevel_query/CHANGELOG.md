@@ -7,3 +7,4 @@ What changed for a user of `rattlebell__rattlevel_query` in each release, the ne
 ### Features
 
 - add the package rattlebell__rattlevel_query (#5)
+- add the schema builder (#13)

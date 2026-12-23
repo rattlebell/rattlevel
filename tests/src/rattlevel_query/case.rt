@@ -1,9 +1,12 @@
 //! A statement with its known answer for each database, which `check` compares and `servers` runs.
 
 use rattlebell__hex as hex;
+use rattlebell__rattlevel_query::schema::{present_table, Change, Plan, PresentTable};
 use rattlebell__rattlevel_query::{
-    BuildError, Dialect, Feature, MySqlParameter, Parameters, PostgresParameter, SqliteParameter, Statement,
+    BuildError, Dialect, Feature, MySqlParameter, Parameters, PostgresParameter, Row, SqliteParameter, Statement,
 };
+
+use crate::rattlevel_query::sqlite_schema;
 
 pub const DIALECTS: [Dialect; 4] = [Dialect::Postgres, Dialect::MySql, Dialect::MariaDb, Dialect::Sqlite];
 pub const MYSQL_LIKE: [Dialect; 2] = [Dialect::MySql, Dialect::MariaDb];
@@ -15,8 +18,12 @@ type BuildList = fn(Dialect) -> Result<Vec<Statement>, BuildError>;
 pub struct Case {
     pub name: &'static str,
     build: Builds,
-    /// The statement whose rows are due, where those of the case are not.
-    then: Option<Build>,
+    /// The databases it is about.
+    dialects: Vec<Dialect>,
+    /// What stands in the database before a change, which has nothing else.
+    given: Vec<Builds>,
+    /// The statements that run after those of the case.
+    then: Vec<Build>,
     answers: Vec<(Dialect, Answer)>,
     rows: Vec<(Dialect, String)>,
 }
@@ -24,6 +31,24 @@ pub struct Case {
 enum Builds {
     One(Build),
     List(BuildList),
+    Change(Box<dyn Change>),
+}
+
+/// What a server runs for a case.
+pub enum Run {
+    /// Statements over the tables of the fixture.
+    Statements(Vec<Statement>),
+    /// A change in a database of its own.
+    Change(ChangeRun),
+}
+
+pub struct ChangeRun {
+    pub given: Vec<Statement>,
+    /// The statement that reads the present table of SQLite, and the rows the plan was built from, where it needs
+    /// them.
+    pub present: Option<(Statement, Vec<Row>)>,
+    pub plan: Plan,
+    pub then: Vec<Statement>,
 }
 
 enum Answer {
@@ -34,11 +59,45 @@ enum Answer {
 
 impl Case {
     pub fn new(name: &'static str, build: Build) -> Case {
-        Case { name, build: Builds::One(build), then: None, answers: Vec::new(), rows: Vec::new() }
+        Case::of(name, Builds::One(build))
     }
 
     pub fn list(name: &'static str, build: BuildList) -> Case {
-        Case { name, build: Builds::List(build), then: None, answers: Vec::new(), rows: Vec::new() }
+        Case::of(name, Builds::List(build))
+    }
+
+    /// A change, in a database that has nothing but what `given` and `given_by` put there. Its answer is the whole
+    /// plan, one statement after the other.
+    pub fn change(name: &'static str, change: impl Change + 'static) -> Case {
+        Case::of(name, Builds::Change(Box::new(change)))
+    }
+
+    fn of(name: &'static str, build: Builds) -> Case {
+        Case {
+            name,
+            build,
+            dialects: DIALECTS.to_vec(),
+            given: Vec::new(),
+            then: Vec::new(),
+            answers: Vec::new(),
+            rows: Vec::new(),
+        }
+    }
+
+    /// Leaves out the other databases.
+    pub fn only(mut self, dialects: &[Dialect]) -> Case {
+        self.dialects = dialects.to_vec();
+        self
+    }
+
+    pub fn given(mut self, change: impl Change + 'static) -> Case {
+        self.given.push(Builds::Change(Box::new(change)));
+        self
+    }
+
+    pub fn given_by(mut self, build: Build) -> Case {
+        self.given.push(Builds::One(build));
+        self
     }
 
     /// The answer of every database, written as that of MySQL: PostgreSQL quotes and numbers it its way.
@@ -95,9 +154,9 @@ impl Case {
         self
     }
 
-    /// The statement that runs after those of the case, and answers the rows.
+    /// A statement that runs after those of the case and before their end. Its rows are due too.
     pub fn then(mut self, build: Build) -> Case {
-        self.then = Some(build);
+        self.then.push(build);
         self
     }
 
@@ -108,13 +167,25 @@ impl Case {
         self
     }
 
-    /// The statements a server runs, or none where the database refuses the case.
-    pub fn statements(&self, dialect: Dialect) -> Vec<Statement> {
-        let mut statements = self.build(dialect).unwrap_or_default();
-        if let (Some(then), false) = (self.then, statements.is_empty()) {
-            statements.push(then(dialect).expect("the statement after a case builds"));
+    /// What a server runs, or none where the database refuses the case.
+    pub fn run(&self, dialect: Dialect) -> Option<Run> {
+        if !self.dialects.contains(&dialect) {
+            return None;
         }
-        statements
+        let then = self.then.iter().map(|then| then(dialect).expect("the statement after a case builds"));
+        if let Builds::Change(change) = &self.build {
+            let plan = self.plan(&**change, dialect).ok()?;
+            let is_from_present = change.build(dialect) == Err(BuildError::NeedsPresentTable);
+            let present = is_from_present.then(|| {
+                let read = present_table(change.table()).expect("the statement of the present table builds");
+                (read, self.present_rows(&**change))
+            });
+            let given = self.build_given(dialect);
+            return Some(Run::Change(ChangeRun { given, present, plan, then: then.collect() }));
+        }
+        let mut statements = self.build(dialect).ok()?;
+        statements.extend(then);
+        Some(Run::Statements(statements))
     }
 
     pub fn rows_due(&self, dialect: Dialect) -> Option<&str> {
@@ -123,7 +194,7 @@ impl Case {
 
     /// Compares what is built for each database with its known answer.
     pub fn check(&self) {
-        for dialect in DIALECTS {
+        for &dialect in &self.dialects {
             let known = self.answers.iter().find(|(own, _)| *own == dialect);
             let (_, known) = known.unwrap_or_else(|| panic!("{}: no known answer for {}", self.name, dialect));
             let built = self.build(dialect);
@@ -142,11 +213,46 @@ impl Case {
     }
 
     fn build(&self, dialect: Dialect) -> Result<Vec<Statement>, BuildError> {
-        match self.build {
-            Builds::One(build) => build(dialect).map(|statement| vec![statement]),
-            Builds::List(build) => build(dialect),
+        self.build.build(dialect, |change| self.plan(change, dialect))
+    }
+
+    /// The plan as a runner gets it.
+    fn plan(&self, change: &dyn Change, dialect: Dialect) -> Result<Plan, BuildError> {
+        match change.build(dialect) {
+            Err(BuildError::NeedsPresentTable) => {
+                let present = PresentTable::from_rows(&self.present_rows(change));
+                change.build_with(&present.expect("the present table is read"))
+            }
+            built => built,
         }
     }
+
+    fn present_rows(&self, change: &dyn Change) -> Vec<Row> {
+        sqlite_schema::rows(change.table().last(), &self.build_given(Dialect::Sqlite))
+    }
+
+    fn build_given(&self, dialect: Dialect) -> Vec<Statement> {
+        let build = |given: &Builds| given.build(dialect, |change| change.build(dialect));
+        self.given.iter().flat_map(|given| build(given).expect("what is given builds")).collect()
+    }
+}
+
+impl Builds {
+    /// The statements, where `plan` answers the plan of a change.
+    fn build<F>(&self, dialect: Dialect, plan: F) -> Result<Vec<Statement>, BuildError>
+    where
+        F: Fn(&dyn Change) -> Result<Plan, BuildError>,
+    {
+        match self {
+            Builds::One(build) => build(dialect).map(|statement| vec![statement]),
+            Builds::List(build) => build(dialect),
+            Builds::Change(change) => plan(&**change).map(|plan| list_statements(&plan)),
+        }
+    }
+}
+
+fn list_statements(plan: &Plan) -> Vec<Statement> {
+    [plan.before(), plan.statements(), plan.checks(), plan.after()].concat()
 }
 
 /// The text of a statement, and behind it its values without their types, as in `select ? [5, 'Ada']`.

@@ -1,0 +1,157 @@
+#![dialect(Rust)]
+
+use crate::dialect::{Dialect, Feature};
+use crate::error::BuildError;
+use crate::expression::{Expr, ExprList};
+use crate::literal::SearchLanguage;
+use crate::name::Name;
+use crate::schema::key::{column_names, derive_name};
+use crate::tree::{write_text_vector, Node};
+use crate::writer::{Statement, Writer};
+
+/// An index of a table. `index`, `unique`, `full_text`, and `spatial` make it.
+///
+/// Its name is the table, its columns, and its kind, such as `users_email_unique`, or the one of `named`,
+/// which an index over an expression needs.
+#[derive(Debug, Clone)]
+pub struct Index {
+    kind: IndexKind,
+    columns: Vec<Expr>,
+    name: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+enum IndexKind {
+    Plain,
+    Unique,
+    FullText(SearchLanguage),
+    Spatial,
+}
+
+/// An index over columns or expressions. Raw SQL stands in it as it is, so an expression in it needs its own
+/// parentheses, and a direction can follow a column.
+pub fn index(columns: impl ExprList) -> Index {
+    Index::new(IndexKind::Plain, columns)
+}
+
+/// An index that lets no two rows have the same values in the columns, but for rows with a NULL among them.
+pub fn unique(columns: impl ExprList) -> Index {
+    Index::new(IndexKind::Unique, columns)
+}
+
+/// The index of a full text `search` over the same columns in the same order, and on PostgreSQL in the same
+/// `language`.
+pub fn full_text(columns: impl ExprList, language: SearchLanguage) -> Index {
+    Index::new(IndexKind::FullText(language), columns)
+}
+
+/// An index over a column of shapes, which holds no NULL on MySQL and MariaDB.
+pub fn spatial(column: impl ExprList) -> Index {
+    Index::new(IndexKind::Spatial, column)
+}
+
+impl Index {
+    fn new(kind: IndexKind, columns: impl ExprList) -> Index {
+        Index { kind, columns: columns.into_exprs(), name: None }
+    }
+
+    /// Gives the index a name.
+    pub fn named(mut self, name: impl Into<String>) -> Index {
+        self.name = Some(name.into());
+        self
+    }
+
+    /// The name of the index on `table`.
+    pub(super) fn name_on(&self, table: &Name) -> Result<String, BuildError> {
+        if let Some(name) = &self.name {
+            return Ok(name.clone());
+        }
+        let ending = match self.kind {
+            IndexKind::Plain => "index",
+            IndexKind::Unique => "unique",
+            IndexKind::FullText(_) => "fulltext",
+            IndexKind::Spatial => "spatial",
+        };
+        let columns = column_names(&self.columns).map_err(|error| match error {
+            BuildError::NotAColumn => BuildError::UnnamedIndex,
+            other => other,
+        })?;
+        Ok(derive_name(table, &columns, ending))
+    }
+
+    /// Writes the index as a part of the definition of its table, as MySQL and MariaDB have it.
+    pub(super) fn write_definition(&self, table: &Name, writer: &mut Writer) -> Result<(), BuildError> {
+        writer.push(match self.kind {
+            IndexKind::Plain => "index ",
+            IndexKind::Unique => "unique index ",
+            IndexKind::FullText(_) => "fulltext index ",
+            IndexKind::Spatial => "spatial index ",
+        });
+        writer.push_part(&self.name_on(table)?)?;
+        writer.push(" ");
+        self.write_items(writer)
+    }
+
+    /// The statement that adds the index to its table, as PostgreSQL and SQLite have it.
+    pub(super) fn build(&self, table: &Name, dialect: Dialect) -> Result<Statement, BuildError> {
+        Statement::define(dialect, table, |writer| {
+            let is_sqlite = dialect == Dialect::Sqlite;
+            let name = self.name_on(table)?;
+            writer.push(if matches!(self.kind, IndexKind::Unique) { "create unique index " } else { "create index " });
+            // The schema stands before the name of the index on SQLite, and before the table on PostgreSQL.
+            if is_sqlite {
+                writer.push_name(&table.beside(&name))?;
+            } else {
+                writer.push_part(&name)?;
+            }
+            writer.push(" on ");
+            if is_sqlite {
+                writer.push_part(table.last())?;
+            } else {
+                writer.push_name(table)?;
+            }
+            match &self.kind {
+                IndexKind::Plain | IndexKind::Unique => {
+                    writer.push(" ");
+                    self.write_items(writer)
+                }
+                IndexKind::FullText(language) => {
+                    writer.require(Feature::FullTextSearch)?;
+                    let columns: Vec<_> = self.columns.iter().map(|column| column.clone().into_tree()).collect();
+                    if columns.is_empty() {
+                        return Err(BuildError::EmptyList);
+                    }
+                    writer.push_enclosed(" using gin (", ")", |writer| {
+                        write_text_vector(&columns, language, writer)
+                    })
+                }
+                IndexKind::Spatial => {
+                    writer.require(Feature::Geometry)?;
+                    writer.push(" using gist ");
+                    self.write_items(writer)
+                }
+            }
+        })
+    }
+
+    fn write_items(&self, writer: &mut Writer) -> Result<(), BuildError> {
+        if self.columns.is_empty() {
+            return Err(BuildError::EmptyList);
+        }
+        writer.push_enclosed("(", ")", |writer| {
+            writer.push_list(&self.columns, ", ", |column, writer| self.write_item(column, writer))
+        })
+    }
+
+    fn write_item(&self, column: &Expr, writer: &mut Writer) -> Result<(), BuildError> {
+        let tree = column.clone().into_tree();
+        match (tree.root(), &self.kind) {
+            (Node::Column(_) | Node::Raw(_), _) => tree.write(writer),
+            (_, IndexKind::Plain | IndexKind::Unique) => {
+                writer.require(Feature::ExpressionIndex)?;
+                writer.push_enclosed("(", ")", |writer| tree.write(writer))
+            }
+            (_, IndexKind::FullText(_) | IndexKind::Spatial) => Err(BuildError::NotAColumn),
+        }
+    }
+}

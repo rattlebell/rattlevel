@@ -15,6 +15,19 @@ const childPattern = /^(?:pub(?:\([^)]*\))? )?mod (\w+);/gmu;
 // An item that a module declares. It starts at column 0, since one inside an `impl` or a block is none of the module.
 const declaredItemPattern =
   /^(?:pub(?:\(.*?\))? |async |const |unsafe )*(?:fn|struct|enum|union|trait|type|const|static|macro_rules!) (\w+)/gmu;
+// A macro that its module puts at the root of the crate, with the attributes and comments between.
+const exportedMacroPattern = /^#\[macro_export\]\s+(?:(?:#\[[^\]]*\]|\/\/.*)\s+)*macro_rules! (\w+)/gmu;
+
+// The folder of the sources of the package that a module file belongs to, such as packages/hex/src.
+const getSourceFolder = (file) => file.split('/').slice(0, 3).join('/');
+
+// The module file that declares each exported macro, by the source folder of its package and its name.
+const findMacroFiles = (textsByFile) =>
+  new Map(
+    [...textsByFile].flatMap(([file, text]) =>
+      [...text.matchAll(exportedMacroPattern)].map((match) => [`${getSourceFolder(file)}/${match[1]}`, file]),
+    ),
+  );
 
 // The file of the module that a path below `crate` lies in: the longest start of the path that is a module file.
 // Undefined when no start is one, as for a name that src/lib.rt gives on from another module.
@@ -36,10 +49,13 @@ const findDeclaredNames = (text) => [...text.matchAll(declaredItemPattern)].map(
 const findGroupItemNames = (group) => group.split(',').map((item) => item.trim().split(/\s+/u)[0]);
 
 // The faults of one module file, and the module files that it uses: those that its paths name, and those it lists.
-const judgeModuleFile = (textsByFile, file, text) =>
+const judgeModuleFile = (textsByFile, macroFiles, file, text) =>
 {
-  const source = file.split('/').slice(0, 3).join('/');
+  const source = getSourceFolder(file);
   const moduleFileOf = (path) => findModuleFile(textsByFile, source, path);
+  // One name can be a module and a macro at once, and then a path of it uses the files of both.
+  const usedFilesOf = (path) =>
+    [moduleFileOf(path), macroFiles.get(`${source}/${path}`)].filter((usedFile) => usedFile !== undefined);
   const paths = [...text.matchAll(cratePathPattern)].map((match) => match[1]);
   const faults = [];
 
@@ -50,7 +66,7 @@ const judgeModuleFile = (textsByFile, file, text) =>
 
   for (const path of paths)
   {
-    if (moduleFileOf(path) === undefined)
+    if (usedFilesOf(path).length === 0)
     {
       faults.push(`${file}: names crate::${path}, where rule 10 asks for the path of a module`);
     }
@@ -93,9 +109,8 @@ const judgeModuleFile = (textsByFile, file, text) =>
   const listedFiles = isRootFile
     ? []
     : [...text.matchAll(childPattern)].map((match) => `${file.slice(0, -'.rt'.length)}/${match[1]}.rt`);
-  const pathFiles = paths.map(moduleFileOf).filter((moduleFile) => moduleFile !== undefined);
 
-  return { faults, usedFiles: [...pathFiles, ...listedFiles] };
+  return { faults, usedFiles: [...paths.flatMap(usedFilesOf), ...listedFiles] };
 };
 
 // A module may use the one that lists it, which stands beside its folder, so that edge is left out.
@@ -147,7 +162,11 @@ const findModuleFaults = (root) =>
       .sort()
       .map((file) => [file, readFileSync(join(root, file), 'utf8')]),
   );
-  const judgements = [...textsByFile].map(([file, text]) => ({ file, ...judgeModuleFile(textsByFile, file, text) }));
+  const macroFiles = findMacroFiles(textsByFile);
+  const judgements = [...textsByFile].map(([file, text]) => ({
+    file,
+    ...judgeModuleFile(textsByFile, macroFiles, file, text),
+  }));
   const usedBy = new Map(
     judgements.map(({ file, usedFiles }) => [file, usedFiles.filter((moduleFile) => isJudgedUse(file, moduleFile))]),
   );
