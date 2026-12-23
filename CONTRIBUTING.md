@@ -78,10 +78,10 @@ repository. Mend a fault of one there too.
     others, so that one can be read, tested, and changed without what is built on it. A module may use the one that
     lists it, such as `extract::path` the trait of `extract`. The compiler takes a circle of modules without a word, so
     `scripts/check-modules.mjs`, which `scripts/check.sh` runs, refuses it. It reads the paths, so each starts with
-    `crate::` and the name of a module, never with `super::`, nor with a type that `src/lib.rt` gives on. A child names
-    through its parent only what the parent declares itself: a name that the parent lists or brings in by a use line is
-    named by the path of the module that holds it, and the parent is never named as a whole. No use line holds a `*`,
-    which hides what it brings in.
+    `crate::` and the name of a module, never with `super::`, nor with a type that `src/lib.rt` gives on. Only a parent
+    that gives a name on from a child it lists may write the child alone, as `pub use path::Path;` in `extract` does. A
+    child names through its parent only an item that the parent declares itself, and every other thing by the path of
+    the module that holds it.
 
     **Differs:** the packages here have some thirty modules each, where those of `rattlebell/io` have a few.
 
