@@ -1,0 +1,208 @@
+#![dialect(Rust)]
+
+//! How an application declares an input: a struct with the rules of each field.
+
+use std::future::Future;
+
+use crate::error::Result;
+use crate::extract::RouteFacts;
+use crate::request::Request;
+use crate::validation::reading::FieldType;
+
+/// An input that says who may submit it, which `Valid` takes. `input!` writes it for a struct with `by`, by the
+/// functions of the `Submitter` that it names there.
+pub trait Input: FieldType {
+    /// Each reason why no request of the route can ever be judged, as `Submitter::check` gives them.
+    fn check_submitter(facts: &mut RouteFacts<'_>) -> Vec<String>;
+
+    /// Whether the client may submit it, as `Submitter::admit` says.
+    #[unconfined]
+    fn admit(request: &mut Request) -> impl Future<Output = Result<bool>> + Send;
+}
+
+/// Declares inputs as structs, each field with its rules.
+///
+/// ```
+/// input! {
+///     /// A booking of a room.
+///     #[derive(Debug, Clone)]
+///     pub struct StoreBooking by may_book {
+///         pub title: String = [required => "Give it a title.", max_length(80), passes(no_shouting)],
+///         pub email: String = [required, email] then [is_free],
+///         pub starts: u32 = [min(1)],
+///         pub ends: u32 = [above(starts)],
+///         pub delivery: Option<String> = [required if starts.is(3), one_of(&["post", "bike"])],
+///         pub tags: Vec<String> = [max_length(5)] each [required, max_length(20)] or Vec::new(),
+///         pub page: u32 as "pageNumber" = [min(1)] or 1,
+///         pub address: Address,
+///     }
+/// }
+///
+/// input! {
+///     #[derive(Debug, Clone)]
+///     pub struct Address {
+///         pub city: String = [required],
+///     }
+/// }
+/// ```
+///
+/// - `by` names who may submit the input: `Anyone`, an async function, or a value with the trait `Submitter`. `Valid`
+///   takes no input without it. A struct that is a part of another input leaves it out, and its rules run as those of
+///   the whole do.
+/// - A field without anything behind its type has to be sent, unless its type has a value for one that is not, as
+///   `Option` and `Patch` have, and a type behind `field_type!` or in `Parsed` whose `Deserialize` gives one.
+/// - `as` gives the name on the wire, where it is not that of the field. The field `r#type` has the name `type`.
+/// - `= [...]` holds the rules, which are functions of the module `rules`. They run in their order, and all of them
+///   tell their fault, but for one of presence, which ends the rules of the field. `passes(function)` and `holds(rule)`
+///   take those of the application. The brackets stand in front of `each`, `then`, and `or` also where they hold
+///   nothing.
+/// - `each [...]` holds the rules for each item of a list or a map. Where an item could not be read, they judge the
+///   others, and the rules of the list itself are left out. An item that is null is not filled, so `required` tells it
+///   in its own words, and one that has to be there is a fault without `required` too.
+/// - `then [...]` holds async rules, each a function or a value with the trait `AsyncRule`.
+/// - `or` gives the value of a field that was not sent, or that a form sent blank. The rules judge that value too, but
+///   those of presence go by what was sent, so `required` refuses such a field all the same.
+/// - `if` behind a rule says when it counts, and `=> "..."` gives the text of its fault, in this order. Both, and the
+///   arguments of a rule, can name each field of the struct, which stands there as a `Field`.
+/// - Attributes and doc comments stay where they stand. The struct takes no type parameters.
+///
+/// It works in a program and not in a library. The functions that it writes ask the submitter and hold async rules,
+/// which do IO. So a library has to mark them with `#[unconfined]`, which a macro of another package cannot write. One
+/// that offers an input writes its `FieldType` and its `Input` by hand.
+#[macro_export]
+macro_rules! input {
+    ($(#[$meta:meta])* $visibility:vis struct $name:ident
+        $(by $($submitter:ident)::+ $(($($submitter_argument:expr),* $(,)?))?)?
+    {
+        $(
+            $(#[$field_meta:meta])*
+            $field_visibility:vis $field:ident : $type:ty $(as $wire_name:literal)?
+            $(
+                = [$(
+                    $rule:ident $(($($argument:expr),* $(,)?))? $(if $condition:expr)? $(=> $text:expr)?
+                ),* $(,)?]
+                $(each [$(
+                    $item_rule:ident $(($($item_argument:expr),* $(,)?))? $(if $item_condition:expr)?
+                    $(=> $item_text:expr)?
+                ),* $(,)?])?
+                $(then [$(
+                    $($async_rule:ident)::+ $(($($async_argument:expr),* $(,)?))? $(if $async_condition:expr)?
+                    $(=> $async_text:expr)?
+                ),* $(,)?])?
+                $(or $default:expr)?
+            )?
+        ),* $(,)?
+    }) => {
+        $(#[$meta])*
+        $visibility struct $name {
+            $($(#[$field_meta])* $field_visibility $field: $type,)*
+        }
+
+        impl $crate::FieldType for $name {
+            type Inner = $name;
+
+            #[allow(unused_variables)]
+            fn read<S: $crate::Sent>(sent: S, reading: &mut $crate::Reading) -> ::std::option::Option<$name> {
+                let members = reading.open(sent)?;
+                let slots = ($(reading.read_field::<$type, S>(
+                    &members,
+                    $crate::__input_name!($field $($wire_name)?),
+                    $crate::__input_option!($($(|| $default)?)?),
+                ),)*);
+                {
+                    let ($($field,)*) = &slots;
+                    // Within the rules the name of a field stands for what they see of it.
+                    let ($($field,)*) = ($($field.field(),)*);
+                    $($(
+                        let goes_on = true $(&& (!(true $(&& $condition)?) || reading.judge(
+                            &$field,
+                            $crate::rules::$rule($($($argument),*)?),
+                            $crate::__input_option!($($text)?),
+                        )))*;
+                        $(if goes_on {
+                            let mut ended = ::std::collections::BTreeSet::new();
+                            $(if true $(&& $item_condition)? {
+                                reading.judge_each(
+                                    &$field,
+                                    $crate::rules::$item_rule($($($item_argument),*)?),
+                                    $crate::__input_option!($($item_text)?),
+                                    &mut ended,
+                                );
+                            })*
+                        })?
+                        $($(if true $(&& $async_condition)? {
+                            reading.ask(
+                                &$field,
+                                $($async_rule)::+ $(($($async_argument),*))?,
+                                $crate::__input_option!($($async_text)?),
+                            );
+                        })*)?
+                    )?)*
+                }
+                let ($($field,)*) = slots;
+                let ($($field,)*) = ($(reading.close($field),)*);
+                ::std::option::Option::Some($name { $($field: $field?,)* })
+            }
+
+            fn inner(&self) -> ::std::option::Option<&$name> {
+                ::std::option::Option::Some(self)
+            }
+
+            #[allow(unused_variables)]
+            fn check(facts: &mut $crate::RouteFacts<'_>) -> ::std::vec::Vec<::std::string::String> {
+                let mut faults = ::std::vec::Vec::new();
+                if !facts.enter_input::<$name>() {
+                    return faults;
+                }
+                $(faults.extend(<$type as $crate::FieldType>::check(facts));)*
+                let slots = ($($crate::Slot::<$type>::empty($crate::__input_name!($field $($wire_name)?)),)*);
+                let ($($field,)*) = &slots;
+                let ($($field,)*) = ($($field.field(),)*);
+                $($($($(faults.extend(
+                    $crate::check_async_rule(&$field, $($async_rule)::+ $(($($async_argument),*))?, facts),
+                );)*)?)?)*
+                faults
+            }
+        }
+
+        $(impl $crate::Input for $name {
+            fn check_submitter(facts: &mut $crate::RouteFacts<'_>) -> ::std::vec::Vec<::std::string::String> {
+                $crate::Submitter::check(&$($submitter)::+ $(($($submitter_argument),*))?, facts)
+            }
+
+            async fn admit(request: &mut $crate::Request) -> $crate::Result<bool> {
+                $crate::Submitter::admit(&$($submitter)::+ $(($($submitter_argument),*))?, request).await
+            }
+        })?
+    };
+}
+
+/// The name of a field on the wire.
+#[doc(hidden)]
+#[macro_export]
+macro_rules! __input_name {
+    ($field:ident) => {
+        $crate::without_raw_mark(::std::stringify!($field))
+    };
+    ($field:ident $wire_name:literal) => {
+        $wire_name
+    };
+}
+
+/// The name of a field without the `r#` in front of one that is a keyword, such as `r#type`. `input!` calls it.
+#[doc(hidden)]
+pub fn without_raw_mark(name: &'static str) -> &'static str {
+    name.strip_prefix("r#").unwrap_or(name)
+}
+
+/// What an input may leave out: the text of a rule, or the function that gives the value of a field that is not there.
+#[doc(hidden)]
+#[macro_export]
+macro_rules! __input_option {
+    () => {
+        ::std::option::Option::None
+    };
+    ($given:expr) => {
+        ::std::option::Option::Some($given)
+    };
+}
