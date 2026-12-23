@@ -37,7 +37,13 @@ step="find bell"
 [ -x "$bell" ] || fail "no bell at node_modules/.bin/bell: run pnpm install --frozen-lockfile"
 
 step="name every package in README.md"
-node "$root/scripts/check-package-links.mjs" "$root" || fail "README.md does not link the packages named above"
+# The section alone, since a later one can link a package too.
+packages_section=$(awk '/^## / { is_inside = $0 == "## The packages" } is_inside' "$root/README.md")
+for dir in "$root"/packages/*/; do
+  name=$(basename "$dir")
+  printf "%s\n" "$packages_section" | grep -F "](packages/$name/README.md)" >/dev/null ||
+    fail "packages/$name: \"The packages\" in README.md does not link packages/$name/README.md"
+done
 
 step="wire every package into the test program"
 for dir in "$root"/packages/*/; do
