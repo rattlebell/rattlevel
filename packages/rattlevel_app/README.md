@@ -202,7 +202,8 @@ async fn list_guests(Service(cache): Service<Cache>, Service(guests): Service<Gu
   `clear` comes goes to those who asked for it, and is not kept.
 - **A cache that is broken ends no request**: `get_or_make` logs the fault of the store and makes the value. Every other
   call gives an `Err`. A value of another type than the one asked for, such as one that a former version of the program
-  kept, counts as none. A value without a JSON, or whose JSON nests more than 128 deep, is an `Err` where it is kept.
+  kept, counts as none. A value without a JSON, or with one that the parser of `serialize` does not read again, since it
+  nests too deep or repeats a key, is an `Err` where it is kept.
 - **A key can hold what a client sent.** It reaches no entry but its own, below its own prefix, and makes no key of more
   than 128 bytes for each part of it. No key and no value goes to the log.
 - **A tag is right with every store**, since it is no list of keys: it is a random version in the store, which is a part
