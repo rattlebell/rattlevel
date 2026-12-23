@@ -109,6 +109,28 @@ describe('check-tag.sh', () =>
     });
   });
 
+  it('refuses the tip of a release branch that merged main in, and judges its merge on main', async () =>
+  {
+    await withTestRepository(async (repositoryFolder) =>
+    {
+      await commitTestPackage(repositoryFolder, sectionChangelog);
+      runGit(repositoryFolder, ['branch', 'release/hex']);
+      mergeTestPullRequest(repositoryFolder, fixPullRequest);
+      runGit(repositoryFolder, ['checkout', '--quiet', 'release/hex']);
+      runGit(repositoryFolder, ['merge', '--quiet', '--no-ff', '--message', "Merge branch 'main'", 'main']);
+      runGit(repositoryFolder, ['tag', 'hex-v0.1.0']);
+      runGit(repositoryFolder, ['checkout', '--quiet', 'main']);
+      runGit(repositoryFolder, ['merge', '--quiet', '--no-ff', '--message', 'Merge the release', 'release/hex']);
+      runGit(repositoryFolder, ['update-ref', 'refs/remotes/origin/main', 'main']);
+
+      assertRefused(runCheckTag(repositoryFolder, 'hex-v0.1.0'), /is not on the first-parent line of origin\/main: /u);
+
+      runGit(repositoryFolder, ['tag', '--force', 'hex-v0.1.0', 'main']);
+
+      assertRefused(runCheckTag(repositoryFolder, 'hex-v0.1.0'), /does not name #20: /u);
+    });
+  });
+
   const refusedCases = [
     {
       name: 'a version without its section',

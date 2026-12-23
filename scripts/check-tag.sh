@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 # Checks a release tag <name>-v<version> and prints <name> alone on stdout when it holds: the tagged
-# commit is on origin/main, and the folder packages/<name> has a manifest of that version and a
-# CHANGELOG.md with the section of that version, which names every pull request of the package merged
-# up to that commit that the changelog reads. The clone has to be whole and to stand on the tagged
-# commit. Every complaint goes to stderr.
+# commit is on the first-parent line of origin/main, and the folder packages/<name> has a manifest of
+# that version and a CHANGELOG.md with the section of that version, which names every pull request of
+# the package merged up to that commit that the changelog reads. The clone has to be whole and to
+# stand on the tagged commit. Every complaint goes to stderr.
 set -eu
 
 fail() {
@@ -25,8 +25,10 @@ version=${tag#*-v}
 
 commit=$(git -C "$root" rev-parse --verify --quiet "refs/tags/$tag^{commit}") ||
   fail "tag $tag does not exist in this clone"
-git -C "$root" merge-base --is-ancestor "$commit" origin/main ||
-  fail "tag $tag: its commit $commit is not on origin/main"
+# The tip of a merged branch is an ancestor of main too, but its own first-parent line, on which the changelog looks for
+# the merged pull requests, lacks those that reached the branch by a merge of main.
+git -C "$root" rev-list --first-parent origin/main | grep -xF -- "$commit" >/dev/null ||
+  fail "tag $tag: its commit $commit is not on the first-parent line of origin/main: tag the merge on main"
 
 # The script reads git before it runs any module of the checkout, which catches the mistake of a releaser early. It
 # guards against no hostile tag: the workflow and this script come from the tagged commit too, so the reviewer of
