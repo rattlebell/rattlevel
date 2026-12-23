@@ -1,0 +1,118 @@
+#![dialect(Rust)]
+
+use crate::dialect::{Dialect, Feature};
+use crate::error::BuildError;
+use crate::name::{quote_part, Name};
+use crate::schema::column::{text_check_name, write_check, ColumnDefinition};
+use crate::schema::index::drop_index;
+use crate::schema::part::{alter_table, Part, PartKind};
+use crate::writer::{Statement, Writer};
+
+/// One step of a change of a table.
+#[derive(Debug, Clone)]
+pub(super) enum Step {
+    Add(Part),
+    /// The column as it shall be, in place of the present one of its name.
+    Change(ColumnDefinition),
+    RenameColumn { from: String, to: String },
+    DropColumn(String),
+    DropIndex(String),
+    DropConstraint(String),
+    DropPrimaryKey,
+}
+
+impl Step {
+    /// Whether SQLite makes the step only by building the table anew.
+    pub(super) fn needs_rebuild(&self) -> bool {
+        match self {
+            Step::Add(part) => match part.kind() {
+                PartKind::Column(column) => !column.can_join_rows(),
+                PartKind::Index(_) => false,
+                PartKind::Id(_) | PartKind::PrimaryKey(_) | PartKind::ForeignKey(_) | PartKind::Check { .. } => true,
+            },
+            Step::Change(_) | Step::DropConstraint(_) | Step::DropPrimaryKey => true,
+            Step::RenameColumn { .. } | Step::DropColumn(_) | Step::DropIndex(_) => false,
+        }
+    }
+
+    /// The statements that make the step in place. On SQLite it needs no rebuild.
+    pub(super) fn build(&self, table: &Name, dialect: Dialect) -> Result<Vec<Statement>, BuildError> {
+        let statement = match self {
+            Step::Add(part) => return part.build(table, dialect),
+            Step::Change(column) if dialect == Dialect::Postgres => return change_on_postgres(column, table),
+            Step::Change(column) => alter_table(table, dialect, |writer| {
+                writer.push("modify column ");
+                column.write(table, writer)?;
+                column.write_position(writer)
+            }),
+            Step::RenameColumn { from, to } => alter_table(table, dialect, |writer| {
+                writer.push("rename column ");
+                writer.push_part(from)?;
+                writer.push(" to ");
+                writer.push_part(to)
+            }),
+            Step::DropColumn(name) => alter_table(table, dialect, |writer| drop_part("column ", name, writer)),
+            Step::DropIndex(name) => drop_index(table, name, dialect),
+            Step::DropConstraint(name) => {
+                alter_table(table, dialect, |writer| drop_part("constraint ", name, writer))
+            }
+            Step::DropPrimaryKey => alter_table(table, dialect, |writer| {
+                if dialect.is_mysql_like() {
+                    writer.push("drop primary key");
+                    return Ok(());
+                }
+                // The name PostgreSQL gives it with the table.
+                drop_part("constraint ", &format!("{}_pkey", table.last()), writer)
+            }),
+        };
+        Ok(vec![statement?])
+    }
+}
+
+fn drop_part(kind: &str, name: &str, writer: &mut Writer) -> Result<(), BuildError> {
+    writer.push("drop ");
+    writer.push(kind);
+    writer.push_part(name)
+}
+
+/// The statements that make the present column of PostgreSQL the one `column` describes.
+fn change_on_postgres(column: &ColumnDefinition, table: &Name) -> Result<Vec<Statement>, BuildError> {
+    let dialect = Dialect::Postgres;
+    let change = alter_table(table, dialect, |writer| {
+        if column.is_generated() {
+            writer.require(Feature::ChangeIntoGenerated)?;
+        }
+        column.write_position(writer)?;
+        // No check has a name that is too long.
+        let present_check = text_check_name(table, &column.name);
+        if quote_part(&present_check, dialect).is_ok() {
+            writer.push("drop constraint if exists ");
+            writer.push_part(&present_check)?;
+            writer.push(", ");
+        }
+        // The present default may not fit the new type.
+        alter_column(column, " drop default, ", writer)?;
+        alter_column(column, " type ", writer)?;
+        column.write_type(writer)?;
+        writer.push(", ");
+        alter_column(column, if column.is_nullable() { " drop not null" } else { " set not null" }, writer)?;
+        if column.has_default() {
+            writer.push(", ");
+            alter_column(column, " set", writer)?;
+            column.write_default(writer)?;
+        }
+        if let Some((name, check)) = column.text_check(table) {
+            writer.push(", add ");
+            write_check(&name, &check, writer)?;
+        }
+        Ok(())
+    })?;
+    Ok(vec![change, column.build_postgres_comment(table)?])
+}
+
+fn alter_column(column: &ColumnDefinition, change: &str, writer: &mut Writer) -> Result<(), BuildError> {
+    writer.push("alter column ");
+    writer.push_part(&column.name)?;
+    writer.push(change);
+    Ok(())
+}

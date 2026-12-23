@@ -1,0 +1,222 @@
+#![dialect(Rust)]
+
+use std::fmt;
+use std::lang::rust::native::{Eq, Hash, Ord, PartialEq, PartialOrd};
+
+use crate::dialect::Dialect;
+use crate::error::BuildError;
+use crate::name::{IntoName, Name};
+use crate::row::{Row, RowError};
+use crate::schema::lexer::{read_tokens, Token};
+use crate::value::Value;
+use crate::writer::Statement;
+
+/// A table as SQLite has it now, with its indexes and triggers, which building it anew keeps.
+#[derive(Debug, Clone)]
+pub struct PresentTable {
+    pub(super) name: String,
+    pub(super) columns: Vec<PresentColumn>,
+    pub(super) constraints: Vec<PresentConstraint>,
+    /// What stands behind the parts of the table, such as `strict`.
+    pub(super) options: String,
+    pub(super) dependents: Vec<Dependent>,
+}
+
+/// A column of a present table, with its definition as SQLite keeps it.
+#[derive(Debug, Clone)]
+pub(super) struct PresentColumn {
+    pub(super) name: String,
+    pub(super) definition: String,
+}
+
+/// A constraint of a present table that stands behind its columns, as SQLite keeps it.
+#[derive(Debug, Clone)]
+pub(super) struct PresentConstraint {
+    pub(super) name: Option<String>,
+    pub(super) is_primary_key: bool,
+    pub(super) definition: String,
+}
+
+/// An index or a trigger of a present table: the SQL before its name, the name, and the SQL behind it.
+#[derive(Debug, Clone)]
+pub(super) struct Dependent {
+    pub(super) kind: &'static str,
+    pub(super) name: String,
+    pub(super) definition: String,
+}
+
+/// Why the rows of `present_table` were not read.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum PresentTableError {
+    /// A row does not have the columns of the statement.
+    Row(RowError),
+    /// There is no such table.
+    Missing,
+    /// The definition of the table, or of an index or a trigger of it, has a form this package does not read,
+    /// such as that of a virtual table.
+    Unreadable,
+}
+
+/// The statement that reads the table `table` of SQLite for `PresentTable::from_rows`.
+pub fn present_table(table: impl IntoName) -> Result<Statement, BuildError> {
+    let table: Name = table.into_name();
+    Statement::build(Dialect::Sqlite, |writer| {
+        writer.push("select type, name, sql from ");
+        writer.push_name(&table.beside("sqlite_schema"))?;
+        writer.push(" where tbl_name = ");
+        writer.push_value(&Value::Text(String::from(table.last())))?;
+        writer.push(" collate nocase and sql is not null order by rowid");
+        Ok(())
+    })
+}
+
+impl PresentTable {
+    /// The table of the answer to `present_table`.
+    pub fn from_rows(rows: &[Row]) -> Result<PresentTable, PresentTableError> {
+        let mut table = None;
+        let mut dependents = Vec::new();
+        for row in rows {
+            let sql: String = row.get("sql").map_err(PresentTableError::Row)?;
+            let kind: String = row.get("type").map_err(PresentTableError::Row)?;
+            if kind == "table" {
+                let name: String = row.get("name").map_err(PresentTableError::Row)?;
+                table = Some((name, sql));
+            } else {
+                dependents.push(Dependent::read(&sql).ok_or(PresentTableError::Unreadable)?);
+            }
+        }
+        let (name, sql) = table.ok_or(PresentTableError::Missing)?;
+        PresentTable::read(name, &sql, dependents).ok_or(PresentTableError::Unreadable)
+    }
+
+    fn read(name: String, sql: &str, dependents: Vec<Dependent>) -> Option<PresentTable> {
+        let tokens = read_tokens(sql)?;
+        let [create, table, _, open, ..] = tokens.as_slice() else {
+            return None;
+        };
+        if !create.is("create") || !table.is("table") || !open.is("(") {
+            return None;
+        }
+        let close = tokens.iter().skip(4).find(|token| token.depth == 0 && token.is(")"))?;
+        let mut parts = Vec::new();
+        let mut start = open.end();
+        for comma in tokens.iter().filter(|token| token.depth == 1 && token.is(",") && token.start < close.start) {
+            parts.push(sql.get(start..comma.start)?);
+            start = comma.end();
+        }
+        parts.push(sql.get(start..close.start)?);
+
+        let mut columns = Vec::new();
+        let mut constraints = Vec::new();
+        for part in parts {
+            let tokens = read_tokens(part)?;
+            let definition = String::from(cut_to_tokens(part, &tokens)?);
+            let first = tokens.first()?;
+            if first.is("constraint") || first.is_kind_of_constraint() {
+                constraints.push(PresentConstraint::read(&tokens, definition)?);
+            } else {
+                columns.push(PresentColumn { name: first.name(), definition });
+            }
+        }
+        let options = String::from(sql.get(close.end()..)?);
+        Some(PresentTable { name, columns, constraints, options, dependents })
+    }
+}
+
+impl Token<'_> {
+    /// Whether it says what a constraint of a table is.
+    fn is_kind_of_constraint(&self) -> bool {
+        ["primary", "unique", "check", "foreign"].iter().any(|kind| self.is(kind))
+    }
+}
+
+impl PresentConstraint {
+    fn read(tokens: &[Token<'_>], definition: String) -> Option<PresentConstraint> {
+        // SQLite lets the comma between two constraints out, and then they are one part here.
+        let mut kinds = tokens.iter().filter(|token| token.depth == 0 && token.is_kind_of_constraint());
+        let (kind, None) = (kinds.next()?, kinds.next()) else {
+            return None;
+        };
+        let name = match tokens {
+            [first, name, third, ..] if first.is("constraint") && third.start == kind.start => Some(name.name()),
+            [first, ..] if first.start == kind.start => None,
+            _ => return None,
+        };
+        Some(PresentConstraint { name, is_primary_key: kind.is("primary"), definition })
+    }
+}
+
+impl PresentColumn {
+    /// Whether one of `words` stands in the definition behind the name, outside parentheses.
+    fn has_word(&self, words: &[&str]) -> bool {
+        let tokens = read_tokens(&self.definition).unwrap_or_default();
+        tokens.iter().skip(1).any(|token| token.depth == 0 && words.iter().any(|word| token.is(word)))
+    }
+
+    /// Whether SQLite computes the column.
+    pub(super) fn is_generated(&self) -> bool {
+        self.has_word(&["as"])
+    }
+
+    /// Whether SQLite keeps the last number it gave out for the column.
+    pub(super) fn is_numbered(&self) -> bool {
+        self.has_word(&["autoincrement"])
+    }
+
+    pub(super) fn is_primary_key(&self) -> bool {
+        self.has_word(&["primary"])
+    }
+
+    /// Whether a constraint stands in the definition, but for `not null`.
+    pub(super) fn has_constraint(&self) -> bool {
+        self.has_word(&["primary", "unique", "check", "references", "on"])
+    }
+
+    /// The column without its check of the name `name`, if it has one.
+    pub(super) fn without_check(&self, name: &str) -> Option<PresentColumn> {
+        let tokens = read_tokens(&self.definition)?;
+        let (index, start) = tokens.iter().enumerate().find_map(|(index, token)| {
+            let [constraint, label, check, ..] = tokens.get(index..)? else {
+                return None;
+            };
+            let is_wanted = token.depth == 0
+                && constraint.is("constraint")
+                && label.name().eq_ignore_ascii_case(name)
+                && check.is("check");
+            is_wanted.then_some((index, constraint.start))
+        })?;
+        let close = tokens.iter().skip(index).find(|token| token.depth == 0 && token.is(")"))?;
+        let rest = [self.definition.get(..start)?, self.definition.get(close.end()..)?].concat();
+        let definition = String::from(cut_to_tokens(&rest, &read_tokens(&rest)?)?);
+        Some(PresentColumn { name: self.name.clone(), definition })
+    }
+}
+
+/// The part of `sql` from the first of its tokens to the last. A comment behind them would swallow what follows.
+fn cut_to_tokens<'a>(sql: &'a str, tokens: &[Token<'_>]) -> Option<&'a str> {
+    sql.get(tokens.first()?.start..tokens.last()?.end())
+}
+
+impl Dependent {
+    /// The index or the trigger of `sql`, whose begin SQLite writes itself.
+    fn read(sql: &str) -> Option<Dependent> {
+        let (kind, behind) = ["CREATE INDEX ", "CREATE UNIQUE INDEX ", "CREATE TRIGGER "]
+            .into_iter()
+            .find_map(|kind| Some((kind, sql.strip_prefix(kind)?)))?;
+        let tokens = read_tokens(behind)?;
+        let name = tokens.first()?;
+        Some(Dependent { kind, name: name.name(), definition: String::from(behind.get(name.end()..)?) })
+    }
+}
+
+impl fmt::Display for PresentTableError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            PresentTableError::Row(error) => write!(f, "{}", error),
+            PresentTableError::Missing => write!(f, "there is no such table"),
+            PresentTableError::Unreadable => write!(f, "the definition of the table has a form that is not read"),
+        }
+    }
+}
+
+impl std::error::Error for PresentTableError {}
