@@ -197,16 +197,16 @@ rest. Beside them, the verified build has to accept the package: see "The verifi
 
 - `packages/<name>/`, where `rattlebell__<name>` is a package name bell takes, which `scripts/check.sh` checks, with
   `rattlebell.json` (name `rattlebell__<name>`, version `0.1.0`, or that of the other core packages for one of them,
-  license `Apache-2.0`, the repository, keywords),
-  `README.md`, `src/lib.rt`, and `LICENSE` and `proofs/Lib.antt` with the bytes of those at the root.
+  license `Apache-2.0`, the repository, keywords), `README.md`, `src/lib.rt`, and `LICENSE` and `proofs/Lib.antt` with
+  the bytes of those at the root.
 - In `tests/rattlebell.json`, the dependency `"rattlebell__<name>": { "path": "../packages/<name>" }`, then
   `bell install` in `tests/` to renew the lock.
 - In `tests/src/main.rt`, the line `mod <name>;` and, in `main`, the call `<name>::run();` on a line of its own, and
   the module `tests/src/<name>.rt`.
 - A program in `tests/refused/<name>/` where the package promises that something does not compile, as rule 7 says.
 - In `README.md`, a link to the README of the package in its row under "The packages", which says that it stands.
-- The section `0.1.0` of `CHANGELOG.md`, which comes with the pull request that adds the package, once its number is
-  known, so that the package stands on `main` ready for its release tag.
+- The section of that version in `CHANGELOG.md`, which comes with the pull request that adds the package, once its number
+  is known, so that the package stands on `main` ready for its release tag.
 - An example is a private program in `examples/<name>/`, with its own manifest and lock and the toolchain of
   `tests/rattlebell.json`. `scripts/check.sh` builds it, and the verified build checks it. A second one needs a longer
   limit of the job `verified-build` in `.github/workflows/ci.yml`.

@@ -94,7 +94,6 @@ hold applies to it here. What a package takes from the registry is held, which r
 | `scripts/check-databases.sh`      | the statements of `rattlevel_query` on real databases, on a machine and in CI alike    |
 | `scripts/check-verified-build.sh` | the verified build of every package and every program, the same on a machine and in CI |
 | `scripts/check-modules.mjs`       | the check that refuses a circle of modules in a package, with its test                |
-| `scripts/check-package-links.mjs` | the check that "The packages" of this README links each package, with its test         |
 | `scripts/check-processes.mjs`     | the check of how a process with an application starts, and ends by a signal           |
 | `scripts/release`                 | the changelog and the title check of a pull request, with their tests                  |
 | `package.json`                    | pins the bell that builds, tests, and publishes, on every machine and in CI            |
@@ -144,7 +143,7 @@ CI on your pull request gives the verdict.
 1. On a branch from a freshly fetched `origin/main`, set the version of the release in
    `packages/<name>/rattlebell.json` and run `node scripts/write-changelog.mjs <name>`. It writes the section of that
    version into `packages/<name>/CHANGELOG.md` (see "The title of a pull request" in CONTRIBUTING.md). A new package
-   already holds both: its version `0.1.0`, and the section of it with the one line
+   already holds both: its first version, and the section of it with the one line
    `- add the package rattlebell__<name>`, which came with the pull request that added it. Run the script all the same
    before its first release: where another pull request of the package merged since, it prints the line to put in the
    place of that one.
