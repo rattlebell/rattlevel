@@ -168,8 +168,16 @@ leaves a crate undecided, and so fails, at forms that `bell build` takes. `rattl
   `S: Any, F: AsyncFunction<Args, Output = Result<S>>` in `rattlevel_app`.
 - **A program that spawns the future of a large generic `async fn`**, such as `Application::serve`: "no proof can be
   generated yet for sending this future". Await or `join` it, and say so in its doc.
-- **A pointer to a generic function**, such as `read::<T>` kept in a struct: "no proof can be generated yet for a
-  pointer to a function that needs `T` or its bounds to last". Bound the type by `T: 'static`.
+- **A pointer to a generic function**, such as `read::<T>` kept in a struct, and a closure over the bounds of `T` in an
+  `Arc`: "no proof can be generated yet for a pointer to a function that needs `T` or its bounds to last", or "for
+  passing on a bound that may be kept for longer than its type is known to live". Bound the type by `T: 'static`.
+- **`Arguments::check` in a `Middleware::check` where one of the extractors does IO**, such as
+  `<(Service<Store>, Log)>::check(facts)`: "the function around this uses" its `extract`, "which may do any IO". Mark
+  the `check` of the middleware `#[unconfined]`, or ask the extractor itself, as `<Service<Store>>::check(facts)`.
+- **A generic function that hands another one a closure around its own**, such as a helper of tests over
+  `with_runtime`: "compiler bug: the proof generated for" it "doesn't check". Write out what the other one does.
+- **A `{:?}` of references inside of references in an `async` block**, such as a `&[(&str, &str)]`: "no proof can be
+  generated yet for a call that needs a bound between lifetimes". Print a text.
 
 Where the verified build takes a part in no form, leave the part out and say so in the README of the package. No rule is
 loosened for it.

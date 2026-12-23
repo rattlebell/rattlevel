@@ -1,0 +1,141 @@
+#![dialect(Rust)]
+
+//! Texts that nobody reads or changes without a key of the application.
+
+use std::fmt;
+use std::lang::rust::native::{Eq, Hash, Ord, PartialEq, PartialOrd};
+
+use rattlebell__aead::{Aead, ChaCha20Poly1305, NONCE_LEN};
+use rattlebell__base64::URL_SAFE_NO_PAD;
+use rattlebell__rattlevel_http::{impl_fault, Error, Result};
+use rattlebell__secure_random::array;
+use rattlebell__serialize::{json, Deserialize, Serialize};
+
+use crate::keys::{AppKey, AppKeys, Purpose};
+
+/// The first byte of each text, so that a later version can write another form and still read this one.
+const VERSION: u8 = 1;
+
+/// The random bytes of each text, from which its key and its nonce come. There are so many that no two texts ever share
+/// them, however many an application writes under one key.
+const SEED_LEN: usize = 24;
+
+const KEY_LEN: usize = 32;
+
+/// The bytes that a derivation gives for one text.
+const DERIVED_LEN: usize = KEY_LEN + NONCE_LEN;
+
+/// Encryption with ChaCha20-Poly1305 under a key that is derived for each text.
+///
+/// Each text is bound to a purpose, a name the application chooses for what it encrypts, such as `"tax number"`. A text
+/// of one purpose does not decrypt for another, so nobody can put one in the place of the other. The purpose is no
+/// secret and stays the same as long as its texts are read.
+impl AppKeys {
+    /// The bytes as a text of base64url, which stands in a URL, a cookie, or a column as it is. The same bytes give
+    /// another text each time. A text shows how long its content is.
+    #[unconfined]
+    pub fn encrypt(&self, purpose: &str, plaintext: &[u8]) -> Result<String> {
+        self.seal(Purpose::Application(purpose), plaintext)
+    }
+
+    /// The bytes that `encrypt` took, by the current key or an older one.
+    pub fn decrypt(&self, purpose: &str, text: &str) -> Result<Decrypted<Vec<u8>>, DecryptFault> {
+        self.open(Purpose::Application(purpose), text)
+    }
+
+    /// Encrypts a value as its JSON.
+    #[unconfined]
+    pub fn encrypt_value<T: Serialize>(&self, purpose: &str, value: &T) -> Result<String> {
+        self.seal_value(Purpose::Application(purpose), value)
+    }
+
+    /// The value that `encrypt_value` took. One whose JSON does not fit `T` is a `DecryptFault` too.
+    pub fn decrypt_value<T: Deserialize>(&self, purpose: &str, text: &str) -> Result<Decrypted<T>, DecryptFault> {
+        self.open_value(Purpose::Application(purpose), text)
+    }
+
+    #[unconfined]
+    pub(crate) fn seal_value<T: Serialize>(&self, purpose: Purpose<'_>, value: &T) -> Result<String> {
+        self.seal(purpose, json::to_string(value)?.as_bytes())
+    }
+
+    pub(crate) fn open_value<T: Deserialize>(
+        &self,
+        purpose: Purpose<'_>,
+        text: &str,
+    ) -> Result<Decrypted<T>, DecryptFault> {
+        let Decrypted { value, is_by_current_key } = self.open(purpose, text)?;
+        let text = std::str::from_utf8(&value).map_err(|_| DecryptFault)?;
+        Ok(Decrypted { value: json::from_str(text).map_err(|_| DecryptFault)?, is_by_current_key })
+    }
+
+    #[unconfined]
+    fn seal(&self, purpose: Purpose<'_>, plaintext: &[u8]) -> Result<String> {
+        let seed: [u8; SEED_LEN] = array()?;
+        let Some((cipher, nonce)) = derive_cipher(self.current(), purpose, &seed) else {
+            return Err(Error::internal("no key can be derived for an encryption"));
+        };
+        let sealed = cipher.seal(&nonce, &[VERSION], plaintext)?;
+        Ok(URL_SAFE_NO_PAD.encode(&[[VERSION].as_slice(), &seed, &sealed].concat()))
+    }
+
+    fn open(&self, purpose: Purpose<'_>, text: &str) -> Result<Decrypted<Vec<u8>>, DecryptFault> {
+        let bytes = URL_SAFE_NO_PAD.decode(text).map_err(|_| DecryptFault)?;
+        let Some((&VERSION, rest)) = bytes.split_first() else {
+            return Err(DecryptFault);
+        };
+        let (seed, sealed) = rest.split_at_checked(SEED_LEN).ok_or(DecryptFault)?;
+        for (index, key) in self.all().enumerate() {
+            let (cipher, nonce) = derive_cipher(key, purpose, seed).ok_or(DecryptFault)?;
+            if let Ok(value) = cipher.open(&nonce, &[VERSION], sealed) {
+                return Ok(Decrypted { value, is_by_current_key: index == 0 });
+            }
+        }
+        Err(DecryptFault)
+    }
+}
+
+/// The cipher and the nonce for the one text with the random bytes `seed`.
+fn derive_cipher(key: &AppKey, purpose: Purpose<'_>, seed: &[u8]) -> Option<(ChaCha20Poly1305, [u8; NONCE_LEN])> {
+    let derived: [u8; DERIVED_LEN] = key.derive(purpose, seed)?;
+    let (key, nonce) = derived.split_at_checked(KEY_LEN)?;
+    Some((ChaCha20Poly1305::new(key.try_into().ok()?), nonce.try_into().ok()?))
+}
+
+/// What a text held. It has no `Debug` and no comparison, since it was a secret.
+#[derive(Clone)]
+pub struct Decrypted<T> {
+    value: T,
+    is_by_current_key: bool,
+}
+
+impl<T> Decrypted<T> {
+    /// The value.
+    pub fn value(&self) -> &T {
+        &self.value
+    }
+
+    /// The value, by itself.
+    pub fn into_value(self) -> T {
+        self.value
+    }
+
+    /// Whether the current key encrypted it. Where an older one did, encrypt the value anew and keep that text, so that
+    /// the older key can go one day.
+    pub fn is_by_current_key(&self) -> bool {
+        self.is_by_current_key
+    }
+}
+
+/// Why a text does not decrypt: no key of the application encrypted it for this purpose, or somebody changed it. It
+/// does not say which, and holds nothing of the text.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct DecryptFault;
+
+impl fmt::Display for DecryptFault {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "the text does not decrypt under a key of the application for this purpose")
+    }
+}
+
+impl_fault!(DecryptFault);
