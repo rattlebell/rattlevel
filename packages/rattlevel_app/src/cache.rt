@@ -10,27 +10,28 @@ pub use counters::Counters;
 pub use life::Life;
 
 use std::future::Future;
+use std::lang::rust::native::{Eq, Hash, PartialEq};
 use std::sync::Arc;
 use std::time::Duration;
 
 use rattlebell__rattlevel_http::{Boxed, Error, Result};
-use rattlebell__secure_random::base64url_token;
 use rattlebell__serialize::{json, Deserialize, Serialize};
 
 use crate::background::Background;
 use crate::cache::flight::{Flights, Landing, Role};
 use crate::log::{describe_error, Log};
-use crate::store::key::{KeyPath, Kind, StoreKey};
+use crate::random::draw_token;
+use crate::store::key::{KeyPath, KeyPrefix, Kind, StoreKey};
 use crate::store::{CacheStore, TimeToLive};
 
 /// What the lines of the cache have as their target.
 const CACHE: &str = "cache";
 
-/// The random bits of the version of a tag, which no other version has.
-const VERSION_BITS: u16 = 128;
-
 /// How long the version of a tag lives: the seconds of thirty days.
 const VERSION_SECS: u64 = 2_592_000;
+
+/// How many arrays and objects may stand in one another, which is as many as `json::from_str` reads.
+const MAX_DEPTH: usize = 128;
 
 /// Keeps values for a time, as JSON in a `CacheStore`. An application makes one by a factory of its `Services`, and a
 /// handler takes it as a `Service<Cache>`:
@@ -62,19 +63,30 @@ pub struct Cache {
 }
 
 /// What narrows a view.
-#[derive(Clone)]
-enum Step {
+#[derive(Clone, PartialEq, Eq, Hash)]
+pub(crate) enum Step {
     Prefix(String),
     /// The keys of the versions of the tags, in the order of their texts, each once.
     Tags(Vec<StoreKey>),
 }
 
 /// Where a view has a value.
-struct Place {
-    key: StoreKey,
-    /// Whether the store can be asked for it. Without the versions of its tags, the key only tells the values apart
-    /// that this process makes right now.
-    is_known: bool,
+#[derive(Clone, PartialEq, Eq, Hash)]
+pub(crate) enum Place {
+    /// Under the key in the store.
+    Kept(StoreKey),
+    /// Nowhere, since the store does not tell the versions of its tags. The view and the name only tell the values
+    /// apart that this process makes right now.
+    Unkept { steps: Vec<Step>, name: String },
+}
+
+impl Place {
+    fn key(&self) -> Option<&StoreKey> {
+        match self {
+            Place::Kept(key) => Some(key),
+            Place::Unkept { .. } => None,
+        }
+    }
 }
 
 impl Cache {
@@ -117,17 +129,21 @@ impl Cache {
     /// The value under the key, also a stale one, or none.
     #[unconfined]
     pub async fn get<T: Deserialize>(&self, key: &str) -> Result<Option<T>> {
-        let key = self.find_path().await?.prefix(Kind::Value).key(key);
+        let key = self.find_prefix().await?.key(key);
         let held = self.store.read(&key).await?;
         Ok(held.and_then(|held| self.read_text(held.value())))
     }
 
-    /// Keeps the value for the time, in place of an earlier one.
+    /// Keeps the value for the time, in place of an earlier one, and of one that this process is making meanwhile. One
+    /// that has no JSON, or whose JSON nests more than 128 deep, is an `Err`.
     #[unconfined]
     pub async fn put<T: Serialize + Sync>(&self, key: &str, value: &T, life: impl Into<Life> + Send) -> Result<()> {
         let (text, life) = (write_text(value)?, life.into());
-        let key = self.find_path().await?.prefix(Kind::Value).key(key);
-        self.store.write(&key, &text, life.whole()).await
+        let key = self.find_prefix().await?.key(key);
+        let landing = self.flights.claim(&Place::Kept(key.clone())).await?;
+        self.store.write(&key, &text, life.whole()).await?;
+        landing.land(Ok(Arc::from(text)));
+        Ok(())
     }
 
     /// The value under the key, or where there is none the one that `make` gives, which is kept for the time.
@@ -135,7 +151,10 @@ impl Cache {
     /// `make` is a future and does nothing before it is awaited, so on a value that is there it costs nothing. Of all
     /// in this process who ask at the same time, one makes the value, and the others get the same one or the same
     /// error. Where the one who makes it leaves, the next one makes it. Two processes each make their own; what one
-    /// alone may make takes a lock of `Locks`.
+    /// alone may make takes a lock of `Locks`. A `make` that asks for its own key waits for itself, and never ends.
+    ///
+    /// A value that is not kept, as after a `put`, a `remove`, or a `clear` came while it was made, still goes to those
+    /// who asked for it.
     ///
     /// A stale value is given at once, and `make` runs in the background. Where that fails, the fault is logged, and
     /// the stale value stays until its end.
@@ -157,11 +176,11 @@ impl Cache {
                 }
                 return Ok(value);
             }
-            let waiting = match self.flights.join(&place.key)? {
+            let flight = match self.flights.join(&place)? {
                 Role::Maker(landing) => return self.make_alone(&place, life, make, landing).await,
-                Role::Waiter(waiting) => waiting,
+                Role::Waiter(flight) => flight,
             };
-            match waiting.wait().await {
+            match flight.wait().await {
                 Some(Ok(text)) => {
                     if let Some(value) = self.read_text(&text) {
                         return Ok(value);
@@ -175,18 +194,21 @@ impl Cache {
 
     /// Removes the value, and says whether there was one.
     ///
-    /// One that is being made meanwhile is kept all the same, although it may rest on what was true before. A tag is
-    /// exact there: what was asked for before `forget_tag` is never found after it.
+    /// One that this process is making meanwhile may rest on what was true before, and is not kept. One that another
+    /// process is making is kept all the same. A tag is exact there too: what was asked for before `forget_tag` is
+    /// never found after it.
     #[unconfined]
     pub async fn remove(&self, key: &str) -> Result<bool> {
-        let key = self.find_path().await?.prefix(Kind::Value).key(key);
+        let key = self.find_prefix().await?.key(key);
+        let _landing = self.flights.claim(&Place::Kept(key.clone())).await?;
         self.store.remove(&key).await
     }
 
     /// Removes every value of this view, and none beside it, as `remove` does. The counters stay.
     #[unconfined]
     pub async fn clear(&self) -> Result<()> {
-        let prefix = self.find_path().await?.prefix(Kind::Value);
+        let prefix = self.find_prefix().await?;
+        self.flights.overtake(&prefix).await?;
         self.store.clear(&prefix).await
     }
 
@@ -194,8 +216,7 @@ impl Cache {
     /// more from here on, and the store throws them out at their end.
     #[unconfined]
     pub async fn forget_tag(&self, tag: &str) -> Result<()> {
-        let key = self.names().prefix(Kind::Tag).key(tag);
-        self.renew_version(&key).await?;
+        self.renew_version(&self.names().prefix(Kind::Tag).key(tag)).await?;
         Ok(())
     }
 
@@ -205,85 +226,91 @@ impl Cache {
         Counters::new(self.store.clone(), self.names().prefix(Kind::Count(name)))
     }
 
-    /// The path of the view, with what `part_of` gives in the place of each list of tags, or nothing there.
-    fn path_by(&self, mut part_of: impl FnMut(&[StoreKey]) -> Option<String>) -> KeyPath {
-        let mut path = KeyPath::default();
-        for step in &self.steps {
-            let part = match step {
-                Step::Prefix(name) => Some(name.clone()),
-                Step::Tags(keys) => part_of(keys),
-            };
-            if let Some(part) = part {
-                path = path.below(&part);
-            }
-        }
-        path
-    }
-
     /// The prefixes of the view without its tags.
     fn names(&self) -> KeyPath {
-        self.path_by(|_| None)
+        self.steps.iter().fold(KeyPath::default(), |path, step| match step {
+            Step::Prefix(name) => path.below(name),
+            Step::Tags(_) => path,
+        })
     }
 
-    /// Where the values of the view stand now. The versions of its tags are a part of it, so a new version of one makes
-    /// a new place.
+    /// What the keys of the values of the view start with now. The versions of its tags are a part of it, so a new
+    /// version of one makes new keys.
     #[unconfined]
-    async fn find_path(&self) -> Result<KeyPath> {
-        let mut parts = Vec::new();
+    async fn find_prefix(&self) -> Result<KeyPrefix> {
+        let mut path = KeyPath::default();
         for step in &self.steps {
-            if let Step::Tags(keys) = step {
-                let mut versions = Vec::new();
-                for key in keys {
-                    versions.push(self.find_version(key).await?);
+            path = match step {
+                Step::Prefix(name) => path.below(name),
+                Step::Tags(keys) => {
+                    let mut versions = Vec::new();
+                    for key in keys {
+                        versions.push(self.find_version(key).await?.to_string());
+                    }
+                    path.below(&versions.join("."))
                 }
-                parts.push(versions.join("."));
-            }
+            };
         }
-        let mut parts = parts.into_iter();
-        Ok(self.path_by(|_| parts.next()))
+        Ok(path.prefix(Kind::Value))
     }
 
-    /// Where the value of the key stands. Where the store does not tell the versions of the tags, their keys stand in
-    /// the place of these.
+    /// Where the value of the key stands.
     #[unconfined]
     async fn find_place(&self, key: &str) -> Place {
-        let (path, is_known) = match self.find_path().await {
-            Ok(path) => (path, true),
+        match self.find_prefix().await {
+            Ok(prefix) => Place::Kept(prefix.key(key)),
             Err(error) => {
                 self.warn("the cache cannot be read", &error);
-                let join = |keys: &[StoreKey]| keys.iter().map(|key| key.as_str()).collect::<Vec<&str>>().join(" ");
-                (self.path_by(|keys| Some(join(keys))), false)
+                Place::Unkept { steps: self.steps.clone(), name: key.to_string() }
             }
-        };
-        Place { key: path.prefix(Kind::Value).key(key), is_known }
+        }
     }
 
-    /// The version of the tag, a new one where the store has none. Two who write one at the same time do no harm: the
-    /// later one stands, and what was kept under the other is found no more.
+    /// The version of the tag. Where the store has none, one draws it for all in this process who ask. Two processes
+    /// that draw one at the same time do no harm: the later one stands, and what was kept under the other is found no
+    /// more.
     #[unconfined]
-    async fn find_version(&self, key: &StoreKey) -> Result<String> {
+    async fn find_version(&self, key: &StoreKey) -> Result<Arc<str>> {
+        loop {
+            if let Some(held) = self.store.read(key).await? {
+                return Ok(Arc::from(held.into_value()));
+            }
+            match self.flights.join(&Place::Kept(key.clone()))? {
+                Role::Maker(landing) => {
+                    let version = self.draw_version(key).await;
+                    landing.land(version.clone());
+                    return version;
+                }
+                Role::Waiter(flight) => {
+                    if let Some(version) = flight.wait().await {
+                        return version;
+                    }
+                }
+            }
+        }
+    }
+
+    /// A new version for a tag without one, unless somebody gave it one since the last look.
+    #[unconfined]
+    async fn draw_version(&self, key: &StoreKey) -> Result<Arc<str>> {
         match self.store.read(key).await? {
-            Some(held) => Ok(held.into_value()),
+            Some(held) => Ok(Arc::from(held.into_value())),
             None => self.renew_version(key).await,
         }
     }
 
     /// Gives the tag a version it never had.
     #[unconfined]
-    async fn renew_version(&self, key: &StoreKey) -> Result<String> {
-        let version = base64url_token(VERSION_BITS)
-            .map_err(|fault| Error::internal(&format!("a tag of the cache got no version: {}", fault)))?;
+    async fn renew_version(&self, key: &StoreKey) -> Result<Arc<str>> {
+        let version = draw_token("the version of a tag")?;
         self.store.write(key, &version, TimeToLive::of(Duration::from_secs(VERSION_SECS))).await?;
-        Ok(version)
+        Ok(Arc::from(version))
     }
 
     /// The value with the time it has left. A store that fails has none.
     #[unconfined]
     async fn look<T: Deserialize>(&self, place: &Place) -> Option<(T, Duration)> {
-        if !place.is_known {
-            return None;
-        }
-        match self.store.read(&place.key).await {
+        match self.store.read(place.key()?).await {
             Ok(held) => {
                 let held = held?;
                 Some((self.read_text(held.value())?, held.left()))
@@ -302,7 +329,7 @@ impl Cache {
         T: Serialize + Deserialize + Send + 'static,
         M: Future<Output = Result<T>> + Send + 'static,
     {
-        let Ok(Role::Maker(landing)) = self.flights.join(&place.key) else {
+        let Ok(Role::Maker(landing)) = self.flights.join(&place) else {
             return;
         };
         let cache = self.clone();
@@ -311,10 +338,10 @@ impl Cache {
             Ok(())
         });
         // Else the next one who reads the stale value tries again.
-        self.background.try_run("refresh of a cached value", work);
+        let _ = self.background.start("refresh of a cached value", work);
     }
 
-    /// Makes the value and keeps it, for all who wait for the landing.
+    /// Makes the value and keeps it, for all who wait for the landing. One that was overtaken is not kept.
     #[unconfined]
     async fn make_alone<T, M>(&self, place: &Place, life: Life, make: M, landing: Landing) -> Result<T>
     where
@@ -333,8 +360,8 @@ impl Cache {
         };
         match made {
             Ok((value, text)) => {
-                if place.is_known {
-                    if let Err(error) = self.store.write(&place.key, &text, life.whole()).await {
+                if let Some(key) = place.key().filter(|_| landing.start_change()) {
+                    if let Err(error) = self.store.write(key, &text, life.whole()).await {
                         self.warn("the cache cannot be written", &error);
                     }
                 }
@@ -369,5 +396,29 @@ impl Cache {
 
 /// The text of a value in the store. The fault of one that has none does not name what it holds.
 fn write_text<T: Serialize>(value: &T) -> Result<String> {
-    json::to_string(value).map_err(|_| Error::internal("a value for the cache has no JSON"))
+    let text = json::to_string(value).map_err(|_| Error::internal("a value for the cache has no JSON"))?;
+    if depth_of(&text) > MAX_DEPTH {
+        return Err(Error::internal("a value for the cache nests too deep to be read again"));
+    }
+    Ok(text)
+}
+
+/// How many arrays and objects of the JSON stand in one another at the deepest place.
+fn depth_of(text: &str) -> usize {
+    let (mut depth, mut deepest) = (0usize, 0usize);
+    let (mut is_string, mut is_escaped) = (false, false);
+    for byte in text.bytes() {
+        match byte {
+            _ if is_escaped => is_escaped = false,
+            b'\\' => is_escaped = true,
+            b'"' => is_string = !is_string,
+            b'[' | b'{' if !is_string => {
+                depth = depth.saturating_add(1);
+                deepest = deepest.max(depth);
+            }
+            b']' | b'}' if !is_string => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+    }
+    deepest
 }

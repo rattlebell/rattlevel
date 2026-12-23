@@ -133,10 +133,10 @@ log.with("order", 7).info("the order is paid");
 
 `run` takes the address and does the rest: it builds the services, runs the hooks of `on_start` in their order, binds,
 and serves until `SIGTERM` or `SIGINT`. Then it takes no more connections, lets the running requests end within
-`deadlines.stop` of its settings, runs each tick a last time, waits for the work in the `Background`, and then runs the
-hooks of `on_stop` in reverse. An address that is taken is told after the start, and the application is stopped in the
-same order. No deadline stands around a tick, a hook, or that work, and a signal during the start counts once the start
-has ended.
+`deadlines.stop` of its settings, runs each tick a last time, and then runs the hooks of `on_stop` in reverse, each once
+no work is left in the `Background`. An address that is taken is told after the start, and the application is stopped in
+the same order. No deadline stands around a tick, a hook, or that work, and a signal during the start counts once the
+start has ended.
 
 A second signal ends `run` at once, also where a factory, a hook, or a task holds its thread: with the fault that ended
 the application before, or else with `RunError::Cut`. The end of `main` then ends the process, with all that still runs.
@@ -165,9 +165,10 @@ async fn register(Service(background): Service<Background>, Json(guest): Json<Gu
 }
 ```
 
-At most 1024 run at once. Past that, and after the stop, the work runs inside the call, which then ends with it: a flood
-of requests slows itself down, and nothing is dropped. The work lives in this process alone, so a crash or a second
-signal loses it. What must not be lost belongs into a queue.
+At most 1024 run at once. Past that, and after the stop, the work runs inside the call, which then ends with it, so a
+flood of requests slows itself down. Such work is cut together with its request where the client leaves, and the log
+says so. All of it lives in this process alone, so a crash or a second signal loses it too. What must not be lost
+belongs into a queue.
 
 ## The cache
 
@@ -197,9 +198,11 @@ async fn list_guests(Service(cache): Service<Cache>, Service(guests): Service<Gu
   the one who makes it leaves with its client, the next one goes on.
 - **A stale value is given at once** while one new one is made in the `Background`. Where that fails, the stale one
   stays until its end. A `Duration` in the place of a `Life` is a value that is never stale.
+- **A change counts more than a value that is being made**: one that this process makes while a `put`, a `remove`, or a
+  `clear` comes goes to those who asked for it, and is not kept.
 - **A cache that is broken ends no request**: `get_or_make` logs the fault of the store and makes the value. Every other
   call gives an `Err`. A value of another type than the one asked for, such as one that a former version of the program
-  kept, counts as none.
+  kept, counts as none. A value without a JSON, or whose JSON nests more than 128 deep, is an `Err` where it is kept.
 - **A key can hold what a client sent.** It reaches no entry but its own, below its own prefix, and makes no key of more
   than 128 bytes for each part of it. No key and no value goes to the log.
 - **A tag is right with every store**, since it is no list of keys: it is a random version in the store, which is a part
@@ -243,14 +246,14 @@ async fn send_report(Service(locks): Service<Locks>, Service(reports): Service<R
 
 A store that several processes share, which a package of its own brings, makes some of this hold for all of them:
 
-| What                 | Holds for all processes                                                                    |
-| -------------------- | ------------------------------------------------------------------------------------------ |
-| a counter            | yes: no two additions get the same sum, as long as the store does not lose the entry       |
-| a lock               | yes, up to its end by the clock of the store: work that goes on past it is no longer alone |
-| `forget_tag`         | yes: what was asked for before it is never found after it, also a value still being made   |
-| `remove`, `clear`    | but for a value that is being made meanwhile: it is kept, and may rest on old data         |
-| one maker of a value | no: each process makes its own, so what one alone may make takes a lock                    |
-| the end of a value   | by the clock of the store, to a millisecond                                                |
+| What                     | Holds for all processes                                                                  |
+| ------------------------ | ---------------------------------------------------------------------------------------- |
+| a counter                | yes: no two additions get the same sum, as long as the store does not lose the entry     |
+| a lock                   | yes, up to its end by the clock of the store: work past its end is no longer alone       |
+| `forget_tag`             | yes: what was asked for before it is never found after it, also a value still being made |
+| `put`, `remove`, `clear` | but for a value that another process is making meanwhile: it is kept, and may be older    |
+| one maker of a value     | no: each process makes its own, so what one alone may make takes a lock                  |
+| the end of a value       | by the clock of the store, to a millisecond                                              |
 
 With `MemoryStore` and `MemoryLocks`, each process has its own, and a restart empties them.
 
@@ -285,7 +288,7 @@ started.stop().await?;
 ## What an application has to know
 
 - **A panic ends the process**, with every request in it. `rattlevel_http` says what that means for a handler, and it
-  holds for a factory, a hook, and a tick too.
+  holds for a factory, a hook, a tick, the work given to the `Background`, and the `make` of `get_or_make` too.
 - A handler that blocks its thread holds up every request of that thread. Give such work to `handle.spawn_blocking`.
 - `run` is the last call of `main`: it takes the signals before it starts a thread, and gives an error where the
   program has started one before. The application runs and is dropped on threads of its own, never on that of `main`.
@@ -295,11 +298,11 @@ started.stop().await?;
   connection, and the line does not say so. A request that is cut at the deadline of the stop has no line.
 - `server(settings)` sets the deadlines and the number of connections. `limits.body` counts for nothing there: the
   limit of a body is that of `rattlevel_http`, with its middleware `BodyLimit`.
-- `Env` has no `Debug`, since it holds secrets, and `Secret` one that shows none and no comparison. `StartFault`,
-  `StopFault`, and `RunError` have no comparison either, since they hold an `Error` of `rattlevel_http`, which has
-  none, and `Context` has neither, since its clones share what is added to it. The types that hold tasks, closures, a
-  store, or an output, such as `Application`, `Services`, `Cache`, `Lock`, and `Log`, are no values, so they have
-  neither.
+- `Env` has no `Debug`, since it holds secrets. `Secret` has one that shows none, and no comparison, and so does
+  `LockOwner`, which is a secret. `StartFault`, `StopFault`, and `RunError` have no comparison either, since they hold
+  an `Error` of `rattlevel_http`, which has none, and `Context` has neither, since its clones share what is added to it.
+  The types that hold tasks, closures, a store, or an output, such as `Application`, `Services`, `Cache`, `Lock`, and
+  `Log`, are no values, so they have neither.
 
 ## Not here
 
