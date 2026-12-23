@@ -296,8 +296,8 @@ folder, by `..` or by a link, is the same 404 as a missing one, and so is a hidd
 
 ## Not here
 
-- No protection against forged forms, and no login: `Cors` and `RequireSignature` take the place of neither. Validation,
-  sessions, authentication, and databases are packages of their own, still to come.
+- No protection against forged forms, and no login: `Cors` and `RequireSignature` take the place of neither. The
+  validation of input is still to come here, and other [packages of rattlevel][packages] bring the rest.
 - No deadline for a handler, no compression, no ranges or conditional requests, no routes by host, no HTTP/2, and no
   WebSockets.
 - No constraint by a regular expression or a function: a closed set is what lets the table find every collision before
@@ -308,3 +308,4 @@ folder, by `..` or by a link, is the same 404 as a missing one, and so is a hidd
 Apache License 2.0, see [LICENSE](LICENSE).
 
 [http_async]: https://rattlebell.com/packages/rattlebell__http_async
+[packages]: https://github.com/rattlebell/rattlevel#the-packages
