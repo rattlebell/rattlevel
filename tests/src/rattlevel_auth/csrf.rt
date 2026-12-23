@@ -1,0 +1,275 @@
+//! `Csrf`: whose requests pass, by the headers of the browser and by a token.
+
+use rattlebell__rattlevel_app::{Application, Services};
+use rattlebell__rattlevel_auth::{Csrf, CsrfFault, CsrfToken, Records, Session, Sessions};
+use rattlebell__rattlevel_http::{Form, Method, Reply, Request, RequestBuilder, Result, Text};
+use rattlebell__serialize::Deserialize;
+
+use super::support::{changes_of, on_site, Spy};
+use crate::lawful::holds_laws;
+use crate::support::{application, refuse, Output};
+
+pub fn run() {
+    headers_of_a_browser();
+    methods_that_change_nothing();
+    exceptions();
+    tokens();
+    tokens_in_a_form();
+    tokens_of_another_session();
+    masked_tokens();
+    cookie_for_old_browsers();
+    no_cookie_without_a_need();
+    faults_at_the_start();
+    laws();
+}
+
+#[derive(Deserialize)]
+struct Order {
+    item: String,
+}
+
+async fn show_token(token: CsrfToken) -> String {
+    token.to_string()
+}
+
+async fn order(Form(order): Form<Order>) -> String {
+    order.item
+}
+
+async fn echo(Text(text): Text) -> String {
+    text
+}
+
+async fn renew(session: Session) -> Result<&'static str> {
+    session.renew()?;
+    Ok("renewed")
+}
+
+fn site(csrf: Csrf, spy: &Spy) -> Application {
+    let routes = application(&Output::new(), move |routes| {
+        routes.middleware(Sessions::in_records()).middleware(csrf);
+        routes.get("/", || async { "home" });
+        routes.get("/token", show_token);
+        routes.get("/renew", renew);
+        routes.any("/echo", echo);
+        routes.post("/orders", order);
+        routes.post("/webhooks/pay", || async { "taken" });
+        routes.post("/webhooks-of-others", || async { "taken" });
+    });
+    routes.services(Services::new().value(Records::new(spy.clone())))
+}
+
+/// The protection of an application with a second host.
+fn csrf() -> Csrf {
+    Csrf::new().trust("https://app.example.com").unwrap().except("/webhooks").unwrap()
+}
+
+/// A form that is sent to `https://example.com`.
+fn post(target: &str) -> RequestBuilder {
+    Request::builder(Method::Post, target).header("host", "example.com").form(&[("item", "a b")])
+}
+
+fn with_headers(mut request: RequestBuilder, headers: &str) -> RequestBuilder {
+    for header in headers.split(", ") {
+        let (name, value) = header.split_once(": ").unwrap();
+        request = request.header(name, value);
+    }
+    request
+}
+
+/// Why the request was refused, or `None` where the handler answered.
+fn fault_of(reply: &Reply) -> Option<CsrfFault> {
+    let error = reply.error()?;
+    assert_eq!(reply.status().code(), 403);
+    Some(*error.extensions().get::<CsrfFault>().unwrap())
+}
+
+fn headers_of_a_browser() {
+    let foreign = Some(CsrfFault::ForeignSite);
+    let none = Some(CsrfFault::NoToken);
+    // Each header with its value, a comma between two of them.
+    let cases = [
+        ("sec-fetch-site: same-origin", None),
+        // The visitor did it by hand, as with a bookmark.
+        ("sec-fetch-site: none", None),
+        ("sec-fetch-site: cross-site", foreign),
+        ("sec-fetch-site: same-site", foreign),
+        ("sec-fetch-site: ", foreign),
+        ("sec-fetch-site: SAME-ORIGIN", foreign),
+        // The first header wins over the origin.
+        ("sec-fetch-site: cross-site, origin: https://example.com", foreign),
+        ("sec-fetch-site: same-origin, origin: https://evil.example", None),
+        // But a trusted origin is one of another site by its nature.
+        ("sec-fetch-site: same-site, origin: https://app.example.com", None),
+        ("sec-fetch-site: cross-site, origin: https://app.example.com", None),
+        ("sec-fetch-site: cross-site, origin: http://app.example.com", foreign),
+        ("sec-fetch-site: cross-site, origin: null", foreign),
+        ("origin: https://example.com", None),
+        ("origin: https://app.example.com", None),
+        ("origin: https://example.com.evil.example", foreign),
+        ("origin: https://example.com:8443", foreign),
+        ("origin: example.com", foreign),
+        ("origin: ", foreign),
+        // A page without an origin, such as one in a sandbox, has to show a token.
+        ("origin: null", none),
+        ("accept: text/html", none),
+        ("referer: https://example.com/", none),
+    ];
+    on_site(site(csrf(), &Spy::new()), |site| async move {
+        for (headers, fault) in cases {
+            let reply = site.browser().send(with_headers(post("/orders"), headers)).await;
+            assert_eq!(fault_of(&reply), fault, "{}", headers);
+            if fault.is_none() {
+                assert_eq!(reply.text().unwrap(), "a b");
+            }
+        }
+    });
+}
+
+fn methods_that_change_nothing() {
+    on_site(site(csrf(), &Spy::new()), |site| async move {
+        let browser = site.browser();
+        for (method, fault) in [
+            (Method::Get, None),
+            (Method::Head, None),
+            (Method::Options, None),
+            (Method::Post, Some(CsrfFault::ForeignSite)),
+            (Method::Put, Some(CsrfFault::ForeignSite)),
+            (Method::Patch, Some(CsrfFault::ForeignSite)),
+            (Method::Delete, Some(CsrfFault::ForeignSite)),
+        ] {
+            let request = Request::builder(method.clone(), "/echo").header("sec-fetch-site", "cross-site");
+            assert_eq!(fault_of(&browser.send(request).await), fault, "{:?}", method);
+        }
+    });
+}
+
+fn exceptions() {
+    on_site(site(csrf(), &Spy::new()), |site| async move {
+        let browser = site.browser();
+        assert_eq!(browser.send(post("/webhooks/pay")).await.text().unwrap(), "taken");
+        // A prefix ends where a segment does.
+        assert_eq!(fault_of(&browser.send(post("/webhooks-of-others")).await), Some(CsrfFault::NoToken));
+        // No page of another site sets this header.
+        let foreign = post("/orders").header("sec-fetch-site", "cross-site");
+        assert_eq!(fault_of(&browser.send(foreign.header("authorization", "Bearer abc")).await), None);
+        let basic = post("/orders").header("authorization", "Basic YTpi");
+        assert_eq!(fault_of(&browser.send(basic).await), Some(CsrfFault::NoToken));
+    });
+}
+
+fn tokens() {
+    on_site(site(csrf(), &Spy::new()), |site| async move {
+        let browser = site.browser();
+        let token = browser.read("/token").await;
+        assert_eq!(token.len(), 86);
+        for name in ["x-csrf-token", "x-xsrf-token"] {
+            let reply = browser.send(post("/orders").header(name, &token)).await;
+            assert_eq!((fault_of(&reply), reply.text().unwrap()), (None, "a b"));
+        }
+        // A token does not outweigh what the browser says.
+        let foreign = post("/orders").header("sec-fetch-site", "cross-site").header("x-csrf-token", &token);
+        assert_eq!(fault_of(&browser.send(foreign).await), Some(CsrfFault::ForeignSite));
+        let changed = format!("{}{}", if token.starts_with('A') { "B" } else { "A" }, &token[1..]);
+        for wrong in ["", "a", "\u{e4}", &token[2..], &changed, &format!("{}AA", token)] {
+            let reply = browser.send(post("/orders").header("x-csrf-token", wrong)).await;
+            assert_eq!(fault_of(&reply), Some(CsrfFault::WrongToken), "{}", wrong);
+        }
+    });
+}
+
+fn tokens_in_a_form() {
+    on_site(site(csrf(), &Spy::new()), |site| async move {
+        let browser = site.browser();
+        let token = browser.read("/token").await;
+        let form = |body: String| post("/orders").body(body);
+        for body in [format!("item=a&_token={}", token), format!("_token={}&item=a", token)] {
+            // The handler reads the same body.
+            let reply = browser.send(form(body)).await;
+            assert_eq!((fault_of(&reply), reply.text().unwrap()), (None, "a"));
+        }
+        for body in [format!("a_token={}", token), format!("_tokens={}", token), "item=_token".to_string()] {
+            assert_eq!(fault_of(&browser.send(form(body)).await), Some(CsrfFault::NoToken));
+        }
+        let twice = format!("_token=a&_token={}", token);
+        assert_eq!(fault_of(&browser.send(form(twice)).await), Some(CsrfFault::WrongToken));
+        // Another kind of body is not searched.
+        let text = Request::builder(Method::Post, "/echo").header("content-type", "text/plain");
+        let reply = browser.send(text.body(format!("_token={}", token))).await;
+        assert_eq!(fault_of(&reply), Some(CsrfFault::NoToken));
+    });
+}
+
+fn tokens_of_another_session() {
+    on_site(site(csrf(), &Spy::new()), |site| async move {
+        let (browser, other) = (site.browser(), site.browser());
+        let (token, foreign) = (browser.read("/token").await, other.read("/token").await);
+        let send = |token: &str| post("/orders").header("x-csrf-token", token);
+        assert_eq!(fault_of(&browser.send(send(&foreign)).await), Some(CsrfFault::WrongToken));
+        assert_eq!(fault_of(&site.browser().send(send(&token)).await), Some(CsrfFault::WrongToken));
+        // A new id, as after a sign in, takes new tokens.
+        browser.read("/renew").await;
+        assert_eq!(fault_of(&browser.send(send(&token)).await), Some(CsrfFault::WrongToken));
+        let token = browser.read("/token").await;
+        assert_eq!(fault_of(&browser.send(send(&token)).await), None);
+    });
+}
+
+fn masked_tokens() {
+    on_site(site(csrf(), &Spy::new()), |site| async move {
+        let browser = site.browser();
+        let (one, two) = (browser.read("/token").await, browser.read("/token").await);
+        assert!(one != two);
+        for token in [one, two] {
+            assert_eq!(fault_of(&browser.send(post("/orders").header("x-csrf-token", &token)).await), None);
+        }
+        // The page asked for a token, so its session is kept, and the token stands on no cookie that a script reads.
+        assert!(browser.cookie("__Host-session").is_some() && browser.cookie("XSRF-TOKEN").is_none());
+    });
+}
+
+fn cookie_for_old_browsers() {
+    on_site(site(csrf().with_cookie(), &Spy::new()), |site| async move {
+        let browser = site.browser();
+        let reply = browser.get("/").await;
+        let change = changes_of(&reply).into_iter().find(|change| change.starts_with("XSRF-TOKEN=")).unwrap();
+        assert!(change.ends_with("; Path=/; Secure; SameSite=Lax"), "{}", change);
+        let token = browser.cookie("XSRF-TOKEN").unwrap();
+        assert_eq!(fault_of(&browser.send(post("/orders").header("x-xsrf-token", &token)).await), None);
+        // The response that renews the session brings the token of its new id.
+        browser.read("/renew").await;
+        let next = browser.cookie("XSRF-TOKEN").unwrap();
+        assert_eq!(fault_of(&browser.send(post("/orders").header("x-xsrf-token", &next)).await), None);
+        let reply = browser.send(post("/orders").header("x-xsrf-token", &token)).await;
+        assert_eq!(fault_of(&reply), Some(CsrfFault::WrongToken));
+    });
+}
+
+fn no_cookie_without_a_need() {
+    let spy = Spy::new();
+    let store = spy.clone();
+    on_site(site(csrf().with_cookie(), &spy), |site| async move {
+        let browser = site.browser();
+        let reply = browser.send(Request::builder(Method::Get, "/").header("sec-fetch-site", "none")).await;
+        assert!(reply.headers().get("set-cookie").is_none());
+        assert_eq!(store.count(), 0);
+    });
+}
+
+fn faults_at_the_start() {
+    let fault = refuse(application(&Output::new(), |routes| {
+        routes.middleware(Csrf::new());
+        routes.get("/", || async { "home" });
+        routes.get("/token", show_token);
+    }));
+    let told = fault.to_string();
+    assert_eq!(told.matches("no `Sessions` before it gives a session").count(), 3, "{}", told);
+    assert!(Csrf::new().trust("example.com").is_err());
+    assert!(Csrf::new().trust("https://example.com/path").is_err());
+    assert!(Csrf::new().except("webhooks").is_err());
+}
+
+fn laws() {
+    assert!(holds_laws(&CsrfFault::ForeignSite, &CsrfFault::ForeignSite, &CsrfFault::NoToken));
+    assert!(holds_laws(&CsrfFault::NoToken, &CsrfFault::NoToken, &CsrfFault::WrongToken));
+}
