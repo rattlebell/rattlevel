@@ -137,8 +137,8 @@ and serves until `SIGTERM` or `SIGINT`. Then it takes no more connections, lets 
 that is taken is told after the start, and the application is stopped in the same order. No deadline stands around a
 tick or a hook, and a signal during the start counts once the start has ended.
 
-A second signal ends `run` at once with `RunError::Cut`, also where a factory, a hook, or a task holds its thread. The
-end of `main` then ends the process, with all that still runs.
+A second signal ends `run` at once, also where a factory, a hook, or a task holds its thread: with the fault that ended
+the application before, or else with `RunError::Cut`. The end of `main` then ends the process, with all that still runs.
 
 Once the application has stopped, or did not start, `run` waits for the tasks it spawned to give their workers back, for
 at most `deadlines.stop`. So a task that never does holds up no program whose start failed: it ends with its fault, and

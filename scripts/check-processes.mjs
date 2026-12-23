@@ -14,6 +14,7 @@ const POLL_PAUSE_MS = 5;
 const SIGTERM_NUMBER = 15;
 // What RunError::Cut shows, so that a program which fails for another reason does not pass.
 const CUT_MESSAGE = 'a second signal cut the stop short';
+const FAILED_START_MESSAGE = 'on_start hook 2 failed at the start: the disk is full';
 
 const waitUntil = async (isReached, abortSignal) =>
 {
@@ -221,12 +222,20 @@ const cutGreedyTask = async (program, _port, abortSignal) =>
 // Nobody sends a signal to a program whose start failed, so it ends although its task never gives its worker back.
 const endFailedStart = async (program) =>
 {
-  await expectFailure(program, 'on_start hook 2 failed at the start: the disk is full');
+  await expectFailure(program, FAILED_START_MESSAGE);
 
   if (!program.output.includes('the task runs'))
   {
     throw new Error('it did not run its task');
   }
+};
+
+// The start has failed before the signals come, so the program tells that fault and not the cut.
+const cutFailedStart = async (program, _port, abortSignal) =>
+{
+  await waitForOutput(program, 'the application is gone', abortSignal);
+  await sendTwoSignals(program, abortSignal);
+  await expectFailure(program, FAILED_START_MESSAGE);
 };
 
 // The port is bound after the start, and the hooks of the stop run all the same.
@@ -295,6 +304,7 @@ const checkProcesses = async () =>
     { name: 'a blocked factory', path: tests, programArguments: ['blocked-factory'], judge: cutBlockedFactory },
     { name: 'a greedy task', path: tests, programArguments: ['greedy-task'], judge: cutGreedyTask },
     { name: 'a failed start', path: tests, programArguments: ['failed-start'], judge: endFailedStart },
+    { name: 'a failed start that is cut', path: tests, programArguments: ['failed-start-cut'], judge: cutFailedStart },
     { name: 'a taken port', path: tests, programArguments: ['taken-port'], judge: refuseTakenPort },
   ];
   const ports = await findFreePorts(cases.length);

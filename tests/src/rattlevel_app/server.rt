@@ -4,7 +4,8 @@ use std::error;
 use std::future::Future;
 use std::io;
 use std::net::{Ipv4Addr, SocketAddr};
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{mpsc, Arc, Mutex};
 use std::time::Duration;
 
 use beasync::net::TcpStream;
@@ -26,6 +27,7 @@ pub fn run() {
     connections_in_turn();
     many_connections();
     request_under_way_at_the_stop();
+    request_without_a_turn_at_the_stop();
     past_the_deadline();
     accept_that_fails();
     accept_that_breaks();
@@ -82,6 +84,22 @@ impl Visit {
         stream.write_all(get(path, true).as_bytes()).await.unwrap();
         self.read_all(&stream).await
     }
+
+    /// Tells the application to stop. What is left of the visit still reads.
+    fn send_stop(self) -> Visit {
+        self.stop.send(()).unwrap();
+        Visit { stop: oneshot::channel::<()>().0, handle: self.handle, address: self.address }
+    }
+
+    /// Waits until the listener is gone.
+    async fn wait_for_refusal(&self) {
+        let waiting = async {
+            while TcpStream::connect(&self.handle, self.address).await.is_ok() {
+                sleep(&self.handle, Duration::from_millis(1)).await;
+            }
+        };
+        soon(&self.handle, "the end of the listener", waiting).await;
+    }
 }
 
 fn get(path: &str, is_last: bool) -> String {
@@ -98,8 +116,18 @@ where
     F: Future<Output = ()>,
     V: FnOnce(Visit) -> F,
 {
-    // Without `with_runtime`, whose closure the verified build refuses in a function with these parameters.
-    let runtime = Runtime::new().unwrap();
+    serve_on(Runtime::new().unwrap(), application, wrap, client)
+}
+
+/// The same on a runtime of the test. It is no closure for `with_runtime`, which the verified build refuses in a
+/// function with these parameters.
+fn serve_on<L, W, F, V>(runtime: Runtime, application: Application, wrap: W, client: V) -> Result<(), RunError>
+where
+    L: AppListener,
+    W: FnOnce(Listening) -> L,
+    F: Future<Output = ()>,
+    V: FnOnce(Visit) -> F,
+{
     let handle = runtime.handle();
     let listener = Listening::bind(handle, any_port()).unwrap();
     let address = listener.0.local_addr().unwrap();
@@ -248,18 +276,11 @@ fn request_under_way_at_the_stop() {
         let stream = visit.connect().await;
         stream.write_all(get("/", false).as_bytes()).await.unwrap();
         until(&visit.handle, "the request", || seen.count() == 1).await;
-        let Visit { handle, address, stop } = visit;
-        stop.send(()).unwrap();
+        let visit = visit.send_stop();
         // The listener is gone while the request still runs.
-        let waiting = async {
-            while TcpStream::connect(&handle, address).await.is_ok() {
-                sleep(&handle, Duration::from_millis(1)).await;
-            }
-        };
-        soon(&handle, "the end of the listener", waiting).await;
+        visit.wait_for_refusal().await;
         assert_eq!(seen.text(), "begin");
         gate.open(1);
-        let visit = Visit { handle, address, stop: oneshot::channel::<()>().0 };
         let answer = visit.read_all(&stream).await;
         assert!(answer.starts_with("HTTP/1.1 200 OK\r\n") && answer.ends_with("passed"));
         assert!(answer.to_ascii_lowercase().contains("connection: close"));
@@ -267,6 +288,61 @@ fn request_under_way_at_the_stop() {
     .unwrap();
     assert_eq!(steps.text(), "begin end stop");
     assert!(output.lines()[0].contains("http.response.status_code=200"));
+}
+
+/// A listener that counts the connections it gave.
+struct Counting {
+    inner: Listening,
+    accepted: Arc<AtomicUsize>,
+}
+
+impl Listener for Counting {
+    type Socket = Stream;
+
+    async fn accept(&self) -> io::Result<Stream> {
+        let socket = self.inner.accept().await?;
+        self.accepted.fetch_add(1, Ordering::SeqCst);
+        Ok(socket)
+    }
+}
+
+impl AppListener for Counting {
+    fn bind(handle: &Handle, address: SocketAddr) -> io::Result<Counting> {
+        Ok(Counting { inner: Listening::bind(handle, address)?, accepted: Arc::new(AtomicUsize::new(0)) })
+    }
+
+    fn peer_of(socket: &Stream) -> io::Result<SocketAddr> {
+        Listening::peer_of(socket)
+    }
+}
+
+/// A request that came before the stop is answered, also where the task of its connection had no turn until then.
+fn request_without_a_turn_at_the_stop() {
+    let application = application(&Output::new(), |routes| {
+        routes.get("/", || async { "home" });
+    });
+    let accepted = Arc::new(AtomicUsize::new(0));
+    let seen = accepted.clone();
+    let wrap = move |inner| Counting { inner, accepted };
+    serve_on(Runtime::with_workers(1).unwrap(), application, wrap, |visit| async move {
+        let (holding, held) = oneshot::channel::<()>();
+        let (release, released) = mpsc::channel::<()>();
+        visit.handle.spawn(async move {
+            let _ = holding.send(());
+            let _ = released.recv();
+        });
+        soon(&visit.handle, "the task that holds the worker", held).await.unwrap();
+        let stream = visit.connect().await;
+        stream.write_all(get("/", false).as_bytes()).await.unwrap();
+        until(&visit.handle, "the connection", || seen.load(Ordering::SeqCst) == 1).await;
+        let visit = visit.send_stop();
+        visit.wait_for_refusal().await;
+        release.send(()).unwrap();
+        let answer = visit.read_all(&stream).await;
+        assert!(answer.starts_with("HTTP/1.1 200 OK\r\n") && answer.ends_with("home"), "the answer is {:?}", answer);
+        assert!(answer.to_ascii_lowercase().contains("connection: close"));
+    })
+    .unwrap();
 }
 
 fn past_the_deadline() {
@@ -279,9 +355,7 @@ fn past_the_deadline() {
         let stream = visit.connect().await;
         stream.write_all(get("/never", false).as_bytes()).await.unwrap();
         until(&visit.handle, "the request", || seen.count() == 1).await;
-        let Visit { handle, address, stop } = visit;
-        stop.send(()).unwrap();
-        let visit = Visit { handle, address, stop: oneshot::channel::<()>().0 };
+        let visit = visit.send_stop();
         assert_eq!(visit.read_all(&stream).await, "");
     })
     .unwrap();
