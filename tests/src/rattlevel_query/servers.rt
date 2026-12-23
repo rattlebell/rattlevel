@@ -8,10 +8,10 @@ use std::fs;
 
 use rattlebell__hex as hex;
 use rattlebell__rattlevel_query::{
-    Dialect, MySqlParameter, Parameters, PostgresParameter, SqliteParameter, Statement,
+    Dialect, MySqlParameter, Parameters, PostgresParameter, Row, SqliteParameter, Statement,
 };
 
-use crate::rattlevel_query::case::{postgres_text, Case};
+use crate::rattlevel_query::case::{postgres_text, Case, ChangeRun, Run};
 use crate::rattlevel_query::fixture;
 
 /// Writes the files `tables.sql`, `cases.sql`, and `rows.txt` of each database into a folder of its own in
@@ -36,16 +36,20 @@ fn write_scripts_of(cases: &[Case], dialect: Dialect, folder: &str) {
     });
     let mut rows = String::new();
     for case in cases {
-        let statements = case.statements(dialect);
-        if statements.is_empty() {
+        let Some(run) = case.run(dialect) else {
             continue;
-        }
-        script.push_str(&format!("select '== {}';\nbegin;\n", case.name));
-        for statement in &statements {
-            script.push_str(&run_statement(statement));
-        }
-        script.push_str("rollback;\n");
+        };
+        script.push_str(&format!("select '== {}';\n", case.name));
         rows.push_str(&format!("== {}\n", case.name));
+        match &run {
+            Run::Statements(statements) => {
+                script.push_str(&format!("begin;\n{}rollback;\n", run_statements(statements)));
+            }
+            Run::Change(run) => {
+                script.push_str(&run_change(run, dialect));
+                rows.extend(run.present.iter().flat_map(|(_, rows)| rows).map(write_row));
+            }
+        }
         if let Some(due) = case.rows_due(dialect) {
             rows.push_str(&write_rows(due, dialect));
         }
@@ -72,6 +76,45 @@ fn write_rows(rows: &str, dialect: Dialect) -> String {
     rows.lines().map(write_line).collect()
 }
 
+/// A row of texts as `sqlite3` writes it.
+fn write_row(row: &Row) -> String {
+    let cells = row.columns().names().iter().map(|name| row.get::<String>(name).expect("the cell is a text"));
+    format!("{}\n", cells.collect::<Vec<String>>().join("\t"))
+}
+
+/// Runs the plan of a change as `Plan` tells it, in a schema that is gone afterwards, as the second one beside it,
+/// `other`.
+fn run_change(run: &ChangeRun, dialect: Dialect) -> String {
+    let given = run_statements(&run.given);
+    let read: String = run.present.iter().map(|(read, _)| run_statement(read)).collect();
+    let before = run_statements(run.plan.before());
+    let change = format!("{}{}", run_statements(run.plan.statements()), run_statements(run.plan.checks()));
+    let after = run_statements(run.plan.after());
+    let then: String = run.then.iter().map(run_statement).collect();
+    match dialect {
+        Dialect::Postgres => format!(
+            "begin;\ncreate schema rattlevel_schema;\ncreate schema other;\n\
+             set local search_path to rattlevel_schema, public;\n{}{}{}rollback;\n",
+            given, change, then
+        ),
+        Dialect::MySql | Dialect::MariaDb => format!(
+            "drop database if exists rattlevel_schema;\ndrop database if exists other;\n\
+             create database rattlevel_schema;\ncreate database other;\nuse rattlevel_schema;\n{}{}{}\
+             drop database rattlevel_schema;\ndrop database other;\nuse rattlevel_query;\n",
+            given, change, then
+        ),
+        Dialect::Sqlite => format!(
+            ".connection 1\nattach ':memory:' as other;\npragma foreign_keys = on;\n\
+             {}{}{}begin;\n{}commit;\n{}{}.connection 0\n.connection close 1\n",
+            given, read, before, change, after, then
+        ),
+    }
+}
+
+fn run_statements(statements: &[Statement]) -> String {
+    statements.iter().map(run_statement).collect()
+}
+
 fn run_statement(statement: &Statement) -> String {
     let text = statement.text();
     match statement.parameters() {
@@ -83,12 +126,10 @@ fn run_statement(statement: &Statement) -> String {
 
 fn run_postgres(text: &str, parameters: &[PostgresParameter]) -> String {
     let statement = decode_postgres(text);
-    // The statement `prepare` of SQL takes no truncate, though the protocol of a driver does.
-    if text.starts_with("truncate ") {
-        return format!("select {} \\gexec\n", statement);
-    }
+    // The statement `prepare` of SQL takes no truncate and no change of a table, though the protocol of a driver
+    // does.
     if parameters.is_empty() {
-        return format!("select 'prepare s as ' || {} \\gexec\nexecute s;\ndeallocate all;\n", statement);
+        return format!("select {} \\gexec\n", statement);
     }
     // Arrays, because a function takes no more than 100 arguments.
     let types: Vec<String> = parameters.iter().map(name_postgres_type).collect();
