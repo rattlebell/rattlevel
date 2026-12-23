@@ -2,5 +2,204 @@
 
 //! The proxies whose word about the client counts.
 
-/// To be written.
-pub struct TrustedProxies;
+use std::lang::rust::native::{Eq, Hash, Ord, PartialEq, PartialOrd};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+
+use rattlebell__http_async::{Headers, Status};
+
+use crate::error::Error;
+use crate::hosts::{parse_host_and_port, parse_port, parse_scheme};
+use crate::middleware::{Middleware, Next};
+use crate::network::Network;
+use crate::request::{ClientFacts, Request, Scheme};
+use crate::response::{IntoResponse, Response};
+
+const FORWARDED_FOR: &str = "x-forwarded-for";
+const FORWARDED_PROTO: &str = "x-forwarded-proto";
+const FORWARDED_HOST: &str = "x-forwarded-host";
+const FORWARDED_PORT: &str = "x-forwarded-port";
+
+/// Takes the address of the client and the scheme of the site from the headers of a proxy, where the connection comes
+/// from one the application trusts.
+///
+/// ```
+/// let proxies = TrustedProxies::new(vec!["10.0.0.0/8".parse()?]);
+/// ```
+///
+/// Behind it, `client_ip`, `scheme`, `host`, and `port` of the request are those of the client. It is a global
+/// middleware, and it stands before each that asks for them, such as `TrustedHosts`.
+///
+/// From a peer outside the networks nothing is believed: the headers `forwarded`, `x-forwarded-for`,
+/// `x-forwarded-proto`, `x-forwarded-host`, `x-forwarded-port`, `x-forwarded-prefix`, and `x-real-ip` are removed, so
+/// that no handler reads the claim of a stranger. So a network that holds more than the proxies lets each address in it
+/// be whom it likes: name `0.0.0.0/0` only where nothing but the proxy can reach the server.
+///
+/// From a trusted peer it reads two headers and leaves them in the request:
+///
+/// - `x-forwarded-for`, from the right to the left: the first address that is not trusted is the client. What stands
+///   to the left of it the client may have written, so ask `client_ip` and not the header.
+/// - `x-forwarded-proto`, whose last entry has to be `http` or `https`, else the request is a 400. The proxy has to set
+///   it itself: one that hands it through lets the client choose the scheme.
+///
+/// It removes the others from a trusted peer too, since nothing reads them; see `reading_host` for two of them.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct TrustedProxies {
+    networks: Vec<Network>,
+    is_reading_host: bool,
+}
+
+impl TrustedProxies {
+    /// Trusts the peers in the networks. Every proxy on the way has to lie in one of them, since the walk through
+    /// `x-forwarded-for` ends at the first address that does not. An empty list trusts nobody.
+    pub fn new(networks: Vec<Network>) -> TrustedProxies {
+        TrustedProxies { networks, is_reading_host: false }
+    }
+
+    /// Reads the host of the site from the last entry of `x-forwarded-host` too, and its port from there or else from
+    /// `x-forwarded-port`. A broken one is a 400.
+    ///
+    /// Many proxies hand these headers through as the client wrote them. So call this only where the proxy sets
+    /// `x-forwarded-host` itself or removes it, and `x-forwarded-port` with it; else a client chooses the host of the
+    /// site. A proxy that keeps the header `host` needs none of this.
+    pub fn reading_host(mut self) -> TrustedProxies {
+        self.is_reading_host = true;
+        self
+    }
+
+    fn trusts(&self, address: IpAddr) -> bool {
+        self.networks.iter().any(|network| network.contains(address))
+    }
+
+    /// The address of the client behind the trusted `peer`, from the lines of `x-forwarded-for`.
+    fn find_client(&self, peer: IpAddr, lines: &[&[u8]]) -> IpAddr {
+        let mut reached = peer;
+        // The entries stay bytes: a line is no text as a whole once a client wrote another byte into its own part.
+        for entry in lines.iter().rev().flat_map(|line| line.rsplit(|byte| *byte == b',')) {
+            let Some(address) = parse_address(entry) else {
+                return reached;
+            };
+            reached = address;
+            if !self.trusts(address) {
+                return reached;
+            }
+        }
+        reached
+    }
+
+    /// The facts of the client behind a trusted `peer`. `connection` holds those of the connection.
+    fn read_facts(&self, peer: IpAddr, headers: &Headers, connection: Site) -> Result<ClientFacts, ForwardFault> {
+        let ip = self.find_client(peer, &headers.all(FORWARDED_FOR));
+        let mut site = connection;
+        if let Some(entry) = last_entry(&headers.all(FORWARDED_PROTO)) {
+            site.scheme = to_text(entry).and_then(parse_scheme).ok_or(ForwardFault::Scheme)?;
+        }
+        if self.is_reading_host {
+            if let Some(entry) = last_entry(&headers.all(FORWARDED_HOST)) {
+                let (host, port) = to_text(entry).and_then(parse_host_and_port).ok_or(ForwardFault::Host)?;
+                site.host = Some(host);
+                site.port = port;
+            }
+            if let Some(entry) = last_entry(&headers.all(FORWARDED_PORT)) {
+                let port = to_text(entry).and_then(parse_port).ok_or(ForwardFault::Port)?;
+                site.port = site.port.or(Some(port));
+            }
+        }
+        Ok(ClientFacts::new(ip, site.scheme, site.host.as_deref(), site.port))
+    }
+}
+
+impl Middleware for TrustedProxies {
+    #[unconfined]
+    async fn handle(&self, mut request: Request, next: Next) -> Response {
+        let peer = request.peer().ip().to_canonical();
+        let is_trusted = self.trusts(peer);
+        if is_trusted {
+            match self.read_facts(peer, request.headers(), Site::of(&request)) {
+                Ok(facts) => request.set_client(facts),
+                Err(fault) => return fault.into_error().into_response(),
+            }
+        }
+        remove_unread(request.headers_mut(), is_trusted, self.is_reading_host);
+        next.run(request).await
+    }
+}
+
+/// The site a request is for.
+struct Site {
+    scheme: Scheme,
+    host: Option<String>,
+    /// `None` where the port is the one of the scheme, so that it changes with the scheme.
+    port: Option<u16>,
+}
+
+impl Site {
+    fn of(request: &Request) -> Site {
+        let scheme = request.scheme();
+        let port = Some(request.port()).filter(|port| *port != scheme.default_port());
+        Site { scheme, host: request.host().map(|host| host.to_string()), port }
+    }
+}
+
+/// Which header of a trusted proxy does not read.
+#[derive(Clone, Copy)]
+enum ForwardFault {
+    Scheme,
+    Host,
+    Port,
+}
+
+impl ForwardFault {
+    fn into_error(self) -> Error {
+        let detail = match self {
+            ForwardFault::Scheme => "the last entry of x-forwarded-proto is neither http nor https",
+            ForwardFault::Host => "the last entry of x-forwarded-host is no host with an optional port",
+            ForwardFault::Port => "the last entry of x-forwarded-port is no port",
+        };
+        Error::new(Status::BAD_REQUEST, "A header of the proxy is broken.").with_detail(detail)
+    }
+}
+
+/// Removes each header about the client that this middleware did not read.
+fn remove_unread(headers: &mut Headers, is_trusted: bool, is_reading_host: bool) {
+    for name in ["forwarded", "x-forwarded-prefix", "x-real-ip"] {
+        headers.remove(name);
+    }
+    if !is_trusted {
+        headers.remove(FORWARDED_FOR);
+        headers.remove(FORWARDED_PROTO);
+    }
+    if !is_trusted || !is_reading_host {
+        headers.remove(FORWARDED_HOST);
+        headers.remove(FORWARDED_PORT);
+    }
+}
+
+/// The last entry of a list, all lines of its header taken as one, or `None` where the header is absent.
+fn last_entry<'a>(lines: &[&'a [u8]]) -> Option<&'a [u8]> {
+    let line: &'a [u8] = lines.last()?;
+    line.rsplit(|byte| *byte == b',').next()
+}
+
+fn to_text(entry: &[u8]) -> Option<&str> {
+    std::str::from_utf8(entry.trim_ascii()).ok()
+}
+
+/// The address of an entry of `x-forwarded-for`, which can have a port behind it and an IPv6 one brackets around it.
+fn parse_address(entry: &[u8]) -> Option<IpAddr> {
+    let text = to_text(entry)?;
+    if let Ok(address) = text.parse::<IpAddr>() {
+        return Some(address.to_canonical());
+    }
+    if let Some(rest) = text.strip_prefix('[') {
+        let (address, behind) = rest.split_once(']')?;
+        let address: Ipv6Addr = address.parse().ok()?;
+        if !behind.is_empty() {
+            parse_port(behind.strip_prefix(':')?)?;
+        }
+        return Some(IpAddr::V6(address).to_canonical());
+    }
+    let (address, port) = text.split_once(':')?;
+    parse_port(port)?;
+    let address: Ipv4Addr = address.parse().ok()?;
+    Some(IpAddr::V4(address))
+}
