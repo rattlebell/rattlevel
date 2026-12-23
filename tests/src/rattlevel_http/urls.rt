@@ -1,10 +1,11 @@
 //! `Urls`: the paths of names, what a value of a parameter may be, and the site before a path.
 
 use rattlebell__rattlevel_http::{
-    route_names, BuildFault, Dispatcher, RequestParts, RouteName, Router, Routes, State, UrlFault, Urls,
+    route_names, BuildFault, Extract, Request, RequestParts, RouteFacts, RouteName, Router, Routes, State, UrlFault,
+    Urls,
 };
 
-use super::support::{client, faults, read};
+use super::support::{client, dispatcher, faults, read};
 use crate::lawful::holds_laws;
 
 pub fn run() {
@@ -16,6 +17,7 @@ pub fn run() {
     absolute_urls();
     sites();
     as_an_argument();
+    judged_at_the_start();
     unknown_names();
     laws();
 }
@@ -69,15 +71,8 @@ fn router() -> Router {
     Router::new().names::<PageRoutes>().routes(define_routes)
 }
 
-fn built(router: Router) -> Dispatcher {
-    match router.build() {
-        Ok(dispatcher) => dispatcher,
-        Err(errors) => panic!("{}", errors),
-    }
-}
-
 fn urls() -> Urls {
-    built(router()).urls().clone()
+    dispatcher(router()).urls().clone()
 }
 
 fn text(value: &str) -> String {
@@ -182,8 +177,8 @@ fn queries() {
 
 fn absolute_urls() {
     assert_eq!(urls().absolute("/"), Err(UrlFault::NoSite));
-    let dispatcher = built(router().site("https://Example.com/"));
-    let urls = dispatcher.urls();
+    let example = dispatcher(router().site("https://Example.com/"));
+    let urls = example.urls();
     assert_eq!(urls.absolute("/").unwrap(), "https://example.com/");
     let path = urls.path_with_query(User, (text("ann"),), &[("a", "b")]).unwrap();
     assert_eq!(urls.absolute(&path).unwrap(), "https://example.com/users/ann?a=b");
@@ -193,11 +188,15 @@ fn absolute_urls() {
 }
 
 fn sites() {
-    let shown = |site: &str| built(Router::new().site(site)).urls().absolute("/a").unwrap();
+    let shown = |site: &str| dispatcher(Router::new().site(site)).urls().absolute("/a").unwrap();
     assert_eq!(shown("http://localhost:8080"), "http://localhost:8080/a");
-    assert_eq!(shown("HTTPS://EXAMPLE.com:443/"), "https://example.com:443/a");
     assert_eq!(shown("http://192.0.2.1"), "http://192.0.2.1/a");
-    assert_eq!(shown("http://[2001:DB8::1]:81"), "http://[2001:db8::1]:81/a");
+    assert_eq!(shown("http://[2001:DB8:0::1]:81"), "http://[2001:db8::1]:81/a");
+    // The port of the scheme is left out, as a browser does, and the one of the other scheme is not.
+    assert_eq!(shown("HTTPS://EXAMPLE.com:443/"), "https://example.com/a");
+    assert_eq!(shown("https://example.com:0443"), "https://example.com/a");
+    assert_eq!(shown("http://example.com:80"), "http://example.com/a");
+    assert_eq!(shown("http://example.com:443"), "http://example.com:443/a");
     let refused = [
         "",
         "/",
@@ -217,13 +216,16 @@ fn sites() {
         "https://user:@example.com",
         "https://example.com:",
         "https://example.com:x",
-        "https://example.com:0443",
+        "https://example.com:+443",
         "https://example.com:65536",
         "https://exa mple.com",
         " https://example.com",
         "https://ex%61mple.com",
         "https://$HOST",
         "https://*.example.com",
+        "https://.example.com",
+        "https://app..example.com",
+        "https://.",
         "https://[v7.fe]",
         "https://ex\u{e4}mple.com",
         "https://example.com\n",
@@ -241,7 +243,7 @@ fn as_an_argument() {
         urls.absolute("/").unwrap_or_default()
     }
     // The one the application gives knows none of these routes, so it is replaced.
-    let foreign = built(Router::new().site("https://foreign.example")).urls().clone();
+    let foreign = dispatcher(Router::new().site("https://foreign.example")).urls().clone();
     let router = router().state(foreign).site("https://example.com").routes(|routes| {
         routes.get("/by/itself", by_itself);
         routes.get("/by/state", by_state);
@@ -249,6 +251,45 @@ fn as_an_argument() {
     let client = client(router);
     assert_eq!(read(&client, "/by/itself"), (200, "/users/ann".to_string()));
     assert_eq!(read(&client, "/by/state"), (200, "https://example.com/".to_string()));
+}
+
+/// An argument that needs a named route and a site, such as one that sends a stranger to the page of the login.
+struct LoginUrl(String);
+
+fn login_url(urls: Option<&Urls>) -> Result<String, String> {
+    let urls = urls.ok_or("there are no URLs")?;
+    let path = urls.path(User, ("login".to_string(),)).map_err(|fault| fault.to_string())?;
+    urls.absolute(&path).map_err(|fault| fault.to_string())
+}
+
+impl Extract for LoginUrl {
+    fn check(facts: &mut RouteFacts<'_>) -> Result<(), String> {
+        login_url(facts.state::<Urls>()).map(|_| ())
+    }
+
+    async fn extract(request: &mut Request) -> rattlebell__rattlevel_http::Result<LoginUrl> {
+        Ok(LoginUrl(login_url(request.state::<Urls>())?))
+    }
+}
+
+/// The start judges an argument with the `Urls` that the requests get.
+fn judged_at_the_start() {
+    let with_login = |router: Router| {
+        router.routes(|routes| {
+            routes.get("/login", |url: LoginUrl| async move { url.0 });
+        })
+    };
+    let client = client(with_login(router().site("https://example.com")));
+    assert_eq!(read(&client, "/login"), (200, "https://example.com/users/login".to_string()));
+
+    let fault_of = |router: Router| -> Vec<String> {
+        faults(with_login(router)).iter().map(|fault| fault.to_string()).collect()
+    };
+    let refused = "an argument of the handler of \"/login\" can never be given: ";
+    let no_site = [refused, "the router was given no site, so there is no absolute URL"].concat();
+    assert_eq!(fault_of(router()), vec![no_site]);
+    let no_route = [refused, "no route has the name \"users.show\""].concat();
+    assert_eq!(fault_of(Router::new()), vec![no_route]);
 }
 
 fn unknown_names() {

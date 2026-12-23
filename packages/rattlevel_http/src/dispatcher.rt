@@ -13,7 +13,7 @@ use crate::middleware::{IntoMiddleware, Layer, Next};
 use crate::render::Rendering;
 use crate::request::{Request, RouteMatch};
 use crate::request_path::RequestPath;
-use crate::response::{append_known, IntoResponse, Response};
+use crate::response::{append_known, format_methods, IntoResponse, Response};
 use crate::routing::pattern::Pattern;
 use crate::routing::table::Table;
 use crate::type_map::TypeMap;
@@ -25,16 +25,16 @@ use crate::urls::Urls;
 /// and that of its route, then the handler. Last, the response of an `Error` that nobody gave a body gets one.
 #[derive(Clone)]
 pub struct Dispatcher {
-    site: Arc<Site>,
+    router: Arc<BuiltRouter>,
     answer: Call,
 }
 
 /// What stands once the router is built.
-pub(crate) struct Site {
+pub(crate) struct BuiltRouter {
     pub state: Arc<TypeMap>,
     pub global: Arc<Vec<Layer>>,
     pub table: Table,
-    pub routes: Vec<SiteRoute>,
+    pub routes: Vec<BuiltRoute>,
     /// The fallbacks of the groups, in the order the table counts them.
     pub fallbacks: Vec<Chain>,
     pub rendering: Rendering,
@@ -43,7 +43,7 @@ pub(crate) struct Site {
 }
 
 /// A route whose own parts are checked.
-pub(crate) struct SiteRoute {
+pub(crate) struct BuiltRoute {
     pub pattern: Pattern,
     pub methods: Vec<Method>,
     pub found: RouteMatch,
@@ -65,28 +65,28 @@ impl Chain {
 
 impl Dispatcher {
     #[unconfined]
-    pub(crate) fn new(site: Site) -> Dispatcher {
-        let site = Arc::new(site);
-        let matching = site.clone();
+    pub(crate) fn new(router: BuiltRouter) -> Dispatcher {
+        let router = Arc::new(router);
+        let matching = router.clone();
         let global = Chain {
-            layers: site.global.clone(),
+            layers: router.global.clone(),
             call: Arc::new(move |request| answer_match(&matching, request)),
         };
-        let answer = render_after(global, site.rendering.clone());
-        Dispatcher { site, answer }
+        let answer = render_after(global, router.rendering.clone());
+        Dispatcher { router, answer }
     }
 
     /// The response to `request`. It is always one: each fault is a response too.
     #[unconfined]
     pub async fn answer(&self, mut request: Request) -> Response {
-        request.set_state(self.site.state.clone());
+        request.set_state(self.router.state.clone());
         (self.answer)(request).await
     }
 
     /// The URLs of the routes, for a place outside a request, such as a job that writes a mail. A handler takes `Urls`
     /// as an argument.
     pub fn urls(&self) -> &Urls {
-        &self.site.urls
+        &self.router.urls
     }
 
     /// The same dispatcher with one more middleware around everything, the global ones and the rendering of errors
@@ -98,12 +98,13 @@ impl Dispatcher {
     #[unconfined]
     pub fn wrapped_in<Kind>(self, middleware: impl IntoMiddleware<Kind>) -> Dispatcher {
         let outer = Chain { layers: Arc::new(vec![middleware.into_layer()]), call: self.answer };
-        let answer = render_after(outer, self.site.rendering.clone());
-        Dispatcher { site: self.site, answer }
+        let answer = render_after(outer, self.router.rendering.clone());
+        Dispatcher { router: self.router, answer }
     }
 }
 
-/// The chain, and then the rendering of an error that nobody rendered.
+/// The chain, and then the refusal of a status that is none of an answer, and the rendering of an error that nobody
+/// rendered.
 #[unconfined]
 fn render_after(chain: Chain, rendering: Rendering) -> Call {
     Arc::new(move |request| {
@@ -111,16 +112,29 @@ fn render_after(chain: Chain, rendering: Rendering) -> Call {
         let rendering = rendering.clone();
         let answering = chain.run(request);
         Box::pin(async move {
-            let mut response = answering.await;
+            let mut response = refuse_informational(answering.await);
             rendering.finish(&mut response, format);
             response
         })
     })
 }
 
+/// The response, or an internal error in place of one with a 1xx: a server sends another answer behind such a one, and
+/// `http_async` makes an empty 500 of it. The extensions stay, since they name the route for a log.
+fn refuse_informational(mut response: Response) -> Response {
+    let status = response.status();
+    if !status.is_informational() {
+        return response;
+    }
+    let detail = format!("a response has the status {}, which ends no request", status.code());
+    let mut refused = Error::internal(&detail).into_response();
+    std::mem::swap(refused.extensions_mut(), response.extensions_mut());
+    refused
+}
+
 /// What comes after the global middleware: the route, the fallback, or the reason why neither answers.
 #[unconfined]
-fn answer_match(site: &Arc<Site>, mut request: Request) -> Boxed<Response> {
+fn answer_match(router: &Arc<BuiltRouter>, mut request: Request) -> Boxed<Response> {
     let segments = match request.path() {
         RequestPath::Segments(segments) => segments,
         RequestPath::Server if *request.method() == Method::Options => {
@@ -132,8 +146,8 @@ fn answer_match(site: &Arc<Site>, mut request: Request) -> Boxed<Response> {
             return ready(error.with_detail(&fault.to_string()).into_response());
         }
     };
-    let found = site.table.find(segments);
-    if let Some(route) = found.route(request.method()).and_then(|index| site.routes.get(index)) {
+    let found = router.table.find(segments);
+    if let Some(route) = found.route(request.method()).and_then(|index| router.routes.get(index)) {
         let parameters = route.pattern.parameters(segments);
         request.set_route(route.found.clone(), parameters);
         let route_match = route.found.clone();
@@ -152,7 +166,7 @@ fn answer_match(site: &Arc<Site>, mut request: Request) -> Boxed<Response> {
         append_known(response.headers_mut(), "allow", format_methods(&allowed).as_bytes());
         return ready(response);
     }
-    match found.fallback.and_then(|index| site.fallbacks.get(index)) {
+    match found.fallback.and_then(|index| router.fallbacks.get(index)) {
         Some(fallback) => fallback.run(request),
         None => ready(Status::NOT_FOUND.into_response()),
     }
@@ -160,9 +174,4 @@ fn answer_match(site: &Arc<Site>, mut request: Request) -> Boxed<Response> {
 
 fn ready(response: Response) -> Boxed<Response> {
     Box::pin(async move { response })
-}
-
-fn format_methods(methods: &[Method]) -> String {
-    let names: Vec<&str> = methods.iter().map(|method| method.as_str()).collect();
-    names.join(", ")
 }

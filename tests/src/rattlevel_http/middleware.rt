@@ -1,14 +1,16 @@
 //! The middleware: its order, what it can change, and what the one around the whole dispatcher sees.
 
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr};
 use std::sync::{Arc, Mutex};
 
 use rattlebell__rattlevel_http::{
-    Client, ClientFacts, Error, Extract, IntoResponse, Method, Middleware, Next, Request, RequestParts, Response,
-    Result, RouteMatch, Router, Routes, Scheme, Status,
+    Boxed, Client, ClientFacts, Error, Extract, IntoResponse, Method, Middleware, Next, Request, Response, Result,
+    RouteMatch, Router, Routes, Scheme, Status,
 };
 
-use super::support::{client, client_of, get, read, send, send_built, show_trace, trace_in, Trace};
+use super::support::{
+    client, client_of, get, read, request_from, send, send_built, show_client, show_trace, trace_in, Trace,
+};
 use crate::lawful::holds_laws;
 
 pub fn run() {
@@ -21,6 +23,8 @@ pub fn run() {
     outermost();
     outermost_twice();
     outermost_answers_itself();
+    informational_statuses();
+    named_futures();
     client_facts();
     laws();
 }
@@ -244,11 +248,47 @@ fn outermost_answers_itself() {
     assert_eq!(trace_in(reply.headers(), "x-out"), "");
 }
 
-fn client_facts() {
-    async fn show_client(parts: RequestParts) -> String {
-        let scheme = parts.scheme().as_str();
-        format!("{} {} {} {}", parts.client_ip(), scheme, parts.host().unwrap_or("-"), parts.port())
+/// A 1xx ends no request, so the server would send an empty 500 where a log had seen the 101.
+fn informational_statuses() {
+    async fn switch(_request: Request, _next: Next) -> Response {
+        Response::new(Status::SWITCHING_PROTOCOLS, "secret")
     }
+    let log = Log::new();
+    let router = Router::new().routes(|routes| {
+        routes.get("/switch", || async { Status::SWITCHING_PROTOCOLS }).middleware(note_user);
+        routes.get("/text", || async { (Status::SWITCHING_PROTOCOLS, "secret") });
+    });
+    let dispatcher = router.build().unwrap();
+    let client = Client::new(dispatcher.clone().wrapped_in(log.clone()));
+    for target in ["/switch", "/text"] {
+        let reply = get(&client, target);
+        assert_eq!(reply.status(), Status::INTERNAL_SERVER_ERROR);
+        assert_eq!(reply.text().unwrap(), "{\"message\":\"Internal Server Error\"}");
+    }
+    let expected = [
+        "500 application/json a response has the status 101, which ends no request /switch ann",
+        "500 application/json a response has the status 101, which ends no request /text -",
+    ];
+    assert_eq!(log.take(), expected);
+
+    // The outermost middleware can give such a status too.
+    let reply = get(&Client::new(dispatcher.wrapped_in(switch)), "/");
+    assert_eq!(reply.status(), Status::INTERNAL_SERVER_ERROR);
+    assert_eq!(reply.text().unwrap(), "{\"message\":\"Internal Server Error\"}");
+}
+
+/// What `Next::run` gives has a name, so that a function of an application can hand it on.
+fn named_futures() {
+    fn hand_on(request: Request, next: Next) -> Boxed<Response> {
+        next.run(request)
+    }
+    let client = client_of(|routes| {
+        routes.get("/", || async { "handler" }).middleware(hand_on);
+    });
+    assert_eq!(read(&client, "/"), (200, "handler".to_string()));
+}
+
+fn client_facts() {
     async fn trust_proxy(mut request: Request, next: Next) -> Response {
         let ip = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 7));
         request.set_client(ClientFacts::new(ip, Scheme::Https, Some("Example.ORG"), None));
@@ -260,8 +300,7 @@ fn client_facts() {
     });
     assert_eq!(read(&client, "/").1, "127.0.0.1 http localhost 80");
     assert_eq!(read(&client, "/proxied").1, "192.0.2.7 https example.org 443");
-    let peer: SocketAddr = "[::ffff:192.0.2.1]:5000".parse().unwrap();
-    let request = Request::builder(Method::Get, "/").peer(peer).header("host", "Example.org:8080");
+    let request = request_from("[::ffff:192.0.2.1]:5000", "/").header("host", "Example.org:8080");
     assert_eq!(send_built(&client, request).text().unwrap(), "192.0.2.1 http example.org 8080");
 }
 

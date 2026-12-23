@@ -107,6 +107,9 @@ are still to come.
    extensions too, for what goes the other way. A public struct has private fields and a function for each, so a new
    field breaks no caller.
 4. **Every fault the start can see is told at the start, and all at once**, so that nobody mends one to find the next.
+   The type for all of them is `Faults` of `rattlevel_http`, over the fault type of the package. A fault type that a
+   public function gives as its `Err` goes through the macro `impl_fault!` beside it, which makes it a
+   `std::error::Error` whose `Debug` shows its `Display`, so that a `main` takes it by `?` and prints it readably.
 5. **No detail of an internal error reaches a client**, and no value a client sent reaches the log, since it may be
    personal. An error keeps the two texts apart.
 
