@@ -1,0 +1,111 @@
+#![dialect(Rust)]
+
+//! The choice of the route that answers a request.
+
+use rattlebell__rattlevel_http::{
+    route_names, Error, Method, Next, Request, RequestParts, Response, Result, RouteMatch, Router, Routes, State,
+    Status,
+};
+
+use super::support::{client, client_of, get, read, send};
+
+pub fn run() {
+    specificity();
+    methods();
+    middleware_and_state();
+}
+
+async fn show(parts: RequestParts) -> String {
+    let pattern = parts.route().map_or("", |route| route.pattern()).to_string();
+    format!("{} {}", pattern, parts.param("id").unwrap_or("-"))
+}
+
+fn define_overlapping(routes: &mut Routes) {
+    routes.get("/users/{id}", show);
+    routes.get("/users/{id:int}", show);
+    routes.get("/users/{id:slug}", show);
+    routes.get("/users/me", show);
+    routes.get("/users/{id:new|old}", show);
+    routes.get("/files/{id*}", show);
+    routes.get("/tabs/{id?}", show);
+    routes.fallback(|| async { "nothing" });
+}
+
+fn specificity() {
+    let client = client_of(define_overlapping);
+    let cases = [
+        ("/users/me", "/users/me -"),
+        ("/users/new", "/users/{id:new|old} new"),
+        ("/users/12", "/users/{id:int} 12"),
+        ("/users/a-b", "/users/{id:slug} a-b"),
+        ("/users/a%20b", "/users/{id} a b"),
+        ("/files/a/b/c", "/files/{id*} a/b/c"),
+        ("/tabs", "/tabs/{id?} -"),
+        ("/tabs/x", "/tabs/{id?} x"),
+        ("/tabs/x/y", "nothing"),
+        ("/users/", "nothing"),
+        ("/", "nothing"),
+    ];
+    for (target, expected) in cases {
+        assert_eq!(read(&client, target), (200, expected.to_string()), "{}", target);
+    }
+}
+
+fn methods() {
+    let client = client_of(|routes| {
+        routes.get("/a", || async { "got" });
+        routes.post("/{id}", || async { Status::CREATED });
+    });
+    assert_eq!(send(&client, Method::Post, "/a").status(), Status::CREATED);
+    assert_eq!(send(&client, Method::Head, "/a").status(), Status::OK);
+    let refused = send(&client, Method::Put, "/a");
+    assert_eq!(refused.status(), Status::METHOD_NOT_ALLOWED);
+    assert_eq!(refused.header("allow"), Some("GET, HEAD, POST, OPTIONS"));
+    let options = send(&client, Method::Options, "/a");
+    assert_eq!(options.status(), Status::NO_CONTENT);
+    assert_eq!(get(&client, "/a/b").status(), Status::NOT_FOUND);
+}
+
+#[derive(Clone)]
+struct Greeting(String);
+
+route_names! {
+    pub names TestRoutes {
+        Greet(String) = "greet";
+        "users." { UsersShow(u64) = "show"; }
+    }
+}
+
+async fn mark(request: Request, next: Next) -> Response {
+    let mut response = next.run(request).await;
+    let pattern = response.extensions().get::<RouteMatch>().map_or("none", |found| found.pattern()).to_string();
+    response.headers_mut().append("x-seen", pattern).unwrap();
+    response
+}
+
+async fn greet(State(greeting): State<Greeting>, parts: RequestParts) -> Result<String> {
+    let name = parts.param("name").ok_or(Error::of(Status::NOT_FOUND))?;
+    Ok(format!("{} {}", greeting.0, name))
+}
+
+fn middleware_and_state() {
+    let router = Router::new()
+        .state(Greeting("hello".to_string()))
+        .global(mark)
+        .names::<TestRoutes>()
+        .routes(|routes| {
+            routes.get("/greet/{name}", greet).name(Greet).middleware(mark);
+            routes.group(|users| {
+                users.prefix("/users").middleware(mark);
+                users.get("/{id:int}", || async { Err::<(), &str>("secret") }).name(UsersShow);
+            });
+        });
+    let client = client(router);
+    let reply = get(&client, "/greet/you");
+    assert_eq!(reply.text().unwrap(), "hello you");
+    assert_eq!(reply.headers().all("x-seen"), vec![b"none".as_slice(), b"/greet/{name}".as_slice()]);
+    let reply = get(&client, "/users/1");
+    assert_eq!(reply.status(), Status::INTERNAL_SERVER_ERROR);
+    assert_eq!(reply.text().unwrap(), "{\"message\":\"Internal Server Error\"}");
+    assert_eq!(reply.error().and_then(|error| error.detail()), Some("secret"));
+}

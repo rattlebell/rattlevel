@@ -1,0 +1,200 @@
+#![dialect(Rust)]
+
+//! How an application writes its routes down. Nothing is judged here: `Router::build` finds every fault.
+
+use rattlebell__http_async::Method;
+
+use crate::handler::{Endpoint, Handler};
+use crate::middleware::{IntoMiddleware, Layer};
+use crate::response::{Redirect, RedirectFault};
+use crate::routing::names::{RouteName, RouteParams};
+use crate::routing::pattern::Arity;
+
+/// The routes of a group, with what holds for all of them. The routes of an application are a group too.
+///
+/// `prefix`, `middleware`, and `fallback` are those of the group as a whole, wherever they stand among its routes.
+///
+/// ```
+/// fn define_routes(routes: &mut Routes) {
+///     routes.get("/", home).name(Home);
+///     routes.group(|users| {
+///         users.prefix("/users").middleware(require_login);
+///         users.get("/", list_users);
+///         users.get("/{id:int}", show_user).name(UsersShow);
+///     });
+/// }
+/// ```
+///
+/// The pattern of a route starts with `/` and matches a whole path; `/` below a prefix is the prefix itself.
+/// `{id}` takes one segment, `{id:int}` one of digits, and so `alpha`, `alnum`, `slug`, and `uuid`;
+/// `{kind:movies|songs}` takes one of the texts; `{tab?}` at the end may be absent; `{path*}` at the end takes all the
+/// segments that are left, at least one. Where several patterns match, the more specific one answers, judged segment by
+/// segment from the left: a fixed text, then a list, then a constraint, then `{id}`, then `{path*}`. The order of the
+/// routes never counts.
+pub struct Routes {
+    pub(crate) prefix: String,
+    pub(crate) middleware: Vec<Layer>,
+    pub(crate) routes: Vec<Route>,
+    pub(crate) groups: Vec<Routes>,
+    pub(crate) fallback: Option<Endpoint>,
+}
+
+/// A route just added, for its name and its own middleware.
+pub struct Route {
+    pub(crate) pattern: String,
+    pub(crate) methods: Vec<Method>,
+    /// The fault is that of the target of a redirect.
+    pub(crate) endpoint: Result<Endpoint, RedirectFault>,
+    pub(crate) name: Option<NamedParams>,
+    pub(crate) middleware: Vec<Layer>,
+}
+
+/// The text of a name, and how many segments each of its parameters takes.
+pub(crate) struct NamedParams {
+    pub text: &'static str,
+    pub arities: Vec<Arity>,
+}
+
+impl Routes {
+    pub(crate) fn new() -> Routes {
+        Routes {
+            prefix: String::new(),
+            middleware: Vec::new(),
+            routes: Vec::new(),
+            groups: Vec::new(),
+            fallback: None,
+        }
+    }
+
+    /// Answers `GET`, and `HEAD` with the head of the same response.
+    #[unconfined]
+    pub fn get<Args: 'static, H: Handler<Args>>(&mut self, pattern: &str, handler: H) -> &mut Route {
+        self.on(&[Method::Get], pattern, handler)
+    }
+
+    /// Answers `POST`.
+    #[unconfined]
+    pub fn post<Args: 'static, H: Handler<Args>>(&mut self, pattern: &str, handler: H) -> &mut Route {
+        self.on(&[Method::Post], pattern, handler)
+    }
+
+    /// Answers `PUT`.
+    #[unconfined]
+    pub fn put<Args: 'static, H: Handler<Args>>(&mut self, pattern: &str, handler: H) -> &mut Route {
+        self.on(&[Method::Put], pattern, handler)
+    }
+
+    /// Answers `PATCH`.
+    #[unconfined]
+    pub fn patch<Args: 'static, H: Handler<Args>>(&mut self, pattern: &str, handler: H) -> &mut Route {
+        self.on(&[Method::Patch], pattern, handler)
+    }
+
+    /// Answers `DELETE`.
+    #[unconfined]
+    pub fn delete<Args: 'static, H: Handler<Args>>(&mut self, pattern: &str, handler: H) -> &mut Route {
+        self.on(&[Method::Delete], pattern, handler)
+    }
+
+    /// Answers `OPTIONS`, in place of the answer that every path with a route has: a 204 with its methods in `allow`.
+    #[unconfined]
+    pub fn options<Args: 'static, H: Handler<Args>>(&mut self, pattern: &str, handler: H) -> &mut Route {
+        self.on(&[Method::Options], pattern, handler)
+    }
+
+    /// Answers `GET`, `HEAD`, `POST`, `PUT`, `PATCH`, and `DELETE`.
+    #[unconfined]
+    pub fn any<Args: 'static, H: Handler<Args>>(&mut self, pattern: &str, handler: H) -> &mut Route {
+        self.on(&any_methods(), pattern, handler)
+    }
+
+    /// Answers each of the methods.
+    #[unconfined]
+    pub fn on<Args: 'static, H: Handler<Args>>(
+        &mut self,
+        methods: &[Method],
+        pattern: &str,
+        handler: H,
+    ) -> &mut Route {
+        self.add(methods, pattern, Ok(Endpoint::new(handler)))
+    }
+
+    /// Sends the client from any path of the pattern to `target`, a path of the own site, with the same method and
+    /// body. A handler that gives a `Redirect` can do more.
+    #[unconfined]
+    pub fn redirect(&mut self, pattern: &str, target: &str) -> &mut Route {
+        let endpoint = match Redirect::to(target) {
+            Ok(redirect) => Ok(answer_always(redirect.keeping_method())),
+            Err(fault) => Err(fault),
+        };
+        self.add(&any_methods(), pattern, endpoint)
+    }
+
+    /// Puts a text before the pattern of each route, behind the prefixes of the groups around this one. It is a pattern
+    /// itself, so it may hold parameters.
+    pub fn prefix(&mut self, prefix: &str) -> &mut Routes {
+        self.prefix = prefix.to_string();
+        self
+    }
+
+    /// Runs a middleware around each route of the group, inside those that were added before it and those of the groups
+    /// around.
+    #[unconfined]
+    pub fn middleware<Kind>(&mut self, middleware: impl IntoMiddleware<Kind>) -> &mut Routes {
+        self.middleware.push(middleware.into_layer());
+        self
+    }
+
+    /// Answers every path at the prefix or below it that no route has, in place of the fallback of a group around. A
+    /// path that has a route for another method is a 405 all the same.
+    #[unconfined]
+    pub fn fallback<Args: 'static, H: Handler<Args>>(&mut self, handler: H) -> &mut Routes {
+        self.fallback = Some(Endpoint::new(handler));
+        self
+    }
+
+    /// Adds a group, whose routes `define` writes down.
+    #[unconfined]
+    pub fn group<F: FnOnce(&mut Routes)>(&mut self, define: F) {
+        let mut group = Routes::new();
+        define(&mut group);
+        self.groups.push(group);
+    }
+
+    fn add(&mut self, methods: &[Method], pattern: &str, endpoint: Result<Endpoint, RedirectFault>) -> &mut Route {
+        self.routes.push_mut(Route {
+            pattern: pattern.to_string(),
+            methods: methods.to_vec(),
+            endpoint,
+            name: None,
+            middleware: Vec::new(),
+        })
+    }
+}
+
+fn any_methods() -> [Method; 5] {
+    [Method::Get, Method::Post, Method::Put, Method::Patch, Method::Delete]
+}
+
+#[unconfined]
+fn answer_always(redirect: Redirect) -> Endpoint {
+    Endpoint::new(move || {
+        let redirect = redirect.clone();
+        async move { redirect }
+    })
+}
+
+impl Route {
+    /// Names the route, so that a URL can be made from the name. Each name is taken once.
+    pub fn name<N: RouteName>(&mut self, _name: N) -> &mut Route {
+        self.name = Some(NamedParams { text: N::TEXT, arities: N::Params::arities() });
+        self
+    }
+
+    /// Runs a middleware around this route alone, inside those of its groups and those that were added before it.
+    #[unconfined]
+    pub fn middleware<Kind>(&mut self, middleware: impl IntoMiddleware<Kind>) -> &mut Route {
+        self.middleware.push(middleware.into_layer());
+        self
+    }
+}
