@@ -10,4 +10,4 @@ What changed for a user of `rattlebell__rattlevel_http` in each release, the new
 - let a middleware tell at the start what it gives and needs (#8)
 - tell clients apart by their network, and tell one when to come back (#7)
 - share the content type of a name and a boxed future that borrows (#16)
-- add the errors of fields and the flash data of a request (#10)
+- add the errors of fields and the flash data of a request (#11)
