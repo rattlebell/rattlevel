@@ -4,11 +4,13 @@ use rattlebell__rattlevel_query::schema::{
     alter, big_integer, check, columns, create, drop, drop_if_exists, enumeration, foreign_key, foreign_keys, id,
     index, indexes, integer, primary_key, rename, string, tables, text, unique, Change,
 };
-use rattlebell__rattlevel_query::{col, set, sql, table, BuildError, Dialect, Feature};
+use rattlebell__rattlevel_query::{
+    col, count_rows, set, sql, table, BuildError, DatabaseEnum, Dialect, Feature, Statement,
+};
 
 use crate::rattlevel_query::case::{Case, DIALECTS, MYSQL_LIKE, POSTGRES_LIKE};
 use crate::rattlevel_query::fixture::Status;
-use crate::rattlevel_query::schema::{assert_refused, users};
+use crate::rattlevel_query::schema::{assert_refused, rebuilt, users};
 
 pub fn cases() -> Vec<Case> {
     vec![
@@ -16,9 +18,18 @@ pub fn cases() -> Vec<Case> {
         add_a_column_at_a_place(),
         change_a_column(),
         change_the_texts_of_a_column(),
+        change_a_generated_column(),
+        change_a_renamed_column(),
+        change_beside_a_column_of_the_earlier_name(),
         rename_and_drop_columns(),
         add_and_drop_constraints(),
         drop_a_primary_key(),
+        drop_the_primary_key_of("the primary key of a table with a long name", "n".repeat(60), "n".repeat(58)),
+        drop_the_primary_key_of(
+            "the primary key of a table whose long name is not cut inside a character",
+            format!("{}\u{e9}n", "n".repeat(57)),
+            "n".repeat(57),
+        ),
         add_and_drop_indexes(),
         rename_a_table(),
         rename_a_table_in_another_schema(),
@@ -77,10 +88,12 @@ fn change_a_column() -> Case {
         .only(&[Dialect::Postgres, Dialect::MySql, Dialect::MariaDb])
         .given(given)
         .postgres(
-            "alter table \"t\" drop constraint if exists \"t_a_enum\", alter column \"a\" drop default, \
+            "alter table \"t\" drop constraint if exists \"t_a_enum\", \
+             alter column \"a\" drop expression if exists, alter column \"a\" drop default, \
              alter column \"a\" type bigint, alter column \"a\" drop not null; \
              comment on column \"t\".\"a\" is 'new'; \
-             alter table \"t\" drop constraint if exists \"t_b_enum\", alter column \"b\" drop default, \
+             alter table \"t\" drop constraint if exists \"t_b_enum\", \
+             alter column \"b\" drop expression if exists, alter column \"b\" drop default, \
              alter column \"b\" type varchar(40), alter column \"b\" set not null, \
              alter column \"b\" set default 'none'; \
              comment on column \"t\".\"b\" is null",
@@ -114,10 +127,12 @@ fn change_the_texts_of_a_column() -> Case {
         .given(given)
         .given_by(|dialect| table("t").insert([set! { a: "Draft", b: "in review" }]).build(dialect))
         .postgres(
-            "alter table \"t\" drop constraint if exists \"t_a_enum\", alter column \"a\" drop default, \
+            "alter table \"t\" drop constraint if exists \"t_a_enum\", \
+             alter column \"a\" drop expression if exists, alter column \"a\" drop default, \
              alter column \"a\" type varchar(20), alter column \"a\" set not null; \
              comment on column \"t\".\"a\" is null; \
-             alter table \"t\" drop constraint if exists \"t_b_enum\", alter column \"b\" drop default, \
+             alter table \"t\" drop constraint if exists \"t_b_enum\", \
+             alter column \"b\" drop expression if exists, alter column \"b\" drop default, \
              alter column \"b\" type text, alter column \"b\" drop not null, \
              alter column \"b\" set default 'in review', \
              add constraint \"t_b_enum\" check (\"b\" in ('Draft', 'in review')); \
@@ -127,18 +142,106 @@ fn change_the_texts_of_a_column() -> Case {
             "alter table `t` modify column `a` varchar(20) not null; \
              alter table `t` modify column `b` enum('Draft', 'in review') default 'in review'",
         )
-        .sqlite(
-            "pragma foreign_keys = off; \
-             create table `t_rebuilt` (`a` varchar(20) not null, `b` text default 'in review' \
-             constraint `t_b_enum` check (`b` in ('Draft', 'in review'))); \
-             insert into `t_rebuilt` (`a`, `b`) select `a`, `b` from `t`; drop table `t`; \
-             pragma legacy_alter_table = on; alter table `t_rebuilt` rename to `t`; \
-             pragma legacy_alter_table = off; \
-             pragma `foreign_key_check`; pragma foreign_keys = on; pragma legacy_alter_table = off",
-        )
+        .sqlite(&rebuilt(
+            "t",
+            "`a` varchar(20) not null, `b` text default 'in review' \
+             constraint `t_b_enum` check (`b` in ('Draft', 'in review'))",
+            "`a`, `b`",
+            "",
+        ))
         .then(|dialect| table("t").insert([set! { a: "anything" }]).build(dialect))
         .then(|dialect| table("t").order_by(col("a").lower()).build(dialect))
         .rows("anything|in review\nDraft|in review")
+}
+
+/// The values stay, and a new row brings its own.
+fn change_a_generated_column() -> Case {
+    let given = create("t").add(integer("a")).add(integer("b").generated_stored(col("a") * 2));
+    Case::change("a generated column that becomes a plain one", alter("t").change(integer("b")))
+        .given(given)
+        .given_by(|dialect| table("t").insert([set! { a: 4 }]).build(dialect))
+        .postgres(
+            "alter table \"t\" drop constraint if exists \"t_b_enum\", \
+             alter column \"b\" drop expression if exists, alter column \"b\" drop default, \
+             alter column \"b\" type integer, alter column \"b\" set not null; \
+             comment on column \"t\".\"b\" is null",
+        )
+        .mysql("alter table `t` modify column `b` int not null")
+        .sqlite(&rebuilt("t", "`a` integer not null, `b` integer not null", "`a`, `b`", ""))
+        .then(|dialect| table("t").insert([set! { a: 1, b: 1 }]).build(dialect))
+        .then(|dialect| table("t").order_by("a").build(dialect))
+        .rows("1|1\n4|8")
+}
+
+/// The texts of `Status` and one more.
+#[derive(Debug, Clone, Copy, DatabaseEnum)]
+enum LaterStatus {
+    Draft,
+    #[database(rename = "in review")]
+    InReview,
+    Published,
+}
+
+/// The check PostgreSQL has of the column still bears the name before the rename.
+fn change_a_renamed_column() -> Case {
+    let change = alter("t").rename_column("status", "state").change(enumeration::<LaterStatus>("state"));
+    Case::change("a renamed column of an enum with one more variant", change)
+        .given(create("t").add(enumeration::<Status>("status")))
+        .given_by(|dialect| table("t").insert([set! { status: Status::InReview }]).build(dialect))
+        .postgres(
+            "alter table \"t\" rename column \"status\" to \"state\"; \
+             alter table \"t\" drop constraint if exists \"t_state_enum\", \
+             drop constraint if exists \"t_status_enum\", alter column \"state\" drop expression if exists, \
+             alter column \"state\" drop default, alter column \"state\" type text, \
+             alter column \"state\" set not null, \
+             add constraint \"t_state_enum\" check (\"state\" in ('Draft', 'in review', 'Published')); \
+             comment on column \"t\".\"state\" is null",
+        )
+        .mysql(
+            "alter table `t` rename column `status` to `state`; \
+             alter table `t` modify column `state` enum('Draft', 'in review', 'Published') not null",
+        )
+        .refused(
+            Dialect::Sqlite,
+            BuildError::MisplacedClause { clause: "rename column", statement: "alter table" },
+        )
+        .then(|dialect| {
+            let rows = [LaterStatus::Draft, LaterStatus::Published].map(|state| set! { state: state });
+            table("t").insert(rows).build(dialect)
+        })
+        .then(|dialect| table("t").select(count_rows()).build(dialect))
+        .rows("3")
+}
+
+/// The check of the name before the rename is that of the new column.
+fn change_beside_a_column_of_the_earlier_name() -> Case {
+    let change = alter("t")
+        .rename_column("status", "note")
+        .add(enumeration::<Status>("status").default(Status::Draft))
+        .change(string("note", 20));
+    Case::change("a renamed column beside a new one of its earlier name", change)
+        .only(&[Dialect::Postgres])
+        .given(create("t").add(string("status", 9)))
+        .postgres(
+            "alter table \"t\" rename column \"status\" to \"note\"; \
+             alter table \"t\" add column \"status\" text not null default 'Draft' \
+             constraint \"t_status_enum\" check (\"status\" in ('Draft', 'in review')); \
+             alter table \"t\" drop constraint if exists \"t_note_enum\", \
+             alter column \"note\" drop expression if exists, alter column \"note\" drop default, \
+             alter column \"note\" type varchar(20), alter column \"note\" set not null; \
+             comment on column \"t\".\"note\" is null",
+        )
+        .then(constraint_names)
+        .rows("t_status_enum")
+}
+
+/// The constraints of PostgreSQL but for `not null`, which only version 18 has among them.
+fn constraint_names(dialect: Dialect) -> Result<Statement, BuildError> {
+    let names = sql!(
+        "select conname from pg_constraint "
+        "where contype <> 'n' and connamespace = current_schema()::regnamespace order by conname"
+    );
+    names.build(dialect)
 }
 
 fn rename_and_drop_columns() -> Case {
@@ -165,25 +268,23 @@ fn add_and_drop_constraints() -> Case {
         .add(big_integer("b"))
         .add(foreign_key("a", "users.id"))
         .add(check("posts_likes", col("a").lt(0)));
-    let answer = "alter table `posts` drop constraint `posts_a_foreign`; \
-                  alter table `posts` drop constraint `posts_likes`; \
-                  alter table `posts` add constraint `posts_b_foreign` foreign key (`b`) references `users` (`id`); \
-                  alter table `posts` add constraint `posts_b` check (`b` > 0)";
     Case::change("new and dropped constraints", change)
         .given(users())
         .given(given)
-        .mysql(answer)
-        .postgres(&answer.replace('`', "\""))
-        .sqlite(
-            "pragma foreign_keys = off; \
-             create table `posts_rebuilt` (`a` integer not null, `b` integer not null, \
-             constraint `posts_b_foreign` foreign key (`b`) references `users` (`id`), \
-             constraint `posts_b` check (`b` > 0)); \
-             insert into `posts_rebuilt` (`a`, `b`) select `a`, `b` from `posts`; drop table `posts`; \
-             pragma legacy_alter_table = on; alter table `posts_rebuilt` rename to `posts`; \
-             pragma legacy_alter_table = off; \
-             pragma `foreign_key_check`; pragma foreign_keys = on; pragma legacy_alter_table = off",
+        .all(
+            "alter table `posts` drop constraint `posts_a_foreign`; \
+             alter table `posts` drop constraint `posts_likes`; \
+             alter table `posts` add constraint `posts_b_foreign` foreign key (`b`) references `users` (`id`); \
+             alter table `posts` add constraint `posts_b` check (`b` > 0)",
         )
+        .sqlite(&rebuilt(
+            "posts",
+            "`a` integer not null, `b` integer not null, \
+             constraint `posts_b_foreign` foreign key (`b`) references `users` (`id`), \
+             constraint `posts_b` check (`b` > 0)",
+            "`a`, `b`",
+            "",
+        ))
         .then(|dialect| foreign_keys("posts", dialect))
         .rows("posts_b_foreign|b|1|rattlevel_schema|users|id|no action|no action")
         .rows_on(Dialect::MariaDb, "posts_b_foreign|b|1|rattlevel_schema|users|id|restrict|restrict")
@@ -199,19 +300,31 @@ fn drop_a_primary_key() -> Case {
             "alter table \"pairs\" drop constraint \"pairs_pkey\"; alter table \"pairs\" add primary key (\"b\")",
         )
         .mysql("alter table `pairs` drop primary key; alter table `pairs` add primary key (`b`)")
-        .sqlite(
-            "pragma foreign_keys = off; \
-             create table `pairs_rebuilt` (`a` integer not null, `b` integer not null, primary key (`b`)); \
-             insert into `pairs_rebuilt` (`a`, `b`) select `a`, `b` from `pairs`; drop table `pairs`; \
-             pragma legacy_alter_table = on; alter table `pairs_rebuilt` rename to `pairs`; \
-             pragma legacy_alter_table = off; \
-             pragma `foreign_key_check`; pragma foreign_keys = on; pragma legacy_alter_table = off",
-        )
+        .sqlite(&rebuilt(
+            "pairs",
+            "`a` integer not null, `b` integer not null, primary key (`b`)",
+            "`a`, `b`",
+            "",
+        ))
         .then(|dialect| indexes("pairs", dialect))
         .rows("PRIMARY|b|1|true|true|btree")
         .rows_on(Dialect::Postgres, "pairs_pkey|b|1|true|true|btree")
         // The key is the row id itself there.
         .rows_on(Dialect::Sqlite, "")
+}
+
+/// PostgreSQL keeps `kept` of the name of `table` in that of its key.
+fn drop_the_primary_key_of(name: &'static str, table: String, kept: String) -> Case {
+    let given = create(&table).add(integer("a")).add(integer("b")).add(primary_key("a"));
+    Case::change(name, alter(&table).drop_primary_key().add(primary_key("b")))
+        .only(&[Dialect::Postgres])
+        .given(given)
+        .postgres(&format!(
+            "alter table \"{0}\" drop constraint \"{1}_pkey\"; alter table \"{0}\" add primary key (\"b\")",
+            table, kept
+        ))
+        .then(constraint_names)
+        .rows(&format!("{}_pkey", kept))
 }
 
 fn add_and_drop_indexes() -> Case {
