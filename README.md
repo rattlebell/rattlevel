@@ -12,8 +12,9 @@ name is `rattlebell__<folder>`. They build on the packages of
 
 ## State
 
-- **The packages come one by one.** The first is [`rattlevel_http`](packages/rattlevel_http/README.md), which turns a
-  request into a response. The next is the application around it, which serves it.
+- **The packages come one by one.** [`rattlevel_http`](packages/rattlevel_http/README.md) turns a request into a
+  response. [`rattlevel_app`](packages/rattlevel_app/README.md) is the application around it, which serves it.
+  [`examples/hello`](examples/hello/src/main.rt) shows both. Next come the validation of input and the database.
 - **No contracts and no proofs so far.** No function states a contract, so no theorem covers what it returns, also
   where `bell check`, the verified build of bell, accepts the package. Contracts and proofs come as later versions of
   each package, and the README of each package says what that means for a caller today.
@@ -56,7 +57,7 @@ hold applies to it here. What a package takes from the registry is held, which r
 | `packages/<name>`                 | a package: manifest, `LICENSE`, `README.md`, `CHANGELOG.md`, `src/`, `proofs/Lib.antt` |
 | `tests`                           | `rattlevel_tests`, the one private test program of every package                       |
 | `tests/src/<name>.rt`             | the checks of one package, with a submodule per part of it in `tests/src/<name>/`      |
-| `examples/<name>`                 | a private program that shows the packages at work                                      |
+| `examples/<name>`                 | a private program that shows the packages at work, and checks itself                   |
 | `proofs/Lib.antt`                 | the default tactic of the verified build, which each package carries a copy of         |
 | `scripts/check.sh`                | the check that builds and tests, the same on a machine and in CI                       |
 | `scripts/check-verified-build.sh` | the verified build of every package and every program, the same on a machine and in CI |
