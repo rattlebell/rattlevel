@@ -194,9 +194,17 @@ log.
 - `encrypting_history` has the browser encrypt what it keeps of a page for the way back, and `clearing_history` drop the
   key: a login page that follows a logout says so. Both need `https`.
 - `InertiaAppBuilder::server_rendering` has the component of a first visit rendered by the process that Inertia ships,
-  such as `node dist/ssr/ssr.js`, through a `ServerRenderer`. That is a trait whose one function hands the page over and
-  gives the answer, since the registry has accepted no async HTTP client yet: the application writes the `POST`. A
-  process that fails, or is later than the deadline, leaves a warning in the log and a page that the browser renders.
+  such as `node dist/ssr/ssr.js`. A process that is away, fails, or is later than the deadline leaves a warning in the
+  log and a page that the browser renders. The program declares the connections to it, as it does its own sockets:
+
+```rust
+beasync_sockets!(ClientStream);
+beasync_connector!(Connecting, ClientStream);
+
+let inertia = InertiaApp::builder(&views, AppRoot)
+    .server_rendering(Connecting, "http://127.0.0.1:13714", Duration::from_millis(500))
+    .build()?;
+```
 
 ## A test of a page
 
@@ -234,10 +242,12 @@ A test needs no built frontend: `Vite::dev_server` reads nothing.
 - `Inertia` and `Nonce` ask at the start for the middleware around their route. One that stands around everything by
   `Dispatcher::wrapped_in` the router does not see, so both have to be middleware of the router.
 - What this package reads is bounded: a folder of views by 16 levels, 10,000 templates, and a mebibyte each, a file of a
-  build by 64 MiB, and the names that a header of Inertia lists by 256, past which the request is a 400.
-- `PageObject` has no order, since the `Value` of the package `json` has none. The types that hold templates, closures,
-  or futures, such as `Views`, `View`, `Prop`, `SharedData`, `Inertia`, and `InertiaApp`, are no values, so they have
-  neither a comparison nor a `Debug`.
+  build by 64 MiB, a page that the server rendered by 16 MiB, and the names that a header of Inertia lists by 256, past
+  which the request is a 400.
+- `PageObject` has no order, since the `Value` of the package `json` has none, and its comparison counts the order of
+  the members, which is another one in a document than in JSON. The types that hold templates, closures, or futures,
+  such as `Views`, `View`, `Prop`, `SharedData`, `Inertia`, and `InertiaApp`, are no values, so they have neither a
+  comparison nor a `Debug`.
 
 ## Not here
 
@@ -246,7 +256,7 @@ A test needs no built frontend: `Vite::dev_server` reads nothing.
   holds, and no redirect that keeps the fragment.
 - No route for the built files, no address of a single asset, and no structured data in the head: a template writes
   that as a `<script type="application/ld+json">`.
-- No client that asks the process of server rendering, until the registry has one.
+- No start and no watch of the process that renders on the server: what supervises the application runs it beside.
 
 ## License
 
