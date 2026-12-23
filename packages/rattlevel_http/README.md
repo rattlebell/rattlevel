@@ -108,8 +108,10 @@ order, and the first that fails answers the request:
 
 A 400 is what does not read, a 422 what reads and does not fit its type, and a 415 a body of another content type.
 Whatever reads the body gives a 413 past its limit and a 408 for a client that is too slow. The limit is 2 MiB, and
-`Request::set_body_limit` in a middleware sets another. A state the router was not given is a fault of the build, and so
-are two arguments that read the body.
+`Request::set_body_limit` in a middleware sets another.
+
+What no request of the route can give is a fault of the build: a state the router was not given, a second argument that
+reads the body, and a `Path<T>` that asks for a name the pattern lacks or for another count of parameters.
 
 The JSON of a 422 names the field and what is wrong with it, and never its value:
 
@@ -176,6 +178,7 @@ gets, and beside that the error with its detail and the `RouteMatch`, which is w
   A program needs no mark.
 - `Error`, `Response`, `Request`, `RequestParts`, and `TypeMap` hold bodies, closures, or values of any type, so they
   derive no comparison, and all but `Error` no `Debug`. That of `Error` leaves its members and its extensions out.
+  `Cookies` has neither, since a cookie is often the key to a session.
 
 ## Not here
 

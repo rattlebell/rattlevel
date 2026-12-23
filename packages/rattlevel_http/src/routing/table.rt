@@ -36,69 +36,12 @@ pub(crate) enum TableFault {
     TooManyStates,
 }
 
-/// What of a segment decides about every constraint at once.
-#[derive(Clone, Copy)]
-enum Shape {
-    Empty,
-    /// A text without a `/`, by its narrowest class.
-    Plain(Class),
-    /// A text that holds a decoded `/`, which no class but `Free` has.
-    Slashed,
-}
-
-const SHAPE_COUNT: usize = 8;
-
-impl Shape {
-    fn all() -> [Shape; SHAPE_COUNT] {
-        [
-            Shape::Empty,
-            Shape::Slashed,
-            Shape::Plain(Class::Int),
-            Shape::Plain(Class::Alpha),
-            Shape::Plain(Class::Alnum),
-            Shape::Plain(Class::Uuid),
-            Shape::Plain(Class::Slug),
-            Shape::Plain(Class::Free),
-        ]
-    }
-
-    fn of(text: &str) -> Shape {
-        match Class::of(text) {
-            None => Shape::Empty,
-            Some(Class::Free) if text.contains('/') => Shape::Slashed,
-            Some(class) => Shape::Plain(class),
-        }
-    }
-
-    /// Its place in `Shape::all`.
-    fn index(self) -> usize {
-        match self {
-            Shape::Empty => 0,
-            Shape::Slashed => 1,
-            Shape::Plain(Class::Int) => 2,
-            Shape::Plain(Class::Alpha) => 3,
-            Shape::Plain(Class::Alnum) => 4,
-            Shape::Plain(Class::Uuid) => 5,
-            Shape::Plain(Class::Slug) => 6,
-            Shape::Plain(Class::Free) => 7,
-        }
-    }
-
-    fn lies_within(self, class: Class) -> bool {
-        match self {
-            Shape::Empty => false,
-            Shape::Plain(own) => own.lies_within(class),
-            Shape::Slashed => class == Class::Free,
-        }
-    }
-}
-
 /// Where a path can be after some of its segments.
 struct State {
     /// The next state for each text that a pattern names here.
     by_text: HashMap<String, usize>,
-    /// The next state for any other text, by the index of its shape.
-    by_shape: [Option<usize>; SHAPE_COUNT],
+    /// The next state for any other text, by its narrowest class, which is `None` for the empty one.
+    by_class: BTreeMap<Option<Class>, usize>,
     /// The best route for each method, `HEAD` beside `GET`, if the path ends here.
     routes: Vec<(Method, usize)>,
     /// The best fallback, if the path ends here.
@@ -140,9 +83,10 @@ impl Table {
     /// The table of the routes and of the fallbacks, each of which has the pattern of its group. All faults are given
     /// at once.
     pub(crate) fn compile(routes: &[RouteEntry<'_>], fallbacks: &[&Pattern]) -> Result<Table, Vec<TableFault>> {
+        let prefixes = list_prefixes(fallbacks);
+        let entries = 0..routes.len() + prefixes.len();
         let mut compiler =
-            Compiler { routes, fallbacks, places: BTreeMap::new(), pending: Vec::new(), faults: Vec::new() };
-        let entries = 0..routes.len() + fallbacks.len();
+            Compiler { routes, prefixes, places: BTreeMap::new(), pending: Vec::new(), faults: Vec::new() };
         compiler.place(entries.map(|entry| Item { entry, position: 0 }).collect());
         let mut states = Vec::new();
         while let Some(items) = compiler.pending.get(states.len()).cloned() {
@@ -163,11 +107,10 @@ impl Table {
     pub(crate) fn find(&self, segments: &[String]) -> Found<'_> {
         let mut state = self.states.first();
         for segment in segments {
-            let next = state.and_then(|state| match state.by_text.get(segment.as_str()) {
-                Some(next) => Some(*next),
-                None => state.by_shape.get(Shape::of(segment).index()).copied().flatten(),
+            let next = state.and_then(|state| {
+                state.by_text.get(segment.as_str()).or_else(|| state.by_class.get(&Class::of(segment)))
             });
-            state = next.and_then(|next| self.states.get(next));
+            state = next.and_then(|next| self.states.get(*next));
         }
         match state {
             Some(state) => Found { routes: &state.routes, fallback: state.fallback },
@@ -176,8 +119,31 @@ impl Table {
     }
 }
 
-/// A place in a pattern: before its part at `position`, or behind the last one. The fallbacks count on after the
-/// routes.
+/// The parts behind which a fallback takes everything.
+struct Prefix<'a> {
+    parts: &'a [Part],
+    /// The index of the fallback.
+    fallback: usize,
+}
+
+/// The prefix of each fallback, and where its last part is optional the one without that part too. So the fallback also
+/// takes a path that goes on with a segment the part refuses.
+fn list_prefixes<'a>(fallbacks: &[&'a Pattern]) -> Vec<Prefix<'a>> {
+    let mut prefixes = Vec::new();
+    for (fallback, pattern) in fallbacks.iter().enumerate() {
+        let parts = pattern.parts();
+        prefixes.push(Prefix { parts, fallback });
+        if let Some((last, shorter)) = parts.split_last() {
+            if last.arity == Arity::Optional {
+                prefixes.push(Prefix { parts: shorter, fallback });
+            }
+        }
+    }
+    prefixes
+}
+
+/// A place in a pattern: before its part at `position`, or behind the last one. The prefixes of the fallbacks count on
+/// after the routes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 struct Item {
     entry: usize,
@@ -186,7 +152,7 @@ struct Item {
 
 struct Compiler<'a> {
     routes: &'a [RouteEntry<'a>],
-    fallbacks: &'a [&'a Pattern],
+    prefixes: Vec<Prefix<'a>>,
     /// The index of the state for each set of items, which is sorted and holds none twice.
     places: BTreeMap<Vec<Item>, usize>,
     /// The items of each state, by its index.
@@ -210,7 +176,7 @@ impl Compiler<'_> {
     }
 
     fn build_state(&mut self, items: &[Item]) -> State {
-        // The items that a named text takes on, and those whose step depends on the shape of a text alone.
+        // The items that a named text takes on, and those whose step depends on the class of a text alone.
         let mut named: BTreeMap<String, Vec<Item>> = BTreeMap::new();
         let mut open = Vec::new();
         for item in items {
@@ -226,57 +192,59 @@ impl Compiler<'_> {
         }
         let mut by_text = HashMap::new();
         for (text, mut next) in named {
-            next.extend(self.step(&open, Shape::of(&text)));
+            next.extend(self.step(&open, Class::of(&text)));
             next.sort();
             next.dedup();
             if let Some(index) = self.place(next) {
                 by_text.insert(text, index);
             }
         }
-        let by_shape = Shape::all().map(|shape| {
-            let next = self.step(&open, shape);
-            self.place(next)
-        });
-        State { by_text, by_shape, routes: self.choose_routes(items), fallback: self.choose_fallback(items) }
+        let mut by_class = BTreeMap::new();
+        for class in std::iter::once(None).chain(Class::all().map(Some)) {
+            let next = self.step(&open, class);
+            if let Some(index) = self.place(next) {
+                by_class.insert(class, index);
+            }
+        }
+        State { by_text, by_class, routes: self.choose_routes(items), fallback: self.choose_fallback(items) }
     }
 
-    fn pattern(&self, entry: usize) -> Option<&Pattern> {
-        match self.routes.get(entry) {
-            Some(route) => Some(route.pattern),
-            None => self.fallbacks.get(entry - self.routes.len()).copied(),
+    /// The index of the fallback whose prefix the item stands in, or `None` for a route.
+    fn fallback(&self, item: Item) -> Option<usize> {
+        let index = item.entry.checked_sub(self.routes.len())?;
+        self.prefixes.get(index).map(|prefix| prefix.fallback)
+    }
+
+    fn parts(&self, item: Item) -> &[Part] {
+        match self.routes.get(item.entry) {
+            Some(route) => route.pattern.parts(),
+            None => self.prefixes.get(item.entry - self.routes.len()).map_or(&[], |prefix| prefix.parts),
         }
     }
 
     fn next_part(&self, item: Item) -> Option<&Part> {
-        self.pattern(item.entry)?.parts().get(item.position)
+        self.parts(item).get(item.position)
     }
 
-    fn last_part(&self, item: Item) -> Option<&Part> {
-        self.pattern(item.entry)?.parts().last()
+    /// Where the open items are after a text of the class. They keep their order, and no two become one.
+    fn step(&self, open: &[Item], class: Option<Class>) -> Vec<Item> {
+        open.iter().filter_map(|item| self.step_item(*item, class)).collect()
     }
 
-    fn is_fallback(&self, item: Item) -> bool {
-        item.entry >= self.routes.len()
-    }
-
-    /// Where the open items are after a text of the shape. They keep their order, and no two become one.
-    fn step(&self, open: &[Item], shape: Shape) -> Vec<Item> {
-        open.iter().filter_map(|item| self.step_item(*item, shape)).collect()
-    }
-
-    fn step_item(&self, item: Item, shape: Shape) -> Option<Item> {
-        let Some(part) = self.next_part(item) else {
-            // Behind its pattern, a fallback takes everything, and a last `{path*}` what it took before.
-            let is_rest = self.last_part(item).is_some_and(|part| part.arity == Arity::Rest);
-            let goes_on = self.is_fallback(item) || is_rest && matches!(shape, Shape::Plain(_));
-            return goes_on.then_some(item);
+    fn step_item(&self, item: Item, class: Option<Class>) -> Option<Item> {
+        let takes = |part: &Part| match &part.matcher {
+            Matcher::Within(limit) => class.is_some_and(|class| class.lies_within(*limit)),
+            Matcher::Fixed(_) | Matcher::OneOf(_) => false,
         };
-        let is_taken = match (part.arity, &part.matcher) {
-            (Arity::Rest, _) => matches!(shape, Shape::Plain(_)),
-            (_, Matcher::Within(class)) => shape.lies_within(*class),
-            (_, Matcher::Fixed(_) | Matcher::OneOf(_)) => false,
-        };
-        is_taken.then_some(advance(item))
+        match self.next_part(item) {
+            Some(part) => takes(part).then_some(advance(item)),
+            // Behind its parts, a fallback takes everything, and a last `{path*}` what it took before.
+            None => {
+                let goes_on = self.fallback(item).is_some()
+                    || self.parts(item).last().is_some_and(|part| part.arity == Arity::Rest && takes(part));
+                goes_on.then_some(item)
+            }
+        }
     }
 
     /// Whether the pattern of the item matches a path that ends here.
@@ -290,15 +258,12 @@ impl Compiler<'_> {
     }
 
     fn ranks(&self, item: Item) -> Vec<u8> {
-        const REST_RANK: u8 = 6;
-        let parts = self.pattern(item.entry).map_or(&[] as &[Part], |pattern| pattern.parts());
-        let taken = parts.iter().take(item.position);
-        taken.map(|part| if part.arity == Arity::Rest { REST_RANK } else { part.matcher.rank() }).collect()
+        self.parts(item).iter().take(item.position).map(|part| part.matcher.rank()).collect()
     }
 
     fn choose_routes(&mut self, items: &[Item]) -> Vec<(Method, usize)> {
         let mut accepted: Vec<Item> =
-            items.iter().copied().filter(|item| !self.is_fallback(*item) && self.is_accepted(*item)).collect();
+            items.iter().copied().filter(|item| self.fallback(*item).is_none() && self.is_accepted(*item)).collect();
         // A stable sort, so of two routes that collide the one added first stands.
         accepted.sort_by(|left, right| self.compare(*left, *right));
         let mut chosen: Vec<(Method, Item)> = Vec::new();
@@ -327,21 +292,20 @@ impl Compiler<'_> {
 
     /// The fallback with the longest prefix, and among those of one length the most specific.
     fn choose_fallback(&mut self, items: &[Item]) -> Option<usize> {
-        let mut accepted: Vec<Item> =
-            items.iter().copied().filter(|item| self.is_fallback(*item) && self.is_accepted(*item)).collect();
-        accepted.sort_by(|left, right| {
+        let accepted = items.iter().copied().filter(|item| self.is_accepted(*item));
+        let mut accepted: Vec<(Item, usize)> =
+            accepted.filter_map(|item| self.fallback(item).map(|fallback| (item, fallback))).collect();
+        accepted.sort_by(|(left, _), (right, _)| {
             right.position.cmp(&left.position).then_with(|| self.compare(*left, *right))
         });
-        let first = *accepted.first()?;
-        for second in accepted.iter().skip(1) {
-            if second.position == first.position && self.compare(first, *second) == Ordering::Equal {
-                self.report(TableFault::FallbackCollision {
-                    first: first.entry - self.routes.len(),
-                    second: second.entry - self.routes.len(),
-                });
+        let (item, first) = *accepted.first()?;
+        for (other, second) in accepted {
+            let is_equal = other.position == item.position && self.compare(item, other) == Ordering::Equal;
+            if is_equal && second != first {
+                self.report(TableFault::FallbackCollision { first, second });
             }
         }
-        Some(first.entry - self.routes.len())
+        Some(first)
     }
 
     /// Keeps a fault once, however many states show it.

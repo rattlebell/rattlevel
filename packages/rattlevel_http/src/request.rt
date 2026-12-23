@@ -204,6 +204,38 @@ impl RequestParts {
         &mut self.extensions
     }
 
+    /// The head of a request from the client at `peer`, and its body as it stands.
+    fn split<B>(request: http_async::Request<B>, peer: SocketAddr) -> (RequestParts, B) {
+        let (raw_path, query, path) = match request.target {
+            Target::Path { path, query } => {
+                let parsed = RequestPath::parse(&path);
+                (path, query, parsed)
+            }
+            Target::Server => ("*".to_string(), None, RequestPath::Server),
+        };
+        let (host, port) = match request.authority {
+            Some(authority) => (Some(authority.host), authority.port),
+            None => (None, None),
+        };
+        // A socket that listens on IPv6 names an IPv4 client by an address of IPv6, which no network of IPv4 holds.
+        let client = ClientFacts { ip: peer.ip().to_canonical(), scheme: Scheme::Http, host, port };
+        let parts = RequestParts {
+            method: request.method,
+            raw_path,
+            path,
+            query,
+            version: request.version,
+            headers: request.headers,
+            peer,
+            client,
+            route: None,
+            parameters: Vec::new(),
+            state: Arc::new(TypeMap::new()),
+            extensions: TypeMap::new(),
+        };
+        (parts, request.body)
+    }
+
     pub(crate) fn error_format(&self) -> ErrorFormat {
         choose_error_format(&self.headers.all("accept"))
     }
@@ -233,13 +265,10 @@ pub struct Request {
 
 impl Request {
     /// The request that a server of `http_async` hands over, from the client at `peer`.
+    #[unconfined]
     pub fn from_wire(request: http_async::Request<Incoming>, peer: SocketAddr) -> Request {
-        let (raw_path, query) = match request.target {
-            Target::Path { path, query } => (path, query),
-            Target::Server => ("*".to_string(), None),
-        };
-        let head = Head { method: request.method, raw_path, query, version: request.version, headers: request.headers };
-        Request::assemble(head, request.authority, peer, RequestBody::from_wire(request.body))
+        let (parts, body) = RequestParts::split(request, peer);
+        Request { parts, body: Some(RequestBody::from_wire(body)) }
     }
 
     /// Starts a request that never was on a wire, for a test. `target` is a path with its query, or `*`.
@@ -252,31 +281,6 @@ impl Request {
             peer: SocketAddr::new(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)), 0),
             fault: None,
         }
-    }
-
-    fn assemble(head: Head, authority: Option<Authority>, peer: SocketAddr, body: RequestBody) -> Request {
-        let path = if head.raw_path == "*" { RequestPath::Server } else { RequestPath::parse(&head.raw_path) };
-        let (host, port) = match authority {
-            Some(authority) => (Some(authority.host), authority.port),
-            None => (None, None),
-        };
-        // A socket that listens on IPv6 names an IPv4 client by an address of IPv6, which no network of IPv4 holds.
-        let client = ClientFacts { ip: peer.ip().to_canonical(), scheme: Scheme::Http, host, port };
-        let parts = RequestParts {
-            method: head.method,
-            raw_path: head.raw_path,
-            path,
-            query: head.query,
-            version: head.version,
-            headers: head.headers,
-            peer,
-            client,
-            route: None,
-            parameters: Vec::new(),
-            state: Arc::new(TypeMap::new()),
-            extensions: TypeMap::new(),
-        };
-        Request { parts, body: Some(body) }
     }
 
     /// Takes the body. One place alone can: the router refuses a handler of which two arguments read the body, and a
@@ -310,15 +314,6 @@ impl DerefMut for Request {
     fn deref_mut(&mut self) -> &mut RequestParts {
         &mut self.parts
     }
-}
-
-/// What the two ways to make a request read each in a form of its own.
-struct Head {
-    method: Method,
-    raw_path: String,
-    query: Option<String>,
-    version: Version,
-    headers: Headers,
 }
 
 /// A request in the making, see `Request::builder`. The first fault of a step is kept and given by `build`.
@@ -381,12 +376,21 @@ impl RequestBuilder {
         let Some(authority) = self.headers.text("host").and_then(parse_authority) else {
             return Err(Error::of(Status::BAD_REQUEST).with_detail("the header host names no host"));
         };
-        let (raw_path, query) = match self.target.split_once('?') {
-            Some((path, query)) => (path.to_string(), Some(query.to_string())),
-            None => (self.target, None),
+        let target = match self.target.split_once('?') {
+            Some((path, query)) => Target::Path { path: path.to_string(), query: Some(query.to_string()) },
+            None if self.target == "*" => Target::Server,
+            None => Target::Path { path: self.target, query: None },
         };
-        let head = Head { method: self.method, raw_path, query, version: Version::Http11, headers: self.headers };
-        Ok(Request::assemble(head, Some(authority), self.peer, RequestBody::from_memory(self.body)))
+        let request = http_async::Request {
+            method: self.method,
+            target,
+            authority: Some(authority),
+            version: Version::Http11,
+            headers: self.headers,
+            body: self.body,
+        };
+        let (parts, body) = RequestParts::split(request, self.peer);
+        Ok(Request { parts, body: Some(RequestBody::from_memory(body)) })
     }
 
     fn typed_body(mut self, content_type: &str, bytes: Vec<u8>) -> RequestBuilder {
