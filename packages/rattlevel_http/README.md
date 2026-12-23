@@ -401,21 +401,30 @@ as are one that no path has, such as `/a%20b`, and an empty text.
 These stand on a route or a group as well as before all:
 
 - **`BodyLimit`** sets how large a body may be, in place of 2 MiB. The innermost one counts, larger or smaller.
-- **`RequireSignature`** answers a URL that no `UrlSigner` of the application signed, or whose time is over, with a 403.
+- **`RequireSignature`** answers a URL that no `UrlSigner` of the application signed, or whose time is over, with a 403,
+  and each URL with a 500 while the clock of the machine cannot be read.
 
 ## URLs and files
 
 `Urls`, an argument of a handler, makes the path of a named route. The compiler checks the types of the parameters, and
 `path` their values against the pattern, so what it gives always matches that pattern. `UrlSigner` signs a path and its
-query until a time:
+query until a time. It stands on the `Signer` of the package `cookie`, which this one gives on, and whose
+`with_retired_key` takes an earlier key:
 
 ```rust
+use rattlebell__rattlevel_http::rattlebell__cookie::Signer;
+
+let router = Router::new().state(UrlSigner::new(Signer::new(&key)?));
+
 async fn invite(urls: Urls, State(signer): State<UrlSigner>) -> Result<String> {
     let path = urls.path(InvitesShow, (7,))?;
-    let signed = signer.sign(&path, SystemTime::now() + Duration::from_secs(86_400))?;
+    let now = UNIX_EPOCH + UNIX_EPOCH.try_elapsed()?;
+    let signed = signer.sign(&path, now + Duration::from_secs(86_400))?;
     Ok(urls.absolute(&signed)?)
 }
 ```
+
+- `try_elapsed` gives an `Err` where Linux does not let the process read the clock. `SystemTime::now` ends it there.
 
 - `absolute` puts the text of `Router::site` before a path, and never the host of a request.
 - A signed URL is a bearer token: whoever has it can use it, any number of times until its end. The signature covers the
