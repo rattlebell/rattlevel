@@ -10,18 +10,38 @@ name is `rattlebell__<folder>`. They build on the packages of
 [`fundamentals`](https://github.com/rattlebell/fundamentals), which do no IO, and of
 [`io`](https://github.com/rattlebell/io), such as its HTTP server.
 
+## The packages
+
+An application installs one package, `rattlevel`, which gives on what the core packages hold under one prelude. Behind
+it stand six packages, released together under one version:
+
+| Core package                                            | What it holds                                                     |
+| ------------------------------------------------------- | ----------------------------------------------------------------- |
+| [`rattlevel_http`](packages/rattlevel_http/README.md)   | routing, middleware, validation, responses                        |
+| [`rattlevel_app`](packages/rattlevel_app/README.md)     | application, configuration, services, log, cache, events, console |
+| [`rattlevel_query`](packages/rattlevel_query/README.md) | statements and schema for each dialect                            |
+| `rattlevel_database`                                    | connections, transactions, migrations, models                     |
+| `rattlevel_auth`                                        | session, CSRF, authentication, authorization, hashing, encryption |
+| `rattlevel_queue`                                       | jobs, schedule, workflows                                         |
+
+What an application can do without is a package of its own, which it adds:
+
+| Package                                                     | What it adds                    |
+| ----------------------------------------------------------- | ------------------------------- |
+| `rattlevel_postgres`, `rattlevel_mysql`, `rattlevel_sqlite` | the driver of one database each |
+| `rattlevel_redis`                                           | Redis                           |
+| `rattlevel_mail`                                            | mail                            |
+| `rattlevel_view`                                            | views, Vite, Inertia            |
+| `rattlevel_broadcast`                                       | broadcasts                      |
+
+bell has no features, so everything a package depends on is compiled and proven by everyone who installs it. That is why
+a core package takes no driver and nothing that only some applications need. The cut is complete: no further package is
+added.
+
 ## State
 
-- **The packages come one by one.** Next come the validation of input and the package that runs statements on a
-  database. These stand so far:
-
-  | Package                                                 | What it does                                                     |
-  | ------------------------------------------------------- | ---------------------------------------------------------------- |
-  | [`rattlevel_http`](packages/rattlevel_http/README.md)   | turns a request into a response                                  |
-  | [`rattlevel_app`](packages/rattlevel_app/README.md)     | is the application around `rattlevel_http`, which serves it      |
-  | [`rattlevel_query`](packages/rattlevel_query/README.md) | builds SQL statements for PostgreSQL, MySQL, MariaDB, and SQLite |
-
-  [`examples/hello`](examples/hello/src/main.rt) shows the first two.
+- **The packages come one by one.** Of those that ["The packages"](#the-packages) lists, the ones with a link stand.
+  [`examples/hello`](examples/hello/src/main.rt) shows `rattlevel_http` and `rattlevel_app`.
 - **No contracts and no proofs so far.** No function states a contract, so no theorem covers what it returns, also
   where `bell check`, the verified build of bell, accepts the package. Contracts and proofs come as later versions of
   each package, and the README of each package says what that means for a caller today.
