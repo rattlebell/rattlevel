@@ -1,0 +1,244 @@
+//! Names and values that try to become SQL.
+
+use rattlebell__hex as hex;
+use rattlebell__json as json;
+use rattlebell__rattlevel_query::{
+    col, count_rows, set, source, table, BuildError, Dialect, Expr, IntoName, Pattern, Query, SearchLanguage, Statement,
+    ValueFault,
+};
+
+use crate::rattlevel_query::case::{json_text, Case, DIALECTS, MYSQL_LIKE, POSTGRES_LIKE};
+use crate::rattlevel_query::fixture::Users;
+
+const TABLE: &str = "we\"ird`'\\ na;me";
+const COLUMN: &str = "it\"s `a\\ 'col--umn";
+const NUMBER: &str = "dotted.name";
+
+/// Texts with each mark that means something in SQL or in a client of it.
+const TEXTS: [&str; 12] = [
+    "'",
+    "''",
+    "\"",
+    "`",
+    "\\",
+    "\\'; drop table users; -- ",
+    "'; drop table users; -- ",
+    "/* comment */ # comment",
+    "? $1 :name @name %s",
+    "%_!",
+    "line\none\ttab",
+    "\u{2019}\u{ff07} \u{1f980} \u{202e}",
+];
+
+const KEYS: [&str; 4] = ["it's", "back\\slash", "$.a[0]", "? --"];
+
+pub fn run() {
+    names();
+    languages();
+}
+
+pub fn cases() -> Vec<Case> {
+    vec![
+        hostile_names(),
+        hostile_values(),
+        hostile_keys(),
+        key_with_a_quote(),
+        key_after_a_minus(),
+        key_with_a_zero_byte(),
+        zero_byte(),
+        zero_byte_in_a_pattern(
+            "a pattern with a zero byte",
+            |dialect| table("users").select(count_rows()).filter(col("name").starts_with("A\0")).build(dialect),
+            "select count(*) from `users` where `name` like ? escape '!' ['A\0%']",
+        ),
+        zero_byte_in_a_pattern(
+            "a pattern with a zero byte that tells cases apart",
+            |dialect| {
+                let pattern = Pattern::starting_with("A\0").case_sensitive();
+                table("users").select(count_rows()).filter(col("name").like(pattern)).build(dialect)
+            },
+            "select count(*) from `users` where convert(`name` using utf8mb4) collate utf8mb4_bin \
+             like ? escape '!' ['A\0%']",
+        ),
+    ]
+}
+
+fn weird_table() -> Query {
+    table([TABLE])
+}
+
+fn weird_column() -> Expr {
+    col([COLUMN])
+}
+
+fn hostile_names() -> Case {
+    Case::new("hostile names", |dialect| {
+        let query = table(source([TABLE]).alias("al`i\"as"));
+        let column = col(["al`i\"as", COLUMN]);
+        let columns = (column.clone().alias("' as \"x`"), col([NUMBER]).max());
+        query.select(columns).group_by(column).build(dialect)
+    })
+    .all(
+        "select `al``i\"as`.`it\"s ``a\\ 'col--umn` as `' as \"x```, max(`dotted.name`) \
+         from `we\"ird``'\\ na;me` as `al``i\"as` group by `al``i\"as`.`it\"s ``a\\ 'col--umn`",
+    )
+    .postgres(
+        "select \"al`i\"\"as\".\"it\"\"s `a\\ 'col--umn\" as \"' as \"\"x`\", max(\"dotted.name\") \
+         from \"we\"\"ird`'\\ na;me\" as \"al`i\"\"as\" group by \"al`i\"\"as\".\"it\"\"s `a\\ 'col--umn\"",
+    )
+    .rows("")
+}
+
+/// Each text comes back as it went in, and no table is gone.
+fn hostile_values() -> Case {
+    let answer = |table: &str, columns: &str, mark: fn(usize) -> String| {
+        let rows = (0..TEXTS.len()).map(|index| format!("({}, {})", mark(2 * index + 1), mark(2 * index + 2)));
+        let values = TEXTS.iter().enumerate().map(|(index, text)| format!("{}, '{}'", index, text));
+        format!(
+            "insert into {} ({}) values {} [{}]",
+            table,
+            columns,
+            rows.collect::<Vec<String>>().join(", "),
+            values.collect::<Vec<String>>().join(", ")
+        )
+    };
+    let mysql = answer("`we\"ird``'\\ na;me`", "`dotted.name`, `it\"s ``a\\ 'col--umn`", |_| String::from("?"));
+    Case::new("hostile values", |dialect| {
+        let row = |(index, text): (usize, &&str)| [col([NUMBER]).set(index as i32), weird_column().set(*text)];
+        weird_table().insert(TEXTS.iter().enumerate().map(row)).build(dialect)
+    })
+    .all(&mysql)
+    .postgres(&answer(
+        "\"we\"\"ird`'\\ na;me\"",
+        "\"dotted.name\", \"it\"\"s `a\\ 'col--umn\"",
+        |index| format!("${}", index),
+    ))
+    .then(|dialect| {
+        let query = weird_table().select(weird_column()).filter(weird_column().is_in(TEXTS));
+        query.order_by(col([NUMBER])).build(dialect)
+    })
+    .rows(&TEXTS.join("\n"))
+}
+
+/// A key of a JSON path stands in the text of the statement, so its quotes are the whole defence.
+fn hostile_keys() -> Case {
+    let case = Case::list("hostile JSON keys", |dialect| {
+        let document = "{\"it's\": \"1\", \"back\\\\slash\": \"2\", \"$.a[0]\": \"3\", \"? --\": \"4\"}";
+        let document = json::parse(document).unwrap();
+        let user = table("users").filter(col("id").eq(3));
+        let parts = KEYS.map(|key| Users::meta().json().at(key).as_text());
+        Ok(vec![
+            user.clone().update(Users::meta().set(document)).build(dialect)?,
+            user.select(parts).build(dialect)?,
+        ])
+    });
+    let values = "['{\"it's\":\"1\",\"back\\\\slash\":\"2\",\"$.a[0]\":\"3\",\"? --\":\"4\"}', 3]";
+    let answer = |dialect: Dialect, backslash: &str| {
+        let texts = ["'$.\"it''s\"'", backslash, "'$.\"$.a[0]\"'", "'$.\"? --\"'"].map(|path| json_text(dialect, path));
+        format!(
+            "update `users` set `meta` = ? where `id` = ? {}; select {} from `users` where `id` = ? [3]",
+            values,
+            texts.join(", ")
+        )
+    };
+    let postgres = ["'it''s'", "E'back\\\\slash'", "'$.a[0]'", "'? --'"].map(|key| json_text(Dialect::Postgres, key));
+    case.postgres(&format!(
+        "update \"users\" set \"meta\" = $1 where \"id\" = $2 {}; select {} from \"users\" where \"id\" = $1 [3]",
+        values,
+        postgres.join(", ")
+    ))
+    .mysql(&answer(Dialect::MySql, &format!("_utf8mb4 x'{}'", hex::encode("$.\"back\\\\slash\"".as_bytes()))))
+    .sqlite(&answer(Dialect::Sqlite, "'$.\"back\\\\slash\"'"))
+    .rows("1|2|3|4")
+}
+
+fn key_with_a_quote() -> Case {
+    let part = "json_extract(`users`.`meta`, _utf8mb4 x'242e22615c226222')";
+    Case::new("a JSON key with a quote", |dialect| {
+        let part = Users::meta().json().at("a\"b");
+        table("users").select("name").filter(part.is_present()).build(dialect)
+    })
+    .postgres("select \"name\" from \"users\" where (\"users\".\"meta\" -> 'a\"b') is not null")
+    .mysql(&format!("select `name` from `users` where {} is not null", part))
+    .refused(Dialect::Sqlite, BuildError::UnfitJsonKey { dialect: Dialect::Sqlite })
+    .rows("Ada")
+}
+
+fn key_after_a_minus() -> Case {
+    Case::new("a JSON key that begins with a minus", |dialect| {
+        let part = Users::meta().json().at("-1");
+        table("users").select(count_rows()).filter(part.is_present()).build(dialect)
+    })
+    .postgres("select count(*) from \"users\" where (\"users\".\"meta\" -> '-1') is not null")
+    .mysql("select count(*) from `users` where json_extract(`users`.`meta`, '$.\"-1\"') is not null")
+    .refused(Dialect::MariaDb, BuildError::UnfitJsonKey { dialect: Dialect::MariaDb })
+    .sqlite("select count(*) from `users` where json_type(`users`.`meta`, '$.\"-1\"') is not null")
+    .rows("0")
+}
+
+fn key_with_a_zero_byte() -> Case {
+    Case::new("a JSON key with a zero byte", |dialect| {
+        table("users").filter(Users::meta().json().at("a\0b").is_present()).build(dialect)
+    })
+    .refused_by(&DIALECTS, |dialect| BuildError::UnfitJsonKey { dialect })
+}
+
+fn zero_byte() -> Case {
+    let fault = BuildError::UnfitValue { fault: ValueFault::ZeroByte, dialect: Dialect::Postgres };
+    Case::new("a text with a zero byte", |dialect| {
+        table("notes").insert([set! { note: "a\0b" }]).build(dialect)
+    })
+    .all("insert into `notes` (`note`) values (?) ['a\0b']")
+    .refused(Dialect::Postgres, fault)
+    .then(|dialect| table("notes").select(count_rows()).filter(col("note").eq("a\0b")).build(dialect))
+    .rows("1")
+}
+
+/// `like` and `glob` of SQLite read a pattern to its first zero byte, and would find more than was asked for.
+fn zero_byte_in_a_pattern(name: &'static str, build: fn(Dialect) -> Result<Statement, BuildError>, mysql: &str) -> Case {
+    Case::new(name, build)
+        .refused_by(&POSTGRES_LIKE, |dialect| BuildError::UnfitValue { fault: ValueFault::ZeroByte, dialect })
+        .mysql(mysql)
+        .rows("0")
+}
+
+fn names() {
+    let build = |name: &str, dialect: Dialect| table(name).build(dialect).map(|statement| String::from(statement.text()));
+    for dialect in DIALECTS {
+        for name in ["", ".", "users.", ".users", "app..users"] {
+            assert_eq!(build(name, dialect), Err(BuildError::EmptyName), "{:?} for {}", name, dialect);
+        }
+        let nothing: [&str; 0] = [];
+        assert_eq!(table(nothing).build(dialect), Err(BuildError::EmptyName));
+        assert_eq!(build("us\0ers", dialect), Err(BuildError::ZeroByteInName));
+        let alias = table("users").select(col("id").alias("\0")).build(dialect);
+        assert_eq!(alias, Err(BuildError::ZeroByteInName));
+    }
+
+    let too_long = |name: &str, dialect| Err(BuildError::NameTooLong { name: String::from(name), dialect });
+    let (short, long) = ("n".repeat(63), "n".repeat(64));
+    assert!(build(&short, Dialect::Postgres).is_ok());
+    assert_eq!(build(&long, Dialect::Postgres), too_long(&long, Dialect::Postgres));
+    // PostgreSQL counts bytes, and MySQL characters.
+    let wide = "\u{e9}".repeat(32);
+    assert_eq!(build(&wide, Dialect::Postgres), too_long(&wide, Dialect::Postgres));
+    assert!(build(&wide, Dialect::MySql).is_ok());
+    let (short, long) = ("\u{e9}".repeat(64), "\u{e9}".repeat(65));
+    for dialect in MYSQL_LIKE {
+        assert!(build(&short, dialect).is_ok());
+        assert_eq!(build(&long, dialect), too_long(&long, dialect));
+    }
+    assert!(build(&long, Dialect::Sqlite).is_ok());
+
+    assert_eq!("app.users".into_name(), ["app", "users"].into_name());
+    assert_eq!("app.users".into_name().last(), "users");
+    assert_eq!(["app.users"].into_name().parts(), ["app.users"]);
+}
+
+fn languages() {
+    assert_eq!(SearchLanguage::new("simple"), Ok(SearchLanguage::simple()));
+    assert_eq!(SearchLanguage::new("german_2").unwrap().name(), "german_2");
+    for name in ["", "english'", "a b", "pg_catalog.english", "fran\u{e7}ais", "a\0", "$1"] {
+        assert_eq!(SearchLanguage::new(name), Err(BuildError::InvalidLanguage), "{:?}", name);
+    }
+}

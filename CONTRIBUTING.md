@@ -9,6 +9,10 @@ the terms.
 The scripts are copies, since bell publishes packages of Rattle alone and `rattlebell/io` offers its scripts to no other
 repository. Mend a fault of one there too.
 
+**Differs:** `scripts/run-program.sh`, `scripts/check-refused.mjs`, `scripts/check-databases.sh`,
+`scripts/check-modules.mjs`, and the tests beside them have no counterpart there: only here does a package promise what
+does not compile, write text that a database reads, and have so many modules that their order needs a check.
+
 ## The rules of a package
 
 1. **A plain Rattle root, the code in dialect modules.** `src/lib.rt` is plain Rattle and holds only the crate doc,
@@ -64,7 +68,9 @@ repository. Mend a fault of one there too.
    and not for a time, and where a deadline is the thing tested, it sets a short one.
 
    **Differs:** a package here has more parts than one of `rattlebell/io`, so its `run` calls one submodule per part,
-   `tests/src/<name>/<part>.rt`.
+   `tests/src/<name>/<part>.rt`. And what a package promises not to compile, such as a comparison of a column with a
+   value of a wrong type, stands in a program in `tests/refused/<name>/`, where the comment `//~ <text>` on a line says
+   which error the compiler gives there. `scripts/check-refused.mjs` holds each program to exactly these errors.
 
    **Differs:** `scripts/check-processes.mjs`, which `scripts/check.sh` runs on x86-64 Linux, starts programs as
    processes, sends them signals, and judges their end, since `std` can do neither of the first two. It starts the
@@ -155,6 +161,8 @@ leaves a crate undecided, and so fails, at forms that `bell build` takes. `rattl
   `S: Any, F: ServiceFunction<Args, Output = Result<S>>` in `rattlevel_app`.
 - **A program that spawns the future of a large generic `async fn`**, such as `Application::serve`: "no proof can be
   generated yet for sending this future". Await or `join` it, and say so in its doc.
+- **A pointer to a generic function**, such as `read::<T>` kept in a struct: "no proof can be generated yet for a
+  pointer to a function that needs `T` or its bounds to last". Bound the type by `T: 'static`.
 
 Where the verified build takes a part in no form, leave the part out and say so in the README of the package. No rule is
 loosened for it.
@@ -189,6 +197,8 @@ rest. Beside them, the verified build has to accept the package: see "The verifi
   `bell install` in `tests/` to renew the lock.
 - In `tests/src/main.rt`, the line `mod <name>;` and, in `main`, the call `<name>::run();` on a line of its own, and
   the module `tests/src/<name>.rt`.
+- A program in `tests/refused/<name>/` where the package promises that something does not compile, as rule 7 says.
+- In `README.md`, a row of the table under "State" that links the README of the package.
 - The section `0.1.0` of `CHANGELOG.md`, which comes with the pull request that adds the package, once its number is
   known, so that the package stands on `main` ready for its release tag.
 - An example is a private program in `examples/<name>/`, with its own manifest and lock and the toolchain of

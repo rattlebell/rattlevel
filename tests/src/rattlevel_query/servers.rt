@@ -1,0 +1,170 @@
+//! The cases as scripts for the clients of the servers, which scripts/check-databases.sh runs.
+//!
+//! A statement and its values stand in a script as hexadecimal digits, and the server prepares the one and
+//! binds the others, as it does for a driver. So no client reads what a hostile case holds. `sqlite3` alone
+//! reads the statement itself.
+
+use std::fs;
+
+use rattlebell__hex as hex;
+use rattlebell__rattlevel_query::{
+    Dialect, MySqlParameter, Parameters, PostgresParameter, SqliteParameter, Statement,
+};
+
+use crate::rattlevel_query::case::{postgres_text, Case};
+use crate::rattlevel_query::fixture;
+
+/// Writes the files `tables.sql`, `cases.sql`, and `rows.txt` of each database into a folder of its own in
+/// `folder`, which has the name of its client but for that of PostgreSQL.
+pub fn write_scripts(cases: &[Case], folder: &str) {
+    let databases = [
+        ("postgres", Dialect::Postgres),
+        ("mysql", Dialect::MySql),
+        ("mariadb", Dialect::MariaDb),
+        ("sqlite", Dialect::Sqlite),
+    ];
+    for (name, dialect) in databases {
+        write_scripts_of(cases, dialect, &format!("{}/{}", folder, name));
+    }
+}
+
+fn write_scripts_of(cases: &[Case], dialect: Dialect, folder: &str) {
+    let mut script = String::from(match dialect {
+        Dialect::Postgres => "set time zone 'UTC';\n\\pset null NULL\n",
+        Dialect::MySql | Dialect::MariaDb => "",
+        Dialect::Sqlite => ".mode list\n.separator \"\\t\"\n.nullvalue NULL\n",
+    });
+    let mut rows = String::new();
+    for case in cases {
+        let statements = case.statements(dialect);
+        if statements.is_empty() {
+            continue;
+        }
+        script.push_str(&format!("select '== {}';\nbegin;\n", case.name));
+        for statement in &statements {
+            script.push_str(&run_statement(statement));
+        }
+        script.push_str("rollback;\n");
+        rows.push_str(&format!("== {}\n", case.name));
+        if let Some(due) = case.rows_due(dialect) {
+            rows.push_str(&write_rows(due, dialect));
+        }
+    }
+    fs::create_dir_all(folder).expect("the folder of a database can be made");
+    for (file, text) in [("tables.sql", fixture::script(dialect)), ("cases.sql", script), ("rows.txt", rows)] {
+        fs::write(format!("{}/{}", folder, file), text).expect("the folder takes the file");
+    }
+}
+
+/// The rows as the client of the database writes them.
+fn write_rows(rows: &str, dialect: Dialect) -> String {
+    let write_cell = |cell: &str| match (cell, dialect) {
+        ("true", Dialect::Postgres) => String::from("t"),
+        ("false", Dialect::Postgres) => String::from("f"),
+        ("true", _) => String::from("1"),
+        ("false", _) => String::from("0"),
+        (cell, _) => String::from(cell),
+    };
+    let write_line = |line: &str| {
+        let cells: Vec<String> = line.split('|').map(write_cell).collect();
+        format!("{}\n", cells.join("\t"))
+    };
+    rows.lines().map(write_line).collect()
+}
+
+fn run_statement(statement: &Statement) -> String {
+    let text = statement.text();
+    match statement.parameters() {
+        Parameters::Postgres(parameters) => run_postgres(text, parameters),
+        Parameters::MySql(parameters) => run_mysql(text, parameters),
+        Parameters::Sqlite(parameters) => run_sqlite(text, parameters),
+    }
+}
+
+fn run_postgres(text: &str, parameters: &[PostgresParameter]) -> String {
+    let statement = decode_postgres(text);
+    // The statement `prepare` of SQL takes no truncate, though the protocol of a driver does.
+    if text.starts_with("truncate ") {
+        return format!("select {} \\gexec\n", statement);
+    }
+    if parameters.is_empty() {
+        return format!("select 'prepare s as ' || {} \\gexec\nexecute s;\ndeallocate all;\n", statement);
+    }
+    // Arrays, because a function takes no more than 100 arguments.
+    let types: Vec<String> = parameters.iter().map(name_postgres_type).collect();
+    let values: Vec<String> = parameters.iter().map(quote_postgres_value).collect();
+    format!(
+        "select 'prepare s(' || array_to_string(array[{}], ', ') || ') as ' || {} \\gexec\n\
+         select 'execute s(' || array_to_string(array[{}], ', ') || ')' \\gexec\ndeallocate all;\n",
+        types.join(", "),
+        statement,
+        values.join(", ")
+    )
+}
+
+fn decode_postgres(text: &str) -> String {
+    format!("convert_from(decode('{}', 'hex'), 'UTF8')", hex::encode(text.as_bytes()))
+}
+
+/// The name of the type a driver declares. The protocol has 0 for one the server infers, and SQL the type
+/// `unknown` with the OID 705.
+fn name_postgres_type(parameter: &PostgresParameter) -> String {
+    let oid = if parameter.oid() == 0 { 705 } else { parameter.oid() };
+    format!("format_type({}, null)", oid)
+}
+
+fn quote_postgres_value(parameter: &PostgresParameter) -> String {
+    let quote = |text: String| format!("quote_literal({})", decode_postgres(&text));
+    postgres_text(parameter).map_or_else(|| String::from("'null'"), quote)
+}
+
+fn run_mysql(text: &str, parameters: &[MySqlParameter]) -> String {
+    let mut script = format!("set @s = {};\nprepare s from @s;\n", mysql_text(text));
+    let mut names = Vec::new();
+    for (index, parameter) in parameters.iter().enumerate() {
+        let name = format!("@p{}", index + 1);
+        script.push_str(&format!("set {} = {};\n", name, mysql_value(parameter)));
+        names.push(name);
+    }
+    let using = if names.is_empty() { String::new() } else { format!(" using {}", names.join(", ")) };
+    script.push_str(&format!("execute s{};\ndeallocate prepare s;\n", using));
+    script
+}
+
+fn mysql_text(text: &str) -> String {
+    format!("convert(x'{}' using utf8mb4)", hex::encode(text.as_bytes()))
+}
+
+fn mysql_value(parameter: &MySqlParameter) -> String {
+    match parameter {
+        MySqlParameter::Null => String::from("null"),
+        MySqlParameter::Int(value) => value.to_string(),
+        MySqlParameter::UInt(value) => value.to_string(),
+        MySqlParameter::Double(value) => format!("cast('{}' as double)", value),
+        MySqlParameter::Decimal(value) => value.to_string(),
+        MySqlParameter::Text(value) => mysql_text(value),
+        MySqlParameter::Bytes(value) => format!("x'{}'", hex::encode(value)),
+        MySqlParameter::Date(value) => format!("cast('{}' as date)", value),
+        MySqlParameter::Time(value) => format!("cast('{}' as time(6))", value),
+        MySqlParameter::DateTime(value) => format!("cast('{}' as datetime(6))", value),
+    }
+}
+
+fn run_sqlite(text: &str, parameters: &[SqliteParameter]) -> String {
+    let mut script = String::from(".parameter clear\n");
+    for (index, parameter) in parameters.iter().enumerate() {
+        script.push_str(&format!(".parameter set ?{} \"{}\"\n", index + 1, sqlite_value(parameter)));
+    }
+    script.push_str(&format!("{};\n", text));
+    script
+}
+
+fn sqlite_value(parameter: &SqliteParameter) -> String {
+    match parameter {
+        SqliteParameter::Null => String::from("null"),
+        SqliteParameter::Integer(value) => value.to_string(),
+        SqliteParameter::Real(value) => format!("cast('{}' as real)", value),
+        SqliteParameter::Text(value) => format!("cast(x'{}' as text)", hex::encode(value.as_bytes())),
+        SqliteParameter::Blob(value) => format!("x'{}'", hex::encode(value)),
+    }
+}

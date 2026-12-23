@@ -12,9 +12,16 @@ name is `rattlebell__<folder>`. They build on the packages of
 
 ## State
 
-- **The packages come one by one.** [`rattlevel_http`](packages/rattlevel_http/README.md) turns a request into a
-  response. [`rattlevel_app`](packages/rattlevel_app/README.md) is the application around it, which serves it.
-  [`examples/hello`](examples/hello/src/main.rt) shows both. Next come the validation of input and the database.
+- **The packages come one by one.** Next come the validation of input and the package that runs statements on a
+  database. These stand so far:
+
+  | Package                                                 | What it does                                                     |
+  | ------------------------------------------------------- | ---------------------------------------------------------------- |
+  | [`rattlevel_http`](packages/rattlevel_http/README.md)   | turns a request into a response                                  |
+  | [`rattlevel_app`](packages/rattlevel_app/README.md)     | is the application around `rattlevel_http`, which serves it      |
+  | [`rattlevel_query`](packages/rattlevel_query/README.md) | builds SQL statements for PostgreSQL, MySQL, MariaDB, and SQLite |
+
+  [`examples/hello`](examples/hello/src/main.rt) shows the first two.
 - **No contracts and no proofs so far.** No function states a contract, so no theorem covers what it returns, also
   where `bell check`, the verified build of bell, accepts the package. Contracts and proofs come as later versions of
   each package, and the README of each package says what that means for a caller today.
@@ -57,9 +64,13 @@ hold applies to it here. What a package takes from the registry is held, which r
 | `packages/<name>`                 | a package: manifest, `LICENSE`, `README.md`, `CHANGELOG.md`, `src/`, `proofs/Lib.antt` |
 | `tests`                           | `rattlevel_tests`, the one private test program of every package                       |
 | `tests/src/<name>.rt`             | the checks of one package, with a submodule per part of it in `tests/src/<name>/`      |
+| `tests/refused/<name>`            | programs the compiler has to refuse, for what the types of a package keep out          |
 | `examples/<name>`                 | a private program that shows the packages at work, and checks itself                   |
 | `proofs/Lib.antt`                 | the default tactic of the verified build, which each package carries a copy of         |
 | `scripts/check.sh`                | the check that builds and tests, the same on a machine and in CI                       |
+| `scripts/run-program.sh`          | the part of that check which builds and runs the test program and each example         |
+| `scripts/check-refused.mjs`       | the part of that check which builds the programs of `tests/refused`                    |
+| `scripts/check-databases.sh`      | the statements of `rattlevel_query` on real databases, on a machine and in CI alike    |
 | `scripts/check-verified-build.sh` | the verified build of every package and every program, the same on a machine and in CI |
 | `scripts/check-modules.mjs`       | the check that refuses a circle of modules in a package, with its test                |
 | `scripts/check-processes.mjs`     | the check of how a process with an application starts, and ends by a signal           |
@@ -86,7 +97,16 @@ pnpm run check
 are a program: the first failed assertion ends it. It opens sockets on the loopback interface alone. On another machine
 than x86-64 Linux, `scripts/check-processes.mjs` is left out, and CI runs it.
 
-The verified build is a second check:
+A change of `rattlevel_query` takes a second check, since SQL that looks right can still be refused by a database:
+
+```sh
+scripts/check-databases.sh
+```
+
+It needs Docker on every machine, for the servers, and on the PATH a `sqlite3` of a version the
+[package](packages/rattlevel_query/README.md) builds for. Its header says what it runs.
+
+The verified build is the third check:
 
 ```sh
 scripts/check-verified-build.sh

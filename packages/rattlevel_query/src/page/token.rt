@@ -1,0 +1,132 @@
+#![dialect(Rust)]
+
+use std::lang::rust::native::{Eq, PartialEq};
+
+use rattlebell__base64::URL_SAFE_NO_PAD;
+use rattlebell__checksum::crc32;
+use rattlebell__json as json;
+
+use crate::dialect::Dialect;
+use crate::expression::Expr;
+use crate::page::keyset::Key;
+use crate::page::PageError;
+use crate::tree::Node;
+use crate::value::{json_number, Parameters, SqliteParameter, Value};
+
+/// The most characters of a token, which leaves room for it in the line of a request.
+const MAX_TOKEN_LENGTH: usize = 4_096;
+/// The name of the format of a token. Another format gets another name, so that no old token is misread.
+const FORMAT: &str = "rattlevel_query cursor 1";
+
+/// Which rows a cursor leads to, from the row whose values it holds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Heading {
+    Next,
+    Previous,
+}
+
+/// The token of the page that lies towards `heading` from the row with these `values` of the keys.
+pub(super) fn write_token(keys: &[Key], heading: Heading, values: &[Value]) -> Result<String, PageError> {
+    let mut items = Vec::new();
+    for (key, value) in keys.iter().zip(values) {
+        let item = to_item(key, value);
+        items.push(item.ok_or_else(|| PageError::UnfitKey { column: String::from(key.name.last()) })?);
+    }
+    let document = json::Value::Array(vec![
+        json::Value::Bool(heading == Heading::Previous),
+        json::Value::from(u64::from(fingerprint(keys))),
+        json::Value::Array(items),
+    ]);
+    let token = URL_SAFE_NO_PAD.encode(document.to_string().as_bytes());
+    if token.len() > MAX_TOKEN_LENGTH {
+        return Err(PageError::TokenTooLong);
+    }
+    Ok(token)
+}
+
+/// What a token holds: each value, which has to be one of the type of its key, for a comparison with it. All a
+/// forged token can reach is another page.
+pub(super) fn read_token(keys: &[Key], token: &str) -> Result<(Heading, Vec<Expr>), PageError> {
+    if token.len() > MAX_TOKEN_LENGTH {
+        return Err(PageError::InvalidToken);
+    }
+    parse_token(keys, token).ok_or(PageError::InvalidToken)
+}
+
+fn parse_token(keys: &[Key], token: &str) -> Option<(Heading, Vec<Expr>)> {
+    let text = String::from_utf8(URL_SAFE_NO_PAD.decode(token).ok()?).ok()?;
+    let document = json::parse(&text).ok()?;
+    let [json::Value::Bool(is_previous), json::Value::Number(found), json::Value::Array(items)] =
+        document.as_array()?
+    else {
+        return None;
+    };
+    if found.as_u64() != Some(u64::from(fingerprint(keys))) || items.len() != keys.len() {
+        return None;
+    }
+    let read = |(key, item): (&Key, &json::Value)| {
+        let answered = from_json(item)?;
+        let typed = key.read(&answered)?;
+        // A value that no token holds is a forged one.
+        to_json(&typed).map(|_| Expr::of(Node::Stored { answered, typed }))
+    };
+    let values = keys.iter().zip(items).map(read).collect::<Option<Vec<Expr>>>()?;
+    Some((if *is_previous { Heading::Previous } else { Heading::Next }, values))
+}
+
+/// A number that differs for keys of other columns, another order, or another format.
+fn fingerprint(keys: &[Key]) -> u32 {
+    let mut text = String::from(FORMAT);
+    for key in keys {
+        text.push_str(&format!(" {:?} {:?}", key.name.parts(), key.direction));
+    }
+    crc32(text.as_bytes())
+}
+
+/// The `value` of `key` as a token holds it, or `None` for one that is no key.
+///
+/// An integer, a float, and a text stay as the database answered them, since SQLite holds dates, decimals, and
+/// other types in them, in more forms than the one this package writes.
+fn to_item(key: &Key, value: &Value) -> Option<json::Value> {
+    let typed = to_json(&key.read(value)?)?;
+    match value {
+        Value::BigInt(_) | Value::Double(_) | Value::Text(_) => to_json(value),
+        _ => Some(typed),
+    }
+}
+
+/// `value` as JSON, or `None` for one that is no key or that would fail in the statement of the next page.
+fn to_json(value: &Value) -> Option<json::Value> {
+    // SQLite takes fewer numbers, which other databases have as keys.
+    for dialect in [Dialect::Postgres, Dialect::MySql] {
+        Parameters::new(dialect).push(value).ok()?;
+    }
+    match value {
+        Value::Bool(value) => Some(json::Value::Bool(*value)),
+        Value::SmallInt(value) => Some(json::Value::from(i64::from(*value))),
+        Value::Int(value) => Some(json::Value::from(i64::from(*value))),
+        Value::BigInt(value) => Some(json::Value::from(*value)),
+        Value::UnsignedBigInt(value) => Some(json::Value::from(*value)),
+        Value::Real(value) => json::Number::from_f64(f64::from(*value)).map(json::Value::Number),
+        Value::Double(value) => json::Number::from_f64(*value).map(json::Value::Number),
+        Value::Decimal(value) => Some(json::Value::String(value.to_string())),
+        Value::Text(value) => Some(json::Value::String(value.clone())),
+        // As SQLite holds them, which compares a text of the token with its column.
+        Value::Uuid(_) | Value::Date(_) | Value::Time(_) | Value::LocalDateTime(_) | Value::Timestamp(_) => {
+            match SqliteParameter::of(value) {
+                Ok(SqliteParameter::Text(text)) => Some(json::Value::String(text)),
+                _ => None,
+            }
+        }
+        Value::Null | Value::Bytes(_) | Value::Json(_) => None,
+    }
+}
+
+fn from_json(item: &json::Value) -> Option<Value> {
+    match item {
+        json::Value::Bool(value) => Some(Value::Bool(*value)),
+        json::Value::Number(number) => Some(json_number(number)),
+        json::Value::String(text) => Some(Value::Text(text.clone())),
+        json::Value::Null | json::Value::Array(_) | json::Value::Object(_) => None,
+    }
+}

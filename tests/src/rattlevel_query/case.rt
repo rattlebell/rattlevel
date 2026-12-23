@@ -1,0 +1,274 @@
+//! A statement with its known answer for each database, which `check` compares and `servers` runs.
+
+use rattlebell__hex as hex;
+use rattlebell__rattlevel_query::{
+    BuildError, Dialect, Feature, MySqlParameter, Parameters, PostgresParameter, SqliteParameter, Statement,
+};
+
+pub const DIALECTS: [Dialect; 4] = [Dialect::Postgres, Dialect::MySql, Dialect::MariaDb, Dialect::Sqlite];
+pub const MYSQL_LIKE: [Dialect; 2] = [Dialect::MySql, Dialect::MariaDb];
+pub const POSTGRES_LIKE: [Dialect; 2] = [Dialect::Postgres, Dialect::Sqlite];
+
+type Build = fn(Dialect) -> Result<Statement, BuildError>;
+type BuildList = fn(Dialect) -> Result<Vec<Statement>, BuildError>;
+
+pub struct Case {
+    pub name: &'static str,
+    build: Builds,
+    /// The statement whose rows are due, where those of the case are not.
+    then: Option<Build>,
+    answers: Vec<(Dialect, Answer)>,
+    rows: Vec<(Dialect, String)>,
+}
+
+enum Builds {
+    One(Build),
+    List(BuildList),
+}
+
+enum Answer {
+    /// The text and the parameters, as `render` writes them.
+    Text(String),
+    Refused(BuildError),
+}
+
+impl Case {
+    pub fn new(name: &'static str, build: Build) -> Case {
+        Case { name, build: Builds::One(build), then: None, answers: Vec::new(), rows: Vec::new() }
+    }
+
+    pub fn list(name: &'static str, build: BuildList) -> Case {
+        Case { name, build: Builds::List(build), then: None, answers: Vec::new(), rows: Vec::new() }
+    }
+
+    /// The answer of every database, written as that of MySQL: PostgreSQL quotes and numbers it its way.
+    pub fn all(self, text: &str) -> Case {
+        self.postgres(&into_postgres(text)).mysql(text).sqlite(text)
+    }
+
+    pub fn postgres(self, text: &str) -> Case {
+        self.answer(Dialect::Postgres, Answer::Text(String::from(text)))
+    }
+
+    /// The answer of MySQL, and of MariaDB where it has none of its own.
+    pub fn mysql(self, text: &str) -> Case {
+        self.answer(Dialect::MySql, Answer::Text(String::from(text))).mariadb(text)
+    }
+
+    pub fn mariadb(self, text: &str) -> Case {
+        self.answer(Dialect::MariaDb, Answer::Text(String::from(text)))
+    }
+
+    pub fn sqlite(self, text: &str) -> Case {
+        self.answer(Dialect::Sqlite, Answer::Text(String::from(text)))
+    }
+
+    pub fn refused(self, dialect: Dialect, error: BuildError) -> Case {
+        self.answer(dialect, Answer::Refused(error))
+    }
+
+    /// Refused by each of `dialects` with its own error.
+    pub fn refused_by(self, dialects: &[Dialect], error: impl Fn(Dialect) -> BuildError) -> Case {
+        dialects.iter().fold(self, |case, dialect| case.refused(*dialect, error(*dialect)))
+    }
+
+    pub fn refused_by_all(self, error: BuildError) -> Case {
+        self.refused_by(&DIALECTS, |_| error.clone())
+    }
+
+    /// Refused by each of `dialects`, which lack `feature`.
+    pub fn lacking(self, feature: Feature, dialects: &[Dialect]) -> Case {
+        self.refused_by(dialects, |dialect| BuildError::Unsupported { feature, dialect })
+    }
+
+    /// The rows every server answers: a line for each, `|` between two cells, `true` and `false` as the
+    /// server writes them.
+    pub fn rows(mut self, rows: &str) -> Case {
+        self.rows = DIALECTS.iter().map(|dialect| (*dialect, String::from(rows))).collect();
+        self
+    }
+
+    /// The rows of one server in place of those of `rows`.
+    pub fn rows_on(mut self, dialect: Dialect, rows: &str) -> Case {
+        self.rows.retain(|(own, _)| *own != dialect);
+        self.rows.push((dialect, String::from(rows)));
+        self
+    }
+
+    /// The statement that runs after those of the case, and answers the rows.
+    pub fn then(mut self, build: Build) -> Case {
+        self.then = Some(build);
+        self
+    }
+
+    /// A later answer for a database takes the place of an earlier one.
+    fn answer(mut self, dialect: Dialect, answer: Answer) -> Case {
+        self.answers.retain(|(own, _)| *own != dialect);
+        self.answers.push((dialect, answer));
+        self
+    }
+
+    /// The statements a server runs, or none where the database refuses the case.
+    pub fn statements(&self, dialect: Dialect) -> Vec<Statement> {
+        let mut statements = self.build(dialect).unwrap_or_default();
+        if let (Some(then), false) = (self.then, statements.is_empty()) {
+            statements.push(then(dialect).expect("the statement after a case builds"));
+        }
+        statements
+    }
+
+    pub fn rows_due(&self, dialect: Dialect) -> Option<&str> {
+        self.rows.iter().find(|(own, _)| *own == dialect).map(|(_, rows)| rows.as_str())
+    }
+
+    /// Compares what is built for each database with its known answer.
+    pub fn check(&self) {
+        for dialect in DIALECTS {
+            let known = self.answers.iter().find(|(own, _)| *own == dialect);
+            let (_, known) = known.unwrap_or_else(|| panic!("{}: no known answer for {}", self.name, dialect));
+            let built = self.build(dialect);
+            match (known, built) {
+                (Answer::Text(text), Ok(statements)) => {
+                    let found: Vec<String> = statements.iter().map(render).collect();
+                    assert_eq!(&found.join("; "), text, "{} for {}", self.name, dialect);
+                }
+                (Answer::Refused(error), Err(found)) => {
+                    assert_eq!(&found, error, "{} for {}", self.name, dialect)
+                }
+                (Answer::Text(_), Err(error)) => panic!("{} for {}: {}", self.name, dialect, error),
+                (Answer::Refused(_), Ok(_)) => panic!("{} for {} is not refused", self.name, dialect),
+            }
+        }
+    }
+
+    fn build(&self, dialect: Dialect) -> Result<Vec<Statement>, BuildError> {
+        match self.build {
+            Builds::One(build) => build(dialect).map(|statement| vec![statement]),
+            Builds::List(build) => build(dialect),
+        }
+    }
+}
+
+/// The text of a statement, and behind it its values without their types, as in `select ? [5, 'Ada']`.
+fn render(statement: &Statement) -> String {
+    let values = render_parameters(statement.parameters());
+    if values.is_empty() {
+        return String::from(statement.text());
+    }
+    format!("{} [{}]", statement.text(), values.join(", "))
+}
+
+fn render_parameters(parameters: &Parameters) -> Vec<String> {
+    match parameters {
+        Parameters::Postgres(parameters) => parameters.iter().map(render_postgres).collect(),
+        Parameters::MySql(parameters) => parameters.iter().map(render_mysql).collect(),
+        Parameters::Sqlite(parameters) => parameters.iter().map(render_sqlite).collect(),
+    }
+}
+
+fn render_postgres(parameter: &PostgresParameter) -> String {
+    let Some(text) = postgres_text(parameter) else {
+        return String::from("null");
+    };
+    match parameter {
+        PostgresParameter::Bool(value) => i32::from(*value).to_string(),
+        PostgresParameter::Int2(_)
+        | PostgresParameter::Int4(_)
+        | PostgresParameter::Int8(_)
+        | PostgresParameter::Float4(_)
+        | PostgresParameter::Float8(_)
+        | PostgresParameter::Numeric(_) => text,
+        PostgresParameter::Bytea(value) => format!("x'{}'", hex::encode(value)),
+        _ => format!("'{}'", text),
+    }
+}
+
+/// The text PostgreSQL reads as the value, or none for NULL.
+pub fn postgres_text(parameter: &PostgresParameter) -> Option<String> {
+    Some(match parameter {
+        PostgresParameter::Null => return None,
+        PostgresParameter::Bool(value) => value.to_string(),
+        PostgresParameter::Int2(value) => value.to_string(),
+        PostgresParameter::Int4(value) => value.to_string(),
+        PostgresParameter::Int8(value) => value.to_string(),
+        PostgresParameter::Float4(value) => value.to_string(),
+        PostgresParameter::Float8(value) => value.to_string(),
+        PostgresParameter::Numeric(value) => value.to_string(),
+        PostgresParameter::Text(value) | PostgresParameter::Json(value) => value.clone(),
+        PostgresParameter::Bytea(value) => format!("\\x{}", hex::encode(value)),
+        PostgresParameter::Uuid(value) => value.to_string(),
+        PostgresParameter::Date(value) => value.to_string(),
+        PostgresParameter::Time(value) => value.to_string(),
+        PostgresParameter::Timestamp(value) => value.to_string(),
+        PostgresParameter::Timestamptz(value) => value.to_string(),
+    })
+}
+
+fn render_mysql(parameter: &MySqlParameter) -> String {
+    match parameter {
+        MySqlParameter::Null => String::from("null"),
+        MySqlParameter::Int(value) => value.to_string(),
+        MySqlParameter::UInt(value) => value.to_string(),
+        MySqlParameter::Double(value) => value.to_string(),
+        MySqlParameter::Decimal(value) => value.to_string(),
+        MySqlParameter::Text(value) => format!("'{}'", value),
+        MySqlParameter::Bytes(value) => format!("x'{}'", hex::encode(value)),
+        MySqlParameter::Date(value) => format!("'{}'", value),
+        MySqlParameter::Time(value) => format!("'{}'", value),
+        MySqlParameter::DateTime(value) => format!("'{}'", value),
+    }
+}
+
+fn render_sqlite(parameter: &SqliteParameter) -> String {
+    match parameter {
+        SqliteParameter::Null => String::from("null"),
+        SqliteParameter::Integer(value) => value.to_string(),
+        SqliteParameter::Real(value) => value.to_string(),
+        SqliteParameter::Text(value) => format!("'{}'", value),
+        SqliteParameter::Blob(value) => format!("x'{}'", hex::encode(value)),
+    }
+}
+
+/// An answer of MySQL with the quotes and the numbered parameters of PostgreSQL, which count from 1 in each of
+/// its statements.
+pub fn into_postgres(text: &str) -> String {
+    text.split("; ").map(number_statement).collect::<Vec<String>>().join("; ")
+}
+
+fn number_statement(text: &str) -> String {
+    let (statement, values) = match text.rfind(" [") {
+        Some(end) => text.split_at(end),
+        None => (text, ""),
+    };
+    let mut written = String::new();
+    let mut count = 0;
+    for mark in statement.chars() {
+        match mark {
+            '`' => written.push('"'),
+            '?' => {
+                count += 1;
+                written.push_str(&format!("${}", count));
+            }
+            mark => written.push(mark),
+        }
+    }
+    written.push_str(values);
+    written
+}
+
+/// How a database reads the text at `path` of the documents of the users, where `path` stands as its SQL has it.
+pub fn json_text(dialect: Dialect, path: &str) -> String {
+    let (part, test, before, after) = match dialect {
+        Dialect::Postgres => {
+            (format!("(\"users\".\"meta\" -> {})", path), "jsonb_typeof({}) = 'string'", "", " #>> '{}'")
+        }
+        Dialect::MySql | Dialect::MariaDb => {
+            (format!("json_extract(`users`.`meta`, {})", path), "json_type({}) = 'STRING'", "json_unquote(", ")")
+        }
+        Dialect::Sqlite => {
+            let test = format!("json_type(`users`.`meta`, {}) = 'text'", path);
+            return format!("case when {} then json_extract(`users`.`meta`, {}) end", test, path);
+        }
+    };
+    format!("case when {} then {}{}{} end", test.replace("{}", &part), before, part, after)
+}

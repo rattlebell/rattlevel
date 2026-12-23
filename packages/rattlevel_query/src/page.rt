@@ -1,0 +1,246 @@
+#![dialect(Rust)]
+
+use std::fmt;
+use std::lang::rust::native::{Eq, Hash, Ord, PartialEq, PartialOrd};
+
+use crate::row::{FromRow, Row, RowError};
+use crate::tree::Query;
+
+mod cursor;
+mod keyset;
+mod token;
+
+pub use cursor::{AtCursor, Cursors};
+pub use keyset::Keyset;
+
+/// The queries of one page. `Query::paginate`, `Query::simple_paginate`, and `Query::cursor_paginate` make
+/// it, and `finish` turns what they answered into a `Page`.
+#[derive(Debug, Clone)]
+pub struct Pages<P> {
+    rows: Query,
+    per_page: u32,
+    place: P,
+}
+
+/// The place of a page by its number whose total is still to be counted.
+#[derive(Debug, Clone)]
+pub struct ToCount {
+    page: u64,
+    count: Query,
+}
+
+/// The items of one page, and where it stands: `Counted`, `Numbered`, or `Cursors`.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Page<T, P> {
+    items: Vec<T>,
+    per_page: u32,
+    has_more: bool,
+    place: P,
+}
+
+/// A page by its number, among a count of items.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Counted {
+    page: u64,
+    total: u64,
+}
+
+/// A page by its number, with no count.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Numbered {
+    page: u64,
+}
+
+/// Why there is no page.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum PageError {
+    /// The number of the page is 0, and the first page is 1.
+    PageZero,
+    /// A page is to have no item.
+    EmptyPage,
+    /// The page starts beyond what a database counts.
+    PageTooFar,
+    /// The query has a limit or an offset of its own.
+    OwnLimit,
+    /// The query has an order of its own, and the keys of a cursor are the order.
+    OwnOrder,
+    /// The query has groups, an aggregate, a window function, or a `distinct_on`, or answers an expression under
+    /// the name of a key. The condition of a cursor would change its rows, so read it as a table, by `named`.
+    ComputedRows,
+    /// The keys of a cursor are none, or one is no column.
+    InvalidKeyset,
+    /// The token is none this package made for these keys. It comes from a request, so answer it as one.
+    InvalidToken,
+    /// A key has a value that no token holds: NULL, bytes, a document, one of another type than its column, or
+    /// one that PostgreSQL or MySQL refuses.
+    UnfitKey {
+        /// The column.
+        column: String,
+    },
+    /// The values of the keys are too long for a token.
+    TokenTooLong,
+    /// A row has no column for a key.
+    Row(RowError),
+}
+
+impl Query {
+    /// The page `page`, from 1, of `per_page` items, with the count of all.
+    ///
+    /// A row stands on one page alone only if the order of the query tells each two rows apart.
+    pub fn paginate(self, page: u64, per_page: u32) -> Result<Pages<ToCount>, PageError> {
+        let count = self.clone().count();
+        let rows = self.at_page(page, per_page, u64::from(per_page))?;
+        Ok(Pages { rows, per_page, place: ToCount { page, count } })
+    }
+
+    /// The page `page`, from 1, of `per_page` items, without a count.
+    pub fn simple_paginate(self, page: u64, per_page: u32) -> Result<Pages<Numbered>, PageError> {
+        // One row more than the page has says whether there is another page.
+        let rows = self.at_page(page, per_page, u64::from(per_page) + 1)?;
+        Ok(Pages { rows, per_page, place: Numbered { page } })
+    }
+
+    fn at_page(self, page: u64, per_page: u32, limit: u64) -> Result<Query, PageError> {
+        check_pages(&self, per_page)?;
+        let pages_before = page.checked_sub(1).ok_or(PageError::PageZero)?;
+        let offset = pages_before.checked_mul(u64::from(per_page)).ok_or(PageError::PageTooFar)?;
+        if i64::try_from(offset).is_err() {
+            return Err(PageError::PageTooFar);
+        }
+        Ok(self.limit(limit).offset(offset))
+    }
+}
+
+impl<P> Pages<P> {
+    /// The query of the rows of the page. It may answer one more than the page has.
+    pub fn rows(&self) -> &Query {
+        &self.rows
+    }
+}
+
+impl Pages<ToCount> {
+    /// The query of the count, whose one row has it as its one column.
+    pub fn count(&self) -> &Query {
+        &self.place.count
+    }
+
+    /// The page of the rows that `rows` answered, and of the `total` that `count` did.
+    pub fn finish<T>(self, rows: Vec<T>, total: u64) -> Page<T, Counted> {
+        let place = Counted { page: self.place.page, total };
+        let has_more = place.page < place.last_page(self.per_page);
+        Page { items: rows, per_page: self.per_page, has_more, place }
+    }
+}
+
+impl Pages<Numbered> {
+    /// The page of the rows that `rows` answered.
+    pub fn finish<T>(self, mut rows: Vec<T>) -> Page<T, Numbered> {
+        let has_more = cut_to_page(&mut rows, self.per_page);
+        Page { items: rows, per_page: self.per_page, has_more, place: self.place }
+    }
+}
+
+/// An error where `query` has no pages of `per_page` items.
+fn check_pages(query: &Query, per_page: u32) -> Result<(), PageError> {
+    if per_page == 0 {
+        return Err(PageError::EmptyPage);
+    }
+    if query.is_limited() {
+        return Err(PageError::OwnLimit);
+    }
+    Ok(())
+}
+
+/// Cuts `rows` to the items of a page, and says whether there were more.
+fn cut_to_page<T>(rows: &mut Vec<T>, per_page: u32) -> bool {
+    let size = usize::try_from(per_page).unwrap_or(usize::MAX);
+    let has_more = rows.len() > size;
+    rows.truncate(size);
+    has_more
+}
+
+impl<T, P> Page<T, P> {
+    /// The items.
+    pub fn items(&self) -> &[T] {
+        &self.items
+    }
+
+    /// The items, by value.
+    pub fn into_items(self) -> Vec<T> {
+        self.items
+    }
+
+    /// How many items a page has at most.
+    pub fn per_page(&self) -> u32 {
+        self.per_page
+    }
+
+    /// Whether a page follows.
+    pub fn has_more(&self) -> bool {
+        self.has_more
+    }
+
+    /// The same page with `change` of each item.
+    pub fn map<U>(self, change: impl FnMut(T) -> U) -> Page<U, P> {
+        let items = self.items.into_iter().map(change).collect();
+        Page { items, per_page: self.per_page, has_more: self.has_more, place: self.place }
+    }
+}
+
+impl<P> Page<Row, P> {
+    /// The same page with each row read as a `T`.
+    pub fn read<T: FromRow>(self) -> Result<Page<T, P>, RowError> {
+        let items = self.items.iter().map(T::from_row).collect::<Result<Vec<T>, RowError>>()?;
+        Ok(Page { items, per_page: self.per_page, has_more: self.has_more, place: self.place })
+    }
+}
+
+impl<T> Page<T, Counted> {
+    /// The number of the page, from 1.
+    pub fn page(&self) -> u64 {
+        self.place.page
+    }
+
+    /// How many items all pages have together.
+    pub fn total(&self) -> u64 {
+        self.place.total
+    }
+
+    /// The number of the last page, which is 1 where there is no item.
+    pub fn last_page(&self) -> u64 {
+        self.place.last_page(self.per_page)
+    }
+}
+
+impl<T> Page<T, Numbered> {
+    /// The number of the page, from 1.
+    pub fn page(&self) -> u64 {
+        self.place.page
+    }
+}
+
+impl Counted {
+    fn last_page(&self, per_page: u32) -> u64 {
+        self.total.div_ceil(u64::from(per_page.max(1))).max(1)
+    }
+}
+
+impl fmt::Display for PageError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            PageError::PageZero => write!(f, "the first page is 1, not 0"),
+            PageError::EmptyPage => write!(f, "a page has to have an item"),
+            PageError::PageTooFar => write!(f, "the page starts beyond what a database counts"),
+            PageError::OwnLimit => write!(f, "the query has a limit or an offset of its own"),
+            PageError::OwnOrder => write!(f, "the query has an order beside the keys of the cursor"),
+            PageError::ComputedRows => write!(f, "the query computes its rows, and a cursor would change them"),
+            PageError::InvalidKeyset => write!(f, "the keys of the cursor are none, or one is no column"),
+            PageError::InvalidToken => write!(f, "the token is none for these keys"),
+            PageError::UnfitKey { column } => write!(f, "the key {:?} has a value no token holds", column),
+            PageError::TokenTooLong => write!(f, "the keys are too long for a token"),
+            PageError::Row(error) => write!(f, "{}", error),
+        }
+    }
+}
+
+impl std::error::Error for PageError {}

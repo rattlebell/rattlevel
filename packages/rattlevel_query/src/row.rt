@@ -1,0 +1,176 @@
+#![dialect(Rust)]
+
+use std::fmt;
+use std::lang::rust::native::{Eq, Hash, Ord, PartialEq, PartialOrd};
+use std::lang::rust::LoosePartialEq;
+use std::sync::Arc;
+
+use crate::value::{FromValue, Value, ValueError};
+
+/// The names of the columns of an answer, which all its rows share. A clone is cheap.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Columns {
+    names: Arc<Vec<String>>,
+}
+
+impl Columns {
+    /// The columns of `names`, in their order. Two may have one name, as after a join.
+    pub fn new(names: Vec<String>) -> Columns {
+        Columns { names: Arc::new(names) }
+    }
+
+    /// The names, in their order.
+    pub fn names(&self) -> &[String] {
+        &self.names
+    }
+}
+
+/// A row of an answer: a value for each of its columns. Who runs a statement fills it.
+#[derive(Debug, Clone, LoosePartialEq)]
+pub struct Row {
+    columns: Columns,
+    values: Vec<Value>,
+}
+
+/// Why a row was not read as a type. It names the column and shows no value.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum RowError {
+    /// The row has no such column.
+    MissingColumn {
+        /// The name.
+        column: String,
+    },
+    /// The row has several columns of the name, so an alias has to tell them apart.
+    AmbiguousColumn {
+        /// The name.
+        column: String,
+    },
+    /// The value of a column does not fit the type.
+    Value {
+        /// The name of the column.
+        column: String,
+        /// Why it does not fit.
+        error: ValueError,
+    },
+    /// The row has another count of values than of columns, or than the tuple it is read as.
+    WrongCount {
+        /// How many were due.
+        expected: usize,
+        /// How many there are.
+        found: usize,
+    },
+}
+
+impl Row {
+    /// The row of `values`, one for each of `columns`.
+    pub fn new(columns: Columns, values: Vec<Value>) -> Result<Row, RowError> {
+        let expected = columns.names.len();
+        if values.len() != expected {
+            return Err(RowError::WrongCount { expected, found: values.len() });
+        }
+        Ok(Row { columns, values })
+    }
+
+    /// The columns.
+    pub fn columns(&self) -> &Columns {
+        &self.columns
+    }
+
+    /// The values, in the order of the columns.
+    pub fn values(&self) -> &[Value] {
+        &self.values
+    }
+
+    /// The value of the column `column`.
+    pub fn value(&self, column: &str) -> Result<&Value, RowError> {
+        let mut found = self.columns.names.iter().zip(&self.values).filter(|(name, _)| name.as_str() == column);
+        match (found.next(), found.next()) {
+            (Some((_, value)), None) => Ok(value),
+            (Some(_), Some(_)) => Err(RowError::AmbiguousColumn { column: String::from(column) }),
+            (None, _) => Err(RowError::MissingColumn { column: String::from(column) }),
+        }
+    }
+
+    /// The value of the column `column` as a `T`.
+    pub fn get<T: FromValue>(&self, column: &str) -> Result<T, RowError> {
+        let value = self.value(column)?;
+        T::from_value(value).map_err(|error| RowError::Value { column: String::from(column), error })
+    }
+
+    /// The value of the column at `index`, from 0, as a `T`.
+    fn get_at<T: FromValue>(&self, index: usize) -> Result<T, RowError> {
+        let column = self.columns.names.get(index).cloned().unwrap_or_default();
+        match self.values.get(index) {
+            Some(value) => T::from_value(value).map_err(|error| RowError::Value { column, error }),
+            None => Err(RowError::MissingColumn { column }),
+        }
+    }
+}
+
+impl fmt::Display for RowError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            RowError::MissingColumn { column } => write!(f, "the row has no column {:?}", column),
+            RowError::AmbiguousColumn { column } => write!(f, "the row has several columns {:?}", column),
+            RowError::Value { column, error } => write!(f, "the column {:?}: {}", column, error),
+            RowError::WrongCount { expected, found } => write!(f, "{} values in place of {}", found, expected),
+        }
+    }
+}
+
+impl std::error::Error for RowError {}
+
+/// A type that a row is read as: a struct by the names of its fields, with `#[derive(FromRow)]`, or a tuple
+/// of up to twelve by the order of the columns.
+pub trait FromRow: Sized {
+    /// Reads the row.
+    fn from_row(row: &Row) -> Result<Self, RowError>;
+}
+
+impl FromRow for Row {
+    fn from_row(row: &Row) -> Result<Row, RowError> {
+        Ok(row.clone())
+    }
+}
+
+/// `FromRow` for a tuple of so many types, and for each shorter one.
+macro_rules! tuple_rows {
+    () => {};
+    ($first:ident $($rest:ident)*) => {
+        impl<$first: FromValue, $($rest: FromValue),*> FromRow for ($first, $($rest,)*) {
+            fn from_row(row: &Row) -> Result<($first, $($rest,)*), RowError> {
+                let expected = [stringify!($first), $(stringify!($rest)),*].len();
+                if row.values.len() != expected {
+                    return Err(RowError::WrongCount { expected, found: row.values.len() });
+                }
+                let mut index = 0..expected;
+                Ok((
+                    row.get_at::<$first>(index.next().unwrap_or_default())?,
+                    $(row.get_at::<$rest>(index.next().unwrap_or_default())?,)*
+                ))
+            }
+        }
+
+        tuple_rows!($($rest)*);
+    };
+}
+
+tuple_rows!(A B C D E F G H I J K L);
+
+/// Derives `FromRow` for a struct, each field from the column of its name, or of the name that
+/// `#[database(rename = "..")]` on it says.
+#[macro_export]
+#[macro_derive(attributes(database))]
+macro_rules! FromRow {
+    derive() ($(#[$($attr:tt)*])* $vis:vis struct $name:ident {
+        $($(#[$($field_attr:tt)*])* $field_vis:vis $field:ident : $type:ty),+ $(,)?
+    }) => {
+        impl $crate::FromRow for $name {
+            fn from_row(row: &$crate::Row) -> ::std::result::Result<$name, $crate::RowError> {
+                ::std::result::Result::Ok($name {
+                    $($field: row.get::<$type>($crate::__database_name!([$field] $([$($field_attr)*])*))?),+
+                })
+            }
+        }
+    };
+}

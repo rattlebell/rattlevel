@@ -1,0 +1,266 @@
+#![dialect(Rust)]
+
+use rattlebell__datetime::DateTime;
+use rattlebell__json as json;
+use rattlebell__timezone::LocalDateTime;
+
+use crate::error::BuildError;
+use crate::value::date::{local_to_utc, parse_date_and_time, utc_to_local, Date, Time};
+use crate::value::decimal::Decimal;
+use crate::value::uuid::Uuid;
+use crate::value::{Value, ValueError};
+
+/// A type that is written into a column.
+///
+/// An application implements it for a type of its own by the `Value` of what the type holds. A type that
+/// cannot be written answers `BuildError::InvalidValue`, which the build of the statement then gives.
+pub trait ToValue {
+    /// The value of a parameter.
+    fn to_value(&self) -> Result<Value, BuildError>;
+}
+
+/// A type that is read out of a column, in whatever form its database holds it.
+///
+/// A boolean comes as 0 or 1 from MySQL, MariaDB, and SQLite, a UUID as a text from the same three, and
+/// SQLite gives each date and time as a text.
+pub trait FromValue: Sized {
+    /// The type of a column that a field of this type declares: the type itself, and `T` for `Option<T>`.
+    type Base;
+
+    /// Reads the value.
+    fn from_value(value: &Value) -> Result<Self, ValueError>;
+}
+
+impl<T: ToValue> ToValue for &T {
+    fn to_value(&self) -> Result<Value, BuildError> {
+        T::to_value(*self)
+    }
+}
+
+impl<T: ToValue> ToValue for Option<T> {
+    fn to_value(&self) -> Result<Value, BuildError> {
+        match self {
+            Some(value) => value.to_value(),
+            None => Ok(Value::Null),
+        }
+    }
+}
+
+impl<T: FromValue> FromValue for Option<T> {
+    type Base = T::Base;
+
+    fn from_value(value: &Value) -> Result<Option<T>, ValueError> {
+        match value {
+            Value::Null => Ok(None),
+            value => T::from_value(value).map(Some),
+        }
+    }
+}
+
+impl ToValue for Value {
+    fn to_value(&self) -> Result<Value, BuildError> {
+        Ok(self.clone())
+    }
+}
+
+impl FromValue for Value {
+    type Base = Value;
+
+    fn from_value(value: &Value) -> Result<Value, ValueError> {
+        Ok(value.clone())
+    }
+}
+
+/// `ToValue` for each type by the case of `Value` that takes it.
+macro_rules! to_value {
+    ($($source:ty => $case:ident($held:ty)),* $(,)?) => {
+        $(impl ToValue for $source {
+            fn to_value(&self) -> Result<Value, BuildError> {
+                Ok(Value::$case(<$held>::from(self.clone())))
+            }
+        })*
+    };
+}
+
+to_value! {
+    bool => Bool(bool),
+    i8 => SmallInt(i16),
+    i16 => SmallInt(i16),
+    i32 => Int(i32),
+    i64 => BigInt(i64),
+    u8 => SmallInt(i16),
+    u16 => Int(i32),
+    u32 => BigInt(i64),
+    u64 => UnsignedBigInt(u64),
+    f32 => Real(f32),
+    f64 => Double(f64),
+    Decimal => Decimal(Decimal),
+    String => Text(String),
+    &str => Text(String),
+    Vec<u8> => Bytes(Vec<u8>),
+    &[u8] => Bytes(Vec<u8>),
+    Uuid => Uuid(Uuid),
+    Date => Date(Date),
+    Time => Time(Time),
+    LocalDateTime => LocalDateTime(LocalDateTime),
+    DateTime => Timestamp(DateTime),
+}
+
+/// A document of whatever form.
+impl ToValue for json::Value {
+    fn to_value(&self) -> Result<Value, BuildError> {
+        Ok(Value::Json(self.to_string()))
+    }
+}
+
+/// `FromValue` for each type, by what its errors call it and the cases of `Value` it is read from, each with the
+/// reading, or `None` where the value does not fit.
+macro_rules! from_value {
+    ($($target:ty as $name:literal { $($case:ident($held:ident) => $reading:expr),+ $(,)? })*) => {
+        $(impl FromValue for $target {
+            type Base = $target;
+
+            fn from_value(value: &Value) -> Result<$target, ValueError> {
+                let reading: Option<$target> = match value {
+                    $(Value::$case($held) => $reading,)+
+                    _ => return Err(value.wrong_kind($name)),
+                };
+                reading.ok_or_else(|| value.unfit($name))
+            }
+        })*
+    };
+}
+
+from_value! {
+    String as "a text" {
+        Text(text) => Some(text.clone()),
+    }
+    Vec<u8> as "bytes" {
+        Bytes(bytes) => Some(bytes.clone()),
+    }
+    Uuid as "a UUID" {
+        Uuid(uuid) => Some(*uuid),
+        Text(text) => Uuid::parse(text).ok(),
+        Bytes(bytes) => bytes.clone().try_into().ok().map(Uuid::from_bytes),
+    }
+    json::Value as "a JSON document" {
+        Json(text) => json::parse(text).ok(),
+        // MariaDB and SQLite hold a document as text.
+        Text(text) => json::parse(text).ok(),
+    }
+    Date as "a date" {
+        Date(date) => Some(*date),
+        Text(text) => Date::parse(text).ok(),
+    }
+    Time as "a time" {
+        Time(time) => Some(*time),
+        Text(text) => Time::parse(text).ok(),
+    }
+    LocalDateTime as "a local date and time" {
+        LocalDateTime(local) => Some(*local),
+        Text(text) => parse_date_and_time(text).map(utc_to_local),
+    }
+    DateTime as "an instant" {
+        Timestamp(instant) => Some(*instant),
+        // MySQL and MariaDB hold an instant as a reading in UTC.
+        LocalDateTime(local) => local_to_utc(*local).ok(),
+        Text(text) => parse_date_and_time(text.strip_suffix('Z').unwrap_or(text)),
+    }
+}
+
+impl FromValue for bool {
+    type Base = bool;
+
+    fn from_value(value: &Value) -> Result<bool, ValueError> {
+        if let Value::Bool(value) = value {
+            return Ok(*value);
+        }
+        match read_integer(value, "a boolean")? {
+            0 => Ok(false),
+            1 => Ok(true),
+            _ => Err(value.unfit("a boolean")),
+        }
+    }
+}
+
+/// `FromValue` for each integer type, with what its errors call it.
+macro_rules! integers {
+    ($($integer:ty => $name:literal),* $(,)?) => {
+        $(impl FromValue for $integer {
+            type Base = $integer;
+
+            fn from_value(value: &Value) -> Result<$integer, ValueError> {
+                <$integer>::try_from(read_integer(value, $name)?).map_err(|_| value.unfit($name))
+            }
+        })*
+    };
+}
+
+integers! {
+    i8 => "an i8",
+    i16 => "an i16",
+    i32 => "an i32",
+    i64 => "an i64",
+    u8 => "a u8",
+    u16 => "a u16",
+    u32 => "a u32",
+    u64 => "a u64",
+}
+
+/// The integer a value holds. A sum of integers is a decimal in most databases, so a whole one counts.
+fn read_integer(value: &Value, expected: &'static str) -> Result<i128, ValueError> {
+    match value {
+        Value::SmallInt(integer) => Ok(i128::from(*integer)),
+        Value::Int(integer) => Ok(i128::from(*integer)),
+        Value::BigInt(integer) => Ok(i128::from(*integer)),
+        Value::UnsignedBigInt(integer) => Ok(i128::from(*integer)),
+        Value::Decimal(decimal) => {
+            let whole = decimal.as_whole().and_then(|digits| digits.parse().ok());
+            whole.ok_or_else(|| value.unfit(expected))
+        }
+        _ => Err(value.wrong_kind(expected)),
+    }
+}
+
+impl FromValue for f64 {
+    type Base = f64;
+
+    fn from_value(value: &Value) -> Result<f64, ValueError> {
+        match value {
+            Value::Double(float) => Ok(*float),
+            Value::Real(float) => Ok(f64::from(*float)),
+            Value::Decimal(decimal) => {
+                let float = decimal.to_f64();
+                if float.is_finite() { Ok(float) } else { Err(value.unfit("an f64")) }
+            }
+            value => read_integer(value, "an f64").map(|integer| integer as f64),
+        }
+    }
+}
+
+impl FromValue for f32 {
+    type Base = f32;
+
+    fn from_value(value: &Value) -> Result<f32, ValueError> {
+        let wide = f64::from_value(value)?;
+        let float = wide as f32;
+        // An infinity is one only where it came as one.
+        if wide.is_finite() && !float.is_finite() { Err(value.unfit("an f32")) } else { Ok(float) }
+    }
+}
+
+impl FromValue for Decimal {
+    type Base = Decimal;
+
+    fn from_value(value: &Value) -> Result<Decimal, ValueError> {
+        let decimal = match value {
+            Value::Decimal(decimal) => return Ok(decimal.clone()),
+            Value::Text(text) => Decimal::parse(text).ok(),
+            // SQLite holds a decimal as a float, whose sum may be off in the last digit.
+            Value::Double(float) => Decimal::from_f64(*float),
+            Value::Real(float) => Decimal::from_f64(f64::from(*float)),
+            value => Decimal::parse(&read_integer(value, "a decimal")?.to_string()).ok(),
+        };
+        decimal.ok_or_else(|| value.unfit("a decimal"))
+    }
+}
