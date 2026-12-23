@@ -39,7 +39,7 @@ for dir in "$root"/packages/*/; do
   [ -d "$dir" ] || continue
   name=$(basename "$dir")
   grep -Fq "](packages/$name/README.md)" "$root/README.md" ||
-    fail "packages/$name: the table under \"State\" in README.md has no row that links packages/$name/README.md"
+    fail "packages/$name: no row under \"The packages\" in README.md links packages/$name/README.md"
 done
 
 step="wire every package into the test program"
