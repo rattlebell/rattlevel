@@ -2,7 +2,7 @@
 
 The application of the web framework rattlevel: how a process serves what [`rattlevel_http`][rattlevel_http] answers.
 It reads the configuration, builds the services, opens the socket, writes a line for each request, runs what recurs,
-and ends in order when the process is told to end.
+and ends in order when the process is told to end. Its cache and its locks keep what many requests share.
 
 Built without proofs so far: its functions are partial, so a `#[total]` caller cannot call them yet. Under 0.x a minor
 version may break the API.
@@ -107,9 +107,9 @@ none is a fault of the start, and all of them come at once with the faults of th
 A service is a plain struct with a `Clone`, without type parameters, as a value of the state is. It is cloned for each
 use, so it holds what is shared behind an `Arc`.
 
-Four are there without a word: the `Handle` of the runtime, the `Log`, and in a request its `Context` and its
-`RequestParts`. Those are the head of the request, with its headers and with what the middleware put into its extensions
-until the service is made, such as who signed in.
+Five are there without a word: the `Handle` of the runtime, the `Log`, the `Background`, and in a request its `Context`
+and its `RequestParts`. Those are the head of the request, with its headers and with what the middleware put into its
+extensions until the service is made, such as who signed in.
 
 ## The log
 
@@ -137,9 +137,10 @@ log.with("order", 7).info("the order is paid");
 
 `run` takes the address and does the rest: it builds the services, runs the hooks of `on_start` in their order, binds,
 and serves until `SIGTERM` or `SIGINT`. Then it takes no more connections, lets the running requests end within
-`deadlines.stop` of its settings, runs each tick a last time, and then the hooks of `on_stop` in reverse. An address
-that is taken is told after the start, and the application is stopped in the same order. No deadline stands around a
-tick or a hook, and a signal during the start counts once the start has ended.
+`deadlines.stop` of its settings, runs each tick a last time, waits for the work in the `Background`, and then runs the
+hooks of `on_stop` in reverse. An address that is taken is told after the start, and the application is stopped in the
+same order. No deadline stands around a tick, a hook, or that work, and a signal during the start counts once the start
+has ended.
 
 A second signal ends `run` at once, also where a factory, a hook, or a task holds its thread: with the fault that ended
 the application before, or else with `RunError::Cut`. The end of `main` then ends the process, with all that still runs.
@@ -155,6 +156,122 @@ what supervises it can start it again.
   have their own ticks.
 - `serve` is the same for a program with a runtime of its own, until a future of its choice is ready. Await it, or
   `join` it with what goes on beside it: the verified build refuses a program that spawns it.
+
+## Work after the response
+
+`Background` runs what the answer need not wait for, such as a mail. The stop waits for it, and a failure is logged
+under its name, with the values of the request that left it:
+
+```rust
+async fn register(Service(background): Service<Background>, Json(guest): Json<Guest>) -> Result<Status> {
+    background.run("welcome mail", send_welcome(guest)).await;
+    Ok(Status::CREATED)
+}
+```
+
+At most 1024 run at once. Past that, and after the stop, the work runs inside the call, which then ends with it: a flood
+of requests slows itself down, and nothing is dropped. The work lives in this process alone, so a crash or a second
+signal loses it. What must not be lost belongs into a queue.
+
+## The cache
+
+`Cache` keeps values as JSON in a store, each for a time. An application makes it by a factory:
+
+```rust
+async fn open_cache(background: Background) -> Result<Cache> {
+    Ok(Cache::new(MemoryStore::new(), background))
+}
+
+async fn list_guests(Service(cache): Service<Cache>, Service(guests): Service<Guests>) -> Result<Json<Vec<Guest>>> {
+    let life = Life::fresh(Duration::from_secs(60)).stale(Duration::from_secs(600));
+    Ok(Json(cache.get_or_make("guests", life, load_guests(guests)).await?))
+}
+```
+
+| Call                                      | Does                                                                |
+| ----------------------------------------- | ------------------------------------------------------------------- |
+| `get(key)`, `put(key, &value, life)`      | reads a value, and keeps one                                        |
+| `get_or_make(key, life, make)`            | reads the value, or awaits `make` and keeps what it gives           |
+| `remove(key)`, `clear()`                  | removes one value, and each value of the view                       |
+| `prefixed(prefix)`                        | is the view of what lies below the prefix                           |
+| `tagged(&[tag, …])`, `forget_tag(tag)`    | is the view of what has the tags, and forgets all that has the tag  |
+| `counters(name)`: `add`, `look`, `forget` | counts by a key, each addition in one step, up to an end that stays |
+
+- **One makes the value for all who ask at the same time**, and the others get the same value or the same error. Where
+  the one who makes it leaves with its client, the next one goes on.
+- **A stale value is given at once** while one new one is made in the `Background`. Where that fails, the stale one
+  stays until its end. A `Duration` in the place of a `Life` is a value that is never stale.
+- **A cache that is broken ends no request**: `get_or_make` logs the fault of the store and makes the value. Every other
+  call gives an `Err`. A value of another type than the one asked for, such as one that a former version of the program
+  kept, counts as none.
+- **A key can hold what a client sent.** It reaches no entry but its own, below its own prefix, and makes no key of more
+  than 128 bytes for each part of it. No key and no value goes to the log.
+- **A tag is right with every store**, since it is no list of keys: it is a random version in the store, which is a part
+  of each key below the tag. `forget_tag` writes a new one, and nothing finds the values under the old one any more. A
+  store that loses the version loses the values with it. Each call of a tagged view reads each of its tags first, and a
+  tagged value lives for at most thirty days.
+
+`MemoryStore` keeps at most 10,000 entries and 64 MiB of keys and values, or what `bounded` says, and throws out what
+was used the longest ago. So a client that picks the keys never makes it grow, but it can push out what others need: a
+counter that protects something gets a store of its own. `MemoryStore::bounded(0, 0)` keeps nothing, for a test that
+has to see each value made.
+
+## Locks
+
+With `Locks`, one of many does something while the others see that it does. A lock has a name, an owner, and an end:
+
+```rust
+async fn open_locks(handle: Handle) -> Result<Locks> {
+    Ok(Locks::new(MemoryLocks::new(), handle))
+}
+
+async fn send_report(Service(locks): Service<Locks>, Service(reports): Service<Reports>) -> Result<&'static str> {
+    let Some(lock) = locks.take("report", Duration::from_secs(60)).await? else {
+        return Ok("Another one sends it.");
+    };
+    reports.send().await?;
+    lock.release().await?;
+    Ok("Sent.")
+}
+```
+
+- `wait` takes a lock once it is free, within a patience. Those who wait have no order.
+- **A lock ends by itself**, so one whose owner is gone blocks nobody for ever. Work that may last longer calls
+  `lock.extend` in time, and stops where that gives `false`. The drop of a `Lock` frees nothing, since a drop cannot
+  wait for a store.
+- `lock.owner()` is a random text by which `locks.release` frees the lock in another process. Whoever knows it can do
+  so, and it goes to no client.
+- `MemoryLocks` holds at most 10,000 locks, and gives an `Err` for one more, since it gives up none before its end.
+
+## What is exact with several processes
+
+A store that several processes share, which a package of its own brings, makes some of this hold for all of them:
+
+| What                 | Holds for all processes                                                                    |
+| -------------------- | ------------------------------------------------------------------------------------------ |
+| a counter            | yes: no two additions get the same sum, as long as the store does not lose the entry       |
+| a lock               | yes, up to its end by the clock of the store: work that goes on past it is no longer alone |
+| `forget_tag`         | yes: what was asked for before it is never found after it, also a value still being made   |
+| `remove`, `clear`    | but for a value that is being made meanwhile: it is kept, and may rest on old data         |
+| one maker of a value | no: each process makes its own, so what one alone may make takes a lock                    |
+| the end of a value   | by the clock of the store, to a millisecond                                                |
+
+With `MemoryStore` and `MemoryLocks`, each process has its own, and a restart empties them.
+
+## A store of its own
+
+A package that brings a store implements `CacheStore`, `LockStore`, or both. The docs of the traits hold what each
+function promises. These bind all of it:
+
+- **A cache store may lose any entry, and never gives a wrong one**: none that has ended, was removed, or was replaced.
+  A lock store may not lose a lock before its end, so the two are two traits, and a store that throws entries out where
+  its memory is full is no `LockStore`.
+- **`count`, and each function of a `LockStore`, is one step** for all who share the store, such as one statement of a
+  database or one script of Redis.
+- A `StoreKey` is printable ASCII with none of the signs that a pattern reads but `%` and `_`, and a `KeyPrefix` ends
+  after a whole part, so `clear` compares the first bytes. A prefix of a cache without one is as long as `value:`.
+- No key names the application. Where several share a database, the store keeps them apart, in `clear` too.
+- Its errors hold no key, no text, and no owner, since they go to the log.
 
 ## A test without a socket
 
@@ -184,14 +301,17 @@ started.stop().await?;
   limit of a body is that of `rattlevel_http`, with its middleware `BodyLimit`.
 - `Env` has no `Debug`, since it holds secrets, and `Secret` one that shows none and no comparison. `StartFault`,
   `StopFault`, and `RunError` have no comparison either, since they hold an `Error` of `rattlevel_http`, which has
-  none, and `Context` has neither, since its clones share what is added to it. The types that hold tasks, closures, or
-  an output, such as `Application`, `Services`, and `Log`, are no values, so they have neither.
+  none, and `Context` has neither, since its clones share what is added to it. The types that hold tasks, closures, a
+  store, or an output, such as `Application`, `Services`, `Cache`, `Lock`, and `Log`, are no values, so they have
+  neither.
 
 ## Not here
 
 - No TLS and no HTTP/2: a proxy in front takes both, which `TrustedProxies` of `rattlevel_http` then names.
 - No deadline for a handler, no reload without a stop, and no more than one process.
-- No schedule by the time of the day, and no jobs that outlive the process: `every` counts from the start.
+- No schedule by the time of the day, and no jobs that outlive the process: `every` counts from the start, and the
+  `Background` ends with the process.
+- No store of a cache or of locks over a database or Redis, which other packages bring, and no value without an end.
 - No exporter of traces and no metrics.
 
 ## License
