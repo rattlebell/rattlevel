@@ -123,11 +123,11 @@ impl Router {
         let used = self.routes.names();
         plan.add_group(self.routes, "", &[]);
         plan.check_names(&self.names, &used);
-        // An argument is judged against the state that the requests get, so the `Urls` have to stand in it.
+        // The checks go by the state that the requests get, so the `Urls` have to stand in it.
         let urls = Urls::new(site.flatten(), plan.named_patterns());
         let mut state = self.state;
         state.insert(urls.clone());
-        plan.check_arguments(&state);
+        plan.check_chains(&self.global, &state);
         let table = plan.compile()?;
         Ok(Dispatcher::new(BuiltRouter {
             state: Arc::new(state),
@@ -151,12 +151,13 @@ impl Default for Router {
 struct Plan {
     routes: Vec<BuiltRoute>,
     fallbacks: Vec<(Pattern, Chain)>,
-    checks: Vec<ArgumentCheck>,
+    checks: Vec<ChainCheck>,
     faults: Vec<BuildFault>,
 }
 
-/// What judges the arguments of a handler, once the state stands.
-struct ArgumentCheck {
+/// What judges the middleware of a route and the arguments of its handler, once the state stands.
+struct ChainCheck {
+    layers: Arc<Vec<Layer>>,
     check: Check,
     /// The pattern of the route, or the prefix of the group of a fallback.
     pattern: String,
@@ -190,6 +191,9 @@ impl Plan {
 
     fn add_route(&mut self, route: Route, prefix: &str, outer_layers: &[Layer]) {
         let shown = [prefix, &route.pattern].concat();
+        if let Some(fault) = route.fault {
+            self.faults.push(BuildFault::Redirect { pattern: shown.clone(), fault });
+        }
         let pattern = match Pattern::parse_below(prefix, &route.pattern) {
             Ok(pattern) => pattern,
             Err(fault) => {
@@ -197,15 +201,10 @@ impl Plan {
                 return;
             }
         };
-        let endpoint = match route.endpoint {
-            Ok(endpoint) => endpoint,
-            Err(fault) => {
-                self.faults.push(BuildFault::Redirect { pattern: shown, fault });
-                return;
-            }
-        };
-        self.checks.push(ArgumentCheck {
-            check: endpoint.check,
+        let layers = Arc::new([outer_layers, route.middleware.as_slice()].concat());
+        self.checks.push(ChainCheck {
+            layers: layers.clone(),
+            check: route.endpoint.check,
             pattern: pattern.text().to_string(),
             parameters: pattern.names(),
         });
@@ -221,10 +220,7 @@ impl Plan {
             found: RouteMatch::new(pattern.text(), route.name.map(|name| name.text)),
             pattern,
             methods: route.methods,
-            chain: Chain {
-                layers: Arc::new([outer_layers, route.middleware.as_slice()].concat()),
-                call: endpoint.call,
-            },
+            chain: Chain { layers, call: route.endpoint.call },
         });
     }
 
@@ -236,17 +232,30 @@ impl Plan {
                 return;
             }
         };
-        self.checks.push(ArgumentCheck {
+        let layers = Arc::new(layers.to_vec());
+        self.checks.push(ChainCheck {
+            layers: layers.clone(),
             check: endpoint.check,
             pattern: pattern.text().to_string(),
             parameters: Vec::new(),
         });
-        self.fallbacks.push((pattern, Chain { layers: Arc::new(layers.to_vec()), call: endpoint.call }));
+        self.fallbacks.push((pattern, Chain { layers, call: endpoint.call }));
     }
 
-    fn check_arguments(&mut self, state: &TypeMap) {
-        for ArgumentCheck { check, pattern, parameters } in &self.checks {
-            for reason in check(&mut RouteFacts::new(state, parameters)) {
+    /// Asks the middleware and the arguments in the order in which a request meets them, the global middleware once.
+    fn check_chains(&mut self, global: &[Layer], state: &TypeMap) {
+        let mut facts = RouteFacts::new(state);
+        for layer in global {
+            for reason in layer.check(&mut facts) {
+                self.faults.push(BuildFault::Middleware { pattern: None, reason });
+            }
+        }
+        for ChainCheck { layers, check, pattern, parameters } in &self.checks {
+            let mut facts = facts.of_route(parameters);
+            for reason in layers.iter().flat_map(|layer| layer.check(&mut facts)) {
+                self.faults.push(BuildFault::Middleware { pattern: Some(pattern.clone()), reason });
+            }
+            for reason in check(&mut facts) {
                 self.faults.push(BuildFault::Argument { pattern: pattern.clone(), reason });
             }
         }
@@ -339,6 +348,14 @@ pub enum BuildFault {
         /// Why.
         reason: String,
     },
+    /// A middleware can answer no request, by its own `Middleware::check`, such as one that needs what no middleware
+    /// before it gives.
+    Middleware {
+        /// The pattern of the route, or the prefix of the group of a fallback. `None` for a global middleware.
+        pattern: Option<String>,
+        /// Why.
+        reason: String,
+    },
     /// The target of `Routes::redirect` is refused.
     Redirect {
         /// The pattern of the route.
@@ -387,6 +404,12 @@ impl fmt::Display for BuildFault {
             BuildFault::TooManyStates => write!(f, "the patterns overlap in too many ways"),
             BuildFault::Argument { pattern, reason } => {
                 write!(f, "an argument of the handler of {:?} can never be given: {}", pattern, reason)
+            }
+            BuildFault::Middleware { pattern: Some(pattern), reason } => {
+                write!(f, "a middleware of {:?} can never run: {}", pattern, reason)
+            }
+            BuildFault::Middleware { pattern: None, reason } => {
+                write!(f, "a global middleware can never run: {}", reason)
             }
             BuildFault::Redirect { pattern, fault } => write!(f, "the redirect of {:?} is refused: {}", pattern, fault),
             BuildFault::NameUnused { name } => write!(f, "the name {:?} has no route", name),

@@ -2,10 +2,12 @@
 
 use std::collections::BTreeMap;
 
-use rattlebell__rattlevel_http::{BodyLimit, Bytes, Client, Form, Json, Multipart, Path, Reply, Request, Status, Text};
+use rattlebell__rattlevel_http::{
+    BodyLimit, Bytes, Client, Form, Json, Method, Multipart, Next, Path, Reply, Request, Response, Status, Text,
+};
 use rattlebell__serialize::{Deserialize, Serialize};
 
-use super::support::{client_of, faults_of, get, misfit, post, wait};
+use super::support::{client_of, faults_of, get, misfit, post, send_built, take_early, wait, BODY_TAKEN, TOO_LARGE};
 
 pub fn run() {
     forms();
@@ -14,6 +16,9 @@ pub fn run() {
     json_responses();
     plain_bodies();
     limits();
+    peeked_bodies();
+    limits_of_a_peek();
+    failed_peeks();
     arguments_that_never_come();
 }
 
@@ -158,6 +163,65 @@ fn limits() {
     }
 }
 
+/// Looks at the body twice, and leaves its length in a header.
+async fn peek_twice(mut request: Request, next: Next) -> rattlebell__rattlevel_http::Result<Response> {
+    let first = request.peek_body().await?.to_vec();
+    assert_eq!(request.peek_body().await?, first.as_slice());
+    Ok(next.run(request).await.with_header("x-peeked", first.len().to_string())?)
+}
+
+/// A handler reads the body that a middleware looked at, as if nobody had.
+fn peeked_bodies() {
+    let client = client_of(|routes| {
+        routes.middleware(peek_twice);
+        routes.post("/text", |Text(text): Text| async move { text });
+        routes.post("/form", |Form(account): Form<Account>| async move { account.name });
+        routes.get("/", || async { "no body" });
+    });
+    let reply = post(&client, "/text", "", b"twelve bytes");
+    assert_reply(&reply, 200, "twelve bytes");
+    assert_eq!(reply.header("x-peeked"), Some("12"));
+    assert_reply(&post(&client, "/form", FORM, b"name=Ada"), 200, "Ada");
+    assert_reply(&get(&client, "/"), 200, "no body");
+}
+
+fn limits_of_a_peek() {
+    let client = client_of(|routes| {
+        // The limit that stands before the peek counts for it, and the one behind it for the handler.
+        routes.post("/outer", |_: Text| async {}).middleware(BodyLimit::new(10)).middleware(peek_twice);
+        routes.post("/inner", |_: Text| async {}).middleware(peek_twice).middleware(BodyLimit::new(10));
+        routes.post("/taken", |_: Text| async {}).middleware(take_early).middleware(peek_twice);
+    });
+    for target in ["/outer", "/inner"] {
+        assert_eq!(post(&client, target, "", b"1234567890").status(), Status::NO_CONTENT, "{}", target);
+        assert_eq!(post(&client, target, "", b"12345678901").status(), Status::CONTENT_TOO_LARGE, "{}", target);
+    }
+    assert_eq!(post(&client, "/taken", "", b"a").status(), Status::INTERNAL_SERVER_ERROR);
+
+    let announced = Request::builder(Method::Post, "/outer").header("content-length", "11").body("a");
+    assert_eq!(send_built(&client, announced).status(), Status::CONTENT_TOO_LARGE);
+}
+
+/// A peek that failed takes nothing from the body, so no handler sees a part of it as the whole.
+fn failed_peeks() {
+    async fn ignore_a_failed_peek(mut request: Request, next: Next) -> Response {
+        assert!(request.peek_body().await.is_err());
+        next.run(request).await
+    }
+
+    let client = client_of(|routes| {
+        let echo = |Text(text): Text| async move { text };
+        routes
+            .post("/raised", echo)
+            .middleware(BodyLimit::new(3))
+            .middleware(ignore_a_failed_peek)
+            .middleware(BodyLimit::new(10));
+        routes.post("/kept", echo).middleware(BodyLimit::new(3)).middleware(ignore_a_failed_peek);
+    });
+    assert_reply(&post(&client, "/raised", "", b"four"), 200, "four");
+    assert_reply(&post(&client, "/kept", "", b"four"), 413, TOO_LARGE);
+}
+
 /// A second argument that reads the body, and a `Path` of a route without a parameter, are faults of the build.
 fn arguments_that_never_come() {
     let faults = faults_of(|routes| {
@@ -169,7 +233,7 @@ fn arguments_that_never_come() {
         routes.fallback(|_: Path<u8>| async {});
     });
     let count_of = |reason: &str| faults.iter().filter(|fault| fault.to_string().ends_with(reason)).count();
-    assert_eq!(count_of("two arguments read the body of the request"), 3, "{:?}", faults);
+    assert_eq!(count_of(BODY_TAKEN), 3, "{:?}", faults);
     assert_eq!(count_of("reads the parameters of the path, and the route has none"), 2, "{:?}", faults);
     assert_eq!(faults.len(), 5);
 }
