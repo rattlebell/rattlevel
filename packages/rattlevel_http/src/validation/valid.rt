@@ -1,0 +1,103 @@
+#![dialect(Rust)]
+
+//! The extractor that lets a handler run only for an input that fits.
+
+use std::lang::rust::native::{Eq, Hash, Ord, PartialEq, PartialOrd};
+
+use rattlebell__datetime::DateTime;
+use rattlebell__http_async::Status;
+use rattlebell__json::Value;
+
+use crate::accept::{choose_source, ErrorFormat, InputSource};
+use crate::clock::read_request_time;
+use crate::error::{Error, Result};
+use crate::extract::{read_fields, read_form, read_json, read_multipart, Extract, RouteFacts};
+use crate::fields::FieldTree;
+use crate::request::Request;
+use crate::validation::input::Input;
+use crate::validation::messages::refuse_input;
+use crate::validation::reading::Reading;
+
+/// The input of a request, once the client may submit it and it passed every rule.
+///
+/// ```
+/// async fn store(Valid(booking): Valid<StoreBooking>, State(rooms): State<Rooms>) -> Result<Redirect> {
+///     …
+/// }
+/// ```
+///
+/// - Who may submit it is asked first, before a byte of the body is read. A `false` is a 403.
+/// - A `GET` and a `HEAD` send it as the query. Any other request sends it as its body, by the `Content-Type`: JSON, a
+///   form, or `multipart/form-data` with files, which are kept in memory within the limit of the body. Any other type
+///   is a 415. A request without a body and a type sends an input without a field. The query of such a request is not
+///   read.
+/// - A body that is broken is a 400, and so is one of more than 1000 fields.
+/// - An input with faults is a 422 with all of them, up to 100, as `InputErrors` says. It stands in the extensions of
+///   the response, and for a client that wants a page it holds what it had filled in, in a form or a query alike.
+/// - An input without a fault that asks more than 1000 questions of async rules is a 413.
+///
+/// A field that the input does not name is passed over.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Valid<T>(pub T);
+
+/// What a request sent, before a type is read from it.
+enum Body {
+    Json(Value),
+    Fields(FieldTree),
+}
+
+impl<T: Input> Extract for Valid<T> {
+    fn check(facts: &mut RouteFacts<'_>) -> Result<(), String> {
+        let mut told = T::check_submitter(facts);
+        told.extend(facts.claim_body().err());
+        told.extend(T::check(facts));
+        // A state that two rules miss is one fault.
+        let mut faults: Vec<String> = Vec::new();
+        for fault in told {
+            if !faults.contains(&fault) {
+                faults.push(fault);
+            }
+        }
+        if faults.is_empty() { Ok(()) } else { Err(faults.join("; ")) }
+    }
+
+    #[unconfined]
+    async fn extract(request: &mut Request) -> Result<Valid<T>> {
+        if !T::admit(&mut *request).await? {
+            return Err(Error::of(Status::FORBIDDEN));
+        }
+        let source = choose_source(request.method(), request.headers().text("content-type"));
+        let wants_page = request.error_format() == ErrorFormat::Html;
+        let mut reading = Reading::new(DateTime::from_system_time(read_request_time()?)?, wants_page);
+        let value = match read_input(source, request).await? {
+            Body::Json(value) => reading.read_whole::<T, _>(&value),
+            Body::Fields(tree) => reading.read_whole::<T, _>(tree.view()),
+        };
+        let (mut faults, questions, old_input) = reading.into_parts();
+        questions.ask_all(&mut faults, &mut *request).await?;
+        let errors = faults.into_errors().with_old_input(old_input);
+        match value {
+            Some(value) if errors.faults().is_empty() => Ok(Valid(value)),
+            _ => Err(refuse_input(errors, request)),
+        }
+    }
+}
+
+/// Reads what the source holds, by the readers of the other extractors.
+#[unconfined]
+async fn read_input(source: InputSource, request: &mut Request) -> Result<Body> {
+    match source {
+        InputSource::Query => read_fields(request.query().unwrap_or("")).map(Body::Fields),
+        InputSource::Json => read_json(request).await.map(Body::Json),
+        InputSource::Form => read_form(request).await.map(Body::Fields),
+        InputSource::Multipart => read_multipart(request).await.map(Body::Fields),
+        InputSource::Nothing => {
+            let mut body = request.take_body()?;
+            match body.chunk().await? {
+                None => Ok(Body::Fields(FieldTree::new())),
+                Some(_) => Err(Error::of(Status::UNSUPPORTED_MEDIA_TYPE)),
+            }
+        }
+        InputSource::Unknown => Err(Error::of(Status::UNSUPPORTED_MEDIA_TYPE)),
+    }
+}
