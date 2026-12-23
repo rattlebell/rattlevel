@@ -1,0 +1,205 @@
+#![dialect(Rust)]
+
+//! In which order the services are built, and every reason why they cannot be.
+
+use std::any::{type_name, Any, TypeId};
+use std::collections::HashMap;
+use std::fmt;
+use std::lang::rust::native::{Eq, Hash, Ord, PartialEq, PartialOrd};
+
+/// The type of a service, and its name for a fault.
+#[derive(Clone, Copy)]
+pub struct ServiceKey {
+    pub(crate) id: TypeId,
+    pub(crate) name: &'static str,
+}
+
+impl ServiceKey {
+    /// The key of the type `T`.
+    pub(crate) fn of<T: Any>() -> ServiceKey {
+        ServiceKey { id: TypeId::of::<T>(), name: type_name::<T>() }
+    }
+}
+
+/// How long a service lives.
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum Lifetime {
+    /// As long as the application.
+    Single,
+    /// As long as a request.
+    Scoped,
+}
+
+/// A service as the order sees it.
+pub(crate) struct Node {
+    pub key: ServiceKey,
+    pub lifetime: Lifetime,
+    pub needs: Vec<ServiceKey>,
+}
+
+/// Why the services of an application cannot be built. A service is named by its type.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum ServiceFault {
+    /// Something needs a service that nobody registered.
+    Missing {
+        /// The type of the service.
+        service: String,
+        /// The service, the hook, or the tick that needs it.
+        needed_by: String,
+    },
+    /// Services that need each other in a circle, so that none can be the first. The one registered first stands first.
+    Cycle {
+        /// The types of the services. Where the circle is the only one through them, each needs the next.
+        services: Vec<String>,
+    },
+    /// A single service, a hook, or a tick needs a service that exists in a request alone.
+    ScopedOutsideRequest {
+        /// The type of the service.
+        service: String,
+        /// The service, the hook, or the tick that needs it.
+        needed_by: String,
+    },
+    /// Two services have one type. The package registers `Log`, `Context`, `RequestParts`, and the `Handle` of
+    /// `beasync` itself.
+    RegisteredTwice {
+        /// The type of the services.
+        service: String,
+    },
+}
+
+impl fmt::Display for ServiceFault {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            ServiceFault::Missing { service, needed_by } => {
+                write!(f, "{} needs the service {}, which nobody registered", needed_by, service)
+            }
+            ServiceFault::Cycle { services } => {
+                write!(f, "these services need each other in a circle: {}", services.join(", "))
+            }
+            ServiceFault::ScopedOutsideRequest { service, needed_by } => {
+                write!(f, "{} runs outside of a request and needs the scoped service {}", needed_by, service)
+            }
+            ServiceFault::RegisteredTwice { service } => write!(f, "the service {} is registered twice", service),
+        }
+    }
+}
+
+impl std::error::Error for ServiceFault {}
+
+/// Where each service stands, and in which order it is built. `places` and `steps` count only where there is no fault.
+pub(crate) struct ServiceOrder {
+    /// The place of the service of each type, the first one of a type registered twice.
+    pub places: HashMap<TypeId, usize>,
+    /// For the service at each place, the places of all it needs, directly or not, each after those it needs itself,
+    /// and its own place last.
+    pub steps: Vec<Vec<usize>>,
+    /// Every fault: first the types registered twice, then the needs of the services and those of the jobs, each in
+    /// the order they were registered, then the circles.
+    pub faults: Vec<ServiceFault>,
+}
+
+/// The order of the services. A job is what needs services outside of a request and is none itself, with its name.
+pub(crate) fn order_services(nodes: &[&Node], jobs: &[(&str, &[ServiceKey])]) -> ServiceOrder {
+    let mut faults = Vec::new();
+    let mut places: HashMap<TypeId, usize> = HashMap::new();
+    for (place, node) in nodes.iter().enumerate() {
+        if places.contains_key(&node.key.id) {
+            faults.push(ServiceFault::RegisteredTwice { service: node.key.name.to_string() });
+        } else {
+            places.insert(node.key.id, place);
+        }
+    }
+    let mut needs: Vec<Vec<usize>> = Vec::with_capacity(nodes.len());
+    for node in nodes {
+        let is_outside = node.lifetime == Lifetime::Single;
+        needs.push(find_needs(nodes, &places, node.key.name, &node.needs, is_outside, &mut faults));
+    }
+    // A job is needed by nobody, so what it needs changes no order.
+    for (name, needs_of_job) in jobs {
+        find_needs(nodes, &places, name, needs_of_job, true, &mut faults);
+    }
+    let steps: Vec<Vec<usize>> = (0..nodes.len()).map(|place| list_steps(&needs, place)).collect();
+    faults.extend(find_circles(nodes, &needs, &steps));
+    ServiceOrder { places, steps, faults }
+}
+
+/// The places of what `needed_by` needs, without those that are a fault.
+fn find_needs(
+    nodes: &[&Node],
+    places: &HashMap<TypeId, usize>,
+    needed_by: &str,
+    needs: &[ServiceKey],
+    is_outside: bool,
+    faults: &mut Vec<ServiceFault>,
+) -> Vec<usize> {
+    let mut found = Vec::new();
+    for need in needs {
+        let (service, needed_by) = (need.name.to_string(), needed_by.to_string());
+        let Some(place) = places.get(&need.id).copied() else {
+            faults.push(ServiceFault::Missing { service, needed_by });
+            continue;
+        };
+        if is_outside && nodes.get(place).is_some_and(|node| node.lifetime == Lifetime::Scoped) {
+            faults.push(ServiceFault::ScopedOutsideRequest { service, needed_by });
+            continue;
+        }
+        found.push(place);
+    }
+    found
+}
+
+/// The steps of `ServiceOrder` for one place. It keeps its own path, so that a long chain costs no stack.
+fn list_steps(needs: &[Vec<usize>], place: usize) -> Vec<usize> {
+    let mut is_seen = vec![false; needs.len()];
+    let mut steps = Vec::new();
+    // Each place on the way, and which of its needs comes next.
+    let mut path: Vec<(usize, usize)> = Vec::new();
+    if mark_seen(&mut is_seen, place) {
+        path.push((place, 0));
+    }
+    while let Some((user, next)) = path.last().copied() {
+        let Some(need) = needs.get(user).and_then(|needs| needs.get(next)).copied() else {
+            steps.push(user);
+            path.pop();
+            continue;
+        };
+        if let Some(last) = path.last_mut() {
+            last.1 += 1;
+        }
+        if mark_seen(&mut is_seen, need) {
+            path.push((need, 0));
+        }
+    }
+    steps
+}
+
+/// Marks the place, and says whether it was not before.
+fn mark_seen(is_seen: &mut [bool], place: usize) -> bool {
+    match is_seen.get_mut(place) {
+        Some(is_seen) if !*is_seen => {
+            *is_seen = true;
+            true
+        }
+        _ => false,
+    }
+}
+
+/// The services that need each other, each group once and told from its least place on.
+fn find_circles(nodes: &[&Node], needs: &[Vec<usize>], steps: &[Vec<usize>]) -> Vec<ServiceFault> {
+    let leads_to = |from: usize, to: usize| steps.get(from).is_some_and(|reached| reached.contains(&to));
+    let mut is_told = vec![false; nodes.len()];
+    let mut circles = Vec::new();
+    for (place, (needed, own_steps)) in needs.iter().zip(steps).enumerate() {
+        // The needs alone tell it, which spares a chain without a circle the look at each pair of its services.
+        if !needed.iter().any(|need| leads_to(*need, place)) || !mark_seen(&mut is_told, place) {
+            continue;
+        }
+        let mut services = Vec::new();
+        for member in own_steps.iter().rev().copied().filter(|step| leads_to(*step, place)) {
+            mark_seen(&mut is_told, member);
+            services.extend(nodes.get(member).map(|node| node.key.name.to_string()));
+        }
+        circles.push(ServiceFault::Cycle { services });
+    }
+    circles
+}

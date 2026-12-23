@@ -12,8 +12,9 @@ name is `rattlebell__<folder>`. They build on the packages of
 
 ## State
 
-- **The packages come one by one.** The first is [`rattlevel_http`](packages/rattlevel_http/README.md), which turns a
-  request into a response. The next is the application around it, which serves it.
+- **The packages come one by one.** [`rattlevel_http`](packages/rattlevel_http/README.md) turns a request into a
+  response. [`rattlevel_app`](packages/rattlevel_app/README.md) is the application around it, which serves it.
+  [`examples/hello`](examples/hello/src/main.rt) shows both. Next come the validation of input and the database.
 - **No contracts and no proofs so far.** No function states a contract, so no theorem covers what it returns, also
   where `bell check`, the verified build of bell, accepts the package. Contracts and proofs come as later versions of
   each package, and the README of each package says what that means for a caller today.
@@ -56,11 +57,12 @@ hold applies to it here. What a package takes from the registry is held, which r
 | `packages/<name>`                 | a package: manifest, `LICENSE`, `README.md`, `CHANGELOG.md`, `src/`, `proofs/Lib.antt` |
 | `tests`                           | `rattlevel_tests`, the one private test program of every package                       |
 | `tests/src/<name>.rt`             | the checks of one package, with a submodule per part of it in `tests/src/<name>/`      |
-| `examples/<name>`                 | a private program that shows the packages at work                                      |
+| `examples/<name>`                 | a private program that shows the packages at work, and checks itself                   |
 | `proofs/Lib.antt`                 | the default tactic of the verified build, which each package carries a copy of         |
 | `scripts/check.sh`                | the check that builds and tests, the same on a machine and in CI                       |
 | `scripts/check-verified-build.sh` | the verified build of every package and every program, the same on a machine and in CI |
 | `scripts/check-modules.mjs`       | the check that refuses a circle of modules in a package, with its test                |
+| `scripts/check-processes.mjs`     | the check of how a process with an application starts, and ends by a signal           |
 | `scripts/release`                 | the changelog and the title check of a pull request, with their tests                  |
 | `package.json`                    | pins the bell that builds, tests, and publishes, on every machine and in CI            |
 | `.tool-versions`                  | pins Node.js and pnpm                                                                  |
@@ -81,7 +83,8 @@ pnpm run check
 `pnpm-lock.yaml` holds the integrity of bell.
 
 `pnpm run check` is `scripts/check.sh`, whose header says what it holds. bell runs no `#[test]` functions, so the tests
-are a program: the first failed assertion ends it. It opens sockets on the loopback interface alone.
+are a program: the first failed assertion ends it. It opens sockets on the loopback interface alone. On another machine
+than x86-64 Linux, `scripts/check-processes.mjs` is left out, and CI runs it.
 
 The verified build is a second check:
 
@@ -89,9 +92,10 @@ The verified build is a second check:
 scripts/check-verified-build.sh
 ```
 
-The header of the script says what it runs. It needs Docker on an x86-64 machine with AVX2, and fetches the toolchain
-and its proof kit, about 450 MB, on each run; [Checking](https://rattlebell.com/docs/checking) says what the build costs
-the machine. On another machine, the run of CI on your pull request gives the verdict.
+The header of the script says what it runs. It needs Docker on an x86-64 machine with AVX2 and about 13 GB of free disk,
+and fetches the toolchain and its proof kit, about 450 MB, for each program;
+[Checking](https://rattlebell.com/docs/checking) says what the build costs the machine. On another machine, the run of
+CI on your pull request gives the verdict.
 
 ## Releasing a package
 

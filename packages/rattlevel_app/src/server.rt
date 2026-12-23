@@ -1,0 +1,226 @@
+#![dialect(Rust)]
+
+//! The accept loop of an application.
+//!
+//! `serve` of `http_async` tells its handler nothing of the peer, so each connection here gets a `serve` of its own,
+//! over a listener that gives that one socket. The loop around it has the rules of the one in `http_async`. A `serve`
+//! there that hands the peer to its handler makes this module needless.
+
+use std::future::{pending, Future};
+use std::io;
+use std::net::SocketAddr;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use beasync::sync::{oneshot, Semaphore};
+use beasync::time::sleep;
+use beasync::{race, yield_now, Either, Handle};
+use rattlebell__http_async::accepting::{judge_accept_error, Retry};
+use rattlebell__http_async::{self as http_async, serve, Incoming, Listener, Settings, Socket};
+use rattlebell__rattlevel_http::{Boxed, Dispatcher, Request};
+
+use crate::log::Log;
+use crate::sockets::AppListener;
+use crate::tasks::Tasks;
+use crate::trace::HTTP;
+
+/// How long the server waits after an accept that failed for a want of files, memory, or a network. It is no
+/// `Duration`, since the verified build refuses a `const` whose value calls a function.
+const ACCEPT_PAUSE_MILLIS: u64 = 100;
+
+/// Answers the requests of all connections by the dispatcher until `stop` is ready.
+///
+/// It then takes no new connection, and has each connection finish the request that runs or arrives, for at most
+/// `Deadlines::stop`. It cancels the rest, and returns once every request has ended or is dropped. It does the same and
+/// gives the error where the listener breaks. Dropped before it is ready, it cancels every connection.
+///
+/// `Limits::body` of the settings does not count, since the body of a request has a limit of its own, which a route can
+/// raise.
+#[unconfined]
+pub(crate) async fn serve_connections<L: AppListener, P: Future>(
+    handle: &Handle,
+    settings: Settings,
+    listener: L,
+    dispatcher: &Dispatcher,
+    log: &Log,
+    stop: P,
+) -> io::Result<()> {
+    let stopping = Arc::new(Semaphore::new(0));
+    let mut site = Site { handle: handle.clone(), settings, dispatcher: dispatcher.clone(), stopping };
+    site.settings.limits.body = u64::MAX;
+    let mut connections = Tasks::new();
+    let log = log.named(HTTP);
+    let outcome = match race(stop, accept_all(&site, &listener, &log, &mut connections)).await {
+        Either::First(_) => Ok(()),
+        Either::Second(error) => Err(error),
+    };
+    // In this order a client whose connection is refused knows that every later answer says `Connection: close`.
+    site.stopping.close();
+    drop(listener);
+    // The `serve` of each connection holds the deadline, and cancels its request there.
+    connections.join().await;
+    outcome
+}
+
+/// What each connection needs.
+#[derive(Clone)]
+struct Site {
+    handle: Handle,
+    settings: Settings,
+    dispatcher: Dispatcher,
+    /// Closed, it tells every connection that the server stops.
+    stopping: Arc<Semaphore>,
+}
+
+/// Accepts until the listener breaks, and gives its error.
+#[unconfined]
+async fn accept_all<L: AppListener>(site: &Site, listener: &L, log: &Log, connections: &mut Tasks) -> io::Error {
+    let seats = Arc::new(Semaphore::new(site.settings.connections));
+    loop {
+        let seat = Seat::take(&seats).await;
+        match listener.accept().await {
+            Ok(socket) => {
+                // A connection without a peer has ended before it began.
+                if let Ok(peer) = L::peer_of(&socket) {
+                    connections.add(site.handle.spawn(run_connection(seat, site.clone(), socket, peer)));
+                }
+            }
+            Err(error) => match judge_accept_error(&error) {
+                Retry::AtOnce => {}
+                Retry::AfterPause => {
+                    log.with("error", error.to_string()).warn("the server accepts no connection for a moment");
+                    sleep(&site.handle, Duration::from_millis(ACCEPT_PAUSE_MILLIS)).await;
+                }
+                Retry::Never => return error,
+            },
+        }
+        // A queue that is never empty would hold the worker, since beasync has no budget of its own.
+        yield_now().await;
+    }
+}
+
+/// Serves one connection until it ends or the server stops. The seat comes first, so it is free only once the socket is
+/// closed.
+#[unconfined]
+async fn run_connection<S: Socket>(_seat: Seat, site: Site, socket: S, peer: SocketAddr) {
+    let (ended, ending) = oneshot::channel::<()>();
+    let word = StopWord { given: site.stopping.clone(), passed_on: Arc::new(Semaphore::new(0)) };
+    let single = Single { socket: Mutex::new(Some(Held { socket, _ended: ended })), word: word.clone() };
+    let dispatcher = site.dispatcher;
+    let answer = move |request: http_async::Request<Incoming>| answer(dispatcher.clone(), request, peer, word.clone());
+    let stopping = site.stopping;
+    let stop = async move {
+        // `serve` polls `stop` before it accepts, so one that is ready at once would drop the socket unread.
+        yield_now().await;
+        race(ending, stopping.acquire()).await;
+    };
+    // Its error is that of the listener, which has none.
+    let _ = serve(&site.handle, site.settings, single, answer, stop).await;
+}
+
+#[unconfined]
+fn answer(
+    dispatcher: Dispatcher,
+    request: http_async::Request<Incoming>,
+    peer: SocketAddr,
+    word: StopWord,
+) -> Boxed<http_async::Response<http_async::Body>> {
+    Box::pin(async move {
+        let response = dispatcher.answer(Request::from_wire(request, peer)).await.into_wire();
+        word.settle().await;
+        response
+    })
+}
+
+/// The word that the server stops, on its way to the `serve` of one connection.
+#[derive(Clone)]
+struct StopWord {
+    /// Closed once the server stops.
+    given: Arc<Semaphore>,
+    /// Closed once the `serve` of the connection knows it.
+    passed_on: Arc<Semaphore>,
+}
+
+impl StopWord {
+    /// Once the server stops, waits until the `serve` of the connection knows it, which may have had no turn since. It
+    /// writes `Connection: close` only then, and a client without it would send a next request into the end.
+    #[unconfined]
+    async fn settle(&self) {
+        if self.given.is_closed() {
+            let _ = self.passed_on.acquire().await;
+        }
+    }
+}
+
+/// The socket of one connection, which tells its end by its drop.
+struct Held<S> {
+    socket: S,
+    _ended: oneshot::Sender<()>,
+}
+
+impl<S: Socket> Socket for Held<S> {
+    #[unconfined]
+    async fn read(&self, buffer: &mut [u8]) -> io::Result<usize> {
+        self.socket.read(buffer).await
+    }
+
+    #[unconfined]
+    async fn write(&self, bytes: &[u8]) -> io::Result<usize> {
+        self.socket.write(bytes).await
+    }
+
+    #[unconfined]
+    async fn shutdown(&self) -> io::Result<()> {
+        self.socket.shutdown().await
+    }
+}
+
+/// A listener that gives its one connection, and then none.
+struct Single<S> {
+    socket: Mutex<Option<S>>,
+    word: StopWord,
+}
+
+impl<S> Drop for Single<S> {
+    /// `serve` drops its listener right after it told its connection of the stop.
+    #[unconfined]
+    fn drop(&mut self) {
+        self.word.passed_on.close();
+    }
+}
+
+impl<S: Socket> Listener for Single<S> {
+    type Socket = S;
+
+    #[unconfined]
+    async fn accept(&self) -> io::Result<S> {
+        let socket = self.socket.lock().ok().and_then(|mut socket| socket.take());
+        match socket {
+            Some(socket) => Ok(socket),
+            None => pending().await,
+        }
+    }
+}
+
+/// The place of one connection under `Settings::connections`, free again once it is dropped.
+struct Seat {
+    seats: Arc<Semaphore>,
+}
+
+impl Seat {
+    #[unconfined]
+    async fn take(seats: &Arc<Semaphore>) -> Seat {
+        // Nobody closes the seats, so the wait ends with a permit.
+        if let Ok(permit) = seats.acquire().await {
+            permit.forget();
+        }
+        Seat { seats: seats.clone() }
+    }
+}
+
+impl Drop for Seat {
+    #[unconfined]
+    fn drop(&mut self) {
+        self.seats.add_permits(1);
+    }
+}
