@@ -6,4 +6,4 @@ What changed for a user of `rattlebell__rattlevel_http` in each release, the new
 
 ### Features
 
-- add the package rattlebell__rattlevel_http (#2)
+- add the package rattlebell__rattlevel_http (#2, #3)
