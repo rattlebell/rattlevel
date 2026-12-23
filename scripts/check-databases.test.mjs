@@ -18,9 +18,9 @@ case $command in
   run)
     sleep "\${START_SECONDS:-0}"
     while [ "$1" != --cidfile ]; do shift; done
-    printf '%s' "\${*: -1}" | tr ':' '-' >"$2"
+    printf '%s' "\${*: -1}" | tr ':/' '-.' >"$2"
     ;;
-  inspect) printf '%s\\n' "\${*: -1}" | sed 's/-/:/' ;;
+  inspect) printf '%s\\n' "\${*: -1}" | sed 's/^postgis\\./postgis\\//; s/-/:/' ;;
   exec)
     [ -z "\${IS_SERVER_SILENT:-}" ] || exit 1
     input=$(cat)
@@ -52,7 +52,7 @@ done
 
 const workflow = `
       postgres_newest:
-        image: postgres:18
+        image: postgis/postgis:18-3.6
       mysql_newest:
         image: mysql:9
 `;
@@ -116,10 +116,10 @@ describe('check-databases.sh', () =>
 
       assert.deepEqual({ stderr, hasPassed }, { stderr: '', hasPassed: true });
       assert.equal(countPassed('sqlite 3.45.1'), 1);
-      assert.equal(countPassed('postgres:18 after set '), 2);
+      assert.equal(countPassed('postgis/postgis:18-3.6 after set '), 2);
       assert.equal(countPassed('mysql:9 after set '), 3);
-      assert.deepEqual(readCommands('run'), ['run postgres:18', 'run mysql:9']);
-      assert.deepEqual(readCommands('rm').sort(), ['rm mysql-9', 'rm postgres-18']);
+      assert.deepEqual(readCommands('run'), ['run postgis/postgis:18-3.6', 'run mysql:9']);
+      assert.deepEqual(readCommands('rm').sort(), ['rm mysql-9', 'rm postgis.postgis-18-3.6']);
       // A sed of BSD would have written the line break between two statements as a letter.
       assert.deepEqual(readCommands('create'), Array(2).fill('create database rattlevel_query;'));
     });
@@ -165,14 +165,14 @@ describe('check-databases.sh', () =>
     {
       name: 'while a container starts',
       environment: { START_SECONDS: '0.5' },
-      commands: ['run postgres:18'],
-      removed: ['rm postgres-18'],
+      commands: ['run postgis/postgis:18-3.6'],
+      removed: ['rm postgis.postgis-18-3.6'],
     },
     {
       name: 'before the servers answer',
       environment: { IS_SERVER_SILENT: 'true' },
-      commands: ['inspect postgres-18', 'inspect mysql-9'],
-      removed: ['rm postgres-18', 'rm mysql-9'],
+      commands: ['inspect postgis.postgis-18-3.6', 'inspect mysql-9'],
+      removed: ['rm postgis.postgis-18-3.6', 'rm mysql-9'],
     },
   ];
 

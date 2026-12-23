@@ -13,6 +13,11 @@ use crate::value::{MySqlParameter, PostgresParameter, SqliteParameter, Value};
 const MAX_POSTGRES_INDEX: u32 = 2_147_483_647;
 /// What says that hexadecimal digits are a text on MySQL and MariaDB.
 const MYSQL_TEXT: &str = "_utf8mb4 ";
+/// The marks MySQL and MariaDB escape as they write an expression anew.
+const MYSQL_ESCAPED: [char; 6] = ['\'', '\\', '\0', '\n', '\r', '\u{1a}'];
+
+/// `quote_text` or `quote_kept_text`, which differ on MySQL and MariaDB alone.
+pub(crate) type QuoteText = fn(&str, Dialect) -> Result<String, BuildError>;
 
 /// `text` as a literal that means the same in every quoting mode of the server.
 ///
@@ -34,19 +39,36 @@ pub(crate) fn quote_text(text: &str, dialect: Dialect) -> Result<String, BuildEr
     })
 }
 
+/// `text` as an operand of an expression the database keeps, such as that of a check.
+///
+/// MySQL and MariaDB write such an expression anew, with escapes, and read them in the mode of whoever opens the
+/// table. So a text with a mark they escape is written in hexadecimal digits, which they keep. `convert` alone
+/// would compare by a collation of its own, and the functions of JSON around it let that of the other side win, as
+/// a literal does.
+pub(crate) fn quote_kept_text(text: &str, dialect: Dialect) -> Result<String, BuildError> {
+    if dialect.is_mysql_like() && text.contains(MYSQL_ESCAPED) {
+        let digits = quote_bytes(text.as_bytes());
+        return Ok(format!("json_unquote(json_quote(convert({} using utf8mb4)))", digits));
+    }
+    quote_text(text, dialect)
+}
+
 /// `text` as one of the texts of an `enum` of MySQL and MariaDB, which are texts whatever stands before them.
 pub(crate) fn quote_enum_text(text: &str, dialect: Dialect) -> Result<String, BuildError> {
+    if text.ends_with(' ') {
+        return Err(BuildError::UnfitValue { fault: ValueFault::TrailingBlankInEnum, dialect });
+    }
     let quoted = quote_text(text, dialect)?;
     Ok(quoted.strip_prefix(MYSQL_TEXT).map(String::from).unwrap_or(quoted))
 }
 
-/// `value` as a literal that is what the bound value would be.
-pub(crate) fn quote_value(value: &Value, dialect: Dialect) -> Result<String, BuildError> {
+/// `value` as a literal that is what the bound value would be, with each text as `quote` writes it.
+pub(crate) fn quote_value(value: &Value, dialect: Dialect, quote: QuoteText) -> Result<String, BuildError> {
     let refuse = |fault| BuildError::UnfitValue { fault, dialect };
     match dialect {
         Dialect::Postgres => quote_postgres(&PostgresParameter::of(value).map_err(refuse)?),
         Dialect::MySql | Dialect::MariaDb => {
-            quote_mysql(&MySqlParameter::of(value).map_err(refuse)?, dialect)
+            quote_mysql(&MySqlParameter::of(value).map_err(refuse)?, dialect, quote)
         }
         Dialect::Sqlite => quote_sqlite(&SqliteParameter::of(value).map_err(refuse)?),
     }
@@ -76,7 +98,7 @@ fn quote_postgres(parameter: &PostgresParameter) -> Result<String, BuildError> {
 }
 
 /// Dates and times are texts, since MySQL refuses their own literals as a default.
-fn quote_mysql(parameter: &MySqlParameter, dialect: Dialect) -> Result<String, BuildError> {
+fn quote_mysql(parameter: &MySqlParameter, dialect: Dialect, quote: QuoteText) -> Result<String, BuildError> {
     Ok(match parameter {
         MySqlParameter::Null => String::from("null"),
         MySqlParameter::Int(value) => value.to_string(),
@@ -84,7 +106,7 @@ fn quote_mysql(parameter: &MySqlParameter, dialect: Dialect) -> Result<String, B
         // Without an exponent it would be a decimal.
         MySqlParameter::Double(value) => format!("{:e}", value),
         MySqlParameter::Decimal(value) => value.to_string(),
-        MySqlParameter::Text(value) => quote_text(value, dialect)?,
+        MySqlParameter::Text(value) => quote(value, dialect)?,
         MySqlParameter::Bytes(value) => quote_bytes(value),
         MySqlParameter::Date(value) => format!("'{}'", value),
         MySqlParameter::Time(value) => format!("'{}'", value),
@@ -174,12 +196,12 @@ impl JsonPath {
         Ok((before, after))
     }
 
-    /// The literals of the paths that lead to the value one after the other, such as `'$."address"[1]'`, as the
-    /// other databases take them.
+    /// The paths that lead to the value one after the other, such as `$."address"[1]`, as the other databases
+    /// take them.
     ///
     /// MySQL and MariaDB read item 0 of a value that is no array as the value itself, but `[*]` as nothing. So
     /// a path ends there with all items, and the next one takes the first of them.
-    pub(crate) fn quote_paths(&self, dialect: Dialect) -> Result<Vec<String>, BuildError> {
+    pub(crate) fn build_paths(&self, dialect: Dialect) -> Result<Vec<String>, BuildError> {
         let mut paths = Vec::new();
         let mut path = String::from("$");
         for step in &self.steps {
@@ -187,13 +209,13 @@ impl JsonPath {
                 JsonStep::Key(key) => path.push_str(&format!(".{}", quote_key(key, dialect)?)),
                 JsonStep::Index(0) if dialect.is_mysql_like() => {
                     path.push_str("[*]");
-                    paths.push(quote_text(&path, dialect)?);
+                    paths.push(path);
                     path = String::from("$[0]");
                 }
                 JsonStep::Index(index) => path.push_str(&format!("[{}]", index)),
             }
         }
-        paths.push(quote_text(&path, dialect)?);
+        paths.push(path);
         Ok(paths)
     }
 }

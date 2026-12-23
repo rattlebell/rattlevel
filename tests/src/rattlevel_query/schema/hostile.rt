@@ -1,18 +1,36 @@
 //! Names and texts of a definition that try to become SQL. No database binds a value there, so the quotes are the
 //! whole defence, in each mode of a server.
 
+use rattlebell__json as json;
 use rattlebell__rattlevel_query::schema::{
     alter, check, columns, create, enumeration, index, integer, string, text, CreateTable,
 };
 use rattlebell__rattlevel_query::{
-    col, count_rows, set, table, Assignments, BuildError, DatabaseEnum, Dialect, Expr, Feature, ValueFault,
+    all, col, count_rows, set, table, Assignments, BuildError, DatabaseEnum, Dialect, Expr, Feature, Statement,
+    ValueFault,
 };
 
-use crate::rattlevel_query::case::Case;
+use crate::rattlevel_query::case::{Case, MYSQL_LIKE};
 use crate::rattlevel_query::hostile::{COLUMN, TABLE, TEXTS};
+use crate::rattlevel_query::schema::assert_refused;
 
 pub fn cases() -> Vec<Case> {
-    vec![names(), texts(), comments(), variants(), zero_byte(), rebuilt_names()]
+    vec![names(), texts(), kept_texts(), kept_json_key(), comments(), variants(), zero_byte(), rebuilt_names()]
+}
+
+pub fn run() {
+    let change = create("t").add(enumeration::<Trailing>("a"));
+    assert_refused(
+        &change,
+        |dialect| BuildError::UnfitValue { fault: ValueFault::TrailingBlankInEnum, dialect },
+        &MYSQL_LIKE,
+    );
+}
+
+#[derive(Debug, Clone, Copy, DatabaseEnum)]
+enum Trailing {
+    #[database(rename = "blank ")]
+    Blank,
 }
 
 /// The texts of an enum that a check or a type holds.
@@ -20,7 +38,7 @@ pub fn cases() -> Vec<Case> {
 enum Hostile {
     #[database(rename = "it's")]
     Quote,
-    #[database(rename = "\\'); drop table t; -- ")]
+    #[database(rename = "\\'); drop table t; -- x")]
     Backslash,
     #[database(rename = "\"`? $1 \u{e9}")]
     Marks,
@@ -43,7 +61,8 @@ fn names() -> Case {
         )
         .mysql(&format!(
             "create table `we\"ird``'\\ na;me` (`it\"s ``a\\ 'col--umn` varchar(40), \
-             index `in``de\"x' --` (`it\"s ``a\\ 'col--umn`), {}_utf8mb4 x'5c27206f722031203d2031202d2d20'))",
+             index `in``de\"x' --` (`it\"s ``a\\ 'col--umn`), \
+             {}json_unquote(json_quote(convert(x'5c27206f722031203d2031202d2d20' using utf8mb4)))))",
             check
         ))
         .sqlite(&format!(
@@ -68,42 +87,128 @@ fn texts() -> Case {
         table.add(string(format!("c{}", index), 40).default(*default))
     };
     let change = TEXTS.iter().enumerate().fold(create("t").add(integer("id")), columns);
-    let answer = |quote: fn(&str) -> String| {
-        let columns = TEXTS.iter().enumerate().map(|(index, default)| {
-            format!("`c{}` varchar(40) not null default {}", index, quote(default))
-        });
-        format!("create table `t` (`id` integer not null, {})", columns.collect::<Vec<String>>().join(", "))
-    };
-    let double = |text: &str| format!("'{}'", text.replace('\'', "''"));
-    let mysql = answer(|text| match text.contains('\\') {
-        true => format!("_utf8mb4 x'{}'", rattlebell__hex::encode(text.as_bytes())),
-        false => format!("'{}'", text.replace('\'', "''")),
-    });
-    Case::change("hostile texts as defaults", change)
-        .postgres(
-            &answer(|text| {
-                let quoted = text.replace('\'', "''");
-                match text.contains('\\') {
-                    true => format!("E'{}'", quoted.replace('\\', "\\\\")),
-                    false => format!("'{}'", quoted),
-                }
-            })
-            .replace("`c", "\"c")
-            .replace("` varchar", "\" varchar")
-            .replace("`t`", "\"t\"")
-            .replace("`id`", "\"id\""),
-        )
-        .mysql(&mysql.replace("integer", "int"))
-        .sqlite(&answer(double))
-        .then(|dialect| table("t").insert([set! { id: 1 }]).build(dialect))
-        .then(|dialect| {
-            let same = TEXTS.iter().enumerate().map(|(index, text)| {
-                let column: Expr<String> = Expr::column([format!("c{}", index).as_str()]);
-                column.eq(*text)
-            });
-            table("t").select(count_rows()).filter(rattlebell__rattlevel_query::all(same)).build(dialect)
+    let answer = |mark: char, integer: &str, quote: Quote| {
+        table_of_texts(mark, integer, &|index, text| {
+            vec![format!("{0}c{1}{0} varchar(40) not null default {2}", mark, index, quote(text))]
         })
+    };
+    Case::change("hostile texts as defaults", change)
+        .postgres(&answer('"', "integer", quote_for_postgres))
+        .mysql(&answer('`', "int", quote_for_mysql))
+        .sqlite(&answer('`', "integer", double_quotes))
+        .then(|dialect| table("t").insert([set! { id: 1 }]).build(dialect))
+        .then(count_same_texts)
         .rows("1")
+}
+
+/// Both a default of such a column and a check are expressions on MySQL and MariaDB, which keep each as they
+/// write it anew.
+fn kept_texts() -> Case {
+    let columns = |table: CreateTable, (index, default): (usize, &&'static str)| {
+        let name = format!("c{}", index);
+        let column: Expr<String> = Expr::column([name.as_str()]);
+        table.add(text(name).default(*default)).add(check(format!("is{}", index), column.eq(*default)))
+    };
+    let change = TEXTS.iter().enumerate().fold(create("t").add(integer("id")), columns);
+    let postgres = |mark: char, quote: Quote| {
+        table_of_texts(mark, "integer", &|index, text| {
+            let text = quote(text);
+            vec![
+                format!("{0}c{1}{0} text not null default {2}", mark, index, text),
+                format!("constraint {0}is{1}{0} check ({0}c{1}{0} = {2})", mark, index, text),
+            ]
+        })
+    };
+    let mysql = table_of_texts('`', "int", &|index, text| {
+        let text = match text.contains(['\'', '\\', '\n']) {
+            true => {
+                let digits = rattlebell__hex::encode(text.as_bytes());
+                format!("json_unquote(json_quote(convert(x'{}' using utf8mb4)))", digits)
+            }
+            false => format!("'{}'", text),
+        };
+        vec![
+            format!("`c{}` longtext not null default ({})", index, text),
+            format!("constraint `is{0}` check (`c{0}` = {1})", index, text),
+        ]
+    });
+    Case::change("hostile texts in expressions of a table", change)
+        .postgres(&postgres('"', quote_for_postgres))
+        .mysql(&mysql)
+        .sqlite(&postgres('`', double_quotes))
+        .then(|dialect| table("t").insert([set! { id: 1 }]).build(dialect))
+        .then(count_same_texts)
+        .rows("1")
+}
+
+type Quote = fn(&str) -> String;
+
+/// The statement of a table `t` that has first the columns and then the constraints `write` answers for each of
+/// the texts.
+fn table_of_texts(mark: char, integer: &str, write: &dyn Fn(usize, &str) -> Vec<String>) -> String {
+    let parts: Vec<Vec<String>> = TEXTS.iter().enumerate().map(|(index, text)| write(index, text)).collect();
+    let kinds = 0..parts.iter().map(Vec::len).max().unwrap_or(0);
+    let parts: Vec<String> = kinds.flat_map(|kind| parts.iter().map(move |parts| parts[kind].clone())).collect();
+    format!("create table {0}t{0} ({0}id{0} {1} not null, {2})", mark, integer, parts.join(", "))
+}
+
+fn double_quotes(text: &str) -> String {
+    format!("'{}'", text.replace('\'', "''"))
+}
+
+fn quote_for_postgres(text: &str) -> String {
+    match text.contains('\\') {
+        true => format!("E{}", double_quotes(text).replace('\\', "\\\\")),
+        false => double_quotes(text),
+    }
+}
+
+fn quote_for_mysql(text: &str) -> String {
+    match text.contains('\\') {
+        true => format!("_utf8mb4 x'{}'", rattlebell__hex::encode(text.as_bytes())),
+        false => double_quotes(text),
+    }
+}
+
+/// How many rows hold each of the texts, as the application binds it.
+fn count_same_texts(dialect: Dialect) -> Result<Statement, BuildError> {
+    let same = TEXTS.iter().enumerate().map(|(index, text)| {
+        let column: Expr<String> = Expr::column([format!("c{}", index).as_str()]);
+        column.eq(*text)
+    });
+    table("t").select(count_rows()).filter(all(same)).build(dialect)
+}
+
+/// The path to the key is a text of an expression too.
+fn kept_json_key() -> Case {
+    let document: Expr<json::Value> = Expr::column("a");
+    let found = document.json().at("it's\\").as_text();
+    let change = create("t")
+        .add(rattlebell__rattlevel_query::schema::json("a"))
+        .add(string("b", 9).generated_stored(found));
+    let part = "json_extract(`a`, json_unquote(json_quote(convert(x'242e22697427735c5c22' using utf8mb4))))";
+    Case::change("a hostile JSON key in a stored column", change)
+        .postgres(
+            "create table \"t\" (\"a\" jsonb not null, \"b\" varchar(9) generated always as \
+             (case when jsonb_typeof((\"a\" -> E'it''s\\\\')) = 'string' then (\"a\" -> E'it''s\\\\') #>> '{}' end) \
+             stored)",
+        )
+        .mysql(&format!(
+            "create table `t` (`a` json not null, `b` varchar(9) generated always as \
+             (case when json_type({0}) = 'STRING' then json_unquote({0}) end) stored)",
+            part
+        ))
+        .sqlite(
+            "create table `t` (`a` text not null, `b` varchar(9) generated always as \
+             (case when json_type(`a`, '$.\"it''s\\\\\"') = 'text' then json_extract(`a`, '$.\"it''s\\\\\"') end) \
+             stored)",
+        )
+        .then(|dialect| {
+            let document = json::parse("{\"it's\\\\\": \"found\"}").unwrap();
+            table("t").insert([set! { a: document }]).build(dialect)
+        })
+        .then(|dialect| table("t").select("b").build(dialect))
+        .rows("found")
 }
 
 fn comments() -> Case {
@@ -126,16 +231,16 @@ fn variants() -> Case {
     let change = create("t").add(enumeration::<Hostile>("a").default(Hostile::Backslash));
     Case::change("hostile texts of an enum", change)
         .postgres(
-            "create table \"t\" (\"a\" text not null default E'\\\\''); drop table t; -- ' \
-             constraint \"t_a_enum\" check (\"a\" in ('it''s', E'\\\\''); drop table t; -- ', '\"`? $1 \u{e9}')))",
+            "create table \"t\" (\"a\" text not null default E'\\\\''); drop table t; -- x' \
+             constraint \"t_a_enum\" check (\"a\" in ('it''s', E'\\\\''); drop table t; -- x', '\"`? $1 \u{e9}')))",
         )
         .mysql(
-            "create table `t` (`a` enum('it''s', x'5c27293b2064726f70207461626c6520743b202d2d20', \
-             '\"`? $1 \u{e9}') not null default _utf8mb4 x'5c27293b2064726f70207461626c6520743b202d2d20')",
+            "create table `t` (`a` enum('it''s', x'5c27293b2064726f70207461626c6520743b202d2d2078', \
+             '\"`? $1 \u{e9}') not null default _utf8mb4 x'5c27293b2064726f70207461626c6520743b202d2d2078')",
         )
         .sqlite(
-            "create table `t` (`a` text not null default '\\''); drop table t; -- ' \
-             constraint `t_a_enum` check (`a` in ('it''s', '\\''); drop table t; -- ', '\"`? $1 \u{e9}')))",
+            "create table `t` (`a` text not null default '\\''); drop table t; -- x' \
+             constraint `t_a_enum` check (`a` in ('it''s', '\\''); drop table t; -- x', '\"`? $1 \u{e9}')))",
         )
         .then(|dialect| {
             let rows = VARIANTS.map(|variant| set! { a: variant });
@@ -150,7 +255,10 @@ fn zero_byte() -> Case {
     let fault = |dialect| BuildError::UnfitValue { fault: ValueFault::ZeroByte, dialect };
     Case::change("a default with a zero byte", change)
         .refused(Dialect::Postgres, fault(Dialect::Postgres))
-        .mysql("create table `t` (`id` int not null, `a` longtext not null default (_utf8mb4 x'610062'))")
+        .mysql(
+            "create table `t` (`id` int not null, `a` longtext not null \
+             default (json_unquote(json_quote(convert(x'610062' using utf8mb4)))))",
+        )
         .refused(Dialect::Sqlite, fault(Dialect::Sqlite))
         .then(|dialect| table("t").insert([set! { id: 1 }]).build(dialect))
         .then(|dialect| table("t").select(count_rows()).filter(col("a").eq("a\0b")).build(dialect))
