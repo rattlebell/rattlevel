@@ -1,0 +1,168 @@
+#![dialect(Rust)]
+
+//! Work that goes on after the response, and that the stop of the application waits for.
+
+use std::future::Future;
+use std::mem;
+use std::sync::{Arc, Mutex, Weak};
+
+use beasync::Handle;
+use rattlebell__rattlevel_http::{Boxed, Result};
+
+use crate::log::{describe_error, Log};
+use crate::seats::{Seat, Seats};
+use crate::tasks::Tasks;
+
+/// What the lines of the work have as their target.
+const BACKGROUND: &str = "background";
+
+/// How much work runs at once, so that a flood of requests fills no memory.
+const MAX_WORK: usize = 1024;
+
+/// Work that a request, a hook, or a tick leaves to go on by itself, such as a mail that the answer need not wait for.
+/// It is a service that the package gives, so a handler takes a `Service<Background>`:
+///
+/// ```
+/// async fn register(Service(background): Service<Background>, Json(guest): Json<Guest>) -> Result<Status> {
+///     background.run("welcome mail", send_welcome(guest)).await;
+///     Ok(Status::CREATED)
+/// }
+/// ```
+///
+/// The work lives in this process alone. The stop waits for it, without a deadline of its own, and a second signal or a
+/// crash loses it. What must not be lost belongs into a queue.
+#[derive(Clone)]
+pub struct Background {
+    /// Weak, so that no service and no work keeps the list alive whose drop cancels the work.
+    list: Weak<WorkList>,
+    log: Log,
+}
+
+impl Background {
+    /// Starts the work as a task of its own, and returns at once. An `Err` of it is logged under `name`, in a request
+    /// with the values of that request.
+    ///
+    /// Where 1024 run already, and once the application has stopped, the work runs in the task of the caller, and this
+    /// returns at its end. So a flood of work slows down whoever brings it.
+    #[unconfined]
+    pub async fn run(&self, name: &str, work: impl Future<Output = Result<()>> + Send + 'static) {
+        if let Err(work) = self.start(name, Box::pin(work)) {
+            finish_work(self.log.clone(), name.to_string(), work).await;
+        }
+    }
+
+    /// Starts the work where there is a place for it, and else drops it. Says whether it started.
+    #[unconfined]
+    pub(crate) fn try_run(&self, name: &str, work: Boxed<Result<()>>) -> bool {
+        self.start(name, work).is_ok()
+    }
+
+    /// Where the work logs, for the services of this package that rest on it.
+    pub(crate) fn log(&self) -> &Log {
+        &self.log
+    }
+
+    /// The same for a request with the log.
+    #[unconfined]
+    pub(crate) fn within(&self, log: &Log) -> Background {
+        Background { list: self.list.clone(), log: log.named(BACKGROUND) }
+    }
+
+    /// Starts the work, or gives it back where there is no place.
+    #[unconfined]
+    fn start(&self, name: &str, work: Boxed<Result<()>>) -> Result<(), Boxed<Result<()>>> {
+        let Some(list) = self.list.upgrade() else {
+            return Err(work);
+        };
+        let Some(seat) = list.seats.try_take() else {
+            return Err(work);
+        };
+        let Ok(mut stage) = list.stage.lock() else {
+            return Err(work);
+        };
+        match &mut *stage {
+            Stage::Open(tasks) => {
+                tasks.add(list.handle.spawn(run_seated(seat, self.log.clone(), name.to_string(), work)));
+                Ok(())
+            }
+            Stage::Closed => Err(work),
+        }
+    }
+}
+
+/// Runs the work in its place, which is free only once the work is dropped.
+#[unconfined]
+async fn run_seated(_seat: Seat, log: Log, name: String, work: Boxed<Result<()>>) {
+    finish_work(log, name, work).await;
+}
+
+#[unconfined]
+async fn finish_work(log: Log, name: String, work: Boxed<Result<()>>) {
+    if let Err(error) = work.await {
+        log.with("work", name).with("error", describe_error(&error)).error("work in the background failed");
+    }
+}
+
+/// The work of a running application. Dropped, it cancels what still runs.
+pub(crate) struct BackgroundWork {
+    list: Arc<WorkList>,
+}
+
+struct WorkList {
+    handle: Handle,
+    seats: Seats,
+    stage: Mutex<Stage>,
+}
+
+/// Whether work can still start.
+enum Stage {
+    Open(Tasks),
+    Closed,
+}
+
+impl BackgroundWork {
+    #[unconfined]
+    pub(crate) fn new(handle: &Handle) -> BackgroundWork {
+        let stage = Mutex::new(Stage::Open(Tasks::new()));
+        BackgroundWork { list: Arc::new(WorkList { handle: handle.clone(), seats: Seats::new(MAX_WORK), stage }) }
+    }
+
+    /// The service that starts work here, outside of any request.
+    #[unconfined]
+    pub(crate) fn service(&self, log: &Log) -> Background {
+        Background { list: Arc::downgrade(&self.list), log: log.named(BACKGROUND) }
+    }
+
+    /// Waits until nothing runs any more, also none that the work started itself.
+    #[unconfined]
+    pub(crate) async fn finish(&self) {
+        self.drain(false).await;
+    }
+
+    /// Does the same, and lets no work start from then on. What comes later runs in the task of its caller.
+    #[unconfined]
+    pub(crate) async fn close(&self) {
+        self.drain(true).await;
+    }
+
+    #[unconfined]
+    async fn drain(&self, is_last: bool) {
+        // The list is this call's own while it waits, so its drop cancels the work.
+        while let Some(mut tasks) = self.take_tasks(is_last) {
+            tasks.join().await;
+        }
+    }
+
+    /// The tasks that were started since the last call, if any. Else the last call closes the list in the same step, so
+    /// that no work slips in between.
+    #[unconfined]
+    fn take_tasks(&self, is_last: bool) -> Option<Tasks> {
+        let mut stage = self.list.stage.lock().ok()?;
+        match &mut *stage {
+            Stage::Open(tasks) if !tasks.is_empty() => return Some(mem::replace(tasks, Tasks::new())),
+            _ if is_last => *stage = Stage::Closed,
+            _ => {}
+        }
+        None
+    }
+}

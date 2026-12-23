@@ -1,0 +1,95 @@
+#![dialect(Rust)]
+
+//! One maker for the many who ask for the same value at the same time.
+
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, OnceLock};
+
+use beasync::sync::Semaphore;
+use rattlebell__rattlevel_http::{Error, Result};
+
+use crate::store::key::StoreKey;
+
+/// The values that this process makes right now, by their keys. A clone is the same list.
+#[derive(Clone)]
+pub(crate) struct Flights {
+    flying: Arc<Mutex<HashMap<StoreKey, Arc<Flight>>>>,
+}
+
+/// One value under way.
+struct Flight {
+    /// Closed once the value is there, or its maker is gone.
+    landed: Semaphore,
+    /// The text of the value, or why there is none. Empty where the maker left before.
+    outcome: OnceLock<Result<Arc<str>>>,
+}
+
+/// What a caller does for the value of a key.
+pub(crate) enum Role {
+    /// It makes the value, and lands it.
+    Maker(Landing),
+    /// It waits for the one who does.
+    Waiter(Waiting),
+}
+
+impl Flights {
+    /// A list of nothing.
+    pub(crate) fn new() -> Flights {
+        Flights { flying: Arc::new(Mutex::new(HashMap::new())) }
+    }
+
+    /// Makes the caller the maker of the value where nobody is.
+    #[unconfined]
+    pub(crate) fn join(&self, key: &StoreKey) -> Result<Role> {
+        let mut flying = self.flying.lock().map_err(|_| Error::internal("the list of values under way is broken"))?;
+        if let Some(flight) = flying.get(key) {
+            return Ok(Role::Waiter(Waiting { flight: flight.clone() }));
+        }
+        let flight = Arc::new(Flight { landed: Semaphore::new(0), outcome: OnceLock::new() });
+        flying.insert(key.clone(), flight.clone());
+        Ok(Role::Maker(Landing { flights: self.clone(), key: key.clone(), flight }))
+    }
+}
+
+/// The duty of a maker. Its drop ends the flight, so where a maker is dropped, as with a client that leaves, the next
+/// one who asks makes the value.
+pub(crate) struct Landing {
+    flights: Flights,
+    key: StoreKey,
+    flight: Arc<Flight>,
+}
+
+impl Landing {
+    /// Ends the flight with the text of the value, or with why there is none, for all who wait.
+    #[unconfined]
+    pub(crate) fn land(self, outcome: Result<Arc<str>>) {
+        // Nobody else sets it.
+        let _ = self.flight.outcome.set(outcome);
+    }
+}
+
+impl Drop for Landing {
+    #[unconfined]
+    fn drop(&mut self) {
+        // In this order nobody joins a flight that has ended.
+        if let Ok(mut flying) = self.flights.flying.lock() {
+            flying.remove(&self.key);
+        }
+        self.flight.landed.close();
+    }
+}
+
+/// A place among those who wait for a value.
+pub(crate) struct Waiting {
+    flight: Arc<Flight>,
+}
+
+impl Waiting {
+    /// What the maker landed, or none where it left before.
+    #[unconfined]
+    pub(crate) async fn wait(self) -> Option<Result<Arc<str>>> {
+        // It is an error for all, since a flight ends by closing it.
+        let _ = self.flight.landed.acquire().await;
+        self.flight.outcome.get().cloned()
+    }
+}
