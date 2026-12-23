@@ -2,16 +2,189 @@
 
 //! The configuration of an application as a struct, read from its variables.
 
-use crate::env::Env;
+use std::fmt;
+use std::lang::rust::native::{Eq, Hash, Ord, PartialEq, PartialOrd};
+
+use rattlebell__serialize::Deserialize;
+
+use crate::env::{Env, VariableFault};
 
 /// A struct that is read from the variables of an application. `config!` writes it.
+///
+/// A program reads it first, before it builds its `Router`, and hands it on as an argument.
+///
+/// Written by hand it can hold a rule over several variables. `?` takes a `VariableFault`:
+///
+/// ```
+/// impl FromEnv for Window {
+///     fn from_env(env: &Env) -> Result<Window, ConfigErrors> {
+///         Ok(Window { first: env.read("WINDOW_FIRST")?, last: env.read_or("WINDOW_LAST", || 10)? })
+///     }
+/// }
+/// ```
 pub trait FromEnv: Sized {
     /// The struct, or every fault at once.
     fn from_env(env: &Env) -> Result<Self, ConfigErrors>;
 }
 
-/// What is wrong with one variable.
-pub enum ConfigFault {}
+/// Every fault of a configuration, at least one, in the order of the fields.
+///
+/// `Display` writes a line for each, with its key and never its value. `Debug` writes the same, so that a `main` that
+/// gives a `Result` ends with a text one can read.
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct ConfigErrors {
+    faults: Vec<VariableFault>,
+}
 
-/// Every fault of a configuration, at least one.
-pub struct ConfigErrors {}
+impl ConfigErrors {
+    /// The faults in the order of the fields, those of a section where the section stands.
+    pub fn faults(&self) -> &[VariableFault] {
+        &self.faults
+    }
+}
+
+impl From<VariableFault> for ConfigErrors {
+    fn from(fault: VariableFault) -> ConfigErrors {
+        ConfigErrors { faults: vec![fault] }
+    }
+}
+
+impl fmt::Display for ConfigErrors {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        for (index, fault) in self.faults.iter().enumerate() {
+            if index > 0 {
+                writeln!(f)?;
+            }
+            write!(f, "{}", fault)?;
+        }
+        Ok(())
+    }
+}
+
+impl fmt::Debug for ConfigErrors {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self)
+    }
+}
+
+/// What `config!` reads the fields of a struct with. It is public for the macro alone.
+#[doc(hidden)]
+pub struct FieldReader<'a> {
+    env: &'a Env,
+    faults: Vec<VariableFault>,
+}
+
+impl<'a> FieldReader<'a> {
+    #[doc(hidden)]
+    pub fn new(env: &'a Env) -> FieldReader<'a> {
+        FieldReader { env, faults: Vec::new() }
+    }
+
+    #[doc(hidden)]
+    pub fn read<T: Deserialize>(&mut self, key: &str) -> Option<T> {
+        let outcome = self.env.read(key);
+        self.keep(outcome)
+    }
+
+    #[doc(hidden)]
+    pub fn read_or<T: Deserialize>(&mut self, key: &str, default: impl FnOnce() -> T) -> Option<T> {
+        let outcome = self.env.read_or(key, default);
+        self.keep(outcome)
+    }
+
+    #[doc(hidden)]
+    pub fn section<T: FromEnv>(&mut self) -> Option<T> {
+        match T::from_env(self.env) {
+            Ok(section) => Some(section),
+            Err(errors) => {
+                self.faults.extend(errors.faults);
+                None
+            }
+        }
+    }
+
+    /// Only for a reader that gave a `None`, since the errors hold at least one fault.
+    #[doc(hidden)]
+    pub fn into_errors(self) -> ConfigErrors {
+        ConfigErrors { faults: self.faults }
+    }
+
+    fn keep<T>(&mut self, outcome: Result<T, VariableFault>) -> Option<T> {
+        match outcome {
+            Ok(value) => Some(value),
+            Err(fault) => {
+                self.faults.push(fault);
+                None
+            }
+        }
+    }
+}
+
+/// Declares a struct that is read from the variables of an application, and writes its `FromEnv`.
+///
+/// ```
+/// config! {
+///     /// What the application is told from outside.
+///     #[derive(Debug, Clone)]
+///     pub struct AppConfig {
+///         /// The port it listens on.
+///         pub port: u16 = "APP_PORT" or 8000,
+///         pub key: Secret<String> = "APP_KEY",
+///         pub name: Option<String> = "APP_NAME",
+///         /// Another struct of this macro.
+///         pub mail: MailConfig,
+///     }
+/// }
+///
+/// let config = AppConfig::from_env(&Env::load()?)?;
+/// ```
+///
+/// - A field with a key is read as `Env::read` does it, so its type is one with the `Deserialize` of
+///   `rattlebell__serialize`. A variable that is not set is a fault, and `None` for an `Option`.
+/// - `or` gives the value of a variable that is not set, as an expression of the type of the field, which runs only
+///   then. A variable that does not fit stays a fault.
+/// - A field without a key is a section, a type with a `FromEnv` of its own. It names its own keys, whole.
+/// - Attributes and doc comments stay where they stand. The struct takes no type parameters.
+///
+/// All faults of all fields come at once.
+#[macro_export]
+macro_rules! config {
+    ($(#[$meta:meta])* $visibility:vis struct $name:ident {
+        $(
+            $(#[$field_meta:meta])*
+            $field_visibility:vis $field:ident : $type:ty $(= $key:literal $(or $default:expr)?)?
+        ),* $(,)?
+    }) => {
+        $(#[$meta])*
+        $visibility struct $name {
+            $($(#[$field_meta])* $field_visibility $field: $type,)*
+        }
+
+        impl $crate::FromEnv for $name {
+            fn from_env(env: &$crate::Env) -> ::std::result::Result<$name, $crate::ConfigErrors> {
+                let mut reader = $crate::FieldReader::new(env);
+                // One tuple, so that no default sees the fields before it as variables.
+                let ($($field,)*) = ($($crate::__config_field!(reader $type $(, $key $(, $default)?)?),)*);
+                $(let ::std::option::Option::Some($field) = $field else {
+                    return ::std::result::Result::Err(reader.into_errors());
+                };)*
+                ::std::result::Result::Ok($name { $($field),* })
+            }
+        }
+    };
+}
+
+/// Reads one field of `config!`: a section, a variable, or a variable with a default.
+#[doc(hidden)]
+#[macro_export]
+macro_rules! __config_field {
+    ($reader:ident $type:ty) => {
+        $reader.section::<$type>()
+    };
+    ($reader:ident $type:ty, $key:literal) => {
+        $reader.read::<$type>($key)
+    };
+    ($reader:ident $type:ty, $key:literal, $default:expr) => {
+        $reader.read_or::<$type>($key, || $default)
+    };
+}
