@@ -92,9 +92,10 @@ The verified build is a second check:
 scripts/check-verified-build.sh
 ```
 
-The header of the script says what it runs. It needs Docker on an x86-64 machine with AVX2, and fetches the toolchain
-and its proof kit, about 450 MB, on each run; [Checking](https://rattlebell.com/docs/checking) says what the build costs
-the machine. On another machine, the run of CI on your pull request gives the verdict.
+The header of the script says what it runs. It needs Docker on an x86-64 machine with AVX2 and about 13 GB of free disk,
+and fetches the toolchain and its proof kit, about 450 MB, for each program;
+[Checking](https://rattlebell.com/docs/checking) says what the build costs the machine. On another machine, the run of
+CI on your pull request gives the verdict.
 
 ## Releasing a package
 
