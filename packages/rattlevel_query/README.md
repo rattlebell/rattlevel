@@ -349,7 +349,8 @@ The modifiers are `nullable`, `default`, `default_now`, `generated_stored`, `gen
 - `rename` and `rename_column` keep the names of the indexes and constraints. So `drop_primary_key` of PostgreSQL,
   which drops `<table>_pkey`, does not find the key after a `rename`, and a `change` of an enum, which drops
   `<table>_<column>_enum`, does not find the check after either: `drop_constraint` does, by the old name. Within one
-  `alter` a `change` behind a `rename_column` finds it.
+  `alter` a `change` behind a `rename_column` finds it. Drop it before another column takes the old name, or a later
+  `change` of that one drops it.
 - SQLite makes in place what it can: a new index, a new column that is nullable or has a plain value as its default, a
   new name, and what `drop_column` and `drop_index` remove. For the rest the plan builds the table anew beside the old
   one, copies the rows, drops the old one, and gives the new one its name, as the documents of SQLite tell it. Each

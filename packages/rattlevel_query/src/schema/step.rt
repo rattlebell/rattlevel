@@ -37,16 +37,16 @@ impl Step {
         }
     }
 
-    /// The name of the column that the step adds, changes, or renames, as it is after the step.
-    fn named_column(&self) -> Option<&str> {
+    /// The column that the step adds or changes.
+    fn defined_column(&self) -> Option<&ColumnDefinition> {
         match self {
             Step::Add(part) => match part.kind() {
-                PartKind::Column(column) => Some(&column.name),
+                PartKind::Column(column) => Some(column),
                 _ => None,
             },
-            Step::Change(column) => Some(&column.name),
-            Step::RenameColumn { to, .. } => Some(to),
-            Step::DropColumn(_) | Step::DropIndex(_) | Step::DropConstraint(_) | Step::DropPrimaryKey => None,
+            Step::Change(column) => Some(column),
+            Step::RenameColumn { .. } | Step::DropColumn(_) => None,
+            Step::DropIndex(_) | Step::DropConstraint(_) | Step::DropPrimaryKey => None,
         }
     }
 
@@ -61,7 +61,7 @@ impl Step {
         let statement = match self {
             Step::Add(part) => return part.build(table, dialect),
             Step::Change(column) if dialect == Dialect::Postgres => {
-                return build_postgres_change(column, &earlier_names(&column.name, earlier), table);
+                return build_postgres_change(column, find_present_check(column, earlier, table), table);
             }
             Step::Change(column) => build_alter_table(table, dialect, |writer| {
                 writer.push("modify column ");
@@ -99,24 +99,27 @@ fn postgres_primary_key(table: &Name) -> String {
     format!("{}_pkey", kept.map(|(_, mark)| mark).collect::<String>())
 }
 
-/// The names that the column `name` had before the steps `earlier` renamed it, but for one that another column
-/// got since: what bears that name is of the other column.
-fn earlier_names<'a>(name: &'a str, earlier: &'a [Step]) -> Vec<&'a str> {
-    let mut current = name;
-    let mut names = Vec::new();
-    let mut taken = vec![name];
+/// The name of the check that `column` has behind the steps `earlier`, if it was one of several texts: a rename leaves
+/// the check with the name under which the column was defined. None where the check of that name is of another column.
+fn find_present_check(column: &ColumnDefinition, earlier: &[Step], table: &Name) -> Option<String> {
+    let mut name = &column.name;
+    let mut newer_checks = Vec::new();
     for step in earlier.iter().rev() {
-        match step {
-            Step::RenameColumn { from, to } if to == current => {
-                current = from;
-                if !taken.contains(&current) {
-                    names.push(current);
-                }
+        if let Step::RenameColumn { from, to } = step {
+            if to == name {
+                name = from;
             }
-            step => taken.extend(step.named_column()),
+        } else if let Some(defined) = step.defined_column() {
+            if &defined.name == name {
+                break;
+            }
+            newer_checks.extend(defined.text_check(table).map(|(check, _)| check));
         }
     }
-    names
+    let present_check = text_check_name(table, name);
+    // PostgreSQL has no check whose name is too long, and gives none the name of a present one.
+    let is_own = quote_part(&present_check, Dialect::Postgres).is_ok() && !newer_checks.contains(&present_check);
+    is_own.then_some(present_check)
 }
 
 fn drop_part(kind: &str, name: &str, writer: &mut Writer) -> Result<(), BuildError> {
@@ -136,27 +139,21 @@ fn build_drop_index(table: &Name, name: &str, dialect: Dialect) -> Result<Statem
     })
 }
 
-/// The statements that make the present column of PostgreSQL the one `column` describes. A check of its texts can
-/// still bear one of its `earlier_names`.
+/// The statements that make the present column of PostgreSQL the one `column` describes, without its `present_check`.
 fn build_postgres_change(
     column: &ColumnDefinition,
-    earlier_names: &[&str],
+    present_check: Option<String>,
     table: &Name,
 ) -> Result<Vec<Statement>, BuildError> {
-    let dialect = Dialect::Postgres;
-    let change = build_alter_table(table, dialect, |writer| {
+    let change = build_alter_table(table, Dialect::Postgres, |writer| {
         if column.is_generated() {
             writer.require(Feature::ChangeIntoGenerated)?;
         }
         column.write_position(writer)?;
-        for name in std::iter::once(&column.name.as_str()).chain(earlier_names) {
-            let present_check = text_check_name(table, name);
-            // No check has a name that is too long.
-            if quote_part(&present_check, dialect).is_ok() {
-                writer.push("drop constraint if exists ");
-                writer.push_part(&present_check)?;
-                writer.push(", ");
-            }
+        if let Some(check) = present_check {
+            writer.push("drop constraint if exists ");
+            writer.push_part(&check)?;
+            writer.push(", ");
         }
         // A generated column has no default to drop, and becomes a plain one with its values.
         alter_column(column, " drop expression if exists, ", writer)?;
