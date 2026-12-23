@@ -1,0 +1,81 @@
+#![dialect(Rust)]
+
+//! Work that an application repeats beside its requests.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use beasync::sync::Semaphore;
+use beasync::time::sleep;
+use beasync::{race, yield_now, Either, Handle, JoinHandle};
+
+use crate::log::{describe_error, Log};
+use crate::services::{Container, Job};
+
+/// What the lines of the ticks have as their target.
+const TICKS: &str = "ticks";
+
+/// A job that runs once in each period.
+pub(crate) struct Tick {
+    pub job: Job,
+    pub period: Duration,
+}
+
+/// The ticks of a running application. Dropped, it cancels them where they stand.
+pub(crate) struct Ticking {
+    /// Closed, it tells every tick that the application stops.
+    stopping: Arc<Semaphore>,
+    tasks: Vec<JoinHandle<()>>,
+}
+
+impl Ticking {
+    /// Starts each tick as a task of its own.
+    #[unconfined]
+    pub(crate) fn start(handle: &Handle, ticks: Vec<Tick>, container: &Container, log: &Log) -> Ticking {
+        let stopping = Arc::new(Semaphore::new(0));
+        let mut tasks = Vec::with_capacity(ticks.len());
+        for tick in ticks {
+            let task = repeat(handle.clone(), tick, container.clone(), log.named(TICKS), stopping.clone());
+            tasks.push(handle.spawn(task));
+        }
+        Ticking { stopping, tasks }
+    }
+
+    /// Lets each run that is under way end, then runs each tick a last time, and waits for that.
+    #[unconfined]
+    pub(crate) async fn stop(mut self) {
+        self.stopping.close();
+        while let Some(task) = self.tasks.last_mut() {
+            let _ = task.await;
+            self.tasks.pop();
+        }
+    }
+}
+
+impl Drop for Ticking {
+    #[unconfined]
+    fn drop(&mut self) {
+        for task in &self.tasks {
+            task.cancel();
+        }
+    }
+}
+
+/// Runs the tick a period after the start and after each of its ends, and a last time once the application stops.
+#[unconfined]
+async fn repeat(handle: Handle, tick: Tick, container: Container, log: Log, stopping: Arc<Semaphore>) {
+    loop {
+        let is_last = match race(stopping.acquire(), sleep(&handle, tick.period)).await {
+            Either::First(_) => true,
+            Either::Second(()) => false,
+        };
+        if let Err(error) = tick.job.run(&container).await {
+            log.with("tick", tick.job.name()).with("error", describe_error(&error)).error("a tick failed");
+        }
+        if is_last {
+            return;
+        }
+        // A period of zero would hold the worker.
+        yield_now().await;
+    }
+}
