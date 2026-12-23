@@ -1,9 +1,10 @@
 # @rattlebell/rattlevel_query
 
-The query builder of rattlevel, for PostgreSQL, MySQL, MariaDB, and SQLite. It turns a query into the text of a
-statement and, beside it, the values the statement binds. It runs nothing: it does no IO, knows no driver, and
-awaits nothing. A value never becomes part of the text, a name is always quoted, and what a database cannot do is an
-`Err`, never a statement that does something else.
+The query builder and the schema builder of rattlevel, for PostgreSQL, MySQL, MariaDB, and SQLite. It turns a query
+into the text of a statement and, beside it, the values the statement binds, and a change of a table into the
+statements that make it. It runs nothing: it does no IO, knows no driver, and awaits nothing. A value never becomes
+part of the text of a query, a name is always quoted, and what a database cannot do is an `Err`, never a statement
+that does something else.
 
 Built without proofs so far: its functions are partial, so a `#[total]` caller cannot call them yet.
 
@@ -95,11 +96,13 @@ assert_eq!(raw.build(Dialect::Postgres).unwrap().text(), "votes * $1 > 10 and se
 - `sql!` and `Raw`: see "Raw SQL".
 - `table!` and the trait `Table`, the derives `FromRow` and `DatabaseEnum`, the traits `ToValue`, `FromValue`, and
   `IntoAssignments`: see "For a package of models".
+- The module `schema`: see "The schema".
 - `Statement`, `Parameters`, `Row`, `Columns`, `Value`: see "For a package that runs statements".
 - `Date`, `Time`, `Decimal`, `Uuid`, and `Json<T>`, the values neither std nor `@rattlebell/datetime` and
   `@rattlebell/timezone` have.
-- `BuildError`, `PageError`, `RowError`, `ValueError`, `DecimalError`, and `UuidError`, each a `std::error::Error`.
-  They name tables, columns, features, and types, never a value, so their texts may stand in a log.
+- `BuildError`, `PageError`, `RowError`, `ValueError`, `DecimalError`, `UuidError`, and `schema::PresentTableError`,
+  each a `std::error::Error`. They name tables, columns, features, and types, never a value, so their texts may stand
+  in a log.
 
 The calls take what they get, and `build` answers the first thing that is wrong. `Dialect::supports(Feature)` tells
 before what a database lacks.
@@ -172,6 +175,11 @@ repository runs every statement of the tests on the oldest and the newest of the
 | a join in a delete | SQLite |
 | full text search, and `contains` of a JSON array or object | SQLite |
 | `%` between columns of `f64` or `Decimal`, and a zero byte in a pattern | SQLite, which would cut both |
+| `unsigned`, and `first` and `after` of a column | PostgreSQL, SQLite |
+| `generated_virtual`, and `change` into a generated column | PostgreSQL |
+| `comment` of a column, `geometry`, and the indexes `full_text` and `spatial` | SQLite |
+| an index over an expression | MariaDB |
+| `ReferenceAction::SetDefault` | MySQL, MariaDB, which would take it and not carry it out |
 
 What the databases do differently and this package does not hide:
 
@@ -252,6 +260,105 @@ It is not encrypted: whoever has it can read the values of the keys, so no key m
 is `PageError::InvalidToken`. One case is left to `build`: a forged number that SQLite alone cannot hold is
 `BuildError::UnfitValue` there, which answers a request as well.
 
+## The schema
+
+The module `schema` builds the statements that make, change, and read tables.
+
+```rust
+use rattlebell__rattlevel_query::schema::{alter, big_integer, create, foreign_key, id, string, timestamp, unique};
+use rattlebell__rattlevel_query::schema::{Change, ReferenceAction};
+use rattlebell__rattlevel_query::{BuildError, Dialect};
+
+let users = create("users")
+    .add(id("id"))
+    .add(string("email", 255))
+    .add(big_integer("team_id").nullable())
+    .add(timestamp("created_at").default_now())
+    .add(unique("email"))
+    .add(foreign_key("team_id", "teams.id").on_delete(ReferenceAction::SetNull));
+let plan = users.build(Dialect::MySql).unwrap();
+assert_eq!(
+    plan.statements()[0].text(),
+    "create table `users` (`id` bigint not null auto_increment primary key, `email` varchar(255) not null, \
+     `team_id` bigint, `created_at` datetime(6) not null default current_timestamp(6), \
+     unique index `users_email_unique` (`email`), constraint `users_team_id_foreign` foreign key (`team_id`) \
+     references `teams` (`id`) on delete set null)"
+);
+
+let change = alter("users").drop_constraint("users_team_id_foreign").rename_column("email", "mail");
+assert_eq!(change.build(Dialect::Postgres).unwrap().statements().len(), 2);
+// SQLite builds the table anew for it, and has to know the table for that.
+assert_eq!(change.build(Dialect::Sqlite), Err(BuildError::NeedsPresentTable));
+```
+
+- `create(table)`, `alter(table)`, `rename(table, name)`, `drop(table)`, and `drop_if_exists(table)` each start a
+  `Change`, whose `build(dialect)` gives a `Plan`.
+- `add` takes a part of a table: a `Column`, an `Index`, a `ForeignKey`, or what `id(name)`, `primary_key(columns)`,
+  and `check(name, condition)` make. `alter` has `change(column)`, `rename_column`, `drop_column`, `drop_index`,
+  `drop_constraint`, and `drop_primary_key` besides. Its steps run in their order.
+- `index`, `unique`, `full_text`, and `spatial` make an index, and `foreign_key(columns, targets)` one that takes
+  `on_delete` and `on_update`. Each has a name by itself, of the table, the columns, and the kind, such as
+  `users_email_unique`, or the one of `named`. A name longer than the database keeps is an `Err` and not cut.
+- `tables(dialect)`, `columns(table, dialect)`, `indexes(table, dialect)`, and `foreign_keys(table, dialect)` are the
+  statements that read the present schema. `ColumnRow`, `IndexRow`, and `ForeignKeyRow` read their rows.
+
+### Columns
+
+A column holds no NULL without `nullable()`. Its type is the one of its values, so a `default(..)` of another type
+does not compile; raw SQL stands there as an expression, such as `default(sql!("gen_random_uuid()"))`.
+
+| Function | PostgreSQL | MySQL and MariaDB | SQLite |
+| --- | --- | --- | --- |
+| `id` | `bigint`, an identity | `bigint auto_increment` | `integer primary key autoincrement` |
+| `small_integer`, `integer`, `big_integer` | `smallint`, `integer`, `bigint` | `smallint`, `int`, `bigint` | `integer` |
+| `real`, `double` | `real`, `double precision` | `float`, `double` | `real` |
+| `decimal(name, digits, fraction_digits)` | `numeric` | `numeric` | `numeric`, a float |
+| `boolean` | `boolean` | `boolean`, 0 or 1 | `boolean`, 0 or 1 |
+| `string(name, length)`, `fixed_string(name, length)` | `varchar`, `char` | `varchar`, `char` | the same, of any length |
+| `text`, `binary` | `text`, `bytea` | `longtext`, `longblob` | `text`, `blob` |
+| `uuid` | `uuid` | `char(36)` of ASCII | `text` |
+| `json` | `jsonb` | `json` | `text` |
+| `enumeration::<T>` | `text` with a check | `enum` | `text` with a check |
+| `date`, `time`, `local_date_time` | `date`, `time(6)`, `timestamp(6)` | `date`, `time(6)`, `datetime(6)` | `text` |
+| `timestamp` | `timestamptz(6)` | `datetime(6)` in UTC, as their `timestamp` ends in 2038 | `text` |
+| `geometry(name, kind, reference_system)` | `geometry` of PostGIS | the type of the kind | none |
+| `custom(name, sql!("inet"))` | as it stands | as it stands | as it stands |
+
+The modifiers are `nullable`, `default`, `default_now`, `generated_stored`, `generated_virtual`, `comment`, `unsigned`,
+`collation`, and in a change `first` and `after`.
+
+- A definition takes no parameter, so a value in it stands in the text as a literal, in a form that means the same in
+  each quoting mode of the server. MySQL and MariaDB write the expression of a check, a generated column, or a default
+  of a long value anew, and read it in the mode of whoever opens the table. There a text with a quote, a backslash,
+  or a line break stands in hexadecimal digits. What raw SQL quotes itself stays as it is: hand it a value instead,
+  `sql!("lower(" {"it's"} ")")`.
+- What a database would change is an `Err`: on MySQL and MariaDB a comment with a backslash, which has no form that
+  each mode reads alike, and a text of an enum with a blank at its end, which they cut off.
+- PostgreSQL does not see that a number given by hand counts for `id`. After such rows its next number has to be set.
+
+### Changes
+
+- `change(column)` states the whole column: a default, a comment, or a `nullable` it does not name again is gone. The
+  database converts the present values as an assignment does, so PostgreSQL refuses a text that becomes an integer.
+  `sql!` carries a change with `using`.
+- A new column needs `nullable` or a default where the table has rows. PostgreSQL and SQLite refuse it without; MySQL
+  and MariaDB fill in 0 or an empty text.
+- Each step is a statement of its own. MySQL and MariaDB commit each, so a change that fails there leaves the steps
+  before the failure.
+- `rename` keeps the names of the indexes and constraints. So `drop_primary_key` of PostgreSQL, which drops
+  `<table>_pkey`, and a `change` of an enum, which drops `<table>_<column>_enum`, do not find them after it:
+  `drop_constraint` does, by the old name.
+- SQLite makes in place what it can: a new column that is nullable or has a plain value as its default, a new name,
+  and what `drop_column` and `drop_index` remove. For the rest the plan builds the table anew beside the old one,
+  copies the rows, drops the old one, and gives the new one its name, as the documents of SQLite tell it. Every
+  definition no step names stays word for word, also one of another tool, and so do the indexes, the triggers, the
+  views, and the last number of `id`. The table that is built is `<table>_rebuilt`, so none may have that name.
+- An `Err` there is: a constraint in the definition of a column itself, such as `unique`, where a `change` would lose
+  it (`InlineConstraint`); a name the table does not have (`NotInPresentTable`); and a step that builds the table anew
+  behind a `rename_column`, whose new name the kept definitions do not know. Put the new name last.
+- `drop` on SQLite deletes no row that points to the table. The check of its plan finds such a row, where the others
+  refuse the drop.
+
 ## For a package that runs statements
 
 What `rattlevel_database` can rest on, and what it owes:
@@ -274,6 +381,15 @@ What `rattlevel_database` can rest on, and what it owes:
   so that reading it as another type is an `Err`. SQLite has five types of values and no more: they are `Null`,
   `BigInt`, `Double`, `Text`, and `Bytes`, whatever type the column declares.
 - `Query::count()` and `exists()` answer one row with one column, `count` and `exists`.
+- A `Plan` runs on one connection: the statements of `before()`; in one transaction those of `statements()` and of
+  `checks()`, where a row in the answer of a check is a fault that rolls the transaction back; and at the end, also
+  after a failure, those of `after()`. Only SQLite has any besides `statements()`. They switch its foreign keys off
+  for the change, which no transaction does, and leave them on, so a runner that wants them off sets them again. The
+  check reads the whole schema, so it also answers a row that pointed nowhere before the change.
+- Call `build(dialect)` of a `Change` first. On `BuildError::NeedsPresentTable`, run the statement
+  `present_table(change.table())` on the same connection, read its rows with `PresentTable::from_rows`, and call
+  `build_with(&present)`. Where several processes change a schema, lock it before that read: a change between the
+  read and the plan would be undone.
 
 ## For a package of models
 
@@ -302,17 +418,20 @@ What `rattlevel_model` can rest on:
 A public type that is a value derives `PartialEq`, `Eq`, `PartialOrd`, `Ord`, and `Hash` of
 `std::lang::rust::native`, but:
 
-- `Value`, `PostgresParameter`, `MySqlParameter`, `SqliteParameter`, `Parameters`, `Statement`, and `Row` hold
-  floats, which equal by the loose `PartialEq` alone.
+- `Value`, `PostgresParameter`, `MySqlParameter`, `SqliteParameter`, `Parameters`, `Statement`, `Row`, and
+  `schema::Plan` hold floats, which equal by the loose `PartialEq` alone.
 - `Decimal` has no order, since `1.10` and `1.1` differ in their digits and an order would have to call them equal.
-- The builders, such as `Query`, `Expr`, `Raw`, and `Keyset`, are statements under construction and no values; they
-  are `Clone` and `Debug`.
+- The builders, such as `Query`, `Expr`, `Raw`, `Keyset`, and `schema::Column`, are statements under construction and
+  no values, and neither is `schema::PresentTable`, which only a plan reads; they are `Clone` and `Debug`.
 
 `Debug` of `Value`, of a parameter, and of `Json<T>` shows the kind and not the value, since a value may be personal.
 
 ## Left out
 
-- The schema builder, which comes as a part of this package, and what runs a statement, which is another one.
+- What runs a statement or a plan, which is another package.
+- Of a schema: comments and options of a table, partial indexes, a length of a column in an index, `if not exists`,
+  `on update current_timestamp`, schemas, views, triggers, and routines. A direction stands in an index as raw SQL,
+  `index(sql!("created_at desc")).named("newest")`, and `sql!` is a statement for the rest.
 - Arrays, ranges, and vectors, aggregates into a text or an array, named windows, and full text search on SQLite,
   whose index is a table of its own. `sql!` carries what is missing.
 - `distinct on` and the other parts of the table above are not imitated by other SQL, since the imitation would read
