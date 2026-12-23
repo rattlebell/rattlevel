@@ -2,13 +2,16 @@
 
 use crate::dialect::Dialect;
 use crate::error::BuildError;
+use crate::expression::{col, value, Expr};
 use crate::name::Name;
+use crate::query::table;
 use crate::schema::column::{text_check_name, ColumnDefinition};
-use crate::schema::part::{alter_table, Part, PartKind};
-use crate::schema::plan::{set_pragma, Plan};
+use crate::schema::index::Index;
+use crate::schema::part::{Part, PartKind};
+use crate::schema::plan::{build_pragma, Plan};
 use crate::schema::present::{Dependent, PresentColumn, PresentConstraint, PresentTable};
 use crate::schema::step::Step;
-use crate::value::Value;
+use crate::schema::table::{drop, rename};
 use crate::writer::{Statement, Writer};
 
 /// The plan that makes `steps` on `table` of SQLite, which is now as `present` says.
@@ -30,8 +33,7 @@ pub(super) fn rebuild_table(table: &Name, steps: &[Step], present: &PresentTable
         columns: columns.collect(),
         constraints: present.constraints.iter().map(TableConstraint::Present).collect(),
         options: &present.options,
-        dependents: present.dependents.iter().collect(),
-        new_indexes: Vec::new(),
+        dependents: present.dependents.iter().map(TableDependent::Present).collect(),
         is_built: true,
         is_renamed: false,
         statements: Vec::new(),
@@ -40,9 +42,6 @@ pub(super) fn rebuild_table(table: &Name, steps: &[Step], present: &PresentTable
         rebuild.take(step)?;
     }
     rebuild.build()?;
-    for index in &rebuild.new_indexes {
-        rebuild.statements.extend(index.build(table, Dialect::Sqlite)?);
-    }
     Plan::rebuilding_on_sqlite(table, rebuild.statements)
 }
 
@@ -54,9 +53,8 @@ struct Rebuild<'a> {
     columns: Vec<TableColumn<'a>>,
     constraints: Vec<TableConstraint<'a>>,
     options: &'a str,
-    dependents: Vec<&'a Dependent>,
-    new_indexes: Vec<&'a Part>,
-    /// Whether `statements` bring the database to the columns and constraints here.
+    dependents: Vec<TableDependent<'a>>,
+    /// Whether `statements` bring the database to the columns, constraints, and dependents here.
     is_built: bool,
     /// Whether a column has a new name, which the present definitions do not know.
     is_renamed: bool,
@@ -72,13 +70,18 @@ struct TableColumn<'a> {
 
 enum ColumnSource<'a> {
     Present(PresentColumn),
-    Id(&'a Part),
     Defined(&'a ColumnDefinition),
 }
 
 enum TableConstraint<'a> {
     Present(&'a PresentConstraint),
     New(&'a Part),
+}
+
+/// An index or a trigger of the table, which goes with the old table and is made for the new one.
+enum TableDependent<'a> {
+    Present(&'a Dependent),
+    New(&'a Index),
 }
 
 impl<'a> Rebuild<'a> {
@@ -102,39 +105,51 @@ impl<'a> Rebuild<'a> {
                 self.is_renamed = true;
                 self.build_in_place(step)
             }
-            Step::DropIndex(name) => {
-                self.dependents.retain(|dependent| !dependent.name.eq_ignore_ascii_case(name));
-                self.build_in_place(step)
-            }
+            Step::DropIndex(name) => self.drop_index(name, step),
         }
     }
 
     fn build_in_place(&mut self, step: &Step) -> Result<(), BuildError> {
-        self.statements.extend(step.build(self.table, Dialect::Sqlite)?);
+        // Only a change of a column asks for the steps before it, and that is never made in place here.
+        self.statements.extend(step.build(&[], self.table, Dialect::Sqlite)?);
         Ok(())
     }
 
     fn add(&mut self, part: &'a Part, step: &Step) -> Result<(), BuildError> {
-        let (name, source) = match part.kind() {
-            PartKind::Index(_) => {
-                self.new_indexes.push(part);
-                return Ok(());
+        let definition = match part.kind() {
+            PartKind::Index(index) => {
+                self.dependents.push(TableDependent::New(index));
+                return if self.is_built { self.build_in_place(step) } else { Ok(()) };
             }
             PartKind::PrimaryKey(_) | PartKind::ForeignKey(_) | PartKind::Check { .. } => {
                 self.constraints.push(TableConstraint::New(part));
                 self.is_built = false;
                 return Ok(());
             }
-            PartKind::Id(name) => (name, ColumnSource::Id(part)),
-            PartKind::Column(column) => (&column.name, ColumnSource::Defined(column)),
+            PartKind::Column(column) => column,
         };
         let is_in_place = self.is_built && !step.needs_rebuild();
-        self.columns.push(TableColumn { name: name.clone(), source, is_built: is_in_place });
+        self.columns.push(TableColumn {
+            name: definition.name.clone(),
+            source: ColumnSource::Defined(definition),
+            is_built: is_in_place,
+        });
         if is_in_place {
             return self.build_in_place(step);
         }
         self.is_built = false;
         Ok(())
+    }
+
+    fn drop_index(&mut self, name: &str, step: &Step) -> Result<(), BuildError> {
+        let answers = self.dependents.iter().map(|dependent| dependent.is_index(name, self.table));
+        let answers = answers.collect::<Result<Vec<bool>, BuildError>>()?;
+        let Some(position) = answers.into_iter().position(|is_wanted| is_wanted) else {
+            return Err(BuildError::NotInPresentTable { name: String::from(name) });
+        };
+        self.dependents.remove(position);
+        // The table that waits to be built anew does not get it.
+        if self.is_built { self.build_in_place(step) } else { Ok(()) }
     }
 
     fn change_column(&mut self, definition: &'a ColumnDefinition) -> Result<(), BuildError> {
@@ -145,10 +160,9 @@ impl<'a> Rebuild<'a> {
         };
         let has_constraint = match &column.source {
             ColumnSource::Present(present) => {
-                present.without_check(&own_check).as_ref().unwrap_or(present).has_constraint()
+                present.without_check(&own_check).as_ref().unwrap_or(present).has_constraint
             }
-            ColumnSource::Id(_) => true,
-            ColumnSource::Defined(_) => false,
+            ColumnSource::Defined(defined) => defined.is_numbered(),
         };
         if has_constraint {
             return Err(BuildError::InlineConstraint { column: definition.name.clone() });
@@ -182,7 +196,7 @@ impl<'a> Rebuild<'a> {
             return Ok(());
         }
         let is_inline = |column: &&TableColumn| {
-            matches!(&column.source, ColumnSource::Present(present) if present.is_primary_key())
+            matches!(&column.source, ColumnSource::Present(present) if present.is_primary_key)
         };
         Err(match self.columns.iter().find(is_inline) {
             Some(column) => BuildError::InlineConstraint { column: column.name.clone() },
@@ -213,28 +227,18 @@ impl<'a> Rebuild<'a> {
         let create = self.build_create(&rebuilt)?;
         let copy = self.build_copy(&rebuilt)?;
         self.statements.extend([create, copy]);
-        if self.columns.iter().any(TableColumn::keeps_numbers) {
+        if self.keeps_numbers() {
             self.statements.extend(self.build_numbers(&rebuilt)?);
         }
-        let dialect = Dialect::Sqlite;
-        let drop = Statement::build(dialect, |writer| {
-            writer.push("drop table ");
-            writer.push_name(self.table)
-        })?;
-        let rename = alter_table(&rebuilt, dialect, |writer| {
-            writer.push("rename to ");
-            writer.push_part(self.name)
-        })?;
-        // Without it the rename looks for the dropped table in each view and fails.
-        let (on, off) = (set_pragma("legacy_alter_table", true)?, set_pragma("legacy_alter_table", false)?);
-        self.statements.extend([drop, on, rename, off]);
+        self.statements.extend([
+            drop(self.table).build_statement(Dialect::Sqlite)?,
+            // Without it the rename looks for the dropped table in each view and fails.
+            build_pragma("legacy_alter_table", true)?,
+            rename(&rebuilt, self.name).build_statement(Dialect::Sqlite)?,
+            build_pragma("legacy_alter_table", false)?,
+        ]);
         for dependent in &self.dependents {
-            self.statements.push(Statement::build(dialect, |writer| {
-                writer.push(dependent.kind);
-                writer.push_name(&self.table.beside(&dependent.name))?;
-                writer.push(&dependent.definition);
-                Ok(())
-            })?);
+            self.statements.push(dependent.build(self.table)?);
         }
         for column in &mut self.columns {
             column.is_built = true;
@@ -264,53 +268,35 @@ impl<'a> Rebuild<'a> {
     }
 
     fn build_copy(&self, rebuilt: &Name) -> Result<Statement, BuildError> {
-        let copied: Vec<&TableColumn> =
-            self.columns.iter().filter(|column| column.is_built && !column.is_generated()).collect();
-        if copied.is_empty() {
-            // The rows would be lost.
-            return Err(BuildError::NothingToWrite);
-        }
-        Statement::build(Dialect::Sqlite, |writer| {
-            writer.push("insert into ");
-            writer.push_name(rebuilt)?;
-            writer.push_enclosed(" (", ") select ", |writer| {
-                writer.push_list(&copied, ", ", |column, writer| writer.push_part(&column.name))
-            })?;
-            writer.push_list(&copied, ", ", |column, writer| writer.push_part(&column.name))?;
-            writer.push(" from ");
-            writer.push_name(self.table)
-        })
+        let copied = self.columns.iter().filter(|column| column.is_built && !column.is_generated());
+        let columns: Vec<Expr> = copied.map(|column| col([column.name.as_str()])).collect();
+        // Without a column to copy the rows would be lost, and the insert is an `Err` then.
+        table(rebuilt).insert_from(columns.clone(), table(self.table).select(columns)).build(Dialect::Sqlite)
+    }
+
+    /// Whether SQLite keeps the last number it gave out in the old table, and will in the new one.
+    fn keeps_numbers(&self) -> bool {
+        let is_numbered = |constraint: &TableConstraint| {
+            matches!(constraint, TableConstraint::Present(present) if present.is_numbered)
+        };
+        self.columns.iter().any(TableColumn::keeps_numbers) || self.constraints.iter().any(is_numbered)
     }
 
     /// The statements that let the new table go on with the numbers of the old one, not with those of its rows.
     fn build_numbers(&self, rebuilt: &Name) -> Result<[Statement; 2], BuildError> {
-        let sequences = self.table.sqlite_sequences();
-        let rebuilt_name = Value::Text(String::from(rebuilt.last()));
-        let delete = Statement::build(Dialect::Sqlite, |writer| {
-            writer.push("delete from ");
-            writer.push_name(&sequences)?;
-            writer.push(" where name = ");
-            writer.push_value(&rebuilt_name)
-        })?;
-        let insert = Statement::build(Dialect::Sqlite, |writer| {
-            writer.push("insert into ");
-            writer.push_name(&sequences)?;
-            writer.push(" (name, seq) select ");
-            writer.push_value(&rebuilt_name)?;
-            writer.push(", seq from ");
-            writer.push_name(&sequences)?;
-            writer.push(" where name = ");
-            writer.push_value(&Value::Text(String::from(self.name)))
-        })?;
-        Ok([delete, insert])
+        let sequences = || table(self.table.sqlite_sequences());
+        let numbers = sequences().filter(col("name").eq(self.name)).select((value(rebuilt.last()), col("seq")));
+        Ok([
+            sequences().filter(col("name").eq(rebuilt.last())).delete().build(Dialect::Sqlite)?,
+            sequences().insert_from(["name", "seq"], numbers).build(Dialect::Sqlite)?,
+        ])
     }
 }
 
 impl TableColumn<'_> {
     fn is_generated(&self) -> bool {
         match &self.source {
-            ColumnSource::Present(present) => present.is_generated(),
-            ColumnSource::Id(_) => false,
+            ColumnSource::Present(present) => present.is_generated,
             ColumnSource::Defined(definition) => definition.is_generated(),
         }
     }
@@ -318,9 +304,8 @@ impl TableColumn<'_> {
     /// Whether the database gave numbers out for the column.
     fn keeps_numbers(&self) -> bool {
         match &self.source {
-            ColumnSource::Present(present) => present.is_numbered(),
-            ColumnSource::Id(_) => self.is_built,
-            ColumnSource::Defined(_) => false,
+            ColumnSource::Present(present) => present.is_numbered,
+            ColumnSource::Defined(definition) => self.is_built && definition.is_numbered(),
         }
     }
 
@@ -330,11 +315,24 @@ impl TableColumn<'_> {
                 writer.push(&present.definition);
                 Ok(())
             }
-            ColumnSource::Id(part) => part.write(table, writer),
-            ColumnSource::Defined(definition) => {
-                definition.write(table, writer)?;
-                definition.write_position(writer)
-            }
+            ColumnSource::Defined(definition) => definition.write(table, writer),
+        }
+    }
+}
+
+impl TableDependent<'_> {
+    /// Whether it is the index `name` of `table`.
+    fn is_index(&self, name: &str, table: &Name) -> Result<bool, BuildError> {
+        Ok(match self {
+            TableDependent::Present(present) => present.is_index(name),
+            TableDependent::New(index) => index.name_on(table)?.eq_ignore_ascii_case(name),
+        })
+    }
+
+    fn build(&self, table: &Name) -> Result<Statement, BuildError> {
+        match self {
+            TableDependent::Present(present) => present.build(table),
+            TableDependent::New(index) => index.build(table, Dialect::Sqlite),
         }
     }
 }

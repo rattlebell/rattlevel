@@ -4,9 +4,11 @@ use crate::dialect::{Dialect, Feature};
 use crate::error::BuildError;
 use crate::name::{quote_part, Name};
 use crate::schema::column::{text_check_name, write_check, ColumnDefinition};
-use crate::schema::index::drop_index;
-use crate::schema::part::{alter_table, Part, PartKind};
+use crate::schema::part::{build_alter_table, Part, PartKind};
 use crate::writer::{Statement, Writer};
+
+/// The most bytes PostgreSQL keeps of the name of a table in that of its primary key, so that `_pkey` fits behind it.
+const POSTGRES_KEY_TABLE_BYTES: usize = 58;
 
 /// One step of a change of a table.
 #[derive(Debug, Clone)]
@@ -28,45 +30,93 @@ impl Step {
             Step::Add(part) => match part.kind() {
                 PartKind::Column(column) => !column.can_join_rows(),
                 PartKind::Index(_) => false,
-                PartKind::Id(_) | PartKind::PrimaryKey(_) | PartKind::ForeignKey(_) | PartKind::Check { .. } => true,
+                PartKind::PrimaryKey(_) | PartKind::ForeignKey(_) | PartKind::Check { .. } => true,
             },
             Step::Change(_) | Step::DropConstraint(_) | Step::DropPrimaryKey => true,
             Step::RenameColumn { .. } | Step::DropColumn(_) | Step::DropIndex(_) => false,
         }
     }
 
-    /// The statements that make the step in place. On SQLite it needs no rebuild.
-    pub(super) fn build(&self, table: &Name, dialect: Dialect) -> Result<Vec<Statement>, BuildError> {
+    /// The name of the column that the step adds, changes, or renames, as it is after the step.
+    fn named_column(&self) -> Option<&str> {
+        match self {
+            Step::Add(part) => match part.kind() {
+                PartKind::Column(column) => Some(&column.name),
+                _ => None,
+            },
+            Step::Change(column) => Some(&column.name),
+            Step::RenameColumn { to, .. } => Some(to),
+            Step::DropColumn(_) | Step::DropIndex(_) | Step::DropConstraint(_) | Step::DropPrimaryKey => None,
+        }
+    }
+
+    /// The statements that make the step in place, behind the steps `earlier` of the same change. On SQLite it
+    /// needs no rebuild.
+    pub(super) fn build(
+        &self,
+        earlier: &[Step],
+        table: &Name,
+        dialect: Dialect,
+    ) -> Result<Vec<Statement>, BuildError> {
         let statement = match self {
             Step::Add(part) => return part.build(table, dialect),
-            Step::Change(column) if dialect == Dialect::Postgres => return change_on_postgres(column, table),
-            Step::Change(column) => alter_table(table, dialect, |writer| {
+            Step::Change(column) if dialect == Dialect::Postgres => {
+                return build_postgres_change(column, &earlier_names(&column.name, earlier), table);
+            }
+            Step::Change(column) => build_alter_table(table, dialect, |writer| {
                 writer.push("modify column ");
-                column.write(table, writer)?;
-                column.write_position(writer)
+                column.write(table, writer)
             }),
-            Step::RenameColumn { from, to } => alter_table(table, dialect, |writer| {
+            Step::RenameColumn { from, to } => build_alter_table(table, dialect, |writer| {
                 writer.push("rename column ");
                 writer.push_part(from)?;
                 writer.push(" to ");
                 writer.push_part(to)
             }),
-            Step::DropColumn(name) => alter_table(table, dialect, |writer| drop_part("column ", name, writer)),
-            Step::DropIndex(name) => drop_index(table, name, dialect),
-            Step::DropConstraint(name) => {
-                alter_table(table, dialect, |writer| drop_part("constraint ", name, writer))
+            Step::DropColumn(name) => {
+                build_alter_table(table, dialect, |writer| drop_part("column ", name, writer))
             }
-            Step::DropPrimaryKey => alter_table(table, dialect, |writer| {
+            Step::DropIndex(name) => build_drop_index(table, name, dialect),
+            Step::DropConstraint(name) => {
+                build_alter_table(table, dialect, |writer| drop_part("constraint ", name, writer))
+            }
+            Step::DropPrimaryKey => build_alter_table(table, dialect, |writer| {
                 if dialect.is_mysql_like() {
                     writer.push("drop primary key");
                     return Ok(());
                 }
-                // The name PostgreSQL gives it with the table.
-                drop_part("constraint ", &format!("{}_pkey", table.last()), writer)
+                drop_part("constraint ", &postgres_primary_key(table), writer)
             }),
         };
         Ok(vec![statement?])
     }
+}
+
+/// The name PostgreSQL gives the primary key with `table`, whose name it cuts where the whole would be too long.
+fn postgres_primary_key(table: &Name) -> String {
+    let marks = table.last().char_indices();
+    let kept = marks.take_while(|(start, mark)| start.saturating_add(mark.len_utf8()) <= POSTGRES_KEY_TABLE_BYTES);
+    format!("{}_pkey", kept.map(|(_, mark)| mark).collect::<String>())
+}
+
+/// The names that the column `name` had before the steps `earlier` renamed it, but for one that another column
+/// got since: what bears that name is of the other column.
+fn earlier_names<'a>(name: &'a str, earlier: &'a [Step]) -> Vec<&'a str> {
+    let mut current = name;
+    let mut names = Vec::new();
+    let mut taken = vec![name];
+    for step in earlier.iter().rev() {
+        match step {
+            Step::RenameColumn { from, to } if to == current => {
+                current = from;
+                if !taken.contains(&current) {
+                    names.push(current);
+                }
+            }
+            step => taken.extend(step.named_column()),
+        }
+    }
+    names
 }
 
 fn drop_part(kind: &str, name: &str, writer: &mut Writer) -> Result<(), BuildError> {
@@ -75,21 +125,41 @@ fn drop_part(kind: &str, name: &str, writer: &mut Writer) -> Result<(), BuildErr
     writer.push_part(name)
 }
 
-/// The statements that make the present column of PostgreSQL the one `column` describes.
-fn change_on_postgres(column: &ColumnDefinition, table: &Name) -> Result<Vec<Statement>, BuildError> {
+/// The statement that removes the index `name` of `table`.
+fn build_drop_index(table: &Name, name: &str, dialect: Dialect) -> Result<Statement, BuildError> {
+    if dialect.is_mysql_like() {
+        return build_alter_table(table, dialect, |writer| drop_part("index ", name, writer));
+    }
+    Statement::build(dialect, |writer| {
+        writer.push("drop index ");
+        writer.push_name(&table.beside(name))
+    })
+}
+
+/// The statements that make the present column of PostgreSQL the one `column` describes. A check of its texts can
+/// still bear one of its `earlier_names`.
+fn build_postgres_change(
+    column: &ColumnDefinition,
+    earlier_names: &[&str],
+    table: &Name,
+) -> Result<Vec<Statement>, BuildError> {
     let dialect = Dialect::Postgres;
-    let change = alter_table(table, dialect, |writer| {
+    let change = build_alter_table(table, dialect, |writer| {
         if column.is_generated() {
             writer.require(Feature::ChangeIntoGenerated)?;
         }
         column.write_position(writer)?;
-        // No check has a name that is too long.
-        let present_check = text_check_name(table, &column.name);
-        if quote_part(&present_check, dialect).is_ok() {
-            writer.push("drop constraint if exists ");
-            writer.push_part(&present_check)?;
-            writer.push(", ");
+        for name in std::iter::once(&column.name.as_str()).chain(earlier_names) {
+            let present_check = text_check_name(table, name);
+            // No check has a name that is too long.
+            if quote_part(&present_check, dialect).is_ok() {
+                writer.push("drop constraint if exists ");
+                writer.push_part(&present_check)?;
+                writer.push(", ");
+            }
         }
+        // A generated column has no default to drop, and becomes a plain one with its values.
+        alter_column(column, " drop expression if exists, ", writer)?;
         // The present default may not fit the new type.
         alter_column(column, " drop default, ", writer)?;
         alter_column(column, " type ", writer)?;
