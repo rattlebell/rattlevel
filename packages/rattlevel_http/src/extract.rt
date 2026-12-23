@@ -1,0 +1,146 @@
+#![dialect(Rust)]
+
+//! How the arguments of a handler come out of a request.
+
+mod cookies;
+mod form;
+mod json;
+mod multipart;
+mod path;
+mod query;
+mod raw;
+mod state;
+mod text;
+
+pub use cookies::Cookies;
+pub use form::Form;
+pub use json::Json;
+pub use multipart::{Multipart, Part};
+pub use path::Path;
+pub use query::Query;
+pub use state::State;
+pub use text::{Bytes, Text};
+
+use std::any::Any;
+use std::collections::BTreeMap;
+use std::future::Future;
+
+use rattlebell__http_async::Status;
+use rattlebell__serialize::{self as serialize, Deserialize};
+use rattlebell__url::form_decode;
+
+use crate::accept::BodyKind;
+use crate::error::{Error, Result};
+use crate::fields::read_pairs;
+use crate::request::Request;
+use crate::type_map::TypeMap;
+
+/// A type that a handler can take as an argument.
+///
+/// An application writes its own, and a package adds one for a session or a user the same way: a middleware puts a
+/// value into the extensions of the request, and the extractor takes it out.
+///
+/// ```
+/// impl Extract for CurrentUser {
+///     async fn extract(request: &mut Request) -> Result<CurrentUser> {
+///         let user = request.extensions().get::<CurrentUser>();
+///         user.cloned().ok_or(Error::of(Status::UNAUTHORIZED))
+///     }
+/// }
+/// ```
+pub trait Extract: Sized + Send {
+    /// Why no request of this route can ever give the value, such as a state the router was not given. The router asks
+    /// once, when it is built, so that this is a fault of the start and not of a request.
+    fn check(_facts: &mut RouteFacts<'_>) -> Result<(), String> {
+        Ok(())
+    }
+
+    /// The value, or the error that answers the request in place of the handler.
+    #[unconfined]
+    fn extract(request: &mut Request) -> impl Future<Output = Result<Self>> + Send;
+}
+
+/// What stands of a route before any request: what `Extract::check` judges.
+pub struct RouteFacts<'a> {
+    state: &'a TypeMap,
+    parameters: &'a [String],
+    is_body_claimed: bool,
+}
+
+impl<'a> RouteFacts<'a> {
+    pub(crate) fn new(state: &'a TypeMap, parameters: &'a [String]) -> RouteFacts<'a> {
+        RouteFacts { state, parameters, is_body_claimed: false }
+    }
+
+    /// The names of the parameters in the pattern of the route, in its order. A fallback has none.
+    pub fn parameters(&self) -> &[String] {
+        self.parameters
+    }
+
+    /// The value of the type `T` that the router was given.
+    pub fn state<T: Any + Send + Sync>(&self) -> Option<&T> {
+        self.state.get::<T>()
+    }
+
+    /// Says that the argument reads the body. The second one to say so gets the fault, since a body is read once.
+    pub fn claim_body(&mut self) -> Result<(), String> {
+        if self.is_body_claimed {
+            return Err("two arguments read the body of the request".to_string());
+        }
+        self.is_body_claimed = true;
+        Ok(())
+    }
+}
+
+/// Reads the whole body for an extractor of the kind: a 415 where the request says that its body is another, else what
+/// `RequestBody::bytes` gives.
+#[unconfined]
+pub(crate) async fn read_body(request: &mut Request, kind: BodyKind) -> Result<Vec<u8>> {
+    if !kind.admits(request.headers().text("content-type")) {
+        return Err(Error::of(Status::UNSUPPORTED_MEDIA_TYPE));
+    }
+    let mut body = request.take_body()?;
+    body.bytes().await
+}
+
+/// The text of a body or of a part of one: a 400 for bytes that are no UTF-8.
+pub(crate) fn decode_text(bytes: Vec<u8>) -> Result<String> {
+    String::from_utf8(bytes).map_err(|_| Error::new(Status::BAD_REQUEST, "The body of the request is no UTF-8."))
+}
+
+/// The most fields of a query or a form.
+const MAX_FIELDS: usize = 1000;
+
+/// The value of a query or a form as it was sent: a 400 where it is broken or has too many fields, and a 422 where its
+/// fields do not fit.
+pub(crate) fn read_fields<T: Deserialize>(text: &str) -> Result<T> {
+    if text.split('&').filter(|field| !field.is_empty()).nth(MAX_FIELDS).is_some() {
+        return Err(Error::new(Status::BAD_REQUEST, "The request has too many fields."));
+    }
+    let pairs = form_decode(text).map_err(|fault| {
+        Error::new(Status::BAD_REQUEST, "The fields of the request are broken.").with_detail(&fault.to_string())
+    })?;
+    read_pairs(pairs).map_err(|fault| refuse_value(&fault))
+}
+
+/// The 422 for a value that does not fit its type. Its member `errors` has the path of the field as a key, such as
+/// `items[0].price`, or an empty one for the value as a whole, and under it a list of what is wrong.
+pub(crate) fn refuse_value(fault: &serialize::Error) -> Error {
+    let errors = BTreeMap::from([(fault.path().to_string(), vec![fault.kind().to_string()])]);
+    Error::new(Status::UNPROCESSABLE_CONTENT, "A value of the request does not fit.")
+        .with_detail(&fault.kind().to_string())
+        .with_member("errors", &errors)
+        .unwrap_or_else(|fault| fault)
+}
+
+/// Hands a failure to the handler in place of answering the request with it.
+impl<T: Extract> Extract for Result<T, Error> {
+    fn check(facts: &mut RouteFacts<'_>) -> Result<(), String> {
+        T::check(facts)
+    }
+
+    #[unconfined]
+    async fn extract(request: &mut Request) -> Result<Result<T, Error>> {
+        Ok(T::extract(request).await)
+    }
+}

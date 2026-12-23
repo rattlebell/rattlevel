@@ -1,0 +1,227 @@
+#![dialect(Rust)]
+
+//! The bodies of a request and of a response, over those of `http_async`.
+//!
+//! Outside a connection nobody can build or read those, so each type here has a variant in memory beside the one of the
+//! wire. It serves the client for tests alone, and it goes once `http_async` offers both.
+
+use std::future::Future;
+use std::mem;
+use std::sync::{Arc, Mutex};
+
+use rattlebell__http_async::{self as http_async, Aborted, BodyFault, Headers, Incoming, Status};
+
+use crate::boxed::Boxed;
+use crate::error::Error;
+
+/// How many bytes a body may have where nothing sets another limit: 2 MiB.
+const DEFAULT_LIMIT: usize = 2_097_152;
+
+/// The body of a request, read from the client only as fast as it is asked for.
+///
+/// It gives at most as many bytes as its limit, 2 MiB unless `Request::set_body_limit` set another, whichever way it is
+/// read. A fault is an `Error` with the right status: 413 past the limit, 408 for a client that is too slow, and 400
+/// for a body that breaks off or breaks the protocol.
+pub struct RequestBody {
+    source: Source,
+    limit: usize,
+    read: usize,
+}
+
+enum Source {
+    Wire(Incoming),
+    /// The bytes that were not given yet.
+    Memory(Vec<u8>),
+}
+
+impl RequestBody {
+    pub(crate) fn from_wire(incoming: Incoming) -> RequestBody {
+        RequestBody { source: Source::Wire(incoming), limit: DEFAULT_LIMIT, read: 0 }
+    }
+
+    pub(crate) fn from_memory(bytes: Vec<u8>) -> RequestBody {
+        RequestBody { source: Source::Memory(bytes), limit: DEFAULT_LIMIT, read: 0 }
+    }
+
+    pub(crate) fn set_limit(&mut self, bytes: usize) {
+        self.limit = bytes;
+    }
+
+    /// The next bytes of the body, at least one, or `None` at its end.
+    #[unconfined]
+    pub async fn chunk(&mut self) -> Result<Option<Vec<u8>>, Error> {
+        if self.read > self.limit {
+            return Err(too_large());
+        }
+        let chunk = match &mut self.source {
+            Source::Wire(incoming) => incoming.chunk().await.map_err(|fault| describe_fault(&fault))?,
+            Source::Memory(bytes) if bytes.is_empty() => None,
+            Source::Memory(bytes) => Some(mem::take(bytes)),
+        };
+        if let Some(bytes) = &chunk {
+            self.read = self.read.saturating_add(bytes.len());
+            if self.read > self.limit {
+                return Err(too_large());
+            }
+        }
+        Ok(chunk)
+    }
+
+    /// The rest of the body in one.
+    #[unconfined]
+    pub async fn bytes(&mut self) -> Result<Vec<u8>, Error> {
+        let mut bytes = Vec::new();
+        while let Some(chunk) = self.chunk().await? {
+            bytes.extend_from_slice(&chunk);
+        }
+        Ok(bytes)
+    }
+}
+
+fn too_large() -> Error {
+    Error::new(Status::CONTENT_TOO_LARGE, "The body of the request is too large.")
+}
+
+fn describe_fault(fault: &BodyFault) -> Error {
+    let status = fault.status();
+    if status == Status::CONTENT_TOO_LARGE {
+        return too_large();
+    }
+    let message = if status == Status::REQUEST_TIMEOUT {
+        "The body of the request came too slowly."
+    } else {
+        "The body of the request is broken."
+    };
+    Error::new(status, message).with_detail(&fault.to_string())
+}
+
+type Produce = Box<dyn FnOnce(BodyWriter) -> Boxed<Result<(), Aborted>> + Send>;
+
+/// The body of a response: bytes, or a stream of them.
+pub struct Body {
+    content: Content,
+}
+
+enum Content {
+    Bytes(Vec<u8>),
+    Stream {
+        /// `None` while nobody knows it.
+        length: Option<u64>,
+        produce: Produce,
+    },
+}
+
+impl Body {
+    /// No bytes.
+    pub fn empty() -> Body {
+        Body::from(Vec::new())
+    }
+
+    /// The bytes that `write` hands its `BodyWriter`, of a length nobody knows yet.
+    ///
+    /// The server calls `write` once the client gets the head, and not at all where it gets no body, as after `HEAD`.
+    /// By then the status is sent, so a fault has no response any more: `write` gives `Aborted`, and the server cuts
+    /// the connection, so that a broken body does not look whole.
+    pub fn stream<W, P>(write: W) -> Body
+    where
+        W: FnOnce(BodyWriter) -> P + Send + 'static,
+        P: Future<Output = Result<(), Aborted>> + Send + 'static,
+    {
+        Body { content: Content::Stream { length: None, produce: Box::new(move |writer| Box::pin(write(writer))) } }
+    }
+
+    /// The same with a length the client gets first. The server cuts the connection where `write` hands over another
+    /// count of bytes.
+    pub fn sized<W, P>(length: u64, write: W) -> Body
+    where
+        W: FnOnce(BodyWriter) -> P + Send + 'static,
+        P: Future<Output = Result<(), Aborted>> + Send + 'static,
+    {
+        let produce: Produce = Box::new(move |writer| Box::pin(write(writer)));
+        Body { content: Content::Stream { length: Some(length), produce } }
+    }
+
+    #[unconfined]
+    pub(crate) fn into_wire(self) -> http_async::Body {
+        match self.content {
+            Content::Bytes(bytes) => http_async::Body::from(bytes),
+            Content::Stream { length: Some(length), produce } => {
+                http_async::Body::sized(length, move |writer| produce(BodyWriter { sink: Sink::Wire(writer) }))
+            }
+            Content::Stream { length: None, produce } => http_async::Body::stream(move |writer| {
+                let writing = produce(BodyWriter { sink: Sink::Wire(writer) });
+                async move {
+                    writing.await?;
+                    Ok(Headers::new())
+                }
+            }),
+        }
+    }
+
+    /// The whole body, as a client gets it: `Aborted` where the function of a stream gives it, and where a stream hands
+    /// over another count of bytes than its length.
+    #[unconfined]
+    pub(crate) async fn collect(self) -> Result<Vec<u8>, Aborted> {
+        let (length, produce) = match self.content {
+            Content::Bytes(bytes) => return Ok(bytes),
+            Content::Stream { length, produce } => (length, produce),
+        };
+        let buffer = Arc::new(Mutex::new(Vec::new()));
+        let writer = BodyWriter { sink: Sink::Memory(buffer.clone()) };
+        produce(writer).await?;
+        let Ok(mut buffer) = buffer.lock() else {
+            return Err(Aborted);
+        };
+        let bytes: Vec<u8> = mem::take(&mut *buffer);
+        match length {
+            Some(length) if length != bytes.len() as u64 => Err(Aborted),
+            _ => Ok(bytes),
+        }
+    }
+}
+
+impl From<Vec<u8>> for Body {
+    fn from(bytes: Vec<u8>) -> Body {
+        Body { content: Content::Bytes(bytes) }
+    }
+}
+
+impl From<String> for Body {
+    fn from(text: String) -> Body {
+        Body::from(text.into_bytes())
+    }
+}
+
+impl From<&str> for Body {
+    fn from(text: &str) -> Body {
+        Body::from(text.as_bytes().to_vec())
+    }
+}
+
+/// Where the function of a streamed body writes to. The body ends once that function has ended.
+pub struct BodyWriter {
+    sink: Sink,
+}
+
+enum Sink {
+    Wire(http_async::BodyWriter),
+    Memory(Arc<Mutex<Vec<u8>>>),
+}
+
+impl BodyWriter {
+    /// Hands over the next bytes, and waits while the client takes them more slowly than they come. `Aborted` tells
+    /// that nobody takes them any more, so the function gives it on with `?`.
+    #[unconfined]
+    pub async fn write(&mut self, bytes: Vec<u8>) -> Result<(), Aborted> {
+        match &mut self.sink {
+            Sink::Wire(writer) => writer.write(bytes).await,
+            Sink::Memory(buffer) => match buffer.lock() {
+                Ok(mut buffer) => {
+                    buffer.extend_from_slice(&bytes);
+                    Ok(())
+                }
+                Err(_) => Err(Aborted),
+            },
+        }
+    }
+}

@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
 # The check of the repository that builds and tests, the same on a machine and in CI, with no
-# argument: the tests of the release scripts in scripts/release pass; every package is wired into the
-# test program, depends on nothing but packages of the scope rattlebell and beasync at its one version,
-# carries the root LICENSE and proofs/Lib.antt, starts each module but src/lib.rt with the dialect line,
-# holds no unsafe, and passes the local rules of a publish; then each example pins the toolchain of the test
-# program and builds, and the test program builds and runs. Exit 0 is a pass.
+# argument: the tests of the release scripts in scripts/release and of scripts/check-modules.mjs pass; every
+# package is wired into the test program, depends on nothing but packages of the scope rattlebell and beasync at
+# its one version, carries the root LICENSE and proofs/Lib.antt, starts each module but src/lib.rt with the dialect
+# line, holds no unsafe and no circle of modules, and passes the local rules of a publish; then each example pins
+# the toolchain of the test program and builds, and the test program builds and runs. Exit 0 is a pass.
 # scripts/check-verified-build.sh is the other check.
 set -eu
 
@@ -31,8 +31,8 @@ fail() {
   exit 1
 }
 
-step="test the release scripts"
-node --test "$root"/scripts/release/*.test.mjs
+step="test the release scripts and scripts/check-modules.mjs"
+node --test "$root"/scripts/release/*.test.mjs "$root"/scripts/check-modules.test.mjs
 
 step="find bell"
 [ -x "$bell" ] || fail "no bell at node_modules/.bin/bell: run pnpm install --frozen-lockfile"
@@ -101,6 +101,10 @@ faults=$(node -e '
   console.log(found.join("\n"));
 ' "$root")
 [ -z "$faults" ] || { printf "%s\n" "$faults" >&2; fail "the modules named above break rules 1 and 6 of CONTRIBUTING.md"; }
+
+step="refuse a circle of modules"
+node "$root/scripts/check-modules.mjs" "$root" ||
+  fail "the modules named above break rule 10 of CONTRIBUTING.md"
 
 # Packs each package in memory and checks it by the rules of a publish, with no login, no request, and no file.
 step="check each package as a publish would"

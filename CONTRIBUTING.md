@@ -74,6 +74,16 @@ repository. Mend a fault of one there too.
    The packages here depend on published versions, so the private programs of this repository, `tests` and those under
    `examples`, name `rattlebell__*` there, and `beasync` alone beside it while the pinned version is younger than 72
    hours. Version 0.1.0 of `beasync` is older than that from 2026-12-26 on: take its name out then.
+10. **The modules of a package have an order.** Each uses only modules that do not use it, by themselves or through
+    others, so that one can be read, tested, and changed without what is built on it. A module may use the one that
+    lists it, such as `extract::path` the trait of `extract`. The compiler takes a circle of modules without a word, so
+    `scripts/check-modules.mjs`, which `scripts/check.sh` runs, refuses it. It reads the paths, so each starts with
+    `crate::` and the name of a module, never with `super::`, nor with a type that `src/lib.rt` gives on. Only a parent
+    that gives a name on from a child it lists may write the child alone, as `pub use path::Path;` in `extract` does. A
+    child names through its parent only an item that the parent declares itself, and every other thing by the path of
+    the module that holds it.
+
+    **Differs:** the packages here have some thirty modules each, where those of `rattlebell/io` have a few.
 
 Every public item has a doc comment.
 
@@ -91,11 +101,11 @@ are still to come.
    module beside it. So an application lists its routes, its services, and its jobs in one place, and what is missing
    there is an error when it starts, never at a request.
 3. **A package adds beside what stands.** What a later package brings to a request, such as a session or a user, a
-   handler takes the same way as a path parameter, and a middleware puts it there. `rattlevel_http` holds the parts for it:
-   a `Middleware` puts the value into the extensions of the request, a `TypeMap`, which holds one value of each type,
-   and an extractor, a type with the trait `Extract`, takes it out for the handler. The response has such extensions
-   too, for what goes the other way. A public struct has private fields and a function for each, so a new field breaks
-   no caller.
+   handler takes the same way as a path parameter, and a middleware puts it there. `rattlevel_http` holds the parts for
+   it: a `Middleware` puts the value into the extensions of the request, a `TypeMap`, which holds one value of each
+   type, and an extractor, a type with the trait `Extract`, takes it out for the handler. The response has such
+   extensions too, for what goes the other way. A public struct has private fields and a function for each, so a new
+   field breaks no caller.
 4. **Every fault the start can see is told at the start, and all at once**, so that nobody mends one to find the next.
 5. **No detail of an internal error reaches a client**, and no value a client sent reaches the log, since it may be
    personal. An error keeps the two texts apart.

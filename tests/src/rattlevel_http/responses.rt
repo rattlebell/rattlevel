@@ -1,0 +1,167 @@
+//! What a handler gives, as the response it becomes: status, headers, and body.
+
+use rattlebell__cookie::{Attributes, SetCookie};
+use rattlebell__rattlevel_http::{Body, Error, Html, IntoResponse, Redirect, RedirectFault, Response, Status};
+
+use super::support::{client_of, get};
+use crate::lawful::holds_laws;
+
+pub fn run() {
+    answers();
+    errors_by_status();
+    headers();
+    cookies();
+    own_redirects();
+    foreign_redirects();
+    redirect_statuses();
+    laws();
+}
+
+const TEXT: &str = "text/plain; charset=utf-8";
+const JSON: &str = "application/json";
+
+/// Holds the status, the content type, and the body that a client gets for the answer of a handler.
+fn assert_answer<T, F>(answer: F, status: u16, content_type: Option<&str>, body: &str)
+where
+    T: IntoResponse + 'static,
+    F: Fn() -> T + Clone + Send + Sync + 'static,
+{
+    let client = client_of(|routes| {
+        routes.get("/", move || {
+            let response = answer().into_response();
+            async move { response }
+        });
+    });
+    let reply = get(&client, "/");
+    let found = (reply.status().code(), reply.header("content-type"), reply.text().unwrap());
+    assert_eq!(found, (status, content_type, body));
+}
+
+fn answers() {
+    assert_answer(|| (), 204, None, "");
+    assert_answer(|| "text", 200, Some(TEXT), "text");
+    assert_answer(|| "text".to_string(), 200, Some(TEXT), "text");
+    assert_answer(|| b"bytes".to_vec(), 200, Some("application/octet-stream"), "bytes");
+    assert_answer(|| Body::from("body"), 200, Some("application/octet-stream"), "body");
+    assert_answer(|| Html("<p>"), 200, Some("text/html; charset=utf-8"), "<p>");
+    assert_answer(|| Html("<p>".to_string()), 200, Some("text/html; charset=utf-8"), "<p>");
+    assert_answer(|| Response::new(Status::ACCEPTED, "own"), 202, None, "own");
+    assert_answer(|| (Status::CREATED, "made"), 201, Some(TEXT), "made");
+    assert_answer(|| (Status::CREATED, ()), 201, None, "");
+    assert_answer(|| (Status::NOT_FOUND, "own text"), 404, Some(TEXT), "own text");
+    assert_answer(|| Ok::<&str, Error>("fine"), 200, Some(TEXT), "fine");
+    assert_answer(
+        || Err::<&str, Error>(Error::new(Status::CONFLICT, "Taken.")),
+        409,
+        Some(JSON),
+        "{\"message\":\"Taken.\"}",
+    );
+    assert_answer(|| Err::<(), &str>("secret"), 500, Some(JSON), "{\"message\":\"Internal Server Error\"}");
+}
+
+fn errors_by_status() {
+    assert_answer(|| Status::OK, 200, None, "");
+    assert_answer(|| Status::NOT_MODIFIED, 304, None, "");
+    assert_answer(|| Status::new(399).unwrap(), 399, None, "");
+    assert_answer(|| Status::BAD_REQUEST, 400, Some(JSON), "{\"message\":\"Bad Request\"}");
+    assert_answer(|| Status::SERVICE_UNAVAILABLE, 503, Some(JSON), "{\"message\":\"Service Unavailable\"}");
+    assert_answer(|| Status::new(599).unwrap(), 599, Some(JSON), "{\"message\":\"\"}");
+}
+
+fn headers() {
+    let mut response = "text".into_response().with_header("Content-Type", "text/css").unwrap();
+    assert_eq!(response.headers().all("content-type"), vec![&b"text/css"[..]]);
+    response.headers_mut().append("content-type", "text/csv").unwrap();
+    let response = response.with_header("content-type", "text/xml").unwrap();
+    assert_eq!(response.headers().all("content-type"), vec![&b"text/xml"[..]]);
+
+    for value in ["a\nb", "a\r\nset-cookie: b=c", "a\rb", "a\0b"] {
+        assert!("text".into_response().with_header("x-a", value).is_err(), "{:?}", value);
+    }
+    for name in ["", "x a", "x-a:", "x\na"] {
+        assert!("text".into_response().with_header(name, "a").is_err(), "{:?}", name);
+    }
+}
+
+fn cookies() {
+    let cookie = |name: &str| SetCookie::new(name, "1", &Attributes::default()).unwrap();
+    let response = ().into_response().with_cookie(&cookie("a")).unwrap().with_cookie(&cookie("b")).unwrap();
+    assert_eq!(response.headers().all("set-cookie"), vec![&b"a=1"[..], &b"b=1"[..]]);
+}
+
+fn own_redirects() {
+    for path in ["/", "/users/3?tab=posts#top", "/a//b", "/%0d%0a", "/a?to=https://example.org", "/@example.org"] {
+        let response = Redirect::to(path).unwrap().into_response();
+        assert_eq!(response.headers().text("location"), Some(path));
+    }
+    let refused = [
+        ("", RedirectFault::NoOwnPath),
+        ("users", RedirectFault::NoOwnPath),
+        ("?a", RedirectFault::NoOwnPath),
+        ("//host", RedirectFault::NoOwnPath),
+        ("///host", RedirectFault::NoOwnPath),
+        ("https://example.org/", RedirectFault::NoOwnPath),
+        ("javascript:alert(1)", RedirectFault::NoOwnPath),
+        ("/\\host", RedirectFault::ForeignCharacter),
+        ("\\\\host", RedirectFault::ForeignCharacter),
+        ("/a\\b", RedirectFault::ForeignCharacter),
+        ("/\t/host", RedirectFault::ForeignCharacter),
+        ("/\n/host", RedirectFault::ForeignCharacter),
+        ("/a\r\nset-cookie: b=c", RedirectFault::ForeignCharacter),
+        ("/a b", RedirectFault::ForeignCharacter),
+        (" //host", RedirectFault::ForeignCharacter),
+        ("/\0", RedirectFault::ForeignCharacter),
+        ("/\x7f", RedirectFault::ForeignCharacter),
+        ("/ü", RedirectFault::ForeignCharacter),
+    ];
+    for (path, fault) in refused {
+        assert_eq!(Redirect::to(path), Err(fault), "{:?}", path);
+    }
+}
+
+fn foreign_redirects() {
+    for target in ["https://example.org/a?b#c", "http://example.org", "HTTPS://example.org:8443/", "http://[::1]/"] {
+        let response = Redirect::away(target).unwrap().into_response();
+        assert_eq!(response.headers().text("location"), Some(target));
+    }
+    let refused = [
+        ("", RedirectFault::NoWebUrl),
+        ("/a", RedirectFault::NoWebUrl),
+        ("//host", RedirectFault::NoWebUrl),
+        ("example.org", RedirectFault::NoWebUrl),
+        ("javascript:alert(1)", RedirectFault::NoWebUrl),
+        ("javascript://example.org/%0aalert(1)", RedirectFault::NoWebUrl),
+        ("data:text/html,a", RedirectFault::NoWebUrl),
+        ("ftp://example.org/", RedirectFault::NoWebUrl),
+        ("https:", RedirectFault::NoWebUrl),
+        ("https://", RedirectFault::NoWebUrl),
+        ("https:///a", RedirectFault::NoWebUrl),
+        ("https:a", RedirectFault::NoWebUrl),
+        ("https://example.org/a b", RedirectFault::ForeignCharacter),
+        ("java\nscript:alert(1)", RedirectFault::ForeignCharacter),
+        ("https:\\\\example.org", RedirectFault::ForeignCharacter),
+        ("https://exämple.org", RedirectFault::ForeignCharacter),
+    ];
+    for (target, fault) in refused {
+        assert_eq!(Redirect::away(target), Err(fault), "{:?}", target);
+    }
+}
+
+fn redirect_statuses() {
+    let redirect = Redirect::to("/a").unwrap();
+    assert_eq!(redirect.clone().into_response().status(), Status::SEE_OTHER);
+    assert_eq!(redirect.clone().keeping_method().into_response().status(), Status::TEMPORARY_REDIRECT);
+    assert_eq!(redirect.clone().permanent().into_response().status(), Status::PERMANENT_REDIRECT);
+    let away = Redirect::away("https://example.org/").unwrap();
+    assert_eq!(away.permanent().into_response().status(), Status::PERMANENT_REDIRECT);
+}
+
+fn laws() {
+    let to = |path: &str| Redirect::to(path).unwrap();
+    assert!(holds_laws(&to("/a"), &to("/a"), &to("/b")));
+    assert!(holds_laws(
+        &RedirectFault::ForeignCharacter,
+        &RedirectFault::ForeignCharacter,
+        &RedirectFault::NoWebUrl,
+    ));
+}

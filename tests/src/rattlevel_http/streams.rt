@@ -1,0 +1,164 @@
+//! The bodies as streams: a response written piece by piece, and a request read so, up to its limit.
+
+use std::sync::{Arc, Mutex};
+
+use rattlebell__rattlevel_http::{Aborted, Body, Client, Method, Request, RequestBody, Result, Status};
+
+use super::support::{client_of, get, post, send, take_early, wait, Limit};
+
+pub fn run() {
+    whole_streams();
+    broken_streams();
+    unread_streams();
+    chunks();
+    limits();
+    default_limit();
+    bodies_taken_twice();
+}
+
+fn stream_of(parts: &[&str]) -> Body {
+    let parts: Vec<Vec<u8>> = parts.iter().map(|part| part.as_bytes().to_vec()).collect();
+    Body::stream(move |mut writer| async move {
+        for part in parts {
+            writer.write(part).await?;
+        }
+        Ok(())
+    })
+}
+
+fn sized_stream(length: u64) -> Body {
+    Body::sized(length, |mut writer| async move {
+        writer.write(b"ab".to_vec()).await?;
+        writer.write(b"c".to_vec()).await
+    })
+}
+
+fn whole_streams() {
+    let client = client_of(|routes| {
+        routes.get("/parts", || async { stream_of(&["a", "", "bc"]) });
+        routes.get("/nothing", || async { stream_of(&[]) });
+        routes.get("/sized", || async { sized_stream(3) });
+    });
+    assert_eq!(get(&client, "/parts").bytes(), Ok(&b"abc"[..]));
+    assert_eq!(get(&client, "/nothing").bytes(), Ok(&b""[..]));
+    assert_eq!(get(&client, "/sized").bytes(), Ok(&b"abc"[..]));
+}
+
+fn broken_streams() {
+    let client = client_of(|routes| {
+        routes.get("/aborted", || async {
+            Body::stream(|mut writer| async move {
+                writer.write(b"a".to_vec()).await?;
+                Err(Aborted)
+            })
+        });
+        routes.get("/short", || async { sized_stream(4) });
+        routes.get("/long", || async { sized_stream(2) });
+    });
+    for target in ["/aborted", "/short", "/long"] {
+        let reply = get(&client, target);
+        assert_eq!(reply.status(), Status::OK);
+        assert_eq!(reply.bytes(), Err(Aborted), "{}", target);
+        assert!(reply.text().is_err());
+    }
+}
+
+fn unread_streams() {
+    let runs = Arc::new(Mutex::new(0));
+    let counted = runs.clone();
+    let client = client_of(|routes| {
+        routes.get("/", move || {
+            let counted = counted.clone();
+            async move {
+                Body::stream(move |mut writer| async move {
+                    *counted.lock().unwrap() += 1;
+                    writer.write(b"a".to_vec()).await
+                })
+            }
+        });
+    });
+    let head = send(&client, Method::Head, "/");
+    assert_eq!((head.status(), head.bytes()), (Status::OK, Ok(&b""[..])));
+    assert_eq!(*runs.lock().unwrap(), 0);
+    assert_eq!(get(&client, "/").bytes(), Ok(&b"a"[..]));
+    assert_eq!(*runs.lock().unwrap(), 1);
+}
+
+fn chunks() {
+    async fn read_chunks(mut body: RequestBody) -> Result<String> {
+        let mut text = String::new();
+        while let Some(chunk) = body.chunk().await? {
+            assert!(!chunk.is_empty());
+            text.push_str(std::str::from_utf8(&chunk)?);
+        }
+        let is_over = body.chunk().await?.is_none() && body.bytes().await?.is_empty();
+        Ok(format!("{} {}", text, is_over))
+    }
+    let client = client_of(|routes| {
+        routes.post("/", read_chunks);
+    });
+    assert_eq!(post_length(&client, "/", 3), (200, "aaa true".to_string()));
+    assert_eq!(post_length(&client, "/", 0), (200, " true".to_string()));
+}
+
+/// The status and the text of the reply to a `POST` of so many bytes.
+fn post_length(client: &Client, target: &str, length: usize) -> (u16, String) {
+    let reply = post(client, target, "", &vec![b'a'; length]);
+    (reply.status().code(), reply.text().unwrap().to_string())
+}
+
+async fn count(mut body: RequestBody) -> Result<String> {
+    Ok(body.bytes().await?.len().to_string())
+}
+
+const TOO_LARGE: &str = "{\"message\":\"The body of the request is too large.\"}";
+
+fn limits() {
+    let client = client_of(|routes| {
+        routes.post("/", count).middleware(Limit(4));
+        routes.post("/nothing", count).middleware(Limit(0));
+        routes.post("/raised", count).middleware(Limit(2)).middleware(Limit(8));
+    });
+    assert_eq!(post_length(&client, "/", 4), (200, "4".to_string()));
+    assert_eq!(post_length(&client, "/", 5), (413, TOO_LARGE.to_string()));
+    assert_eq!(post_length(&client, "/nothing", 0), (200, "0".to_string()));
+    assert_eq!(post_length(&client, "/nothing", 1), (413, TOO_LARGE.to_string()));
+    assert_eq!(post_length(&client, "/raised", 8), (200, "8".to_string()));
+
+    // A body past its limit gives nothing later either.
+    let mut request = Request::builder(Method::Post, "/").body("abc").build().unwrap();
+    request.set_body_limit(2);
+    let mut body = request.take_body().unwrap();
+    for _ in 0..2 {
+        let refused = wait(body.chunk()).err().unwrap();
+        assert_eq!(refused.status(), Status::CONTENT_TOO_LARGE);
+    }
+}
+
+fn default_limit() {
+    let client = client_of(|routes| {
+        routes.post("/", count);
+    });
+    assert_eq!(post_length(&client, "/", 2_097_152), (200, "2097152".to_string()));
+    assert_eq!(post_length(&client, "/", 2_097_153), (413, TOO_LARGE.to_string()));
+}
+
+fn bodies_taken_twice() {
+    async fn take_again(mut request: Request) -> Result<String> {
+        let mut body = request.take_body()?;
+        let is_gone = request.take_body().is_err();
+        Ok(format!("{} {}", body.bytes().await?.len(), is_gone))
+    }
+    let client = client_of(|routes| {
+        routes.post("/early", count).middleware(take_early);
+        routes.post("/again", take_again);
+        routes.post("/both", take_again).middleware(take_early);
+    });
+    assert_eq!(post_length(&client, "/again", 2), (200, "2 true".to_string()));
+    for target in ["/early", "/both"] {
+        let reply = send(&client, Method::Post, target);
+        assert_eq!(reply.status(), Status::INTERNAL_SERVER_ERROR);
+        let detail = reply.error().and_then(|error| error.detail());
+        assert_eq!(detail, Some("the body of the request was taken before"));
+    }
+}

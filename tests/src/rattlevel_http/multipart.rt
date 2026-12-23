@@ -1,0 +1,234 @@
+//! A form with files, read part by part.
+
+use std::io;
+use std::net::SocketAddr;
+use std::sync::{Arc, Mutex};
+
+use rattlebell__http_async::{serve, Listener, Settings, Socket};
+use rattlebell__rattlevel_http::{
+    rattlebell__http_async, Dispatcher, Error, Method, Multipart, Request, RequestBody, Result, Router, Routes, Status,
+};
+
+use super::support::{client_of, dispatcher, post, send_built, wait, Limit};
+
+pub fn run() {
+    parts();
+    unread_parts();
+    content_types();
+    broken_forms();
+    bounds();
+    pieces_of_one_byte();
+}
+
+const TYPE: &str = "multipart/form-data; boundary=cut";
+
+/// Three parts, the second a file whose content holds line ends and the start of a delimiter.
+const FORM: &str = "before\r\n--cut\r\nContent-Disposition: form-data; name=\"title\"\r\n\r\nB\u{e4}r\r\n--cut\r\n\
+                    content-type: image/png\r\nContent-Disposition: form-data; name=\"file\"; filename=\"../a.png\"\
+                    \r\n\r\n\r\n--cu\r\n-\r\n--cut  \r\nContent-Disposition: form-data; name=\"title\"\r\n\r\n\r\n\
+                    --cut--\r\nafter";
+
+const OUTLINE: &str = "title None None \"B\u{e4}r\"\n\
+                       file Some(\"../a.png\") Some(\"image/png\") \"\\r\\n--cu\\r\\n-\"\n\
+                       title None None \"\"\n";
+
+async fn outline(mut form: Multipart) -> Result<String> {
+    let mut lines = String::new();
+    while let Some(mut part) = form.next_part().await? {
+        let text = part.text().await?;
+        lines.push_str(&format!("{} {:?} {:?} {:?}\n", part.name(), part.file_name(), part.content_type(), text));
+        if part.chunk().await?.is_some() {
+            lines.push_str("a chunk behind the end\n");
+        }
+    }
+    if form.next_part().await?.is_some() {
+        lines.push_str("a part behind the end\n");
+    }
+    Ok(lines)
+}
+
+/// The names of the parts, of which it reads no content but the first piece of each file.
+async fn list_names(mut form: Multipart) -> Result<String> {
+    let mut names = Vec::new();
+    while let Some(mut part) = form.next_part().await? {
+        names.push(part.name().to_string());
+        if part.file_name().is_some() {
+            part.chunk().await?;
+        }
+    }
+    Ok(names.join(" "))
+}
+
+fn define(routes: &mut Routes) {
+    routes.post("/outline", outline);
+    routes.post("/names", list_names);
+    routes.post("/length", |mut form: Multipart| async move {
+        let mut length = 0;
+        while let Some(mut part) = form.next_part().await? {
+            length += part.bytes().await?.len();
+        }
+        Ok::<String, Error>(format!("{}", length))
+    });
+    routes.post("/pieces", |mut body: RequestBody| async move {
+        let mut count = 0;
+        while body.chunk().await?.is_some() {
+            count += 1;
+        }
+        Ok::<String, Error>(format!("{} pieces", count))
+    });
+}
+
+fn parts() {
+    let client = client_of(define);
+    let reply = post(&client, "/outline", TYPE, FORM.as_bytes());
+    assert_eq!((reply.status().code(), reply.text().unwrap()), (200, OUTLINE));
+    let quoted = "Multipart/Form-Data; charset=utf-8; Boundary=\"cut\"";
+    assert_eq!(post(&client, "/outline", quoted, FORM.as_bytes()).text().unwrap(), OUTLINE);
+    assert_eq!(post(&client, "/outline", TYPE, b"--cut--").text().unwrap(), "");
+}
+
+fn unread_parts() {
+    let reply = post(&client_of(define), "/names", TYPE, FORM.as_bytes());
+    assert_eq!(reply.text().unwrap(), "title file title");
+}
+
+fn content_types() {
+    let client = client_of(define);
+    for content_type in ["application/x-www-form-urlencoded", "multipart/mixed; boundary=cut", "", "form-data"] {
+        let reply = post(&client, "/outline", content_type, FORM.as_bytes());
+        assert_eq!(reply.status(), Status::UNSUPPORTED_MEDIA_TYPE, "{}", content_type);
+    }
+    let empty = Request::builder(Method::Post, "/outline").header("content-type", "").body(FORM);
+    assert_eq!(send_built(&client, empty).status(), Status::UNSUPPORTED_MEDIA_TYPE);
+    let long = format!("multipart/form-data; boundary={}", "a".repeat(71));
+    let unclosed = "multipart/form-data; boundary=\"cut";
+    for content_type in ["multipart/form-data", "multipart/form-data; boundary=", unclosed, &long] {
+        let reply = post(&client, "/outline", content_type, FORM.as_bytes());
+        assert_eq!(reply.status(), Status::BAD_REQUEST, "{}", content_type);
+    }
+}
+
+fn part_of(headers: &str, content: &str) -> String {
+    format!("--cut\r\n{}\r\n\r\n{}\r\n", headers, content)
+}
+
+fn broken_forms() {
+    let client = client_of(define);
+    let whole = part_of("Content-Disposition: form-data; name=\"a\"", "1");
+    let bodies = [
+        String::new(),
+        "no delimiter at all".to_string(),
+        whole.clone(),
+        "--cut\r\nContent-Disposition: form-data; name=\"a\"\r\n".to_string(),
+        [&whole, "--cutter--"].concat(),
+        [&whole, "--cut-"].concat(),
+        [part_of("Content-Type: text/plain", "1").as_str(), "--cut--"].concat(),
+        [part_of("Content-Disposition: form-data", "1").as_str(), "--cut--"].concat(),
+        [part_of("Content-Disposition: attachment; name=\"a\"", "1").as_str(), "--cut--"].concat(),
+        [part_of("Content-Disposition: form-data; name=\"a\"\r\n folded", "1").as_str(), "--cut--"].concat(),
+    ];
+    for target in ["/outline", "/names"] {
+        for body in &bodies {
+            let reply = post(&client, target, TYPE, body.as_bytes());
+            let text = "{\"message\":\"The form of the request is broken.\"}";
+            assert_eq!((reply.status().code(), reply.text().unwrap()), (400, text), "{}", body);
+        }
+    }
+    let latin = b"--cut\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\n\xe4\r\n--cut--";
+    assert_eq!(post(&client, "/outline", TYPE, latin).status(), Status::BAD_REQUEST);
+    assert_eq!(post(&client, "/length", TYPE, latin).text().unwrap(), "1");
+}
+
+fn bounds() {
+    let client = client_of(|routes| {
+        define(routes);
+        routes.post("/bounded", outline).middleware(Limit(FORM.len()));
+    });
+    let part = part_of("Content-Disposition: form-data; name=\"a\"", "");
+    let form_of = |count: usize| [part.repeat(count).as_str(), "--cut--"].concat();
+    assert_eq!(post(&client, "/names", TYPE, form_of(1000).as_bytes()).status(), Status::OK);
+    assert_eq!(post(&client, "/names", TYPE, form_of(1001).as_bytes()).status(), Status::BAD_REQUEST);
+
+    let headers = format!("Content-Disposition: form-data; name=\"a\"\r\nX-Filler: {}", "a".repeat(8192));
+    let reply = post(&client, "/names", TYPE, [part_of(&headers, "1").as_str(), "--cut--"].concat().as_bytes());
+    assert_eq!(reply.status(), Status::BAD_REQUEST);
+
+    assert_eq!(post(&client, "/bounded", TYPE, FORM.as_bytes()).status(), Status::OK);
+    let longer = [FORM, "."].concat();
+    assert_eq!(post(&client, "/bounded", TYPE, longer.as_bytes()).status(), Status::CONTENT_TOO_LARGE);
+}
+
+/// A connection that gives the request byte by byte, and keeps what the server writes.
+struct Trickle {
+    request: Mutex<std::vec::IntoIter<u8>>,
+    response: Arc<Mutex<Vec<u8>>>,
+}
+
+impl Socket for Trickle {
+    async fn read(&self, buffer: &mut [u8]) -> io::Result<usize> {
+        match (self.request.lock().unwrap().next(), buffer.first_mut()) {
+            (Some(byte), Some(place)) => {
+                *place = byte;
+                Ok(1)
+            }
+            _ => Ok(0),
+        }
+    }
+
+    async fn write(&self, bytes: &[u8]) -> io::Result<usize> {
+        self.response.lock().unwrap().extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    async fn shutdown(&self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+/// A listener of one connection, which breaks after it, so that the server ends once it has answered.
+struct Once(Mutex<Option<Trickle>>);
+
+impl Listener for Once {
+    type Socket = Trickle;
+
+    async fn accept(&self) -> io::Result<Trickle> {
+        self.0.lock().unwrap().take().ok_or_else(|| io::Error::new(io::ErrorKind::Other, "no second connection"))
+    }
+}
+
+/// What the server answers to a `POST` of the body that comes byte by byte.
+fn trickle(dispatcher: Dispatcher, target: &str, body: &[u8]) -> String {
+    let head = format!(
+        "POST {} HTTP/1.1\r\nHost: a\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        target,
+        TYPE,
+        body.len(),
+    );
+    let response = Arc::new(Mutex::new(Vec::new()));
+    let request = Mutex::new([head.as_bytes(), body].concat().into_iter());
+    let listener = Once(Mutex::new(Some(Trickle { request, response: response.clone() })));
+    let runtime = beasync::Runtime::new().unwrap();
+    let answer = move |request| {
+        let dispatcher = dispatcher.clone();
+        async move {
+            let peer = SocketAddr::from(([127, 0, 0, 1], 1));
+            dispatcher.answer(Request::from_wire(request, peer)).await.into_wire()
+        }
+    };
+    let served = serve(runtime.handle(), Settings::default(), listener, answer, std::future::pending::<()>());
+    assert!(wait(served).is_err());
+    let bytes = response.lock().unwrap().clone();
+    String::from_utf8(bytes).unwrap()
+}
+
+/// The reader gives the same whatever way the body is cut.
+fn pieces_of_one_byte() {
+    let dispatcher = dispatcher(Router::new().routes(define));
+    let pieces = format!("\r\n\r\n{} pieces", FORM.len());
+    for (target, expected) in [("/pieces", pieces.as_str()), ("/outline", OUTLINE), ("/names", "title file title")] {
+        let response = trickle(dispatcher.clone(), target, FORM.as_bytes());
+        assert!(response.starts_with("HTTP/1.1 200 ") && response.ends_with(expected), "{}", response);
+    }
+    let cut_off = FORM.split_once("--cut--").map_or("", |halves| halves.0);
+    assert!(trickle(dispatcher, "/outline", cut_off.as_bytes()).starts_with("HTTP/1.1 400 "));
+}

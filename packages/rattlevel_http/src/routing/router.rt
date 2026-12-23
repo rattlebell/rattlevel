@@ -1,0 +1,379 @@
+#![dialect(Rust)]
+
+//! The router of an application: what it is made of, and every fault of it at once.
+
+use std::any::Any;
+use std::fmt;
+use std::lang::rust::native::{Eq, Hash, Ord, PartialEq, PartialOrd};
+use std::sync::Arc;
+
+use crate::accept::ErrorFormat;
+use crate::dispatcher::{Chain, Dispatcher, Site, SiteRoute};
+use crate::error::Error;
+use crate::extract::RouteFacts;
+use crate::handler::Endpoint;
+use crate::middleware::{IntoMiddleware, Layer};
+use crate::render::{render_plainly, Rendering};
+use crate::request::RouteMatch;
+use crate::response::{RedirectFault, Response};
+use crate::routing::names::RouteNames;
+use crate::routing::pattern::{Pattern, PatternFault};
+use crate::routing::routes::{Route, Routes};
+use crate::routing::table::{RouteEntry, Table, TableFault};
+use crate::type_map::TypeMap;
+
+/// The routes, the global middleware, and the state of an application.
+///
+/// ```
+/// let dispatcher = Router::new()
+///     .state(Mailer::new())
+///     .global(log_requests)
+///     .routes(define_routes)
+///     .names::<AppRoutes>()
+///     .build()?;
+/// ```
+pub struct Router {
+    state: TypeMap,
+    global: Vec<Layer>,
+    routes: Routes,
+    names: Vec<&'static str>,
+    rendering: Rendering,
+}
+
+impl Router {
+    /// A router without a route, which answers each path with a 404.
+    pub fn new() -> Router {
+        Router {
+            state: TypeMap::new(),
+            global: Vec::new(),
+            routes: Routes::new(),
+            names: Vec::new(),
+            rendering: Rendering { renderer: Arc::new(render_plainly), is_debug: false },
+        }
+    }
+
+    /// Puts a value into the state, in place of an earlier one of its type. A handler gets a clone by `State`.
+    pub fn state<T: Any + Send + Sync>(mut self, value: T) -> Router {
+        self.state.insert(value);
+        self
+    }
+
+    /// Runs a middleware around every request, before the match, and so for a path without a route too. The ones added
+    /// first are the outer ones.
+    #[unconfined]
+    pub fn global<Kind>(mut self, middleware: impl IntoMiddleware<Kind>) -> Router {
+        self.global.push(middleware.into_layer());
+        self
+    }
+
+    /// Lets `define` write routes down. A second call adds to those of the first.
+    #[unconfined]
+    pub fn routes<F: FnOnce(&mut Routes)>(mut self, define: F) -> Router {
+        define(&mut self.routes);
+        self
+    }
+
+    /// Declares the names of `N`, which `route_names!` wrote. Each has to have a route, and a route can take no other.
+    pub fn names<N: RouteNames>(mut self) -> Router {
+        self.names.extend(N::all());
+        self
+    }
+
+    /// Whether the client sees the detail of an error, which can name anything of the inside. Off unless it is set, and
+    /// for the machine of a developer alone.
+    pub fn debug(mut self, is_debug: bool) -> Router {
+        self.rendering.is_debug = is_debug;
+        self
+    }
+
+    /// Renders the errors by a function of the application. It gets the error, without its detail outside debug mode,
+    /// and the form the client likes best. A header that a middleware set stays above one of its response.
+    pub fn render_errors<F>(mut self, render: F) -> Router
+    where
+        F: Fn(&Error, ErrorFormat) -> Response + Send + Sync + 'static,
+    {
+        self.rendering.renderer = Arc::new(render);
+        self
+    }
+
+    /// Checks everything and compiles the routes, or gives every fault at once.
+    #[unconfined]
+    pub fn build(self) -> Result<Dispatcher, BuildErrors> {
+        let state = Arc::new(self.state);
+        let mut plan = Plan { state: state.clone(), routes: Vec::new(), fallbacks: Vec::new(), faults: Vec::new() };
+        // Before the plan, which leaves a route with a fault out, so that its name does not count as unused.
+        let used = self.routes.names();
+        plan.add_group(self.routes, "", &[]);
+        plan.check_names(&self.names, &used);
+        let table = plan.compile();
+        match table {
+            Some(table) if plan.faults.is_empty() => Ok(Dispatcher::new(Site {
+                state,
+                global: Arc::new(self.global),
+                table,
+                routes: plan.routes,
+                fallbacks: plan.fallbacks.into_iter().map(|fallback| fallback.1).collect(),
+                rendering: self.rendering,
+            })),
+            _ => Err(BuildErrors { faults: plan.faults }),
+        }
+    }
+}
+
+impl Default for Router {
+    fn default() -> Router {
+        Router::new()
+    }
+}
+
+/// The routes of all groups in one list, and the faults found on the way there.
+struct Plan {
+    state: Arc<TypeMap>,
+    routes: Vec<SiteRoute>,
+    fallbacks: Vec<(Pattern, Chain)>,
+    faults: Vec<BuildFault>,
+}
+
+impl Plan {
+    fn add_group(&mut self, group: Routes, outer_prefix: &str, outer_layers: &[Layer]) {
+        // A slash at its end would stand twice before the pattern of a route.
+        let own_prefix = group.prefix.strip_suffix('/').unwrap_or(&group.prefix);
+        let prefix = [outer_prefix, own_prefix].concat();
+        let layers = [outer_layers, group.middleware.as_slice()].concat();
+        if !own_prefix.is_empty() {
+            if let Err(fault) = Pattern::parse_below(outer_prefix, own_prefix) {
+                // Each pattern of the group would show the same fault.
+                self.faults.push(BuildFault::Pattern { pattern: prefix, fault });
+                return;
+            }
+        }
+        for route in group.routes {
+            self.add_route(route, &prefix, &layers);
+        }
+        if let Some(endpoint) = group.fallback {
+            self.add_fallback(endpoint, &prefix, &layers);
+        }
+        for inner in group.groups {
+            self.add_group(inner, &prefix, &layers);
+        }
+    }
+
+    fn add_route(&mut self, route: Route, prefix: &str, outer_layers: &[Layer]) {
+        let shown = [prefix, &route.pattern].concat();
+        let pattern = match Pattern::parse_below(prefix, &route.pattern) {
+            Ok(pattern) => pattern,
+            Err(fault) => {
+                self.faults.push(BuildFault::Pattern { pattern: shown, fault });
+                return;
+            }
+        };
+        let endpoint = match route.endpoint {
+            Ok(endpoint) => endpoint,
+            Err(fault) => {
+                self.faults.push(BuildFault::Redirect { pattern: shown, fault });
+                return;
+            }
+        };
+        self.check_arguments(&endpoint, pattern.text(), &pattern.names());
+        if let Some(name) = &route.name {
+            if name.arities != pattern.arities() {
+                self.faults.push(BuildFault::NameParameters {
+                    name: name.text.to_string(),
+                    pattern: pattern.text().to_string(),
+                });
+            }
+        }
+        self.routes.push(SiteRoute {
+            found: RouteMatch::new(pattern.text(), route.name.map(|name| name.text)),
+            pattern,
+            methods: route.methods,
+            chain: Chain {
+                layers: Arc::new([outer_layers, route.middleware.as_slice()].concat()),
+                call: endpoint.call,
+            },
+        });
+    }
+
+    fn add_fallback(&mut self, endpoint: Endpoint, prefix: &str, layers: &[Layer]) {
+        let pattern = match Pattern::parse_below(prefix, "/") {
+            Ok(pattern) => pattern,
+            Err(fault) => {
+                self.faults.push(BuildFault::Pattern { pattern: prefix.to_string(), fault });
+                return;
+            }
+        };
+        self.check_arguments(&endpoint, pattern.text(), &[]);
+        self.fallbacks.push((pattern, Chain { layers: Arc::new(layers.to_vec()), call: endpoint.call }));
+    }
+
+    fn check_arguments(&mut self, endpoint: &Endpoint, pattern: &str, parameters: &[String]) {
+        let mut facts = RouteFacts::new(&self.state, parameters);
+        for reason in (endpoint.check)(&mut facts) {
+            self.faults.push(BuildFault::Argument { pattern: pattern.to_string(), reason });
+        }
+    }
+
+    fn check_names(&mut self, declared: &[&'static str], used: &[&'static str]) {
+        for name in find_repeated(declared).into_iter().chain(find_repeated(used)) {
+            self.faults.push(BuildFault::NameRepeated { name: name.to_string() });
+        }
+        for name in used.iter().filter(|name| !declared.contains(*name)) {
+            self.faults.push(BuildFault::NameUndeclared { name: name.to_string() });
+        }
+        for name in declared.iter().filter(|name| !used.contains(*name)) {
+            self.faults.push(BuildFault::NameUnused { name: name.to_string() });
+        }
+    }
+
+    fn compile(&mut self) -> Option<Table> {
+        let entries: Vec<RouteEntry<'_>> =
+            self.routes.iter().map(|route| RouteEntry { pattern: &route.pattern, methods: &route.methods }).collect();
+        let prefixes: Vec<&Pattern> = self.fallbacks.iter().map(|fallback| &fallback.0).collect();
+        let faults = match Table::compile(&entries, &prefixes) {
+            Ok(table) => return Some(table),
+            Err(faults) => faults,
+        };
+        let text_of = |pattern: Option<&Pattern>| pattern.map_or(String::new(), |pattern| pattern.text().to_string());
+        let route_text = |index: usize| text_of(self.routes.get(index).map(|route| &route.pattern));
+        let fallback_text = |index: usize| text_of(self.fallbacks.get(index).map(|fallback| &fallback.0));
+        let described: Vec<BuildFault> = faults
+            .into_iter()
+            .map(|fault| match fault {
+                TableFault::Collision { first, second } => {
+                    BuildFault::Collision { first: route_text(first), second: route_text(second) }
+                }
+                TableFault::FallbackCollision { first, second } => {
+                    BuildFault::FallbackCollision { first: fallback_text(first), second: fallback_text(second) }
+                }
+                TableFault::TooManyStates => BuildFault::TooManyStates,
+            })
+            .collect();
+        self.faults.extend(described);
+        None
+    }
+}
+
+/// Each name that stands more than once, once.
+fn find_repeated(names: &[&'static str]) -> Vec<&'static str> {
+    let mut sorted = names.to_vec();
+    sorted.sort();
+    let mut repeated: Vec<&'static str> =
+        sorted.windows(2).filter(|pair| pair.first() == pair.last()).filter_map(|pair| pair.first().copied()).collect();
+    repeated.dedup();
+    repeated
+}
+
+/// A fault of a router, found when it is built. A pattern is shown with the prefixes of its groups.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum BuildFault {
+    /// A pattern does not parse.
+    Pattern {
+        /// The pattern.
+        pattern: String,
+        /// Why.
+        fault: PatternFault,
+    },
+    /// Two routes answer the same method of the same path, and neither is more specific.
+    Collision {
+        /// The pattern of the one.
+        first: String,
+        /// The pattern of the other.
+        second: String,
+    },
+    /// Two groups with one prefix each have a fallback.
+    FallbackCollision {
+        /// The prefix of the one.
+        first: String,
+        /// The prefix of the other.
+        second: String,
+    },
+    /// The patterns overlap in so many ways that the table of them would grow past its bound of 65,536 states.
+    TooManyStates,
+    /// An argument of a handler can come out of no request of the route, such as a `State` the router was not given.
+    Argument {
+        /// The pattern of the route, or the prefix of the group of a fallback.
+        pattern: String,
+        /// Why.
+        reason: String,
+    },
+    /// The target of `Routes::redirect` is refused.
+    Redirect {
+        /// The pattern of the route.
+        pattern: String,
+        /// Why.
+        fault: RedirectFault,
+    },
+    /// A declared name has no route.
+    NameUnused {
+        /// The text of the name.
+        name: String,
+    },
+    /// A name is declared twice, or two routes have it.
+    NameRepeated {
+        /// The text of the name.
+        name: String,
+    },
+    /// A route has a name that `Router::names` was not given.
+    NameUndeclared {
+        /// The text of the name.
+        name: String,
+    },
+    /// The types a name was declared with do not fit the parameters of its pattern: their count, or an `Option` or a
+    /// `Vec` in the wrong place.
+    NameParameters {
+        /// The text of the name.
+        name: String,
+        /// The pattern of its route.
+        pattern: String,
+    },
+}
+
+impl fmt::Display for BuildFault {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            BuildFault::Pattern { pattern, fault } => write!(f, "the pattern {:?} is refused: {}", pattern, fault),
+            BuildFault::Collision { first, second } => {
+                write!(f, "the routes {:?} and {:?} answer the same requests", first, second)
+            }
+            BuildFault::FallbackCollision { first, second } => {
+                write!(f, "the groups {:?} and {:?} have a fallback for the same paths", first, second)
+            }
+            BuildFault::TooManyStates => write!(f, "the patterns overlap in too many ways"),
+            BuildFault::Argument { pattern, reason } => {
+                write!(f, "an argument of the handler of {:?} can never be given: {}", pattern, reason)
+            }
+            BuildFault::Redirect { pattern, fault } => write!(f, "the redirect of {:?} is refused: {}", pattern, fault),
+            BuildFault::NameUnused { name } => write!(f, "the name {:?} has no route", name),
+            BuildFault::NameRepeated { name } => write!(f, "the name {:?} is taken twice", name),
+            BuildFault::NameUndeclared { name } => write!(f, "the name {:?} is not declared", name),
+            BuildFault::NameParameters { name, pattern } => {
+                write!(f, "the types of the name {:?} do not fit the parameters of {:?}", name, pattern)
+            }
+        }
+    }
+}
+
+/// Every fault of a router, at least one. It shows itself as one line for each.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct BuildErrors {
+    faults: Vec<BuildFault>,
+}
+
+impl BuildErrors {
+    /// The faults.
+    pub fn faults(&self) -> &[BuildFault] {
+        &self.faults
+    }
+}
+
+impl fmt::Display for BuildErrors {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        for (index, fault) in self.faults.iter().enumerate() {
+            if index > 0 {
+                writeln!(f)?;
+            }
+            write!(f, "{}", fault)?;
+        }
+        Ok(())
+    }
+}
