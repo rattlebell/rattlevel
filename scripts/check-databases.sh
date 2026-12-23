@@ -88,7 +88,10 @@ compare() {
 check_server() {
   container=$1
   image=$(docker inspect --format '{{.Config.Image}}' "$container")
-  dialect=${image%%:*}
+  case $image in
+    postgis/postgis:*) dialect=postgres ;;
+    *) dialect=${image%%:*} ;;
+  esac
   modes=$(list_modes "$dialect") || {
     echo "$image: no database of rattlevel_query" >&2
     return 1
