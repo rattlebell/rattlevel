@@ -145,6 +145,9 @@ leaves a crate undecided, and so fails, at forms that `bell build` takes. `rattl
 - **`downcast` of an `Arc` or a `Box` of a `dyn Any`**: the program "needs" a function of `std` "which is foreign or
   which its crate's theorem leaves out". `downcast_ref` is accepted, so read such a value by reference and clone what
   has to outlive it.
+- **A method that takes `self: Arc<Self>`, called on an `Arc` of a `dyn` trait**: the program "needs" functions of
+  `std`, `into_box` among them, "which is foreign or which its crate's theorem leaves out". Let the method take `&self`,
+  and implement the trait for a private struct that holds the `Arc` and clones it, as `struct Shared<S>(Arc<S>)`.
 - **`Any` of a type with type parameters**, such as `Vec<String>` or `Arc<Pool>`: "no proof can be generated yet for
   `Any` for a type that its `TypeId` doesn't determine in the logic". Wrap it in a struct of its own without parameters.
 - **A function with a bound of its own on an associated type**, such as `where L::Socket: Named` beside `L: Listener`:
@@ -152,7 +155,7 @@ leaves a crate undecided, and so fails, at forms that `bell build` takes. `rattl
 - **A bound that sets an associated type with a bound of its own**, such as `F: Factory<Args, Service = ()>` where
   `Service: Any`: "proofs support an `Any` bound only on a type parameter with no `DynDrop` bound, or an associated
   type". Leave the associated type without a bound, and put the bound on a type parameter that it is set to, such as
-  `S: Any, F: ServiceFunction<Args, Output = Result<S>>` in `rattlevel_app`.
+  `S: Any, F: AsyncFunction<Args, Output = Result<S>>` in `rattlevel_app`.
 - **A program that spawns the future of a large generic `async fn`**, such as `Application::serve`: "no proof can be
   generated yet for sending this future". Await or `join` it, and say so in its doc.
 
