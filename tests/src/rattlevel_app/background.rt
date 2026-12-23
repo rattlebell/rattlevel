@@ -4,12 +4,12 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use beasync::join;
-use beasync::time::sleep;
+use beasync::time::{sleep, timeout};
 use rattlebell__rattlevel_app::{Application, Background, Service, Services};
 use rattlebell__rattlevel_http::{Boxed, Error, Result, Status};
 
 use crate::support::{
-    application, client_of, refuse, until, wait_for_ever, with_background, with_runtime, Gate, Output, Steps,
+    application, client_of, never_end, pass_gate, refuse, until, with_background, with_runtime, Gate, Output, Steps,
 };
 
 pub fn run() {
@@ -17,6 +17,7 @@ pub fn run() {
     waited_for_by_the_stop();
     work_that_starts_work();
     hooks_that_start_work();
+    hooks_that_wait_for_work();
     failures();
     failing_start();
     failing_factory();
@@ -24,10 +25,6 @@ pub fn run() {
     after_the_stop();
     dropped();
     registered_by_the_package();
-}
-
-async fn pass_gate(gate: Gate, steps: Steps) -> Result<()> {
-    gate.pass(&steps).await
 }
 
 async fn leave_work(background: Service<Background>, gate: Service<Gate>, steps: Service<Steps>) {
@@ -116,6 +113,26 @@ fn hooks_that_start_work() {
     });
 }
 
+/// What a hook of the stop leaves may need what the next one takes apart, so that one waits for it.
+fn hooks_that_wait_for_work() {
+    let (steps, gate) = (Steps::new(), Gate::new());
+    let application = application(&Output::new(), |_| {})
+        .services(Services::new().value(steps.clone()).value(gate.clone()))
+        .on_stop(say_goodbye)
+        .on_stop(start_work);
+    with_runtime(|handle| async move {
+        let started = application.start(&handle).await.unwrap();
+        let opening = async {
+            until(&handle, "the work", || steps.count() == 1).await;
+            sleep(&handle, Duration::from_millis(5)).await;
+            assert_eq!(steps.text(), "begin");
+            gate.open(1);
+        };
+        join(started.stop(), opening).await.0.unwrap();
+        assert_eq!(steps.text(), "begin end goodbye");
+    });
+}
+
 async fn fail() -> Result<()> {
     Err(Error::internal("the mail server is gone"))
 }
@@ -181,16 +198,20 @@ fn failing_factory() {
     assert_eq!(steps.text(), "begin end");
 }
 
-/// Past the bound, whoever brings work waits for it, and nothing is lost.
+/// Past the bound, whoever brings work waits for it, and takes it along where it leaves.
 fn more_than_fits() {
-    let (steps, gate) = (Steps::new(), Gate::new());
-    with_background(&Output::new(), |handle, background| async move {
+    let (output, steps, gate) = (Output::new(), Steps::new(), Gate::new());
+    with_background(&output, |handle, background| async move {
         for _ in 0..1024 {
             background.run("pass", pass_gate(gate.clone(), steps.clone())).await;
         }
         until(&handle, "all of the work", || steps.count() == 1024).await;
         background.run("step", say_goodbye(steps.clone())).await;
         assert!(steps.text().ends_with("begin goodbye"));
+        let cut = Steps::new();
+        let leaving = background.run("welcome mail", never_end(cut.clone()));
+        assert!(timeout(&handle, Duration::from_millis(5), leaving).await.is_err());
+        assert_eq!(cut.text(), "begin dropped");
         gate.open(1024);
         until(&handle, "the end of the work", || steps.count() == 2049).await;
         // The places are free again.
@@ -198,6 +219,8 @@ fn more_than_fits() {
         background.run("pass", pass_gate(gate.clone(), last.clone())).await;
         gate.open(1);
     });
+    let expected = "ERROR background: work in the background was cut before its end {work=\"welcome mail\"}";
+    assert_eq!(output.lines(), [expected]);
 }
 
 /// What has the service for longer than the application lives does the work itself.
@@ -213,11 +236,6 @@ fn after_the_stop() {
         background.run("step", say_goodbye(steps.clone())).await;
         assert_eq!(steps.text(), "goodbye");
     });
-}
-
-async fn never_end(steps: Steps) -> Result<()> {
-    wait_for_ever(&steps, "dropped").await;
-    Ok(())
 }
 
 /// An application that is dropped leaves no work behind, also where a task still has the service.

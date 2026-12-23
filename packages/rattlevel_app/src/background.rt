@@ -43,18 +43,34 @@ impl Background {
     /// with the values of that request.
     ///
     /// Where 1024 run already, and once the application has stopped, the work runs in the task of the caller, and this
-    /// returns at its end. So a flood of work slows down whoever brings it.
+    /// returns at its end. So a flood of work slows down whoever brings it. Such work ends with its caller: a client
+    /// that leaves cuts it together with the request, and the log says so.
     #[unconfined]
     pub async fn run(&self, name: &str, work: impl Future<Output = Result<()>> + Send + 'static) {
         if let Err(work) = self.start(name, Box::pin(work)) {
-            finish_work(self.log.clone(), name.to_string(), work).await;
+            finish_work(Report::new(&self.log, name), work).await;
         }
     }
 
-    /// Starts the work where there is a place for it, and else drops it. Says whether it started.
+    /// Starts the work, or gives it back where there is no place for it.
     #[unconfined]
-    pub(crate) fn try_run(&self, name: &str, work: Boxed<Result<()>>) -> bool {
-        self.start(name, work).is_ok()
+    pub(crate) fn start(&self, name: &str, work: Boxed<Result<()>>) -> Result<(), Boxed<Result<()>>> {
+        let Some(list) = self.list.upgrade() else {
+            return Err(work);
+        };
+        let Some(seat) = list.seats.try_take() else {
+            return Err(work);
+        };
+        let Ok(mut stage) = list.stage.lock() else {
+            return Err(work);
+        };
+        match &mut *stage {
+            Stage::Open(tasks) => {
+                tasks.add(list.handle.spawn(run_seated(seat, Report::new(&self.log, name), work)));
+                Ok(())
+            }
+            Stage::Closed => Err(work),
+        }
     }
 
     /// Where the work logs, for the services of this package that rest on it.
@@ -67,39 +83,47 @@ impl Background {
     pub(crate) fn within(&self, log: &Log) -> Background {
         Background { list: self.list.clone(), log: log.named(BACKGROUND) }
     }
-
-    /// Starts the work, or gives it back where there is no place.
-    #[unconfined]
-    fn start(&self, name: &str, work: Boxed<Result<()>>) -> Result<(), Boxed<Result<()>>> {
-        let Some(list) = self.list.upgrade() else {
-            return Err(work);
-        };
-        let Some(seat) = list.seats.try_take() else {
-            return Err(work);
-        };
-        let Ok(mut stage) = list.stage.lock() else {
-            return Err(work);
-        };
-        match &mut *stage {
-            Stage::Open(tasks) => {
-                tasks.add(list.handle.spawn(run_seated(seat, self.log.clone(), name.to_string(), work)));
-                Ok(())
-            }
-            Stage::Closed => Err(work),
-        }
-    }
 }
 
 /// Runs the work in its place, which is free only once the work is dropped.
 #[unconfined]
-async fn run_seated(_seat: Seat, log: Log, name: String, work: Boxed<Result<()>>) {
-    finish_work(log, name, work).await;
+async fn run_seated(_seat: Seat, report: Report, work: Boxed<Result<()>>) {
+    finish_work(report, work).await;
 }
 
 #[unconfined]
-async fn finish_work(log: Log, name: String, work: Boxed<Result<()>>) {
-    if let Err(error) = work.await {
-        log.with("work", name).with("error", describe_error(&error)).error("work in the background failed");
+async fn finish_work(report: Report, work: Boxed<Result<()>>) {
+    let outcome = work.await;
+    report.end(outcome);
+}
+
+/// What the log tells of some work. Dropped before the work has ended, it tells that it was cut.
+struct Report {
+    log: Log,
+    has_ended: bool,
+}
+
+impl Report {
+    #[unconfined]
+    fn new(log: &Log, name: &str) -> Report {
+        Report { log: log.with("work", name), has_ended: false }
+    }
+
+    #[unconfined]
+    fn end(mut self, outcome: Result<()>) {
+        self.has_ended = true;
+        if let Err(error) = outcome {
+            self.log.with("error", describe_error(&error)).error("work in the background failed");
+        }
+    }
+}
+
+impl Drop for Report {
+    #[unconfined]
+    fn drop(&mut self) {
+        if !self.has_ended {
+            self.log.error("work in the background was cut before its end");
+        }
     }
 }
 
@@ -136,33 +160,44 @@ impl BackgroundWork {
     /// Waits until nothing runs any more, also none that the work started itself.
     #[unconfined]
     pub(crate) async fn finish(&self) {
-        self.drain(false).await;
+        // The list is this call's own while it waits, so its drop cancels the work.
+        while let Some(mut tasks) = self.take_tasks() {
+            tasks.join().await;
+        }
     }
 
     /// Does the same, and lets no work start from then on. What comes later runs in the task of its caller.
     #[unconfined]
     pub(crate) async fn close(&self) {
-        self.drain(true).await;
-    }
-
-    #[unconfined]
-    async fn drain(&self, is_last: bool) {
-        // The list is this call's own while it waits, so its drop cancels the work.
-        while let Some(mut tasks) = self.take_tasks(is_last) {
-            tasks.join().await;
+        while !self.try_close() {
+            self.finish().await;
         }
     }
 
-    /// The tasks that were started since the last call, if any. Else the last call closes the list in the same step, so
-    /// that no work slips in between.
+    /// The tasks that were started since the last call, if any.
     #[unconfined]
-    fn take_tasks(&self, is_last: bool) -> Option<Tasks> {
+    fn take_tasks(&self) -> Option<Tasks> {
         let mut stage = self.list.stage.lock().ok()?;
         match &mut *stage {
-            Stage::Open(tasks) if !tasks.is_empty() => return Some(mem::replace(tasks, Tasks::new())),
-            _ if is_last => *stage = Stage::Closed,
-            _ => {}
+            Stage::Open(tasks) if !tasks.is_empty() => Some(mem::replace(tasks, Tasks::new())),
+            _ => None,
         }
-        None
+    }
+
+    /// Closes the list where it is empty, in one step, so that no work slips in between. Says whether it is closed.
+    #[unconfined]
+    fn try_close(&self) -> bool {
+        // Nothing starts in a broken list either.
+        let Ok(mut stage) = self.list.stage.lock() else {
+            return true;
+        };
+        let is_empty = match &*stage {
+            Stage::Open(tasks) => tasks.is_empty(),
+            Stage::Closed => true,
+        };
+        if is_empty {
+            *stage = Stage::Closed;
+        }
+        is_empty
     }
 }

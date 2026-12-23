@@ -9,10 +9,10 @@
 use std::future::{pending, Future};
 use std::io;
 use std::net::SocketAddr;
-use std::sync::{Arc, Mutex};
+use std::sync::Mutex;
 use std::time::Duration;
 
-use beasync::sync::{oneshot, Semaphore};
+use beasync::sync::oneshot;
 use beasync::time::sleep;
 use beasync::{race, yield_now, Either, Handle};
 use rattlebell__http_async::accepting::{judge_accept_error, Retry};
@@ -24,6 +24,7 @@ use crate::seats::{Seat, Seats};
 use crate::sockets::AppListener;
 use crate::tasks::Tasks;
 use crate::trace::HTTP;
+use crate::word::Word;
 
 /// How long the server waits after an accept that failed for a want of files, memory, or a network. It is no
 /// `Duration`, since the verified build refuses a `const` whose value calls a function.
@@ -46,8 +47,8 @@ pub(crate) async fn serve_connections<L: AppListener, P: Future>(
     log: &Log,
     stop: P,
 ) -> io::Result<()> {
-    let stopping = Arc::new(Semaphore::new(0));
-    let mut site = Site { handle: handle.clone(), settings, dispatcher: dispatcher.clone(), stopping };
+    let mut site =
+        Site { handle: handle.clone(), settings, dispatcher: dispatcher.clone(), stopping: Word::new() };
     site.settings.limits.body = u64::MAX;
     let mut connections = Tasks::new();
     let log = log.named(HTTP);
@@ -56,7 +57,7 @@ pub(crate) async fn serve_connections<L: AppListener, P: Future>(
         Either::Second(error) => Err(error),
     };
     // In this order a client whose connection is refused knows that every later answer says `Connection: close`.
-    site.stopping.close();
+    site.stopping.give();
     drop(listener);
     // The `serve` of each connection holds the deadline, and cancels its request there.
     connections.join().await;
@@ -69,8 +70,8 @@ struct Site {
     handle: Handle,
     settings: Settings,
     dispatcher: Dispatcher,
-    /// Closed, it tells every connection that the server stops.
-    stopping: Arc<Semaphore>,
+    /// Tells every connection that the server stops.
+    stopping: Word,
 }
 
 /// Accepts until the listener breaks, and gives its error.
@@ -105,7 +106,7 @@ async fn accept_all<L: AppListener>(site: &Site, listener: &L, log: &Log, connec
 #[unconfined]
 async fn run_connection<S: Socket>(_seat: Seat, site: Site, socket: S, peer: SocketAddr) {
     let (ended, ending) = oneshot::channel::<()>();
-    let word = StopWord { given: site.stopping.clone(), passed_on: Arc::new(Semaphore::new(0)) };
+    let word = StopWord { given: site.stopping.clone(), passed_on: Word::new() };
     let single = Single { socket: Mutex::new(Some(Held { socket, _ended: ended })), word: word.clone() };
     let dispatcher = site.dispatcher;
     let answer = move |request: http_async::Request<Incoming>| answer(dispatcher.clone(), request, peer, word.clone());
@@ -113,7 +114,7 @@ async fn run_connection<S: Socket>(_seat: Seat, site: Site, socket: S, peer: Soc
     let stop = async move {
         // `serve` polls `stop` before it accepts, so one that is ready at once would drop the socket unread.
         yield_now().await;
-        race(ending, stopping.acquire()).await;
+        race(ending, stopping.wait()).await;
     };
     // Its error is that of the listener, which has none.
     let _ = serve(&site.handle, site.settings, single, answer, stop).await;
@@ -136,10 +137,10 @@ fn answer(
 /// The word that the server stops, on its way to the `serve` of one connection.
 #[derive(Clone)]
 struct StopWord {
-    /// Closed once the server stops.
-    given: Arc<Semaphore>,
-    /// Closed once the `serve` of the connection knows it.
-    passed_on: Arc<Semaphore>,
+    /// Given once the server stops.
+    given: Word,
+    /// Given once the `serve` of the connection knows it.
+    passed_on: Word,
 }
 
 impl StopWord {
@@ -147,8 +148,8 @@ impl StopWord {
     /// writes `Connection: close` only then, and a client without it would send a next request into the end.
     #[unconfined]
     async fn settle(&self) {
-        if self.given.is_closed() {
-            let _ = self.passed_on.acquire().await;
+        if self.given.is_given() {
+            self.passed_on.wait().await;
         }
     }
 }
@@ -186,7 +187,7 @@ impl<S> Drop for Single<S> {
     /// `serve` drops its listener right after it told its connection of the stop.
     #[unconfined]
     fn drop(&mut self) {
-        self.word.passed_on.close();
+        self.word.passed_on.give();
     }
 }
 
