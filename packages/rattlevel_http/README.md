@@ -110,8 +110,9 @@ A 400 is what does not read, a 422 what reads and does not fit its type, and a 4
 Whatever reads the body gives a 413 past its limit and a 408 for a client that is too slow. The limit is 2 MiB, and the
 middleware `BodyLimit` sets another.
 
-What no request of the route can give is a fault of the build: a state the router was not given, a second argument that
-reads the body, and a `Path<T>` that asks for a name the pattern lacks or for another count of parameters.
+What no request of the route can give is a fault of the build: a state the router was not given, a body that a middleware
+or another argument takes before, and a `Path<T>` that asks for a name the pattern lacks or for another count of
+parameters. A value that comes from a middleware is one where its extractor asks for it, see "Middleware".
 
 The JSON of a 422 names the field and what is wrong with it, and never its value:
 
@@ -170,6 +171,41 @@ they see every request, one for a path without a route too, and `request.route()
 
 `Dispatcher::wrapped_in` puts one more around everything, the rendering of errors among it. It sees what the client
 gets, and beside that the error with its detail and the `RouteMatch`, which is what a log of requests needs.
+
+A middleware can be missing, or stand behind one that needs it, and the build tells it where both sides say so. By
+`Middleware::check` one tells which types it puts into the extensions of the request, and what it needs itself:
+
+```rust
+impl Middleware for OpenVisit {
+    fn check(&self, facts: &mut RouteFacts<'_>) -> Vec<String> {
+        facts.give::<Visit>();
+        <(State<Visits>,)>::check(facts)
+    }
+
+    async fn handle(&self, mut request: Request, next: Next) -> Response {
+        let (State(visits),) = match <(State<Visits>,)>::take(&mut request).await {
+            Ok(taken) => taken,
+            Err(error) => return error.into_response(),
+        };
+        request.extensions_mut().insert(visits.open());
+        next.run(request).await
+    }
+}
+```
+
+- The router asks each middleware of each route from the outside in, then the arguments of the handler. An extractor
+  asks by `RouteFacts::is_given` for the type it takes out. An async function as a middleware says nothing of what it
+  gives, so a value that an extractor asks for this way comes from a struct.
+- The router does not ask what stands around it by `Dispatcher::wrapped_in`. So an extractor whose middleware may stand
+  there, such as `RequestId`, does not ask at the build, and without its middleware each request is a 500.
+- A tuple of extractors, the trait `Arguments`, judges and takes what the middleware needs of a request, as the
+  arguments of a handler are judged and taken. `AsyncFunction` is the other half of a handler: a middleware that takes a
+  function of the application, with extractors as its arguments, is written once over both.
+- The body is taken once along the route, by one middleware or by the handler. A middleware that only looks for a field
+  in it calls `Request::peek_body`, which leaves the body for the handler, and asks `RouteFacts::need_body` in its
+  `check`, so that the build tells one that stands behind another that takes the body.
+- `Origin` is the origin of a site, as the header `origin` names one, and `Origin::is_site_of` says whether it is the
+  site that a request was sent to.
 
 ### The middleware of this package
 
