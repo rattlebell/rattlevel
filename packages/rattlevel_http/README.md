@@ -78,9 +78,11 @@ whole path, segment by segment, each decoded once:
   a match is one step per segment, however many routes there are.
 - **Every fault is told at the start.** `Router::build` gives all of them at once: a bad pattern, two routes that
   answer one request, a handler that asks for a state nobody gave, a name without a route.
-- `GET` answers `HEAD` too, unless a route for `HEAD` is as specific. A path with routes for other methods alone is a 405
-  with `allow`, and `OPTIONS` without a route of its own a 204 with `allow`. `Routes::fallback` answers what no route of
-  its group has.
+- The table has a bound of 65,536 states, and one past it is a fault of the build. Only patterns that cross each other
+  come near it, such as 250 of the form `/a/{id}` beside 250 of the form `/{id}/b`.
+- `GET` answers `HEAD` too, unless a route for `HEAD` is as specific. A path with routes for other methods alone is a
+  405 with `allow`, and `OPTIONS` without a route of its own a 204 with `allow`. `Routes::fallback` answers what no
+  route of its group has.
 - A path with a broken escape, bytes that are no UTF-8, a control character, a backslash, or a dot segment is a 400 and
   reaches no route.
 - Names are types that `route_names!` declares, so a misspelled name does not compile, and a declared one without a
@@ -108,6 +110,18 @@ A 400 is what does not read, a 422 what reads and does not fit its type, and a 4
 Whatever reads the body gives a 413 past its limit and a 408 for a client that is too slow. The limit is 2 MiB, and
 `Request::set_body_limit` in a middleware sets another. A state the router was not given is a fault of the build, and so
 are two arguments that read the body.
+
+The JSON of a 422 names the field and what is wrong with it, and never its value:
+
+```json
+{
+  "message": "A value of the request does not fit.",
+  "errors": { "items[0].price": ["expected a float, found a text"] }
+}
+```
+
+The texts of a path, a query, and a form become numbers, bools, lists, and `Option`s as the module `fields` says, which
+is public for any other source of texts.
 
 An application writes an extractor of its own by an impl of `Extract`. A middleware puts a value into
 `request.extensions_mut()`, and the extractor takes it out: a session or a user reaches a handler the same way as a
