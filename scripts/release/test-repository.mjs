@@ -1,7 +1,7 @@
 import { execFileSync } from 'node:child_process';
 import { cp, mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { devNull, tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 
 // Git takes its repository from a variable such as GIT_DIR before the folder it runs in, so a test passes on none
 // of the git variables of its own process, and sets the identity of no person and no configuration of the machine.
@@ -48,29 +48,44 @@ export const mergeTestPullRequest = (repositoryFolder, pullRequest) =>
   runGit(repositoryFolder, ['update-ref', 'refs/remotes/origin/main', 'main']);
 };
 
+// Copies the scripts into the repository, and writes each file by its path, in place of a script that has it. A test
+// can run each one, since some stand in for a program.
+export const writeTestFiles = async (repositoryFolder, files) =>
+{
+  await cp(join(import.meta.dirname, '..'), join(repositoryFolder, 'scripts'), { recursive: true });
+
+  for (const [path, text] of Object.entries(files))
+  {
+    const filePath = join(repositoryFolder, path);
+
+    await mkdir(dirname(filePath), { recursive: true });
+    await writeFile(filePath, text, { mode: 0o755 });
+  }
+};
+
 // Commits the scripts and the package hex at 0.1.0 with the changelog to main, and moves origin/main there.
 export const commitTestPackage = async (repositoryFolder, changelog) =>
 {
-  const packageFolder = join(repositoryFolder, 'packages', 'hex');
-
-  await cp(join(import.meta.dirname, '..'), join(repositoryFolder, 'scripts'), { recursive: true });
-  await mkdir(packageFolder, { recursive: true });
-  await writeFile(join(packageFolder, 'rattlebell.json'), '{ "name": "rattlebell__hex", "version": "0.1.0" }\n');
-  await writeFile(join(packageFolder, 'CHANGELOG.md'), changelog);
+  await writeTestFiles(repositoryFolder, {
+    'packages/hex/rattlebell.json': '{ "name": "rattlebell__hex", "version": "0.1.0" }\n',
+    'packages/hex/CHANGELOG.md': changelog,
+  });
   runGit(repositoryFolder, ['add', '.']);
   runGit(repositoryFolder, ['commit', '--quiet', '--message', 'feat(hex): add the package']);
   runGit(repositoryFolder, ['update-ref', 'refs/remotes/origin/main', 'main']);
 };
 
-// Hands the folder of a new repository with the branch main to the test, and deletes it after the test.
+// Hands the folder of a new repository with the branch main to the test, returns what the test does, and deletes the
+// folder after it.
 export const withTestRepository = async (testRepository) =>
 {
-  const repositoryFolder = await mkdtemp(join(tmpdir(), 'rattlevel-release-test-'));
+  const repositoryFolder = await mkdtemp(join(tmpdir(), 'rattlevel-test-'));
 
   try
   {
     runGit(repositoryFolder, ['init', '--quiet', '--initial-branch=main']);
-    await testRepository(repositoryFolder);
+
+    return await testRepository(repositoryFolder);
   }
   finally
   {

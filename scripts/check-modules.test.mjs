@@ -1,36 +1,26 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { mkdir, writeFile } from 'node:fs/promises';
-import { dirname, join } from 'node:path';
+import { join } from 'node:path';
 import { describe, it } from 'node:test';
 
-import { withTestRepository } from './release/test-repository.mjs';
+import { withTestRepository, writeTestFiles } from './release/test-repository.mjs';
 
 const checkModulesPath = join(import.meta.dirname, 'check-modules.mjs');
 
 // The path of a file of the package hex, as the check names it.
 const inSource = (path) => `packages/hex/src/${path}`;
 
-// Writes each file under packages/hex/src of the repository, by its path below that folder.
-const writeSource = async (repositoryFolder, files) =>
-{
-  for (const [path, text] of Object.entries(files))
-  {
-    const filePath = join(repositoryFolder, inSource(path));
-
-    await mkdir(dirname(filePath), { recursive: true });
-    await writeFile(filePath, text);
-  }
-};
-
-// One test: the check of these files prints these fault lines and no other, and accepts the files when there is none.
+// One test: the check of these files under packages/hex/src prints these fault lines and no other, and accepts the
+// files when there is none.
 const itJudges = (name, files, faultLines) =>
 {
   it(name, async () =>
   {
     await withTestRepository(async (repositoryFolder) =>
     {
-      await writeSource(repositoryFolder, files);
+      const sourceFiles = Object.entries(files).map(([path, text]) => [inSource(path), text]);
+
+      await writeTestFiles(repositoryFolder, Object.fromEntries(sourceFiles));
 
       const run = spawnSync(process.execPath, [checkModulesPath, repositoryFolder], { encoding: 'utf8' });
 

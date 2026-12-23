@@ -137,13 +137,15 @@ changes the type of an expression with nobody to check it.
 | `Uuid` | `uuid` | text of 36 characters | text of 36 characters |
 | `Json<T>`, `rattlebell__json::Value` | `json` or `jsonb` | text | text |
 | an enum with `#[derive(DatabaseEnum)]` | text, or an enum of the server | text | text |
-| `Date`, `Time` | `date`, `time` | `date`, `time` | text, `2026-12-21`, `04:05:06.000000` |
-| `LocalDateTime` | `timestamp` | `datetime` | text, `2026-12-21 04:05:06.000000` |
+| `Date`, `Time` | `date`, `time` | `date`, `time` | text, `2026-12-21`, `04:05:06` or `04:05:06.07` |
+| `LocalDateTime` | `timestamp` | `datetime` | text, `2026-12-21 04:05:06` or with a fraction |
 | `DateTime` | `timestamptz` | `datetime` in UTC | text, the same in UTC |
 
 `Option<T>` is NULL or the value. What is below a microsecond is cut on each database, since none holds it: that is
 the one change of a value that is no error. SQLite holds a decimal exactly if it is a whole number of an `i64` or has
-15 digits at most.
+15 digits at most. It compares dates and times as texts, so a column needs one form in all its rows: the one of the
+table above, which `current_timestamp` writes too. A fraction in it has no zero at its end, and an instant no `T`
+and no `Z`.
 
 `FromValue` reads each type back from every form its databases give: a boolean from 0 or 1, an integer from a whole
 decimal, which is what a sum is, a UUID from its text or its 16 bytes, a date from a text. A value out of range is an
@@ -161,7 +163,7 @@ repository runs every statement of the tests on the oldest and the newest of the
 | `lateral` | MariaDB, SQLite |
 | a lock on rows | SQLite |
 | `with` before an update or a delete | MariaDB |
-| `returning` of an insert | MySQL |
+| `returning` of an insert | MySQL; MariaDB beside `or_ignore` and `ignore`, where it answers the rows left out too |
 | `returning` of an update | MySQL, MariaDB |
 | `returning` of a delete | MySQL; MariaDB beside a join or an alias |
 | `returning` beside an alias of the changed table | SQLite, which knows the changed table alone there |
@@ -193,9 +195,9 @@ What the databases do differently and this package does not hide:
 A question about a document answers NULL where it has no value there or one of another type. An integer beyond an
 `i64` is NULL. On PostgreSQL the column is a `jsonb`. The path stands in the text of the statement, quoted as a name
 is, since a database finds an index over an expression only by the path itself. A key that has no form in such a path
-is an `Err`: one with a zero byte, on SQLite one with a `"`, on MariaDB one that begins with `-`. MariaDB does not
-find a key that the document writes with a `\u` escape, which it keeps as written; `Json<T>` writes one only for a
-control character.
+is an `Err`: one with a zero byte, on SQLite one with a `"`, on MariaDB one that begins with `-`. MariaDB compares
+keys and texts of a document as they are written, so neither a path nor `contains` nor `eq` finds one with a `\u`
+escape; `Json<T>` writes one only for a control character.
 
 - `contains(item)` finds a number, a text, a boolean, or `null` among the items of the array itself. An array or an
   object is contained as the database says: MySQL and MariaDB look into nested arrays too, PostgreSQL does not.
@@ -236,11 +238,16 @@ Expressions and queries nest 256 levels deep at most, else `BuildError::TooDeep`
 
 `Keyset::new().descending(Users::created_at()).ascending(Users::id())` names the columns of the order. They have to
 be typed columns, not `col(..)`, since the type is what a token is held to. Together they have to tell each two rows
-apart, and none may be NULL. A query with an order, a limit, or a `distinct_on` of its own is a `PageError`.
+apart, and none may be NULL. None may be an `enum` column of MySQL or MariaDB: those order it by the place of its
+variants and compare it as a text. A query with an order or a limit of its own is a `PageError`. So is one whose rows
+or keys are computed, by groups, `distinct_on`, an aggregate, a window function, or an alias with the name of a key,
+since the condition of a cursor would change what is computed. Read such a query as a table,
+`table(query.named("totals"))`. What raw SQL computes nobody checks.
 
 A token comes from a client, so nothing trusts it: its length is bounded, it has to be one for these columns and this
-order, and each value in it is read as one of the type of its column and then bound. A forged one leads to another
-page of the same query and to nothing else, so the filters of the query, not the token, decide what a user may see.
+order, and each value in it is read as one of the type of its column and then bound. SQLite, which holds one value in
+several forms, gets it in the form its row had. A forged one leads to another page of the same query and to nothing
+else, so the filters of the query, not the token, decide what a user may see.
 It is not encrypted: whoever has it can read the values of the keys, so no key may be a secret. A token that is none
 is `PageError::InvalidToken`. One case is left to `build`: a forged number that SQLite alone cannot hold is
 `BuildError::UnfitValue` there, which answers a request as well.
@@ -264,7 +271,8 @@ What `rattlevel_database` can rest on, and what it owes:
   case of `Value` that the type of its column names: `numeric` and `decimal` are `Decimal`, `json` and `jsonb` are
   `Json`, a `datetime` of MySQL and MariaDB is a `LocalDateTime`, which reads as an instant in UTC. What `Value` has
   no case for, such as an array, an infinite date, or a zero date of MySQL, goes in as the `Text` the server writes,
-  so that reading it as another type is an `Err`.
+  so that reading it as another type is an `Err`. SQLite has five types of values and no more: they are `Null`,
+  `BigInt`, `Double`, `Text`, and `Bytes`, whatever type the column declares.
 - `Query::count()` and `exists()` answer one row with one column, `count` and `exists`.
 
 ## For a package of models
@@ -282,6 +290,9 @@ What `rattlevel_model` can rest on:
   of a `DatabaseEnum`.
 - `ToValue` and `FromValue` are the two ways of a type of the application. `Numeric`, `Textual`, `Dated`, `Timed`,
   and `Document` give its columns the operators of numbers, texts, dates, times, and JSON documents.
+- A panic in a trait of the application ends the process, and with it every request it answers. So an implementation
+  of `ToValue`, `FromValue`, or `FromRow` answers a value it cannot take with an error, `BuildError::InvalidValue` or
+  `Value::unfit`, and holds no `unwrap`.
 - `expression.in_table("alias")` moves a typed column to the alias of its table, for a table that is read twice.
 - A `Query` is a value that can be cloned, so a scope is a function from `Query` to `Query`, and `when` applies one
   by a condition.
@@ -306,7 +317,8 @@ A public type that is a value derives `PartialEq`, `Eq`, `PartialOrd`, `Ord`, an
   whose index is a table of its own. `sql!` carries what is missing.
 - `distinct on` and the other parts of the table above are not imitated by other SQL, since the imitation would read
   other rows or many more.
-- A clock: `is_past` and its kind compare with an instant the caller passes, or with `sql!("current_timestamp")`.
+- A clock, and so `is_past` and its kind. `Posts::published_at().lt(now)` compares with an instant of the caller, and
+  `lt(sql!("current_timestamp"))` with the clock of the database.
 
 ## License
 

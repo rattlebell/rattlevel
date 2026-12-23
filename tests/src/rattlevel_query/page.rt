@@ -3,13 +3,13 @@
 use rattlebell__base64::URL_SAFE_NO_PAD;
 use rattlebell__datetime::parse_rfc3339;
 use rattlebell__rattlevel_query::{
-    col, table, Cursors, Date, Decimal, Dialect, Expr, FromValue, Keyset, Page, PageError, Query, Row, RowError,
-    Statement, Time, ToValue, Uuid, Value,
+    col, row_number, set, table, Cursors, Date, Decimal, Dialect, Expr, FromValue, Keyset, Page, PageError, Query, Row,
+    RowError, Statement, Time, ToValue, Uuid, Value, Window,
 };
 use rattlebell__timezone::LocalDateTime;
 
-use crate::rattlevel_query::case::{Case, DIALECTS};
-use crate::rattlevel_query::fixture::{decimal, row, Posts};
+use crate::rattlevel_query::case::{into_postgres, Case, DIALECTS};
+use crate::rattlevel_query::fixture::{decimal, row, Posts, Users};
 
 pub fn run() {
     numbered_pages();
@@ -78,7 +78,36 @@ pub fn cases() -> Vec<Case> {
              order by `posts`.`id` asc limit ? [3, 5, 1, 2]",
         )
         .rows("2"),
+        Case::list("a cursor among rows of one instant", |dialect| {
+            let instant = parse_rfc3339("2026-01-05T08:00:00Z").unwrap();
+            let users = || table("users").select(["id", "created_at"]);
+            let keyset = Keyset::new().ascending(Users::created_at()).ascending(Users::id());
+            let text = Value::Text(String::from("2026-01-05 08:00:00"));
+            let rows = [1, 4].map(|id| row(vec![("id", Value::BigInt(id)), ("created_at", text.clone())]));
+            let first = users().cursor_paginate(&keyset, 1, None).unwrap().finish(rows.into_iter().collect()).unwrap();
+            let next = users().cursor_paginate(&keyset, 1, first.next()).unwrap().rows().clone();
+            Ok(vec![
+                table("users").insert([set! { id: 4, name: "Dan", created_at: instant }]).build(dialect)?,
+                table(next.named("next")).select("id").build(dialect)?,
+            ])
+        })
+        .postgres(&into_postgres(&behind_an_instant("2026-01-05T08:00:00Z")))
+        .mysql(&behind_an_instant("2026-01-05T08:00:00"))
+        .sqlite(&behind_an_instant("2026-01-05 08:00:00"))
+        .rows("4\n2"),
     ]
+}
+
+/// The known answer of a page behind a row of the users with this instant.
+fn behind_an_instant(instant: &str) -> String {
+    format!(
+        "insert into `users` (`id`, `name`, `created_at`) values (?, ?, ?) [4, 'Dan', '{instant}']; \
+         select `id` from (select `id`, `created_at` from `users` where `users`.`created_at` >= ? \
+         and (`users`.`created_at` > ? or `users`.`created_at` = ? and `users`.`id` > ?) \
+         order by `users`.`created_at` asc, `users`.`id` asc limit ?) as `next` \
+         ['{instant}', '{instant}', '{instant}', 1, 2]",
+        instant = instant
+    )
 }
 
 fn by_likes() -> Keyset {
@@ -142,9 +171,24 @@ fn refused_pages() {
     assert_eq!(by_cursor(table("posts"), by_likes(), 0), PageError::EmptyPage);
     assert_eq!(by_cursor(table("posts").limit(5), by_likes(), 2), PageError::OwnLimit);
     assert_eq!(by_cursor(table("posts").order_by("id"), by_likes(), 2), PageError::OwnOrder);
-    assert_eq!(by_cursor(table("posts").distinct_on("user_id"), by_likes(), 2), PageError::DistinctOn);
     assert_eq!(by_cursor(table("posts"), Keyset::new(), 2), PageError::InvalidKeyset);
     assert_eq!(by_cursor(table("posts"), Keyset::new().ascending(Posts::id() + 1), 2), PageError::InvalidKeyset);
+
+    let numbered = row_number().over(Window::new().order_by("id"));
+    let computed = [
+        table("posts").distinct_on("user_id"),
+        table("posts").select(["id", "likes"]).group_by(["id", "likes"]),
+        table("posts").select((Posts::id().max(), Posts::likes())),
+        table("posts").select(("id", "likes", (numbered + 1).alias("place"))),
+        // The condition would compare the column, and not what the page shows under its name.
+        table("posts").select(("id", (col("likes") * -1).alias("likes"))),
+        table("posts").select(("id", col("user_id").alias("likes"))),
+    ];
+    for query in computed {
+        assert_eq!(by_cursor(query, by_likes(), 2), PageError::ComputedRows);
+    }
+    let renamed = table("posts").select(("posts.id", Posts::likes(), (col("likes") * 2).alias("twice")));
+    assert!(renamed.cursor_paginate(&by_likes(), 2, None).is_ok());
 }
 
 fn walk_by_cursor() {
@@ -170,21 +214,22 @@ fn walk_by_cursor() {
 
 fn keys_of_each_type() {
     /// Compares the page behind `key`, which the database answers as `answered`, with that of a plain comparison.
-    fn check_answered<T: FromValue + ToValue + 'static>(key: T, answered: Value) {
+    /// SQLite compares with `held`, the value as its column has it.
+    fn check_held<T: FromValue + ToValue + 'static>(key: T, answered: Value, held: Value) {
         let keyset = Keyset::new().ascending(Expr::<T>::column("key"));
         let rows = vec![row(vec![("key", answered)]), row(vec![("key", Value::Null)])];
         let first = table("rows").cursor_paginate(&keyset, 1, None).unwrap().finish(rows).unwrap();
         for dialect in DIALECTS {
             let next = table("rows").cursor_paginate(&keyset, 1, first.next()).unwrap().rows().build(dialect);
-            let same = col("key").gt(key.to_value().unwrap());
-            let same = table("rows").filter(same).order_by("key").limit(2).build(dialect);
+            let value = if dialect == Dialect::Sqlite { held.clone() } else { key.to_value().unwrap() };
+            let same = table("rows").filter(col("key").gt(value)).order_by("key").limit(2).build(dialect);
             assert_eq!(next, same);
         }
     }
 
     fn check<T: FromValue + ToValue + 'static>(key: T) {
-        let answered = key.to_value().unwrap();
-        check_answered(key, answered);
+        let value = key.to_value().unwrap();
+        check_held(key, value.clone(), value);
     }
 
     check(true);
@@ -194,18 +239,23 @@ fn keys_of_each_type() {
     check(0.1f64);
     check(-1e300f64);
     check(0.1f32);
-    check(decimal("12.5"));
-    check(decimal("-7"));
     check(String::from("it's \"\\ \u{1f980}\n"));
     check(Uuid::from_bytes([7; 16]));
     check(Date::new(2026, 2, 28).unwrap());
     check(Time::new(23, 59, 59, 999_999_000).unwrap());
     check(LocalDateTime::new(2026, 2, 28, 23, 59, 59, 0).unwrap());
     check(parse_rfc3339("2026-02-28T23:59:59.999999Z").unwrap());
-    // PostgreSQL has a `u64` as a numeric, and SQLite an instant as a text.
-    check_answered(u64::MAX - 1, Value::Decimal(decimal("18446744073709551614")));
+    // PostgreSQL has a `u64` as a numeric.
+    let large = u64::MAX - 1;
+    check_held(large, Value::Decimal(decimal("18446744073709551614")), Value::UnsignedBigInt(large));
+    check_held(decimal("12.50"), Value::Decimal(decimal("12.50")), Value::Text(String::from("12.50")));
+    // A text of SQLite can have another form than the one this package writes, and a float more digits than the
+    // decimal it is read as.
     let instant = parse_rfc3339("2026-02-28T04:05:06.07Z").unwrap();
-    check_answered(instant, Value::Text(String::from("2026-02-28 04:05:06.070000")));
+    let text = Value::Text(String::from("2026-02-28T04:05:06.070Z"));
+    check_held(instant, text.clone(), text);
+    let sum = Value::Double(0.1 + 0.2);
+    check_held(decimal("0.3"), sum.clone(), sum);
 }
 
 fn refused_keys() {

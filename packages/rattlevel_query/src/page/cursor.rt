@@ -7,7 +7,7 @@ use crate::page::keyset::{Key, Keyset};
 use crate::page::token::{read_token, write_token, Heading};
 use crate::page::{check_pages, cut_to_page, Page, PageError, Pages};
 use crate::row::Row;
-use crate::tree::{Direction, Distinct, Order, Query};
+use crate::tree::{Direction, Distinct, Node, Order, Query};
 use crate::value::Value;
 
 /// The place of a page by a cursor whose rows are still to be read.
@@ -30,7 +30,8 @@ impl Query {
     /// `keyset`.
     ///
     /// However far the page lies, the database reads its rows alone, and a row that comes or goes in between
-    /// moves no other to another page. The query answers the columns of the keys, each under its own name.
+    /// moves no other to another page. The query answers the columns of the keys, each under its own name. One with
+    /// groups, an aggregate, or a window function is read as a table, `table(query.named(..))`.
     pub fn cursor_paginate(
         self,
         keyset: &Keyset,
@@ -41,10 +42,10 @@ impl Query {
         if !self.orders.is_empty() {
             return Err(PageError::OwnOrder);
         }
-        if matches!(self.distinct, Distinct::On(_)) {
-            return Err(PageError::DistinctOn);
-        }
         let keys = keyset.keys()?;
+        if reads_other_rows(&self) || keys.iter().any(|key| is_computed(key, &self)) {
+            return Err(PageError::ComputedRows);
+        }
         let place = token.map(|token| read_token(&keys, token)).transpose()?;
         let heading = place.as_ref().map(|(heading, _)| *heading);
         // The rows before the token are read from the last to the first, so that the limit keeps the nearest.
@@ -95,6 +96,22 @@ impl<T> Page<T, Cursors> {
     }
 }
 
+/// Whether a row of `query` depends on others, which the condition of a cursor would take away.
+fn reads_other_rows(query: &Query) -> bool {
+    !query.groups.is_empty()
+        || !query.group_filters.is_empty()
+        || matches!(query.distinct, Distinct::On(_))
+        || query.columns.iter().any(|selected| selected.expression.reads_other_rows())
+}
+
+/// Whether `query` answers something else under the name of `key` than the column its condition compares.
+fn is_computed(key: &Key, query: &Query) -> bool {
+    query.columns.iter().any(|selected| {
+        let is_column = matches!(selected.expression.root(), Node::Column(name) if name.may_be(&key.name));
+        selected.name() == Some(key.name.last()) && !is_column
+    })
+}
+
 /// Whether the key runs from its greatest value to its least, in a query of this direction.
 fn descends(key: &Key, is_reversed: bool) -> bool {
     (key.direction == Direction::Descending) != is_reversed
@@ -105,20 +122,21 @@ fn order_of(key: &Key, is_reversed: bool) -> Order {
 }
 
 /// Whether a row comes behind the one with `values`: it is behind in a key, and equal in each key before.
-fn lies_behind(keys: &[Key], values: &[Value], is_reversed: bool) -> Expr<bool> {
+fn lies_behind(keys: &[Key], values: &[Expr], is_reversed: bool) -> Expr<bool> {
     let mut options = Vec::new();
     let mut equal_before: Vec<Expr<bool>> = Vec::new();
-    for (key, value) in keys.iter().zip(values) {
+    for (key, value) in keys.iter().zip(values.iter().cloned()) {
         let column = key.column();
+        let is_equal = key.column().eq(value.clone());
         let is_behind = if descends(key, is_reversed) { column.lt(value) } else { column.gt(value) };
         options.push(all(equal_before.iter().cloned().chain([is_behind])));
-        equal_before.push(key.column().eq(value));
+        equal_before.push(is_equal);
     }
     let is_behind = any(options);
     match (keys, values) {
         // An index finds the start of a page by the first key alone, and not by an `or`.
         ([first, _, ..], [value, ..]) => {
-            let column = first.column();
+            let (column, value) = (first.column(), value.clone());
             let bound = if descends(first, is_reversed) { column.le(value) } else { column.ge(value) };
             bound & is_behind
         }

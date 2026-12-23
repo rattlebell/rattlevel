@@ -7,9 +7,11 @@ use rattlebell__checksum::crc32;
 use rattlebell__json as json;
 
 use crate::dialect::Dialect;
+use crate::expression::Expr;
 use crate::page::keyset::Key;
 use crate::page::PageError;
-use crate::value::{json_number, Parameters, Value};
+use crate::tree::Node;
+use crate::value::{json_number, Parameters, SqliteParameter, Value};
 
 /// The most characters of a token, which leaves room for it in the line of a request.
 const MAX_TOKEN_LENGTH: usize = 4_096;
@@ -27,8 +29,7 @@ pub(super) enum Heading {
 pub(super) fn write_token(keys: &[Key], heading: Heading, values: &[Value]) -> Result<String, PageError> {
     let mut items = Vec::new();
     for (key, value) in keys.iter().zip(values) {
-        // The type of the column decides the form, since a database may answer it in another one.
-        let item = key.read(value).and_then(|value| to_json(&value));
+        let item = to_item(key, value);
         items.push(item.ok_or_else(|| PageError::UnfitKey { column: String::from(key.name.last()) })?);
     }
     let document = json::Value::Array(vec![
@@ -43,16 +44,16 @@ pub(super) fn write_token(keys: &[Key], heading: Heading, values: &[Value]) -> R
     Ok(token)
 }
 
-/// What a token holds, each value read as one of the type of its key. All a forged token can reach is
-/// another page.
-pub(super) fn read_token(keys: &[Key], token: &str) -> Result<(Heading, Vec<Value>), PageError> {
+/// What a token holds: each value, which has to be one of the type of its key, for a comparison with it. All a
+/// forged token can reach is another page.
+pub(super) fn read_token(keys: &[Key], token: &str) -> Result<(Heading, Vec<Expr>), PageError> {
     if token.len() > MAX_TOKEN_LENGTH {
         return Err(PageError::InvalidToken);
     }
     parse_token(keys, token).ok_or(PageError::InvalidToken)
 }
 
-fn parse_token(keys: &[Key], token: &str) -> Option<(Heading, Vec<Value>)> {
+fn parse_token(keys: &[Key], token: &str) -> Option<(Heading, Vec<Expr>)> {
     let text = String::from_utf8(URL_SAFE_NO_PAD.decode(token).ok()?).ok()?;
     let document = json::parse(&text).ok()?;
     let [json::Value::Bool(is_previous), json::Value::Number(found), json::Value::Array(items)] =
@@ -64,11 +65,12 @@ fn parse_token(keys: &[Key], token: &str) -> Option<(Heading, Vec<Value>)> {
         return None;
     }
     let read = |(key, item): (&Key, &json::Value)| {
-        let value = key.read(&from_json(item)?)?;
+        let answered = from_json(item)?;
+        let typed = key.read(&answered)?;
         // A value that no token holds is a forged one.
-        to_json(&value).map(|_| value)
+        to_json(&typed).map(|_| Expr::of(Node::Stored { answered, typed }))
     };
-    let values = keys.iter().zip(items).map(read).collect::<Option<Vec<Value>>>()?;
+    let values = keys.iter().zip(items).map(read).collect::<Option<Vec<Expr>>>()?;
     Some((if *is_previous { Heading::Previous } else { Heading::Next }, values))
 }
 
@@ -79,6 +81,18 @@ fn fingerprint(keys: &[Key]) -> u32 {
         text.push_str(&format!(" {:?} {:?}", key.name.parts(), key.direction));
     }
     crc32(text.as_bytes())
+}
+
+/// The `value` of `key` as a token holds it, or `None` for one that is no key.
+///
+/// A text and a float stay as the database answered them, since SQLite holds dates, decimals, and other types in
+/// them, in more forms than the one this package writes.
+fn to_item(key: &Key, value: &Value) -> Option<json::Value> {
+    let typed = to_json(&key.read(value)?)?;
+    match value {
+        Value::Text(_) | Value::Double(_) => to_json(value),
+        _ => Some(typed),
+    }
 }
 
 /// `value` as JSON, or `None` for one that is no key or that would fail in the statement of the next page.
@@ -97,11 +111,13 @@ fn to_json(value: &Value) -> Option<json::Value> {
         Value::Double(value) => json::Number::from_f64(*value).map(json::Value::Number),
         Value::Decimal(value) => Some(json::Value::String(value.to_string())),
         Value::Text(value) => Some(json::Value::String(value.clone())),
-        Value::Uuid(value) => Some(json::Value::String(value.to_string())),
-        Value::Date(value) => Some(json::Value::String(value.to_string())),
-        Value::Time(value) => Some(json::Value::String(value.to_string())),
-        Value::LocalDateTime(value) => Some(json::Value::String(value.to_string())),
-        Value::Timestamp(value) => Some(json::Value::String(value.to_string())),
+        // As SQLite holds them, which compares a text of the token with its column.
+        Value::Uuid(_) | Value::Date(_) | Value::Time(_) | Value::LocalDateTime(_) | Value::Timestamp(_) => {
+            match SqliteParameter::of(value) {
+                Ok(SqliteParameter::Text(text)) => Some(json::Value::String(text)),
+                _ => None,
+            }
+        }
         Value::Null | Value::Bytes(_) | Value::Json(_) => None,
     }
 }

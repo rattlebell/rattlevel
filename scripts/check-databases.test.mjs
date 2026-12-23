@@ -1,20 +1,22 @@
-import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
-import { once } from "node:events";
-import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
-import { setTimeout as sleep } from "node:timers/promises";
-import { describe, it } from "node:test";
+import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
+import { once } from 'node:events';
+import { existsSync, readFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { describe, it } from 'node:test';
+import { setTimeout as sleep } from 'node:timers/promises';
 
-/** Docker whose containers are named by their image, and whose clients answer each line that is no statement. It adds
- *  each command to the file DOCKER_LOG, and what the clients read beside a case. */
+import { withTestRepository, writeTestFiles } from './release/test-repository.mjs';
+
+// A docker whose containers are named by their image, and whose clients answer each line that is no statement. It adds
+// each command to the file DOCKER_LOG, and what the clients read beside a case.
 const docker = `#!/usr/bin/env bash
 set -eu
 command=$1
 echo "$command \${*: -1}" >>"$DOCKER_LOG"
 case $command in
   run)
+    sleep "\${START_SECONDS:-0}"
     while [ "$1" != --cidfile ]; do shift; done
     printf '%s' "\${*: -1}" | tr ':' '-' >"$2"
     ;;
@@ -30,7 +32,7 @@ case $command in
 esac
 `;
 
-/** A sqlite3 that reads the .sqliterc of whoever runs it, unless it is told another file. */
+// A sqlite3 that reads the .sqliterc of whoever runs it, unless it is told another file.
 const sqlite = `#!/usr/bin/env bash
 [ "$1" != -version ] || { echo "3.45.1 2024-01-30"; exit 0; }
 [ "$1" = -init ] || cat "$HOME/.sqliterc"
@@ -55,87 +57,144 @@ const workflow = `
         image: mysql:9
 `;
 
-const withDatabases = async (environment, use) => {
-  const root = mkdtempSync(join(tmpdir(), "check-databases-"));
-  const log = join(root, "docker.log");
-  const files = {
-    ".github/workflows/ci.yml": workflow,
-    ".sqliterc": "a header\n",
-    "bin/docker": docker,
-    "bin/sqlite3": sqlite,
-    "scripts/run-program.sh": runProgram,
-  };
-  try {
-    for (const [file, text] of Object.entries(files)) {
-      mkdirSync(dirname(join(root, file)), { recursive: true });
-      writeFileSync(join(root, file), text, { mode: 0o755 });
-    }
-    cpSync(join(import.meta.dirname, "check-databases.sh"), join(root, "scripts", "check-databases.sh"));
-    const env = { PATH: `${join(root, "bin")}:${process.env.PATH}`, HOME: root, DOCKER_LOG: log, ...environment };
-    const run = spawn(join(root, "scripts", "check-databases.sh"), { env });
-    const output = { stdout: "", stderr: "" };
-    run.stdout.on("data", (text) => (output.stdout += text));
-    run.stderr.on("data", (text) => (output.stderr += text));
-    const readLog = () => (existsSync(log) ? readFileSync(log, "utf8").split("\n") : []);
-    const waitForExit = async () => {
-      const [status, signal] = await once(run, "close");
-      return { ...output, hasPassed: status === 0 && signal === null };
-    };
-    return await use({ run, readLog, waitForExit });
-  } finally {
-    rmSync(root, { recursive: true, force: true });
+// Starts the check in a repository of its own, with this docker, this sqlite3, and these cases, and hands it to the
+// test.
+const withDatabases = (environment, testRun) => withTestRepository(async (repositoryFolder) =>
+{
+  const logPath = join(repositoryFolder, 'docker.log');
+
+  await writeTestFiles(repositoryFolder, {
+    '.github/workflows/ci.yml': workflow,
+    '.sqliterc': 'a header\n',
+    'bin/docker': docker,
+    'bin/sqlite3': sqlite,
+    'scripts/run-program.sh': runProgram,
+  });
+
+  const run = spawn(join(repositoryFolder, 'scripts', 'check-databases.sh'), {
+    env: {
+      PATH: `${join(repositoryFolder, 'bin')}:${process.env.PATH}`,
+      HOME: repositoryFolder,
+      DOCKER_LOG: logPath,
+      ...environment,
+    },
+  });
+  const output = { stdout: '', stderr: '' };
+
+  run.stdout.on('data', (text) => (output.stdout += text));
+  run.stderr.on('data', (text) => (output.stderr += text));
+
+  const closed = once(run, 'close');
+
+  return testRun({
+    endRun: () => run.kill('SIGTERM'),
+    waitForExit: async () =>
+    {
+      const [status] = await closed;
+
+      return { ...output, hasPassed: status === 0 };
+    },
+    // The commands of docker that start with one of the names, in their order.
+    readCommands: (...names) =>
+    {
+      const lines = existsSync(logPath) ? readFileSync(logPath, 'utf8').split('\n') : [];
+
+      return lines.filter((line) => names.some((name) => line.startsWith(`${name} `)));
+    },
+  });
+});
+
+describe('check-databases.sh', () =>
+{
+  it('starts the images of ci.yml, runs the cases in each mode, and removes the containers', async () =>
+  {
+    await withDatabases({}, async ({ waitForExit, readCommands }) =>
+    {
+      const { stdout, stderr, hasPassed } = await waitForExit();
+      const passed = stdout.split('\n').filter((line) => line.endsWith(': 1 cases passed'));
+      const countPassed = (label) => passed.filter((line) => line.startsWith(label)).length;
+
+      assert.deepEqual({ stderr, hasPassed }, { stderr: '', hasPassed: true });
+      assert.equal(countPassed('sqlite 3.45.1'), 1);
+      assert.equal(countPassed('postgres:18 after set '), 2);
+      assert.equal(countPassed('mysql:9 after set '), 3);
+      assert.deepEqual(readCommands('run'), ['run postgres:18', 'run mysql:9']);
+      assert.deepEqual(readCommands('rm').sort(), ['rm mysql-9', 'rm postgres-18']);
+      // A sed of BSD would have written the line break between two statements as a letter.
+      assert.deepEqual(readCommands('create'), Array(2).fill('create database rattlevel_query;'));
+    });
+  });
+
+  it('takes the containers it is given, and leaves them', async () =>
+  {
+    await withDatabases({ CI: 'true', CONTAINERS: 'mariadb-11.8' }, async ({ waitForExit, readCommands }) =>
+    {
+      const { stdout, stderr, hasPassed } = await waitForExit();
+
+      assert.deepEqual({ stderr, hasPassed }, { stderr: '', hasPassed: true });
+      assert.match(stdout, /^mariadb:11\.8 after set /mu);
+      assert.deepEqual(readCommands('run', 'rm'), []);
+    });
+  });
+
+  const refusedCases = [
+    { name: 'in CI without a container', environment: { CI: 'true', CONTAINERS: '' }, text: /CONTAINERS is empty/u },
+    {
+      name: 'on a container of another database',
+      environment: { CONTAINERS: 'redis-8' },
+      text: /redis:8: no database of rattlevel_query/u,
+    },
+  ];
+
+  for (const testCase of refusedCases)
+  {
+    it(`fails ${testCase.name}`, async () =>
+    {
+      await withDatabases(testCase.environment, async ({ waitForExit }) =>
+      {
+        const { stderr, hasPassed } = await waitForExit();
+
+        assert.match(stderr, testCase.text);
+        assert.ok(!hasPassed);
+      });
+    });
   }
-};
 
-describe("check-databases.sh", () => {
-  it("starts the images of ci.yml, runs the cases in each mode, and removes the containers", async () => {
-    await withDatabases({}, async ({ readLog, waitForExit }) => {
-      const { stdout, stderr, hasPassed } = await waitForExit();
-      assert.equal(stderr, "");
-      assert.ok(hasPassed);
-      const passed = stdout.split("\n").filter((line) => line.endsWith(": 1 cases passed"));
-      assert.equal(passed.filter((line) => line.startsWith("sqlite 3.45.1")).length, 1);
-      assert.equal(passed.filter((line) => line.startsWith("postgres:18 after set ")).length, 2);
-      assert.equal(passed.filter((line) => line.startsWith("mysql:9 after set ")).length, 3);
-      const log = readLog();
-      assert.deepEqual(log.filter((line) => line.startsWith("run ")), ["run postgres:18", "run mysql:9"]);
-      assert.deepEqual(log.filter((line) => line.startsWith("rm ")).sort(), ["rm mysql-9", "rm postgres-18"]);
-      // A sed of BSD would have written the line break between the two as a letter.
-      assert.equal(log.filter((line) => line === "create database rattlevel_query;").length, 2);
-    });
-  });
+  // Each case ends the script once docker ran these commands, and names the containers that have to go.
+  const endedCases = [
+    {
+      name: 'while a container starts',
+      environment: { START_SECONDS: '0.5' },
+      commands: ['run postgres:18'],
+      removed: ['rm postgres-18'],
+    },
+    {
+      name: 'before the servers answer',
+      environment: { IS_SERVER_SILENT: 'true' },
+      commands: ['inspect postgres-18', 'inspect mysql-9'],
+      removed: ['rm postgres-18', 'rm mysql-9'],
+    },
+  ];
 
-  it("takes the containers it is given, and leaves them", async () => {
-    await withDatabases({ CI: "true", CONTAINERS: "mariadb-11.8" }, async ({ readLog, waitForExit }) => {
-      const { stdout, stderr, hasPassed } = await waitForExit();
-      assert.equal(stderr, "");
-      assert.ok(hasPassed);
-      assert.match(stdout, /^mariadb:11\.8 after set /m);
-      assert.deepEqual(readLog().filter((line) => /^(run|rm) /.test(line)), []);
-    });
-  });
+  for (const testCase of endedCases)
+  {
+    it(`removes its containers when it is ended ${testCase.name}`, async () =>
+    {
+      await withDatabases(testCase.environment, async ({ endRun, waitForExit, readCommands }) =>
+      {
+        while (!testCase.commands.every((command) => readCommands('run', 'inspect').includes(command)))
+        {
+          await sleep(20);
+        }
 
-  it("fails in CI without a container, and on one of another database", async () => {
-    await withDatabases({ CI: "true", CONTAINERS: "" }, async ({ waitForExit }) => {
-      const { stderr, hasPassed } = await waitForExit();
-      assert.match(stderr, /CONTAINERS is empty/);
-      assert.ok(!hasPassed);
-    });
-    await withDatabases({ CONTAINERS: "redis-8" }, async ({ waitForExit }) => {
-      const { stderr, hasPassed } = await waitForExit();
-      assert.match(stderr, /redis:8: no database of rattlevel_query/);
-      assert.ok(!hasPassed);
-    });
-  });
+        endRun();
 
-  it("removes its containers when it is ended before the servers answer", async () => {
-    await withDatabases({ IS_SERVER_SILENT: "true" }, async ({ run, readLog, waitForExit }) => {
-      const exit = waitForExit();
-      while (!["postgres-18", "mysql-9"].every((name) => readLog().includes(`inspect ${name}`))) await sleep(20);
-      run.kill("SIGTERM");
-      assert.ok(!(await exit).hasPassed);
-      const removed = readLog().filter((line) => line.startsWith("rm "));
-      assert.deepEqual(removed.sort(), ["rm mysql-9", "rm postgres-18"]);
+        const { hasPassed } = await waitForExit();
+        const removed = readCommands('rm');
+
+        assert.ok(!hasPassed);
+        assert.ok(testCase.removed.every((command) => removed.includes(command)), removed.join(', '));
+      });
     });
-  });
+  }
 });

@@ -131,7 +131,9 @@ compare "sqlite $sqlite_version" sqlite "$work/sqlite-output" || failed=1
 if [ -z "$containers" ]; then
   images=$(sed -n 's/^ *image: //p' "$root/.github/workflows/ci.yml")
   [ -n "$images" ] || fail ".github/workflows/ci.yml names no image"
-  # One after the other in this shell, so that no container starts once the script is on its way out.
+  # One after the other in this shell, so that no container starts once the script is on its way out. A signal waits
+  # for the container that is about to start, whose id is unknown until then.
+  trap 'exit 143' TERM HUP
   for image in $images; do
     started="$work/started/${image//[:\/]/-}"
     docker run --detach --cidfile "$started" --env POSTGRES_PASSWORD="$password" \
