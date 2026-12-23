@@ -7,9 +7,12 @@ use rattlebell__serialize::json;
 
 use crate::dialect::Dialect;
 use crate::error::{BuildError, ValueFault};
+use crate::value::{MySqlParameter, PostgresParameter, SqliteParameter, Value};
 
 /// The greatest index of an item PostgreSQL takes. No array of it is longer.
 const MAX_POSTGRES_INDEX: u32 = 2_147_483_647;
+/// What says that hexadecimal digits are a text on MySQL and MariaDB.
+const MYSQL_TEXT: &str = "_utf8mb4 ";
 
 /// `text` as a literal that means the same in every quoting mode of the server.
 ///
@@ -25,10 +28,86 @@ pub(crate) fn quote_text(text: &str, dialect: Dialect) -> Result<String, BuildEr
     Ok(match dialect {
         Dialect::Postgres if holds_backslash => format!("E{}", quoted.replace('\\', "\\\\")),
         Dialect::MySql | Dialect::MariaDb if holds_backslash || holds_zero_byte => {
-            format!("_utf8mb4 x'{}'", hex::encode(text.as_bytes()))
+            format!("{}{}", MYSQL_TEXT, quote_bytes(text.as_bytes()))
         }
         _ => quoted,
     })
+}
+
+/// `text` as one of the texts of an `enum` of MySQL and MariaDB, which are texts whatever stands before them.
+pub(crate) fn quote_enum_text(text: &str, dialect: Dialect) -> Result<String, BuildError> {
+    let quoted = quote_text(text, dialect)?;
+    Ok(quoted.strip_prefix(MYSQL_TEXT).map(String::from).unwrap_or(quoted))
+}
+
+/// `value` as a literal that is what the bound value would be.
+pub(crate) fn quote_value(value: &Value, dialect: Dialect) -> Result<String, BuildError> {
+    let refuse = |fault| BuildError::UnfitValue { fault, dialect };
+    match dialect {
+        Dialect::Postgres => quote_postgres(&PostgresParameter::of(value).map_err(refuse)?),
+        Dialect::MySql | Dialect::MariaDb => {
+            quote_mysql(&MySqlParameter::of(value).map_err(refuse)?, dialect)
+        }
+        Dialect::Sqlite => quote_sqlite(&SqliteParameter::of(value).map_err(refuse)?),
+    }
+}
+
+fn quote_postgres(parameter: &PostgresParameter) -> Result<String, BuildError> {
+    let quote = |text: &str| quote_text(text, Dialect::Postgres);
+    let (text, kind) = match parameter {
+        PostgresParameter::Null => return Ok(String::from("null")),
+        PostgresParameter::Bool(value) => return Ok(value.to_string()),
+        PostgresParameter::Int2(value) => return Ok(value.to_string()),
+        PostgresParameter::Int4(value) => return Ok(value.to_string()),
+        PostgresParameter::Int8(value) => return Ok(value.to_string()),
+        PostgresParameter::Numeric(value) => return Ok(value.to_string()),
+        // The server infers their type.
+        PostgresParameter::Text(value) | PostgresParameter::Json(value) => return quote(value),
+        PostgresParameter::Float4(value) => (value.to_string(), "real"),
+        PostgresParameter::Float8(value) => (value.to_string(), "double precision"),
+        PostgresParameter::Bytea(value) => (format!("\\x{}", hex::encode(value)), "bytea"),
+        PostgresParameter::Uuid(value) => (value.to_string(), "uuid"),
+        PostgresParameter::Date(value) => (value.to_string(), "date"),
+        PostgresParameter::Time(value) => (value.to_string(), "time"),
+        PostgresParameter::Timestamp(value) => (value.to_string(), "timestamp"),
+        PostgresParameter::Timestamptz(value) => (value.to_string(), "timestamptz"),
+    };
+    Ok(format!("cast({} as {})", quote(&text)?, kind))
+}
+
+/// Dates and times are texts, since MySQL refuses their own literals as a default.
+fn quote_mysql(parameter: &MySqlParameter, dialect: Dialect) -> Result<String, BuildError> {
+    Ok(match parameter {
+        MySqlParameter::Null => String::from("null"),
+        MySqlParameter::Int(value) => value.to_string(),
+        MySqlParameter::UInt(value) => value.to_string(),
+        // Without an exponent it would be a decimal.
+        MySqlParameter::Double(value) => format!("{:e}", value),
+        MySqlParameter::Decimal(value) => value.to_string(),
+        MySqlParameter::Text(value) => quote_text(value, dialect)?,
+        MySqlParameter::Bytes(value) => quote_bytes(value),
+        MySqlParameter::Date(value) => format!("'{}'", value),
+        MySqlParameter::Time(value) => format!("'{}'", value),
+        MySqlParameter::DateTime(value) => format!("'{}'", value.to_string().replace('T', " ")),
+    })
+}
+
+fn quote_sqlite(parameter: &SqliteParameter) -> Result<String, BuildError> {
+    Ok(match parameter {
+        SqliteParameter::Null => String::from("null"),
+        SqliteParameter::Integer(value) => value.to_string(),
+        // It has no name for an infinity, and reads a number beyond the greatest as one.
+        SqliteParameter::Real(value) if value.is_infinite() => {
+            String::from(if *value > 0.0 { "9e999" } else { "-9e999" })
+        }
+        SqliteParameter::Real(value) => format!("{:e}", value),
+        SqliteParameter::Text(value) => quote_text(value, Dialect::Sqlite)?,
+        SqliteParameter::Blob(value) => quote_bytes(value),
+    })
+}
+
+fn quote_bytes(bytes: &[u8]) -> String {
+    format!("x'{}'", hex::encode(bytes))
 }
 
 /// One step into a JSON document.

@@ -1,0 +1,170 @@
+#![dialect(Rust)]
+
+use std::lang::rust::native::{Eq, Hash, Ord, PartialEq, PartialOrd};
+
+use crate::dialect::{Dialect, Feature};
+use crate::error::BuildError;
+use crate::literal::quote_enum_text;
+use crate::tree::{write_raw, RawPart};
+use crate::writer::Writer;
+
+/// The type of a column, which each database has under a name of its own.
+#[derive(Debug, Clone)]
+pub(super) enum ColumnKind {
+    SmallInteger,
+    Integer,
+    BigInteger,
+    Real,
+    Double,
+    Decimal { digits: u32, fraction_digits: u32 },
+    Boolean,
+    /// A text of so many characters at most.
+    String(u32),
+    /// A text of exactly so many characters.
+    FixedString(u32),
+    Text,
+    Binary,
+    Uuid,
+    Json,
+    /// One of these texts.
+    Enumeration(&'static [&'static str]),
+    Date,
+    Time,
+    LocalDateTime,
+    Timestamp,
+    Geometry { kind: GeometryKind, reference_system: u32 },
+    Custom(Vec<RawPart>),
+}
+
+/// The shapes a column of `schema::geometry` holds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum GeometryKind {
+    /// A shape of any kind.
+    Geometry,
+    /// A point.
+    Point,
+    /// A line through several points.
+    LineString,
+    /// An area.
+    Polygon,
+    /// Several points.
+    MultiPoint,
+    /// Several lines.
+    MultiLineString,
+    /// Several areas.
+    MultiPolygon,
+    /// Several shapes of any kind.
+    GeometryCollection,
+}
+
+impl GeometryKind {
+    fn name(self) -> &'static str {
+        match self {
+            GeometryKind::Geometry => "geometry",
+            GeometryKind::Point => "point",
+            GeometryKind::LineString => "linestring",
+            GeometryKind::Polygon => "polygon",
+            GeometryKind::MultiPoint => "multipoint",
+            GeometryKind::MultiLineString => "multilinestring",
+            GeometryKind::MultiPolygon => "multipolygon",
+            GeometryKind::GeometryCollection => "geometrycollection",
+        }
+    }
+}
+
+impl ColumnKind {
+    pub(super) fn write(&self, writer: &mut Writer) -> Result<(), BuildError> {
+        let dialect = writer.dialect();
+        let name = match self {
+            ColumnKind::SmallInteger => by_dialect(dialect, "smallint", "smallint", "integer"),
+            ColumnKind::Integer => by_dialect(dialect, "integer", "int", "integer"),
+            ColumnKind::BigInteger => by_dialect(dialect, "bigint", "bigint", "integer"),
+            ColumnKind::Real => by_dialect(dialect, "real", "float", "real"),
+            ColumnKind::Double => by_dialect(dialect, "double precision", "double", "real"),
+            ColumnKind::Boolean => "boolean",
+            // The type `text` of MySQL and MariaDB ends at 64 KiB, and `blob` too.
+            ColumnKind::Text => by_dialect(dialect, "text", "longtext", "text"),
+            ColumnKind::Binary => by_dialect(dialect, "bytea", "longblob", "blob"),
+            ColumnKind::Uuid => by_dialect(dialect, "uuid", "char(36) character set ascii", "text"),
+            ColumnKind::Json => by_dialect(dialect, "jsonb", "json", "text"),
+            ColumnKind::Date => by_dialect(dialect, "date", "date", "text"),
+            ColumnKind::Time => by_dialect(dialect, "time(6)", "time(6)", "text"),
+            ColumnKind::LocalDateTime => by_dialect(dialect, "timestamp(6)", "datetime(6)", "text"),
+            // The type `timestamp` of MySQL and MariaDB ends in 2038.
+            ColumnKind::Timestamp => by_dialect(dialect, "timestamptz(6)", "datetime(6)", "text"),
+            ColumnKind::Decimal { digits, fraction_digits } => {
+                writer.push(&format!("numeric({}, {})", digits, fraction_digits));
+                return Ok(());
+            }
+            ColumnKind::String(length) => {
+                writer.push(&format!("varchar({})", length));
+                return Ok(());
+            }
+            ColumnKind::FixedString(length) => {
+                writer.push(&format!("char({})", length));
+                return Ok(());
+            }
+            ColumnKind::Enumeration(texts) => return write_enumeration(texts, writer),
+            ColumnKind::Geometry { kind, reference_system } => {
+                return write_geometry(*kind, *reference_system, writer);
+            }
+            ColumnKind::Custom(parts) => return write_raw(parts, writer),
+        };
+        writer.push(name);
+        Ok(())
+    }
+
+    /// Whether MySQL takes a default of the column in no other form than an expression.
+    pub(super) fn needs_expression_as_default(&self) -> bool {
+        matches!(
+            self,
+            ColumnKind::Text
+                | ColumnKind::Binary
+                | ColumnKind::Json
+                | ColumnKind::Geometry { .. }
+                | ColumnKind::Custom(_)
+        )
+    }
+}
+
+fn by_dialect(
+    dialect: Dialect,
+    postgres: &'static str,
+    mysql: &'static str,
+    sqlite: &'static str,
+) -> &'static str {
+    match dialect {
+        Dialect::Postgres => postgres,
+        Dialect::MySql | Dialect::MariaDb => mysql,
+        Dialect::Sqlite => sqlite,
+    }
+}
+
+/// PostgreSQL and SQLite hold a text, which a check of the column bounds.
+fn write_enumeration(texts: &[&'static str], writer: &mut Writer) -> Result<(), BuildError> {
+    let dialect = writer.dialect();
+    if texts.is_empty() {
+        return Err(BuildError::EmptyList);
+    }
+    if !dialect.is_mysql_like() {
+        writer.push("text");
+        return Ok(());
+    }
+    writer.push_enclosed("enum(", ")", |writer| {
+        writer.push_list(texts, ", ", |text, writer| {
+            writer.push(&quote_enum_text(text, dialect)?);
+            Ok(())
+        })
+    })
+}
+
+fn write_geometry(kind: GeometryKind, reference_system: u32, writer: &mut Writer) -> Result<(), BuildError> {
+    writer.require(Feature::Geometry)?;
+    writer.push(&match writer.dialect() {
+        Dialect::MySql => format!("{} srid {}", kind.name(), reference_system),
+        Dialect::MariaDb => format!("{} ref_system_id = {}", kind.name(), reference_system),
+        // The type of PostGIS.
+        Dialect::Postgres | Dialect::Sqlite => format!("geometry({}, {})", kind.name(), reference_system),
+    });
+    Ok(())
+}
