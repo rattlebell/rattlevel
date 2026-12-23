@@ -2,36 +2,32 @@
 
 //! The component of a page rendered before it reaches the browser, by the process that Inertia ships for that.
 
+use std::future::Future;
+use std::io;
+use std::net::SocketAddr;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
-use beasync::time::timeout;
 use beasync::Handle;
+use rattlebell__http_client_async::{Client, Connector, Deadlines, Limits, Settings, SettingsError, Trust};
+use rattlebell__json::Value as JsonValue;
 use rattlebell__rattlevel_app::Log;
-use rattlebell__rattlevel_http::{Boxed, Result};
+use rattlebell__rattlevel_http::Redirect;
 use rattlebell__serialize::{json, Deserialize};
 
-/// Hands a page to the process that Inertia ships for rendering, such as `node dist/ssr/ssr.js`.
-///
-/// `render` takes the text of the page object and gives the text of the answer: for that process, the body of a `POST`
-/// to `http://127.0.0.1:13714/render` with the type `application/json`, and the body of the answer, where its status is
-/// 200, and an `Err` else. The deadline, the reading of the answer, and the page without it are not its concern.
-///
-/// ```
-/// impl ServerRenderer for NodeProcess {
-///     #[unconfined]
-///     fn render(&self, page: String) -> Boxed<Result<String>> {
-///         let client = self.client.clone();
-///         Box::pin(async move { client.post_json("/render", page).await })
-///     }
-/// }
-/// ```
-///
-/// What it sends holds every prop of the page, and what it gives is written into the page as it is, so it asks nobody
-/// but the process of the application itself.
-pub trait ServerRenderer: Send + Sync {
-    /// The answer to the page, a text of JSON with the members `head` and `body`.
-    #[unconfined]
-    fn render(&self, page: String) -> Boxed<Result<String>>;
+/// The most bytes the answer of the process may have, those of the largest page a template writes.
+const MAX_ANSWER_BYTES: usize = 16 << 20;
+
+/// For how long a connection to the process lies idle. Node.js ends one after five seconds, and a page that is sent
+/// just then would be lost.
+const IDLE_SECS: u64 = 4;
+
+/// The process that renders the components of an application, such as `node dist/ssr/ssr.js`.
+pub(crate) struct ServerProcess {
+    address: String,
+    connect: Box<dyn Fn(&Handle) -> Result<Client, SettingsError> + Send + Sync>,
+    /// Made with the first page, since a client needs the runtime, which starts after the settings of a page.
+    client: OnceLock<Result<Client, String>>,
 }
 
 /// A page with its component, as HTML.
@@ -44,25 +40,66 @@ pub(crate) struct ServerPage {
     pub body: String,
 }
 
-/// The page with its component, or `None` with a warning in the log where the renderer fails, is late, or gives what
-/// does not read.
-#[unconfined]
-pub(crate) async fn render_on_server(
-    renderer: &dyn ServerRenderer,
-    deadline: Duration,
-    handle: &Handle,
-    log: &Log,
-    page: String,
-) -> Option<ServerPage> {
-    let reason = match timeout(handle, deadline, renderer.render(page)).await {
-        Ok(Ok(answer)) => match json::from_str::<ServerPage>(&answer) {
-            Ok(page) => return Some(page),
-            // The text of the fault could name a part of the answer, which holds what the page does.
-            Err(_) => "its answer does not read".to_string(),
-        },
-        Ok(Err(error)) => error.detail().unwrap_or(error.message()).to_string(),
-        Err(_) => "it took too long".to_string(),
-    };
-    log.with("detail", reason).warn("a page is sent without its component rendered on the server");
-    None
+impl ServerProcess {
+    /// The process at an address of `http`, which has the deadline for each page.
+    #[unconfined]
+    pub fn new<C: Connector>(connector: C, address: &str, deadline: Duration) -> ServerProcess {
+        let connector = Arc::new(connector);
+        let connect = move |handle: &Handle| {
+            let settings = Settings {
+                deadlines: Deadlines { connect: deadline, head: deadline, pause: deadline, whole: deadline },
+                limits: Limits { idle_time: Duration::from_secs(IDLE_SECS), ..Limits::default() },
+                // What a page holds goes to this process alone.
+                redirects: None,
+                trust: Trust::Only(Vec::new()),
+                ..Settings::default()
+            };
+            Client::new(handle, Shared(connector.clone()), settings)
+        };
+        ServerProcess { address: address.to_string(), connect: Box::new(connect), client: OnceLock::new() }
+    }
+
+    /// The address, if it is none that a path can stand behind.
+    pub fn faulty_address(&self) -> Option<&str> {
+        let is_whole = Redirect::away(&self.address).is_ok() && !self.address.contains(['?', '#']);
+        if is_whole && self.address.starts_with("http://") { None } else { Some(&self.address) }
+    }
+
+    /// The page with its component, or `None` with a warning in the log where the process fails, is late, or gives what
+    /// does not read.
+    #[unconfined]
+    pub async fn render(&self, handle: &Handle, log: &Log, page: &JsonValue) -> Option<ServerPage> {
+        match self.ask(handle, page).await {
+            Ok(page) => Some(page),
+            Err(reason) => {
+                log.with("detail", reason).warn("a page is sent without its component rendered on the server");
+                None
+            }
+        }
+    }
+
+    #[unconfined]
+    async fn ask(&self, handle: &Handle, page: &JsonValue) -> Result<ServerPage, String> {
+        let client = self.client.get_or_init(|| (self.connect)(handle).map_err(|fault| fault.to_string())).clone()?;
+        let url = [self.address.trim_end_matches('/'), "/render"].concat();
+        let mut answer = client.post(&url).with_json(page).send().await.map_err(|fault| fault.to_string())?;
+        if !answer.is_success() {
+            return Err(format!("the process answered with the status {}", answer.status()));
+        }
+        let text = answer.text(MAX_ANSWER_BYTES).await.map_err(|fault| fault.to_string())?;
+        // The text of the fault could name a part of the answer, which holds what the page does.
+        json::from_str::<ServerPage>(&text).map_err(|_| "its answer does not read".to_string())
+    }
+}
+
+/// The connector that each client gets, since the function that makes one may be called again.
+struct Shared<C>(Arc<C>);
+
+impl<C: Connector> Connector for Shared<C> {
+    type Socket = C::Socket;
+
+    #[unconfined]
+    async fn connect(&self, handle: &Handle, address: SocketAddr) -> io::Result<C::Socket> {
+        self.0.connect(handle, address).await
+    }
 }
