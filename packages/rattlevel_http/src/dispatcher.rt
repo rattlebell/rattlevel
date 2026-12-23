@@ -1,0 +1,157 @@
+#![dialect(Rust)]
+
+//! The one thing that answers a request, for a server and for a test alike.
+
+use std::sync::Arc;
+
+use rattlebell__http_async::{Method, Status};
+
+use crate::boxed::Boxed;
+use crate::error::Error;
+use crate::handler::Call;
+use crate::middleware::{IntoMiddleware, Layer, Next};
+use crate::render::Rendering;
+use crate::request::{Request, RouteMatch};
+use crate::request_path::RequestPath;
+use crate::response::{append_known, IntoResponse, Response};
+use crate::routing::pattern::Pattern;
+use crate::routing::table::Table;
+use crate::type_map::TypeMap;
+
+/// The routes of a `Router`, built and checked. A clone is cheap and answers the same.
+///
+/// A request runs through the global middleware, then the match, then the middleware of its groups from the outside in
+/// and that of its route, then the handler. Last, the response of an `Error` that nobody gave a body gets one.
+#[derive(Clone)]
+pub struct Dispatcher {
+    site: Arc<Site>,
+    answer: Call,
+}
+
+/// What stands once the router is built.
+pub(crate) struct Site {
+    pub state: Arc<TypeMap>,
+    pub global: Arc<Vec<Layer>>,
+    pub table: Table,
+    pub routes: Vec<SiteRoute>,
+    /// The fallbacks of the groups, in the order the table counts them.
+    pub fallbacks: Vec<Chain>,
+    pub rendering: Rendering,
+}
+
+pub(crate) struct SiteRoute {
+    pub pattern: Pattern,
+    pub found: RouteMatch,
+    pub chain: Chain,
+}
+
+/// A handler with the middleware around it.
+pub(crate) struct Chain {
+    pub layers: Arc<Vec<Layer>>,
+    pub call: Call,
+}
+
+impl Chain {
+    #[unconfined]
+    fn run(&self, request: Request) -> Boxed<Response> {
+        Next::new(self.layers.clone(), self.call.clone()).run(request)
+    }
+}
+
+impl Dispatcher {
+    #[unconfined]
+    pub(crate) fn new(site: Site) -> Dispatcher {
+        let site = Arc::new(site);
+        let matching = site.clone();
+        let global = Chain {
+            layers: site.global.clone(),
+            call: Arc::new(move |request| answer_match(&matching, request)),
+        };
+        let answer = render_after(global, site.rendering.clone());
+        Dispatcher { site, answer }
+    }
+
+    /// The response to `request`. It is always one: each fault is a response too.
+    #[unconfined]
+    pub async fn answer(&self, mut request: Request) -> Response {
+        request.set_state(self.site.state.clone());
+        (self.answer)(request).await
+    }
+
+    /// The same dispatcher with one more middleware around everything, the global ones and the rendering of errors
+    /// among it, as a log of all requests wants to stand.
+    ///
+    /// The response `Next` gives this middleware is the one the client gets: its status is final, `Response::error` is
+    /// the error with its detail, and its extensions hold the `RouteMatch`, if a route answered, and what the other
+    /// middleware added.
+    #[unconfined]
+    pub fn wrapped_in<Kind>(self, middleware: impl IntoMiddleware<Kind>) -> Dispatcher {
+        let outer = Chain { layers: Arc::new(vec![middleware.into_layer()]), call: self.answer };
+        let answer = render_after(outer, self.site.rendering.clone());
+        Dispatcher { site: self.site, answer }
+    }
+}
+
+/// The chain, and then the rendering of an error that nobody rendered.
+#[unconfined]
+fn render_after(chain: Chain, rendering: Rendering) -> Call {
+    Arc::new(move |request| {
+        let format = request.error_format();
+        let rendering = rendering.clone();
+        let answering = chain.run(request);
+        Box::pin(async move {
+            let mut response = answering.await;
+            rendering.finish(&mut response, format);
+            response
+        })
+    })
+}
+
+/// What comes after the global middleware: the route, the fallback, or the reason why neither answers.
+#[unconfined]
+fn answer_match(site: &Arc<Site>, mut request: Request) -> Boxed<Response> {
+    let segments = match request.path() {
+        RequestPath::Segments(segments) => segments,
+        RequestPath::Server if *request.method() == Method::Options => {
+            return ready(Status::NO_CONTENT.into_response());
+        }
+        RequestPath::Server => return ready(Status::NOT_FOUND.into_response()),
+        RequestPath::Refused(fault) => {
+            let error = Error::new(Status::BAD_REQUEST, "The path of the request is broken.");
+            return ready(error.with_detail(&fault.to_string()).into_response());
+        }
+    };
+    let found = site.table.find(segments);
+    if let Some(route) = found.route(request.method()).and_then(|index| site.routes.get(index)) {
+        let parameters = route.pattern.parameters(segments);
+        request.set_route(route.found.clone(), parameters);
+        let route_match = route.found.clone();
+        let answering = route.chain.run(request);
+        return Box::pin(async move {
+            let mut response = answering.await;
+            response.extensions_mut().insert(route_match);
+            response
+        });
+    }
+    let allowed = found.allowed();
+    if !allowed.is_empty() {
+        let status =
+            if *request.method() == Method::Options { Status::NO_CONTENT } else { Status::METHOD_NOT_ALLOWED };
+        let mut response = status.into_response();
+        append_known(response.headers_mut(), "allow", format_methods(&allowed).as_bytes());
+        return ready(response);
+    }
+    match found.fallback.and_then(|index| site.fallbacks.get(index)) {
+        Some(fallback) => fallback.run(request),
+        None => ready(Status::NOT_FOUND.into_response()),
+    }
+}
+
+fn ready(response: Response) -> Boxed<Response> {
+    Box::pin(async move { response })
+}
+
+fn format_methods(methods: &[Method]) -> String {
+    let names: Vec<&str> = methods.iter().map(|method| method.as_str()).collect();
+    names.join(", ")
+}

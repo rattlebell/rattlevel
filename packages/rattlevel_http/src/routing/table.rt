@@ -1,0 +1,355 @@
+#![dialect(Rust)]
+
+//! The match of a path against every route at once.
+//!
+//! The routes are compiled into a deterministic automaton over the segments of a path: one lookup per segment, however
+//! many routes there are, and no way back. A state stands for all the places in the patterns where a path can be after
+//! its first segments, so two routes that answer one request meet in one state, and are a fault before any request.
+
+use std::cmp::Ordering;
+use std::collections::{BTreeMap, HashMap};
+use std::lang::rust::native::{Eq, Hash, Ord, PartialEq, PartialOrd};
+
+use rattlebell__http_async::Method;
+
+use crate::request_path::Class;
+use crate::routing::pattern::{Arity, Matcher, Part, Pattern};
+
+/// Bounds the memory and the time of a compile. Patterns that overlap in many ways multiply their states, and real ones
+/// stay far below.
+const MAX_STATES: usize = 65_536;
+
+/// A route: its pattern, and each method it answers. Its place in the list is its index.
+pub(crate) struct RouteEntry<'a> {
+    pub pattern: &'a Pattern,
+    pub methods: &'a [Method],
+}
+
+/// Why routes make no table. The numbers are indexes of the lists it was compiled from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum TableFault {
+    /// Two routes answer one method of one path, and neither pattern is more specific.
+    Collision { first: usize, second: usize },
+    /// Two fallbacks have one prefix.
+    FallbackCollision { first: usize, second: usize },
+    /// The patterns overlap in too many ways.
+    TooManyStates,
+}
+
+/// What of a segment decides about every constraint at once.
+#[derive(Clone, Copy)]
+enum Shape {
+    Empty,
+    /// A text without a `/`, by its narrowest class.
+    Plain(Class),
+    /// A text that holds a decoded `/`, which no class but `Free` has.
+    Slashed,
+}
+
+const SHAPE_COUNT: usize = 8;
+
+impl Shape {
+    fn all() -> [Shape; SHAPE_COUNT] {
+        [
+            Shape::Empty,
+            Shape::Slashed,
+            Shape::Plain(Class::Int),
+            Shape::Plain(Class::Alpha),
+            Shape::Plain(Class::Alnum),
+            Shape::Plain(Class::Uuid),
+            Shape::Plain(Class::Slug),
+            Shape::Plain(Class::Free),
+        ]
+    }
+
+    fn of(text: &str) -> Shape {
+        match Class::of(text) {
+            None => Shape::Empty,
+            Some(Class::Free) if text.contains('/') => Shape::Slashed,
+            Some(class) => Shape::Plain(class),
+        }
+    }
+
+    /// Its place in `Shape::all`.
+    fn index(self) -> usize {
+        match self {
+            Shape::Empty => 0,
+            Shape::Slashed => 1,
+            Shape::Plain(Class::Int) => 2,
+            Shape::Plain(Class::Alpha) => 3,
+            Shape::Plain(Class::Alnum) => 4,
+            Shape::Plain(Class::Uuid) => 5,
+            Shape::Plain(Class::Slug) => 6,
+            Shape::Plain(Class::Free) => 7,
+        }
+    }
+
+    fn lies_within(self, class: Class) -> bool {
+        match self {
+            Shape::Empty => false,
+            Shape::Plain(own) => own.lies_within(class),
+            Shape::Slashed => class == Class::Free,
+        }
+    }
+}
+
+/// Where a path can be after some of its segments.
+struct State {
+    /// The next state for each text that a pattern names here.
+    by_text: HashMap<String, usize>,
+    /// The next state for any other text, by the index of its shape.
+    by_shape: [Option<usize>; SHAPE_COUNT],
+    /// The best route for each method, if the path ends here.
+    routes: Vec<(Method, usize)>,
+    /// The best fallback, if the path ends here.
+    fallback: Option<usize>,
+}
+
+/// The compiled routes.
+pub(crate) struct Table {
+    states: Vec<State>,
+}
+
+/// What stands at the end of a path.
+pub(crate) struct Found<'a> {
+    routes: &'a [(Method, usize)],
+    /// The fallback of the innermost group around the path.
+    pub fallback: Option<usize>,
+}
+
+impl Found<'_> {
+    /// The route that answers the method. `HEAD` takes that of `GET` where it has none of its own.
+    pub(crate) fn route(&self, method: &Method) -> Option<usize> {
+        let find = |wanted: &Method| self.routes.iter().find(|route| route.0 == *wanted).map(|route| route.1);
+        match method {
+            Method::Head => find(&Method::Head).or_else(|| find(&Method::Get)),
+            _ => find(method),
+        }
+    }
+
+    /// Every method the path answers, `HEAD` beside `GET` and `OPTIONS` among them, or none where no route has it.
+    pub(crate) fn allowed(&self) -> Vec<Method> {
+        let mut allowed: Vec<Method> = self.routes.iter().map(|route| route.0.clone()).collect();
+        if allowed.is_empty() {
+            return allowed;
+        }
+        if allowed.contains(&Method::Get) {
+            allowed.push(Method::Head);
+        }
+        allowed.push(Method::Options);
+        allowed.sort();
+        allowed.dedup();
+        allowed
+    }
+}
+
+impl Table {
+    /// The table of the routes and of the fallbacks, each of which has the pattern of its group. All faults are given
+    /// at once.
+    pub(crate) fn compile(routes: &[RouteEntry<'_>], fallbacks: &[&Pattern]) -> Result<Table, Vec<TableFault>> {
+        let mut compiler = Compiler { routes, fallbacks, places: BTreeMap::new(), pending: Vec::new(), faults: Vec::new() };
+        let mut start: Vec<Item> = (0..routes.len() + fallbacks.len()).map(|entry| Item { entry, position: 0 }).collect();
+        start.sort();
+        compiler.place(start);
+        let mut states = Vec::new();
+        while let Some(items) = compiler.pending.get(states.len()).cloned() {
+            if compiler.pending.len() > MAX_STATES {
+                return Err(vec![TableFault::TooManyStates]);
+            }
+            states.push(compiler.build_state(&items));
+        }
+        if compiler.faults.is_empty() {
+            Ok(Table { states })
+        } else {
+            Err(compiler.faults)
+        }
+    }
+
+    /// What the routes have for the segments of a path.
+    pub(crate) fn find(&self, segments: &[String]) -> Found<'_> {
+        let mut state = self.states.first();
+        for segment in segments {
+            let next = state.and_then(|state| match state.by_text.get(segment.as_str()) {
+                Some(next) => Some(*next),
+                None => state.by_shape.get(Shape::of(segment).index()).copied().flatten(),
+            });
+            state = next.and_then(|next| self.states.get(next));
+        }
+        match state {
+            Some(state) => Found { routes: &state.routes, fallback: state.fallback },
+            None => Found { routes: &[], fallback: None },
+        }
+    }
+}
+
+/// A place in a pattern: before its part at `position`, or behind the last one. The fallbacks count on after the
+/// routes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+struct Item {
+    entry: usize,
+    position: usize,
+}
+
+struct Compiler<'a> {
+    routes: &'a [RouteEntry<'a>],
+    fallbacks: &'a [&'a Pattern],
+    /// The index of the state for each set of items, which is sorted and holds none twice.
+    places: BTreeMap<Vec<Item>, usize>,
+    /// The items of each state, by its index.
+    pending: Vec<Vec<Item>>,
+    faults: Vec<TableFault>,
+}
+
+impl Compiler<'_> {
+    /// The index of the state for the items, which is a new one where no state has them yet.
+    fn place(&mut self, items: Vec<Item>) -> Option<usize> {
+        if items.is_empty() {
+            return None;
+        }
+        if let Some(index) = self.places.get(&items) {
+            return Some(*index);
+        }
+        let index = self.pending.len();
+        self.pending.push(items.clone());
+        self.places.insert(items, index);
+        Some(index)
+    }
+
+    fn build_state(&mut self, items: &[Item]) -> State {
+        // The items that a named text takes on, and those whose step depends on the shape of a text alone.
+        let mut named: BTreeMap<String, Vec<Item>> = BTreeMap::new();
+        let mut open = Vec::new();
+        for item in items {
+            match self.next_part(*item).map(|part| &part.matcher) {
+                Some(Matcher::Fixed(text)) => named.entry(text.clone()).or_default().push(advance(*item)),
+                Some(Matcher::OneOf(texts)) => {
+                    for text in texts {
+                        named.entry(text.clone()).or_default().push(advance(*item));
+                    }
+                }
+                Some(Matcher::Within(_)) | None => open.push(*item),
+            }
+        }
+        let mut by_text = HashMap::new();
+        for (text, mut next) in named {
+            next.extend(self.step(&open, Shape::of(&text)));
+            next.sort();
+            next.dedup();
+            if let Some(index) = self.place(next) {
+                by_text.insert(text, index);
+            }
+        }
+        let by_shape = Shape::all().map(|shape| {
+            let next = self.step(&open, shape);
+            self.place(next)
+        });
+        State { by_text, by_shape, routes: self.choose_routes(items), fallback: self.choose_fallback(items) }
+    }
+
+    fn pattern(&self, entry: usize) -> Option<&Pattern> {
+        match self.routes.get(entry) {
+            Some(route) => Some(route.pattern),
+            None => self.fallbacks.get(entry - self.routes.len()).copied(),
+        }
+    }
+
+    fn next_part(&self, item: Item) -> Option<&Part> {
+        self.pattern(item.entry)?.parts().get(item.position)
+    }
+
+    fn last_part(&self, item: Item) -> Option<&Part> {
+        self.pattern(item.entry)?.parts().last()
+    }
+
+    fn is_fallback(&self, item: Item) -> bool {
+        item.entry >= self.routes.len()
+    }
+
+    /// Where the open items are after a text of the shape. They keep their order, and no two become one.
+    fn step(&self, open: &[Item], shape: Shape) -> Vec<Item> {
+        open.iter().filter_map(|item| self.step_item(*item, shape)).collect()
+    }
+
+    fn step_item(&self, item: Item, shape: Shape) -> Option<Item> {
+        let Some(part) = self.next_part(item) else {
+            // Behind its pattern, a fallback takes everything, and a last `{path*}` what it took before.
+            let is_rest = self.last_part(item).is_some_and(|part| part.arity == Arity::Rest);
+            let goes_on = self.is_fallback(item) || is_rest && matches!(shape, Shape::Plain(_));
+            return goes_on.then_some(item);
+        };
+        let is_taken = match (part.arity, &part.matcher) {
+            (Arity::Rest, _) => matches!(shape, Shape::Plain(_)),
+            (_, Matcher::Within(class)) => shape.lies_within(*class),
+            (_, Matcher::Fixed(_) | Matcher::OneOf(_)) => false,
+        };
+        is_taken.then_some(advance(item))
+    }
+
+    /// Whether the pattern of the item matches a path that ends here.
+    fn is_accepted(&self, item: Item) -> bool {
+        self.next_part(item).is_none_or(|part| part.arity == Arity::Optional)
+    }
+
+    /// Which of two items that accept one path is the more specific, by the first part in which they differ in rank.
+    fn compare(&self, left: Item, right: Item) -> Ordering {
+        self.ranks(left).cmp(&self.ranks(right))
+    }
+
+    fn ranks(&self, item: Item) -> Vec<u8> {
+        const REST_RANK: u8 = 6;
+        let parts = self.pattern(item.entry).map_or(&[] as &[Part], |pattern| pattern.parts());
+        let taken = parts.iter().take(item.position);
+        taken.map(|part| if part.arity == Arity::Rest { REST_RANK } else { part.matcher.rank() }).collect()
+    }
+
+    fn choose_routes(&mut self, items: &[Item]) -> Vec<(Method, usize)> {
+        let mut accepted: Vec<Item> =
+            items.iter().copied().filter(|item| !self.is_fallback(*item) && self.is_accepted(*item)).collect();
+        // A stable sort, so of two routes that collide the one added first stands.
+        accepted.sort_by(|left, right| self.compare(*left, *right));
+        let mut chosen: Vec<(Method, Item)> = Vec::new();
+        for item in accepted {
+            let methods = self.routes.get(item.entry).map_or(&[] as &[Method], |route| route.methods);
+            for method in methods {
+                match chosen.iter().find(|earlier| earlier.0 == *method).map(|earlier| earlier.1) {
+                    None => chosen.push((method.clone(), item)),
+                    Some(earlier) if earlier.entry != item.entry && self.compare(earlier, item) == Ordering::Equal => {
+                        self.report(TableFault::Collision { first: earlier.entry, second: item.entry });
+                    }
+                    Some(_) => {}
+                }
+            }
+        }
+        chosen.into_iter().map(|(method, item)| (method, item.entry)).collect()
+    }
+
+    /// The fallback with the longest prefix, and among those of one length the most specific.
+    fn choose_fallback(&mut self, items: &[Item]) -> Option<usize> {
+        let mut accepted: Vec<Item> =
+            items.iter().copied().filter(|item| self.is_fallback(*item) && self.next_part(*item).is_none()).collect();
+        accepted.sort_by(|left, right| {
+            right.position.cmp(&left.position).then_with(|| self.compare(*left, *right))
+        });
+        let first = *accepted.first()?;
+        for second in accepted.iter().skip(1) {
+            if second.position == first.position && self.compare(first, *second) == Ordering::Equal {
+                self.report(TableFault::FallbackCollision {
+                    first: first.entry - self.routes.len(),
+                    second: second.entry - self.routes.len(),
+                });
+            }
+        }
+        Some(first.entry - self.routes.len())
+    }
+
+    /// Keeps a fault once, however many states show it.
+    fn report(&mut self, fault: TableFault) {
+        if !self.faults.contains(&fault) {
+            self.faults.push(fault);
+        }
+    }
+}
+
+fn advance(item: Item) -> Item {
+    Item { entry: item.entry, position: item.position + 1 }
+}
