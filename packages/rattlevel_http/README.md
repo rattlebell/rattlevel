@@ -76,8 +76,8 @@ whole path, segment by segment, each decoded once:
 - **The order of the routes never counts.** Where several patterns match, the more specific one answers, judged segment
   by segment from the left: a text, a list, a constraint, `{id}`, `{path*}`. All routes are compiled into one table, so
   a match is one step per segment, however many routes there are.
-- **Every fault is told at the start.** `Router::build` gives all of them at once: a bad pattern, two routes that
-  answer one request, a handler that asks for a state nobody gave, a name without a route.
+- **Every fault is told at the start.** `Router::build` gives all of them at once, as `Faults`: a bad pattern, two
+  routes that answer one request, a handler that asks for a state nobody gave, a name without a route.
 - The table has a bound of 65,536 states, and one past it is a fault of the build. Only patterns that cross each other
   come near it, such as 250 of the form `/a/{id}` beside 250 of the form `/{id}/b`.
 - `GET` answers `HEAD` too, unless a route for `HEAD` is as specific. A path with routes for other methods alone is a
@@ -132,6 +132,8 @@ parameter of the path.
 A handler gives anything that is an `IntoResponse`: a text, `Html`, `Json`, `Redirect`, a `Status`, a `Body` that
 streams, `(Status, T)`, a `Response`, or a `Result` of one of them. `Redirect::to` takes a path of the own site and
 refuses every text that a browser would take for another; `Redirect::away` names another site on purpose.
+`Response::as_download` has the browser save what it gets under a name. A 1xx ends no request, so a response with one
+becomes a 500.
 
 ## Errors
 
@@ -150,6 +152,11 @@ let age: u8 = text.parse().map_err(|_| Error::new(Status::BAD_REQUEST, "The age 
 - The detail of a 500 is what an application logs. `?` puts the text of the error there, so an error type whose
   `Display` holds a personal value brings that value into the log.
 - `Err(Status::NOT_FOUND)?` is a 500, since a `Status` has a `Display` as any error has. Write `Error::of`.
+
+`Error` is that of a request. The faults of the start, such as `HostFault` or the `BuildErrors` of a router, are each a
+`std::error::Error`, so a `main` that gives a `Result<(), Box<dyn Error>>` takes them by `?` and prints their texts. Two
+errors of other packages are none, `KeyTooShort` of `UrlSigner::new` and `MessageError` of `SecurityHeaders::with`: give
+their text, by `.map_err(|fault| fault.to_string())?`.
 
 ## Middleware
 
@@ -174,7 +181,7 @@ let router = Router::new()
     .global(TrustedProxies::new(vec!["10.0.0.0/8".parse()?]))
     .global(SecurityHeaders::new().strict_transport(Duration::from_secs(31_536_000), true))
     .global(TrustedHosts::new(&["example.com", "*.example.com"])?)
-    .global(Cors::for_origins(&["https://app.example.org"])?.below("/api"))
+    .global(Cors::for_origins(&["https://app.example.org"])?.below("/api")?)
     .global(maintenance)
     .routes(define_routes);
 ```
@@ -194,6 +201,9 @@ let router = Router::new()
   every other request reaches its handler whatever its origin.
 - **`Maintenance`** is a switch whose clones share it. While it is on, each request is a 503, but for the prefixes of
   `except` and the networks of `letting_in`. It is the switch of one process, and off after a restart.
+
+The prefix that `Cors::below` and `Maintenance::except` take is a `PathPrefix`: it is written decoded, as a pattern is,
+and holds whole segments. One that no path has, such as `/a%20b`, and an empty text are faults of the start.
 
 These stand on a route or a group as well as before all:
 
@@ -220,9 +230,13 @@ async fn invite(urls: Urls, State(signer): State<UrlSigner>) -> Result<String> {
 - A path is encoded for a URL and not for HTML, so a page escapes it as any other text.
 
 `Files::below` sends the files of one folder. The name can come from the client as it is: one that leads out of the
-folder, by `..` or by a link, is the same 404 as a missing one, and so is a hidden file. `send` shows a file in the
-browser, and `download` saves it, which is the way for a file that somebody uploaded: a page or an SVG among them would
-run its scripts in the name of the site.
+folder, by `..` or by a link, is the same 404 as a missing one, and so is a hidden file.
+
+- `send` takes the name of one file, as a parameter `{name}` gives it, and `send_path` a path below the folder, as
+  `{path*}` does. A `/` in a name is a 404: a client can send one as `%2F` within a segment, and so could reach a
+  subfolder that the middleware of another route guards.
+- A file that somebody uploaded goes out by `files.send(&name).await?.as_download(&shown_name)`, so that the browser
+  saves it. A page or an SVG among such files would run its scripts in the name of the site.
 
 ## What an application has to know
 

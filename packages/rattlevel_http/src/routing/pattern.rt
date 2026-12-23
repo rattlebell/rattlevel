@@ -7,7 +7,7 @@ use std::lang::rust::native::{Eq, Hash, Ord, PartialEq, PartialOrd};
 
 use rattlebell__url::{percent_encode, EncodeSet};
 
-use crate::request_path::{find_segment_fault, Class};
+use crate::request_path::{find_segment_fault, is_path_text, Class};
 
 /// Why a text is no pattern.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -58,46 +58,56 @@ pub enum Arity {
     Rest,
 }
 
-/// What a segment has to be.
+/// What each segment of a parameter has to be.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum Matcher {
-    Fixed(String),
+pub(crate) enum Constraint {
     /// One of the texts, in their order without a repeated one.
     OneOf(Vec<String>),
     Within(Class),
 }
 
-impl Matcher {
-    /// The place of the matcher among all that take a segment: a lower one wins. Two of one rank that take one text are
-    /// a collision. The last one is that of a `{path*}`, which alone asks for `Whole`.
-    pub(crate) fn rank(&self) -> u8 {
-        match self {
-            Matcher::Fixed(_) => 0,
-            Matcher::OneOf(_) => 1,
-            Matcher::Within(Class::Int | Class::Alpha | Class::Uuid) => 2,
-            Matcher::Within(Class::Alnum) => 3,
-            Matcher::Within(Class::Slug) => 4,
-            Matcher::Within(Class::Free) => 5,
-            Matcher::Within(Class::Whole) => 6,
-        }
-    }
-
+impl Constraint {
     fn admits(&self, segment: &str) -> bool {
         match self {
-            Matcher::Fixed(text) => text == segment,
-            Matcher::OneOf(texts) => texts.iter().any(|text| text == segment),
-            Matcher::Within(class) => Class::of(segment).is_some_and(|own| own.lies_within(*class)),
+            Constraint::OneOf(texts) => texts.iter().any(|text| text == segment),
+            Constraint::Within(class) => Class::of(segment).is_some_and(|own| own.lies_within(*class)),
         }
     }
 }
 
-/// One segment of a pattern.
+/// What stands between two slashes of a pattern.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct Part {
-    pub matcher: Matcher,
-    pub arity: Arity,
-    /// `None` for a fixed text.
-    name: Option<String>,
+pub(crate) enum Part {
+    /// The text of one segment.
+    Fixed(String),
+    Parameter { name: String, arity: Arity, constraint: Constraint },
+}
+
+impl Part {
+    /// The place of the part among all that take a segment: a lower one wins. Two of one rank that take one text are a
+    /// collision. The last one is that of a `{path*}`, which alone asks for `Whole`.
+    pub(crate) fn rank(&self) -> u8 {
+        let constraint = match self {
+            Part::Fixed(_) => return 0,
+            Part::Parameter { constraint, .. } => constraint,
+        };
+        match constraint {
+            Constraint::OneOf(_) => 1,
+            Constraint::Within(Class::Int | Class::Alpha | Class::Uuid) => 2,
+            Constraint::Within(Class::Alnum) => 3,
+            Constraint::Within(Class::Slug) => 4,
+            Constraint::Within(Class::Free) => 5,
+            Constraint::Within(Class::Whole) => 6,
+        }
+    }
+
+    /// The name of a parameter.
+    fn name(&self) -> Option<&str> {
+        match self {
+            Part::Fixed(_) => None,
+            Part::Parameter { name, .. } => Some(name),
+        }
+    }
 }
 
 /// A pattern whose parts are checked.
@@ -132,7 +142,7 @@ impl Pattern {
             let mut segments = rest.split('/').peekable();
             while let Some(segment) = segments.next() {
                 let part = parse_part(segment, segments.peek().is_none())?;
-                if part.name.is_some() && parts.iter().any(|earlier| earlier.name == part.name) {
+                if part.name().is_some() && parts.iter().any(|earlier| earlier.name() == part.name()) {
                     return Err(PatternFault::RepeatedName);
                 }
                 parts.push(part);
@@ -152,12 +162,16 @@ impl Pattern {
 
     /// The names of the parameters, in their order.
     pub(crate) fn names(&self) -> Vec<String> {
-        self.parts.iter().filter_map(|part| part.name.clone()).collect()
+        self.parts.iter().filter_map(|part| part.name()).map(|name| name.to_string()).collect()
     }
 
     /// How many segments each parameter takes, in their order.
     pub(crate) fn arities(&self) -> Vec<Arity> {
-        self.parts.iter().filter(|part| part.name.is_some()).map(|part| part.arity).collect()
+        let arity_of = |part: &Part| match part {
+            Part::Fixed(_) => None,
+            Part::Parameter { arity, .. } => Some(*arity),
+        };
+        self.parts.iter().filter_map(arity_of).collect()
     }
 
     /// The name and the text of each parameter in the segments of a path that this pattern matches. An optional one
@@ -165,10 +179,10 @@ impl Pattern {
     pub(crate) fn parameters(&self, segments: &[String]) -> Vec<(String, Option<String>)> {
         let mut parameters = Vec::new();
         for (position, part) in self.parts.iter().enumerate() {
-            let Some(name) = &part.name else {
+            let Part::Parameter { name, arity, .. } = part else {
                 continue;
             };
-            let text = match part.arity {
+            let text = match arity {
                 Arity::Rest => segments.get(position..).map(|rest| rest.join("/")),
                 Arity::One | Arity::Optional => segments.get(position).cloned(),
             };
@@ -183,16 +197,15 @@ impl Pattern {
         let mut values = values.iter();
         let mut path = String::new();
         for part in &self.parts {
-            let segments = match (&part.name, &part.matcher) {
-                (Some(name), _) => {
+            let segments = match part {
+                Part::Fixed(text) => std::slice::from_ref(text),
+                Part::Parameter { name, arity, constraint } => {
                     let segments = values.next().map_or(&[] as &[String], |segments| segments.as_slice());
-                    if !part.takes(segments) {
+                    if !takes(*arity, constraint, segments) {
                         return Err(name.clone());
                     }
                     segments
                 }
-                (None, Matcher::Fixed(text)) => std::slice::from_ref(text),
-                (None, _) => &[],
             };
             for segment in segments {
                 path.push('/');
@@ -206,18 +219,16 @@ impl Pattern {
     }
 }
 
-impl Part {
-    /// Whether the part matches exactly these segments of a path. It holds for one route what the table of all routes
-    /// is compiled to.
-    fn takes(&self, segments: &[String]) -> bool {
-        let fits_count = match self.arity {
-            Arity::One => segments.len() == 1,
-            Arity::Optional => segments.len() <= 1,
-            Arity::Rest => !segments.is_empty(),
-        };
-        let is_matched = |segment: &String| self.matcher.admits(segment) && find_segment_fault(segment).is_none();
-        fits_count && segments.iter().all(is_matched)
-    }
+/// Whether a parameter matches exactly these segments of a path. It holds for one route what the table of all routes is
+/// compiled to.
+fn takes(arity: Arity, constraint: &Constraint, segments: &[String]) -> bool {
+    let fits_count = match arity {
+        Arity::One => segments.len() == 1,
+        Arity::Optional => segments.len() <= 1,
+        Arity::Rest => !segments.is_empty(),
+    };
+    let is_matched = |segment: &String| constraint.admits(segment) && find_segment_fault(segment).is_none();
+    fits_count && segments.iter().all(is_matched)
 }
 
 fn parse_part(segment: &str, is_last: bool) -> Result<Part, PatternFault> {
@@ -237,18 +248,18 @@ fn parse_part(segment: &str, is_last: bool) -> Result<Part, PatternFault> {
     if arity != Arity::One && !is_last {
         return Err(PatternFault::NotLast);
     }
-    let (name, matcher) = match (inner.split_once(':'), arity) {
+    let (name, constraint) = match (inner.split_once(':'), arity) {
         (Some(_), Arity::Rest) => return Err(PatternFault::ConstrainedRest),
         (Some((name, constraint)), _) => (name, parse_constraint(constraint)?),
-        (None, Arity::Rest) => (inner, Matcher::Within(Class::Whole)),
-        (None, _) => (inner, Matcher::Within(Class::Free)),
+        (None, Arity::Rest) => (inner, Constraint::Within(Class::Whole)),
+        (None, _) => (inner, Constraint::Within(Class::Free)),
     };
     let is_identifier = name.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
         && name.bytes().next().is_some_and(|byte| !byte.is_ascii_digit());
     if !is_identifier {
         return Err(PatternFault::BadName);
     }
-    Ok(Part { matcher, arity, name: Some(name.to_string()) })
+    Ok(Part::Parameter { name: name.to_string(), arity, constraint })
 }
 
 fn parse_fixed(text: &str, is_last: bool) -> Result<Part, PatternFault> {
@@ -258,18 +269,12 @@ fn parse_fixed(text: &str, is_last: bool) -> Result<Part, PatternFault> {
     if text.is_empty() && !is_last || !is_path_text(text) {
         return Err(PatternFault::BadText);
     }
-    Ok(Part { matcher: Matcher::Fixed(text.to_string()), arity: Arity::One, name: None })
+    Ok(Part::Fixed(text.to_string()))
 }
 
-/// Whether a decoded path can hold the text. The three refused marks could, but one of them in a pattern is a text
-/// that was written encoded, or a query.
-fn is_path_text(text: &str) -> bool {
-    !text.contains(['%', '?', '#']) && find_segment_fault(text).is_none()
-}
-
-fn parse_constraint(constraint: &str) -> Result<Matcher, PatternFault> {
+fn parse_constraint(constraint: &str) -> Result<Constraint, PatternFault> {
     if !constraint.contains('|') {
-        return Class::named(constraint).map(Matcher::Within).ok_or(PatternFault::UnknownConstraint);
+        return Class::named(constraint).map(Constraint::Within).ok_or(PatternFault::UnknownConstraint);
     }
     let mut texts: Vec<String> = constraint.split('|').map(|text| text.to_string()).collect();
     if texts.iter().any(|text| text.is_empty() || text.contains(['{', '}']) || !is_path_text(text)) {
@@ -277,5 +282,5 @@ fn parse_constraint(constraint: &str) -> Result<Matcher, PatternFault> {
     }
     texts.sort();
     texts.dedup();
-    Ok(Matcher::OneOf(texts))
+    Ok(Constraint::OneOf(texts))
 }

@@ -9,10 +9,11 @@ use std::lang::rust::native::{Eq, Hash, Ord, PartialEq, PartialOrd};
 use std::sync::Arc;
 
 use crate::accept::ErrorFormat;
-use crate::dispatcher::{Chain, Dispatcher, Site, SiteRoute};
+use crate::dispatcher::{BuiltRoute, BuiltRouter, Chain, Dispatcher};
 use crate::error::Error;
 use crate::extract::RouteFacts;
-use crate::handler::Endpoint;
+use crate::faults::Faults;
+use crate::handler::{Check, Endpoint};
 use crate::middleware::{IntoMiddleware, Layer};
 use crate::render::{render_plainly, Rendering};
 use crate::request::RouteMatch;
@@ -85,8 +86,8 @@ impl Router {
     }
 
     /// Names the site by which clients reach the application, such as `https://example.com`: `http` or `https`, a host,
-    /// and a port where it is not that of the scheme. `Urls::absolute` puts it before a path. Requests for
-    /// another host are answered all the same: `TrustedHosts` refuses them.
+    /// and a port, which is left out of a URL where it is that of the scheme. `Urls::absolute` puts it before a path.
+    /// Requests for another host are answered all the same: `TrustedHosts` refuses them.
     pub fn site(mut self, site: &str) -> Router {
         self.site = Some(site.to_string());
         self
@@ -114,11 +115,7 @@ impl Router {
     #[unconfined]
     pub fn build(self) -> Result<Dispatcher, BuildErrors> {
         let site = self.site.as_deref().map(parse_site);
-        let mut state = self.state;
-        // The patterns are not known yet, but an argument that asks for `Urls` has to find them.
-        state.insert(Urls::new(None, HashMap::new()));
-        let mut plan =
-            Plan { state: Arc::new(state.clone()), routes: Vec::new(), fallbacks: Vec::new(), faults: Vec::new() };
+        let mut plan = Plan { routes: Vec::new(), fallbacks: Vec::new(), checks: Vec::new(), faults: Vec::new() };
         if site == Some(None) {
             plan.faults.push(BuildFault::Site);
         }
@@ -126,23 +123,21 @@ impl Router {
         let used = self.routes.names();
         plan.add_group(self.routes, "", &[]);
         plan.check_names(&self.names, &used);
-        let table = plan.compile();
-        match table {
-            Some(table) if plan.faults.is_empty() => {
-                let urls = Urls::new(site.flatten(), plan.named_patterns());
-                state.insert(urls.clone());
-                Ok(Dispatcher::new(Site {
-                    state: Arc::new(state),
-                    global: Arc::new(self.global),
-                    table,
-                    routes: plan.routes,
-                    fallbacks: plan.fallbacks.into_iter().map(|fallback| fallback.1).collect(),
-                    rendering: self.rendering,
-                    urls,
-                }))
-            }
-            _ => Err(BuildErrors { faults: plan.faults }),
-        }
+        // An argument is judged against the state that the requests get, so the `Urls` have to stand in it.
+        let urls = Urls::new(site.flatten(), plan.named_patterns());
+        let mut state = self.state;
+        state.insert(urls.clone());
+        plan.check_arguments(&state);
+        let table = plan.compile()?;
+        Ok(Dispatcher::new(BuiltRouter {
+            state: Arc::new(state),
+            global: Arc::new(self.global),
+            table,
+            routes: plan.routes,
+            fallbacks: plan.fallbacks.into_iter().map(|fallback| fallback.1).collect(),
+            rendering: self.rendering,
+            urls,
+        }))
     }
 }
 
@@ -154,10 +149,19 @@ impl Default for Router {
 
 /// The routes of all groups in one list, and the faults found on the way there.
 struct Plan {
-    state: Arc<TypeMap>,
-    routes: Vec<SiteRoute>,
+    routes: Vec<BuiltRoute>,
     fallbacks: Vec<(Pattern, Chain)>,
+    checks: Vec<ArgumentCheck>,
     faults: Vec<BuildFault>,
+}
+
+/// What judges the arguments of a handler, once the state stands.
+struct ArgumentCheck {
+    check: Check,
+    /// The pattern of the route, or the prefix of the group of a fallback.
+    pattern: String,
+    /// None for a fallback.
+    parameters: Vec<String>,
 }
 
 impl Plan {
@@ -200,7 +204,11 @@ impl Plan {
                 return;
             }
         };
-        self.check_arguments(&endpoint, pattern.text(), &pattern.names());
+        self.checks.push(ArgumentCheck {
+            check: endpoint.check,
+            pattern: pattern.text().to_string(),
+            parameters: pattern.names(),
+        });
         if let Some(name) = &route.name {
             if name.arities != pattern.arities() {
                 self.faults.push(BuildFault::NameParameters {
@@ -209,7 +217,7 @@ impl Plan {
                 });
             }
         }
-        self.routes.push(SiteRoute {
+        self.routes.push(BuiltRoute {
             found: RouteMatch::new(pattern.text(), route.name.map(|name| name.text)),
             pattern,
             methods: route.methods,
@@ -228,14 +236,19 @@ impl Plan {
                 return;
             }
         };
-        self.check_arguments(&endpoint, pattern.text(), &[]);
+        self.checks.push(ArgumentCheck {
+            check: endpoint.check,
+            pattern: pattern.text().to_string(),
+            parameters: Vec::new(),
+        });
         self.fallbacks.push((pattern, Chain { layers: Arc::new(layers.to_vec()), call: endpoint.call }));
     }
 
-    fn check_arguments(&mut self, endpoint: &Endpoint, pattern: &str, parameters: &[String]) {
-        let mut facts = RouteFacts::new(&self.state, parameters);
-        for reason in (endpoint.check)(&mut facts) {
-            self.faults.push(BuildFault::Argument { pattern: pattern.to_string(), reason });
+    fn check_arguments(&mut self, state: &TypeMap) {
+        for ArgumentCheck { check, pattern, parameters } in &self.checks {
+            for reason in check(&mut RouteFacts::new(state, parameters)) {
+                self.faults.push(BuildFault::Argument { pattern: pattern.clone(), reason });
+            }
         }
     }
 
@@ -251,36 +264,35 @@ impl Plan {
         }
     }
 
-    /// The pattern of each name. Where no fault was found, no name has two.
+    /// The pattern of each name, the last one for a name that two routes have, which is a fault.
     fn named_patterns(&self) -> HashMap<&'static str, Pattern> {
         self.routes.iter().filter_map(|route| route.found.name().map(|name| (name, route.pattern.clone()))).collect()
     }
 
-    fn compile(&mut self) -> Option<Table> {
+    /// The table of the routes, or every fault: those found before, and its own.
+    fn compile(&self) -> Result<Table, BuildErrors> {
         let entries: Vec<RouteEntry<'_>> =
             self.routes.iter().map(|route| RouteEntry { pattern: &route.pattern, methods: &route.methods }).collect();
         let prefixes: Vec<&Pattern> = self.fallbacks.iter().map(|fallback| &fallback.0).collect();
         let faults = match Table::compile(&entries, &prefixes) {
-            Ok(table) => return Some(table),
+            Ok(table) => {
+                Faults::check(self.faults.clone())?;
+                return Ok(table);
+            }
             Err(faults) => faults,
         };
         let text_of = |pattern: Option<&Pattern>| pattern.map_or(String::new(), |pattern| pattern.text().to_string());
         let route_text = |index: usize| text_of(self.routes.get(index).map(|route| &route.pattern));
         let fallback_text = |index: usize| text_of(self.fallbacks.get(index).map(|fallback| &fallback.0));
-        let described: Vec<BuildFault> = faults
-            .into_iter()
-            .map(|fault| match fault {
-                TableFault::Collision { first, second } => {
-                    BuildFault::Collision { first: route_text(first), second: route_text(second) }
-                }
-                TableFault::FallbackCollision { first, second } => {
-                    BuildFault::FallbackCollision { first: fallback_text(first), second: fallback_text(second) }
-                }
-                TableFault::TooManyStates => BuildFault::TooManyStates,
-            })
-            .collect();
-        self.faults.extend(described);
-        None
+        Err(faults.described_behind(self.faults.clone(), |fault| match fault {
+            TableFault::Collision { first, second } => {
+                BuildFault::Collision { first: route_text(first), second: route_text(second) }
+            }
+            TableFault::FallbackCollision { first, second } => {
+                BuildFault::FallbackCollision { first: fallback_text(first), second: fallback_text(second) }
+            }
+            TableFault::TooManyStates => BuildFault::TooManyStates,
+        }))
     }
 }
 
@@ -388,27 +400,5 @@ impl fmt::Display for BuildFault {
     }
 }
 
-/// Every fault of a router, at least one. It shows itself as one line for each.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct BuildErrors {
-    faults: Vec<BuildFault>,
-}
-
-impl BuildErrors {
-    /// The faults.
-    pub fn faults(&self) -> &[BuildFault] {
-        &self.faults
-    }
-}
-
-impl fmt::Display for BuildErrors {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        for (index, fault) in self.faults.iter().enumerate() {
-            if index > 0 {
-                writeln!(f)?;
-            }
-            write!(f, "{}", fault)?;
-        }
-        Ok(())
-    }
-}
+/// Every fault of a router, at least one.
+pub type BuildErrors = Faults<BuildFault>;
