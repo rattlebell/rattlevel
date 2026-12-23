@@ -6,6 +6,7 @@ use std::future::Future;
 use std::sync::Arc;
 
 use crate::boxed::Boxed;
+use crate::extract::RouteFacts;
 use crate::handler::Call;
 use crate::request::Request;
 use crate::response::{IntoResponse, Response};
@@ -27,13 +28,44 @@ use crate::response::{IntoResponse, Response};
 ///
 /// One without parameters is an async function from a `Request` and a `Next` to anything that is an `IntoResponse`.
 pub trait Middleware: Send + Sync + 'static {
+    /// What the middleware gives the requests of the route, by `RouteFacts::give`, and each fault that keeps it from
+    /// ever running for one, such as a state the router was not given. The router asks each middleware of each route,
+    /// from the outside in and before the arguments of the handler, when it is built. One around the whole dispatcher
+    /// is not asked.
+    ///
+    /// What it takes out of a request by extractors, those judge:
+    ///
+    /// ```
+    /// fn check(&self, facts: &mut RouteFacts<'_>) -> Vec<String> {
+    ///     facts.give::<Session>();
+    ///     <(State<Store>, Log)>::check(facts)
+    /// }
+    /// ```
+    ///
+    /// Name what it gives also where it has a fault, so that whoever needs it adds no second one for the same cause.
+    fn check(&self, _facts: &mut RouteFacts<'_>) -> Vec<String> {
+        Vec::new()
+    }
+
     /// The response to `request`: that of `next`, changed or not, or one of its own, so that no handler runs.
     #[unconfined]
     fn handle(&self, request: Request, next: Next) -> impl Future<Output = Response> + Send;
 }
 
-/// A middleware without its type, so that a list can hold many.
-pub(crate) type Layer = Arc<dyn Fn(Request, Next) -> Boxed<Response> + Send + Sync>;
+/// A middleware without its type, so that a list can hold many. It is public for `IntoMiddleware` alone, and nobody can
+/// name it.
+#[derive(Clone)]
+pub struct Layer {
+    run: Arc<dyn Fn(Request, Next) -> Boxed<Response> + Send + Sync>,
+    check: Arc<dyn Fn(&mut RouteFacts<'_>) -> Vec<String> + Send + Sync>,
+}
+
+impl Layer {
+    /// `Middleware::check` of the middleware.
+    pub(crate) fn check(&self, facts: &mut RouteFacts<'_>) -> Vec<String> {
+        (self.check)(facts)
+    }
+}
 
 /// What a middleware can be: a type that is a `Middleware`, or an async function. `Kind` tells the compiler which, and
 /// nobody names it.
@@ -53,10 +85,14 @@ impl<M: Middleware> IntoMiddleware<ByType> for M {
     #[unconfined]
     fn into_layer(self) -> Layer {
         let middleware = Arc::new(self);
-        Arc::new(move |request, next| {
-            let middleware = middleware.clone();
-            Box::pin(async move { middleware.handle(request, next).await })
-        })
+        let checked = middleware.clone();
+        Layer {
+            run: Arc::new(move |request, next| {
+                let middleware = middleware.clone();
+                Box::pin(async move { middleware.handle(request, next).await })
+            }),
+            check: Arc::new(move |facts: &mut RouteFacts<'_>| checked.check(facts)),
+        }
     }
 }
 
@@ -68,10 +104,13 @@ where
 {
     #[unconfined]
     fn into_layer(self) -> Layer {
-        Arc::new(move |request, next| {
-            let answering = self(request, next);
-            Box::pin(async move { answering.await.into_response() })
-        })
+        Layer {
+            run: Arc::new(move |request, next| {
+                let answering = self(request, next);
+                Box::pin(async move { answering.await.into_response() })
+            }),
+            check: Arc::new(|_facts: &mut RouteFacts<'_>| Vec::new()),
+        }
     }
 }
 
@@ -93,6 +132,6 @@ impl Next {
         let Some(layer) = self.chain.get(self.position).cloned() else {
             return (self.end)(request);
         };
-        layer(request, Next { chain: self.chain, position: self.position + 1, end: self.end })
+        (layer.run)(request, Next { chain: self.chain, position: self.position + 1, end: self.end })
     }
 }

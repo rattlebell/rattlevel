@@ -2,7 +2,7 @@
 
 //! The bodies of a request and of a response, over those of `http_async`.
 //!
-//! Outside a connection nobody can build or read those, so each type here has a variant in memory beside the one of the
+//! Outside a connection nobody can build or read those, so each type here has a form in memory beside the one of the
 //! wire. It serves the client for tests alone, and it goes once `http_async` offers both.
 
 use std::future::Future;
@@ -23,24 +23,26 @@ const DEFAULT_LIMIT: usize = 2_097_152;
 /// read. A fault is an `Error` with the right status: 413 past the limit, 408 for a client that is too slow, and 400
 /// for a body that breaks off or breaks the protocol.
 pub struct RequestBody {
-    source: Source,
+    /// `None` for a body in memory, all of which came already.
+    wire: Option<Incoming>,
+    /// What came and was not given yet.
+    ahead: Vec<u8>,
     limit: usize,
+    /// How many bytes were given.
     read: usize,
-}
-
-enum Source {
-    Wire(Incoming),
-    /// The bytes that were not given yet.
-    Memory(Vec<u8>),
 }
 
 impl RequestBody {
     pub(crate) fn from_wire(incoming: Incoming) -> RequestBody {
-        RequestBody { source: Source::Wire(incoming), limit: DEFAULT_LIMIT, read: 0 }
+        RequestBody::new(Some(incoming), Vec::new())
     }
 
     pub(crate) fn from_memory(bytes: Vec<u8>) -> RequestBody {
-        RequestBody { source: Source::Memory(bytes), limit: DEFAULT_LIMIT, read: 0 }
+        RequestBody::new(None, bytes)
+    }
+
+    fn new(wire: Option<Incoming>, ahead: Vec<u8>) -> RequestBody {
+        RequestBody { wire, ahead, limit: DEFAULT_LIMIT, read: 0 }
     }
 
     pub(crate) fn set_limit(&mut self, bytes: usize) {
@@ -58,31 +60,54 @@ impl RequestBody {
     /// The next bytes of the body, at least one, or `None` at its end.
     #[unconfined]
     pub async fn chunk(&mut self) -> Result<Option<Vec<u8>>, Error> {
-        if self.read > self.limit {
-            return Err(too_large());
-        }
-        let chunk = match &mut self.source {
-            Source::Wire(incoming) => incoming.chunk().await.map_err(|fault| describe_fault(&fault))?,
-            Source::Memory(bytes) if bytes.is_empty() => None,
-            Source::Memory(bytes) => Some(mem::take(bytes)),
-        };
-        if let Some(bytes) = &chunk {
-            self.read = self.read.saturating_add(bytes.len());
-            if self.read > self.limit {
-                return Err(too_large());
+        if self.ahead.is_empty() {
+            match self.receive().await? {
+                Some(bytes) => self.ahead = bytes,
+                None => return Ok(None),
             }
         }
-        Ok(chunk)
+        self.judge_count()?;
+        Ok(Some(self.take_ahead()))
     }
 
     /// The rest of the body in one.
     #[unconfined]
     pub async fn bytes(&mut self) -> Result<Vec<u8>, Error> {
-        let mut bytes = Vec::new();
-        while let Some(chunk) = self.chunk().await? {
-            bytes.extend_from_slice(&chunk);
+        self.peek().await?;
+        Ok(self.take_ahead())
+    }
+
+    /// The rest of the body in one, which whoever reads the body next gets again. Neither a fault nor a call that is
+    /// dropped before it is ready loses a byte, so that no later reader takes a part of the body for the whole.
+    #[unconfined]
+    pub(crate) async fn peek(&mut self) -> Result<&[u8], Error> {
+        self.judge_count()?;
+        while let Some(bytes) = self.receive().await? {
+            self.ahead.extend_from_slice(&bytes);
+            self.judge_count()?;
         }
-        Ok(bytes)
+        Ok(&self.ahead)
+    }
+
+    /// The next bytes from the client. After a fault or the end it gives the same for good.
+    #[unconfined]
+    async fn receive(&mut self) -> Result<Option<Vec<u8>>, Error> {
+        match &mut self.wire {
+            Some(incoming) => incoming.chunk().await.map_err(|fault| describe_fault(&fault)),
+            None => Ok(None),
+        }
+    }
+
+    fn judge_count(&self) -> Result<(), Error> {
+        if self.read.saturating_add(self.ahead.len()) > self.limit {
+            return Err(too_large());
+        }
+        Ok(())
+    }
+
+    fn take_ahead(&mut self) -> Vec<u8> {
+        self.read = self.read.saturating_add(self.ahead.len());
+        mem::take(&mut self.ahead)
     }
 }
 
