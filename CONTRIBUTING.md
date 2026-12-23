@@ -30,7 +30,10 @@ repository. Mend a fault of one there too.
    by hand, since a handwritten lawful impl owes a proof. No loose collection (the dialect's `HashMap`, `BTreeMap`,
    sets, heap) is part of a public type. A type derives fewer of them only where the compiler takes no lawful derive, or
    where the derived impl would be wrong for the type, such as the comparison and the hash of a type that holds a
-   secret, which has no `Debug` either; the package README names which and why.
+   secret; the package README names which and why. A type that holds a secret derives no `Debug` either.
+
+   **Differs:** it may have a `Debug` written by hand that shows nothing of the secret, so that a struct which holds it
+   among other settings can still derive its own.
 
    A type that holds a socket, a task, a body, or a closure is no value, so it derives none of them.
 4. **Bad input is an `Err`** of an error type of the package, never a panic: an enum, or a struct where every fault has
@@ -88,8 +91,11 @@ are still to come.
    module beside it. So an application lists its routes, its services, and its jobs in one place, and what is missing
    there is an error when it starts, never at a request.
 3. **A package adds beside what stands.** What a later package brings to a request, such as a session or a user, a
-   handler takes the same way as a path parameter, and a middleware puts it there. So a public struct has private
-   fields and a function for each, and a new field breaks no caller.
+   handler takes the same way as a path parameter, and a middleware puts it there. `rattlevel_http` holds the parts for it:
+   a `Middleware` puts the value into the extensions of the request, a `TypeMap`, which holds one value of each type,
+   and an extractor, a type with the trait `Extract`, takes it out for the handler. The response has such extensions
+   too, for what goes the other way. A public struct has private fields and a function for each, so a new field breaks
+   no caller.
 4. **Every fault the start can see is told at the start, and all at once**, so that nobody mends one to find the next.
 5. **No detail of an internal error reaches a client**, and no value a client sent reaches the log, since it may be
    personal. An error keeps the two texts apart.

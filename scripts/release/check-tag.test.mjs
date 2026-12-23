@@ -1,26 +1,40 @@
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
-import { cp, mkdir, writeFile } from 'node:fs/promises';
-import { join } from 'node:path';
+import { spawnSync } from 'node:child_process';
 import { describe, it } from 'node:test';
 
-import { gitEnvironment, runGit, withTestRepository } from './test-repository.mjs';
+import {
+  commitTestPackage,
+  gitEnvironment,
+  mergeTestPullRequest,
+  runGit,
+  withTestRepository,
+} from './test-repository.mjs';
 
-const scriptsFolder = join(import.meta.dirname, '..');
+const sectionChangelog = '# Changelog\n\n## 0.1.0\n';
 
-// Commits the package hex at 0.1.0 with its changelog and the scripts, and tags the commit on origin/main.
-const tagTestRelease = async (repositoryFolder) =>
+const fixPullRequest = { number: 20, title: 'fix(hex): refuse an odd count of digits' };
+
+// By its relative path under an exported CDPATH, as a releaser may call it.
+const runCheckTag = (repositoryFolder, tag) =>
 {
-  const packageFolder = join(repositoryFolder, 'packages', 'hex');
+  const run = spawnSync('scripts/check-tag.sh', [tag], {
+    cwd: repositoryFolder,
+    encoding: 'utf8',
+    env: { ...gitEnvironment, CDPATH: '.' },
+  });
 
-  await cp(scriptsFolder, join(repositoryFolder, 'scripts'), { recursive: true });
-  await mkdir(packageFolder, { recursive: true });
-  await writeFile(join(packageFolder, 'rattlebell.json'), '{ "name": "rattlebell__hex", "version": "0.1.0" }\n');
-  await writeFile(join(packageFolder, 'CHANGELOG.md'), '# Changelog\n\n## 0.1.0\n');
-  runGit(repositoryFolder, ['add', '.']);
-  runGit(repositoryFolder, ['commit', '--quiet', '--message', 'feat(hex): add the package']);
-  runGit(repositoryFolder, ['update-ref', 'refs/remotes/origin/main', 'main']);
-  runGit(repositoryFolder, ['tag', 'hex-v0.1.0']);
+  return { status: run.status, stdout: run.stdout, stderr: run.stderr };
+};
+
+const assertAccepted = (run) =>
+{
+  assert.deepEqual(run, { status: 0, stdout: 'hex\n', stderr: '' });
+};
+
+const assertRefused = (run, messagePattern) =>
+{
+  assert.match(run.stderr, messagePattern);
+  assert.deepEqual({ status: run.status, stdout: run.stdout }, { status: 1, stdout: '' });
 };
 
 describe('check-tag.sh', () =>
@@ -29,16 +43,104 @@ describe('check-tag.sh', () =>
   {
     await withTestRepository(async (repositoryFolder) =>
     {
-      await tagTestRelease(repositoryFolder);
+      await commitTestPackage(repositoryFolder, sectionChangelog);
+      runGit(repositoryFolder, ['tag', 'hex-v0.1.0']);
 
-      const output = execFileSync('scripts/check-tag.sh', ['hex-v0.1.0'], {
-        cwd: repositoryFolder,
-        encoding: 'utf8',
-        env: { ...gitEnvironment, CDPATH: '.' },
-        stdio: 'pipe',
-      });
-
-      assert.equal(output, 'hex\n');
+      assertAccepted(runCheckTag(repositoryFolder, 'hex-v0.1.0'));
     });
   });
+
+  // The cases of a later release hold an older section, those of a first release the one section alone.
+  const unnamedCases = [
+    { name: 'a fix in a first release', pullRequest: fixPullRequest, olderSection: '' },
+    { name: 'a fix in a later release', pullRequest: fixPullRequest, olderSection: '\n## 0.0.9\n' },
+    {
+      name: 'a revert, which is to write by hand',
+      pullRequest: { number: 20, title: 'revert(hex): decode upper case digits' },
+      olderSection: '\n## 0.0.9\n',
+    },
+  ];
+
+  for (const testCase of unnamedCases)
+  {
+    it(`refuses the tag until the changelog names every pull request merged up to it, for ${testCase.name}`, async () =>
+    {
+      await withTestRepository(async (repositoryFolder) =>
+      {
+        await commitTestPackage(
+          repositoryFolder,
+          `${sectionChangelog}\n- keep the padding (#19)\n${testCase.olderSection}`,
+        );
+        mergeTestPullRequest(repositoryFolder, { number: 19, title: 'fix(hex): keep the padding' });
+        mergeTestPullRequest(repositoryFolder, testCase.pullRequest);
+        runGit(repositoryFolder, ['tag', 'hex-v0.1.0']);
+
+        assertRefused(
+          runCheckTag(repositoryFolder, 'hex-v0.1.0'),
+          /does not name #20: node scripts\/write-changelog\.mjs hex /u,
+        );
+      });
+
+      await withTestRepository(async (repositoryFolder) =>
+      {
+        await commitTestPackage(
+          repositoryFolder,
+          `${sectionChangelog}\n- keep the padding, and more (#19, #20)\n${testCase.olderSection}`,
+        );
+        mergeTestPullRequest(repositoryFolder, { number: 19, title: 'fix(hex): keep the padding' });
+        mergeTestPullRequest(repositoryFolder, testCase.pullRequest);
+        runGit(repositoryFolder, ['tag', 'hex-v0.1.0']);
+
+        assertAccepted(runCheckTag(repositoryFolder, 'hex-v0.1.0'));
+      });
+    });
+  }
+
+  it('passes over a pull request that reached origin/main after the tagged commit', async () =>
+  {
+    await withTestRepository(async (repositoryFolder) =>
+    {
+      await commitTestPackage(repositoryFolder, sectionChangelog);
+      runGit(repositoryFolder, ['tag', 'hex-v0.1.0']);
+      mergeTestPullRequest(repositoryFolder, fixPullRequest);
+      runGit(repositoryFolder, ['checkout', '--quiet', 'hex-v0.1.0']);
+
+      assertAccepted(runCheckTag(repositoryFolder, 'hex-v0.1.0'));
+    });
+  });
+
+  const refusedCases = [
+    {
+      name: 'a version without its section',
+      changelog: '# Changelog\n\n## 0.0.9\n',
+      tag: 'hex-v0.1.0',
+      messagePattern: /holds no section of the version 0\.1\.0: write it with node scripts\/write-changelog\.mjs hex$/mu,
+    },
+    {
+      name: 'a version that differs from the manifest',
+      changelog: sectionChangelog,
+      tag: 'hex-v0.2.0',
+      messagePattern: /has the version 0\.1\.0, not 0\.2\.0$/mu,
+    },
+    {
+      name: 'a name out of the rule of a package folder',
+      changelog: sectionChangelog,
+      tag: 'Hex-v0.1.0',
+      messagePattern: /Hex names no package folder: <name> takes a-z, 0-9 and _ only$/mu,
+    },
+  ];
+
+  for (const testCase of refusedCases)
+  {
+    it(`refuses ${testCase.name}`, async () =>
+    {
+      await withTestRepository(async (repositoryFolder) =>
+      {
+        await commitTestPackage(repositoryFolder, testCase.changelog);
+        runGit(repositoryFolder, ['tag', testCase.tag]);
+
+        assertRefused(runCheckTag(repositoryFolder, testCase.tag), testCase.messagePattern);
+      });
+    });
+  }
 });

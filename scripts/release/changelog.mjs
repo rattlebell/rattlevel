@@ -16,19 +16,11 @@ const changelogGroups = [
 
 const SECTION_HEADING_PREFIX = '## ';
 
-// The merges of main as the checkout last fetched it, not those of HEAD: a release branch may stand behind main, and
-// a pull request that merged since is part of the release all the same. -z ends each commit with a NUL, and %s%n%b
-// prints its subject and, from the next line on, its body. Under log.showSignature git would print the answer of gpg
-// before the subject of a signed merge, whatever the format.
-export const mergeLogArguments = [
-  'log',
-  '-z',
-  '--first-parent',
-  '--merges',
-  '--no-show-signature',
-  '--format=%s%n%b',
-  'origin/main',
-];
+// Under log.showSignature git would print the answer of gpg before the subject of a signed merge, whatever the format.
+export const buildMergeLogArguments = (revision) =>
+{
+  return ['log', '-z', '--first-parent', '--merges', '--no-show-signature', '--format=%s%n%b', revision];
+};
 
 const mergeSubjectPattern = /^Merge pull request #(?<number>[0-9]+) from \S+$/u;
 
@@ -63,7 +55,7 @@ const parseMergeCommit = (commit) =>
   return { number: Number(numberText), title: title };
 };
 
-// mergeLog is the output of git with mergeLogArguments.
+// mergeLog is the output of git with the arguments of buildMergeLogArguments.
 export const parseMergeLog = (mergeLog) =>
 {
   return mergeLog.split('\0').flatMap((commit) =>
@@ -98,7 +90,20 @@ const findChangelogGroup = (title) =>
   return changelogGroups.find((group) => group.type === title.type)?.name ?? null;
 };
 
-// The merged pull requests of the package whose title falls into a group, each with its summary and its group.
+// Why a releaser writes the line of a pull request by hand, null where its summary is the line. A script cannot tell
+// whether a release already shipped what a revert takes back, so no summary of a revert is its line.
+const findHandwritingReason = (title) =>
+{
+  if (title.type === 'revert')
+  {
+    return 'revert';
+  }
+
+  return hasSummaryMarkup(title.summary) ? 'summary-markup' : null;
+};
+
+// The merged pull requests of the package whose title falls into a group or is a revert. The group is null for a
+// revert that is not breaking.
 const findPackageChanges = (mergedPullRequests, packageName) =>
 {
   return mergedPullRequests.flatMap((mergedPullRequest) =>
@@ -111,29 +116,48 @@ const findPackageChanges = (mergedPullRequests, packageName) =>
     }
 
     const group = findChangelogGroup(parse.title);
+    const handwritingReason = findHandwritingReason(parse.title);
 
-    if (group === null)
+    if (group === null && handwritingReason !== 'revert')
     {
       return [];
     }
 
-    return [{ pullRequest: mergedPullRequest, summary: parse.title.summary, group: group }];
+    return [
+      {
+        pullRequest: mergedPullRequest,
+        summary: parse.title.summary,
+        group: group,
+        handwritingReason: handwritingReason,
+      },
+    ];
   });
+};
+
+// Only a summary with a mark has a group to name: where the line of a revert stands is for the releaser to judge.
+const buildPullRequestToWriteByHand = (packageChange) =>
+{
+  if (packageChange.handwritingReason === 'revert')
+  {
+    return { ...packageChange.pullRequest, reason: 'revert' };
+  }
+
+  return { ...packageChange.pullRequest, reason: packageChange.handwritingReason, group: packageChange.group };
 };
 
 const findLaterReleaseChanges = (unreleasedChanges) =>
 {
   return {
     entries: unreleasedChanges
-      .filter((packageChange) => !hasSummaryMarkup(packageChange.summary))
+      .filter((packageChange) => packageChange.handwritingReason === null)
       .map((packageChange) => ({
         group: packageChange.group,
         summary: packageChange.summary,
         pullRequestNumbers: [packageChange.pullRequest.number],
       })),
     pullRequestsToWriteByHand: unreleasedChanges
-      .filter((packageChange) => hasSummaryMarkup(packageChange.summary))
-      .map((packageChange) => ({ ...packageChange.pullRequest, group: packageChange.group })),
+      .filter((packageChange) => packageChange.handwritingReason !== null)
+      .map(buildPullRequestToWriteByHand),
   };
 };
 
@@ -171,7 +195,7 @@ const isFirstRelease = (changelog, version) =>
 };
 
 // The changes of the release of the version that the changelog does not name yet: its entries, and the pull requests
-// whose line a releaser writes by hand, which in a later release are those whose summary holds a mark of Markdown.
+// whose line a releaser writes by hand, which only a later release has.
 export const findUnreleasedChanges = (params) =>
 {
   const packageChanges = findPackageChanges(params.mergedPullRequests, params.packageName);
@@ -192,6 +216,21 @@ export const findUnreleasedChanges = (params) =>
   }
 
   return findLaterReleaseChanges(unreleasedChanges);
+};
+
+// The numbers alone of what findUnreleasedChanges gives, in rising order. The one line of a first release names every
+// pull request of the package, so those the changelog names already are left out here.
+export const findUnnamedPullRequestNumbers = (params) =>
+{
+  const changes = findUnreleasedChanges(params);
+  const namedNumbers = findNamedPullRequestNumbers(params.changelog);
+
+  return [
+    ...changes.entries.flatMap((entry) => entry.pullRequestNumbers),
+    ...changes.pullRequestsToWriteByHand.map((pullRequest) => pullRequest.number),
+  ]
+    .filter((pullRequestNumber) => !namedNumbers.has(pullRequestNumber))
+    .toSorted((left, right) => left - right);
 };
 
 // The text of a changelog that holds no section yet.

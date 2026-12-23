@@ -4,6 +4,7 @@ import { join } from 'node:path';
 import { describe, it } from 'node:test';
 
 import {
+  buildMergeLogArguments,
   findNamedPullRequestNumbers,
   findUnreleasedChanges,
   formatChangelogHead,
@@ -11,12 +12,11 @@ import {
   formatGroupHeading,
   hasChangelogSection,
   insertChangelogSection,
-  mergeLogArguments,
   parseMergeLog,
 } from './changelog.mjs';
-import { runGit, withTestRepository } from './test-repository.mjs';
+import { mergeTestPullRequest, runGit, withTestRepository } from './test-repository.mjs';
 
-// A merge commit as git prints it with mergeLogArguments: the subject, the body from the next line on, and a NUL.
+// A merge commit as git prints it with buildMergeLogArguments: the subject, the body from the next line on, and a NUL.
 const buildMergeCommit = (subject, bodyLines) =>
 {
   return `${[subject, ...bodyLines].join('\n')}\0`;
@@ -60,36 +60,23 @@ const buildChanges = (pullRequests, changelog, version) =>
 };
 
 // Merges the pull request #9 into main, and leaves the checkout on a branch that stands behind it.
-const mergeTestPullRequest = (repositoryFolder) =>
+const mergeAheadOfCheckout = (repositoryFolder) =>
 {
   runGit(repositoryFolder, ['commit', '--quiet', '--allow-empty', '--message', 'chore(repo): start']);
   runGit(repositoryFolder, ['branch', 'release/next']);
-  runGit(repositoryFolder, ['checkout', '--quiet', '-b', 'feat/hex-upper']);
-  runGit(repositoryFolder, ['commit', '--quiet', '--allow-empty', '--message', 'feat(hex): plan the digits']);
-  runGit(repositoryFolder, ['checkout', '--quiet', 'main']);
-  runGit(repositoryFolder, [
-    'merge',
-    '--quiet',
-    '--no-ff',
-    '--message',
-    'Merge pull request #9 from rattlebell/feat/hex-upper',
-    '--message',
-    'feat(hex): decode upper case digits',
-    'feat/hex-upper',
-  ]);
-  runGit(repositoryFolder, ['update-ref', 'refs/remotes/origin/main', 'main']);
+  mergeTestPullRequest(repositoryFolder, { number: 9, title: 'feat(hex): decode upper case digits' });
   runGit(repositoryFolder, ['checkout', '--quiet', 'release/next']);
 };
 
-describe('mergeLogArguments', () =>
+describe('buildMergeLogArguments', () =>
 {
-  it('reads the merges of origin/main, also on a branch that stands behind it', async () =>
+  it('reads the merges of the revision, also on a branch that stands behind it', async () =>
   {
     await withTestRepository((repositoryFolder) =>
     {
-      mergeTestPullRequest(repositoryFolder);
+      mergeAheadOfCheckout(repositoryFolder);
 
-      assert.deepEqual(parseMergeLog(runGit(repositoryFolder, mergeLogArguments)), [
+      assert.deepEqual(parseMergeLog(runGit(repositoryFolder, buildMergeLogArguments('origin/main'))), [
         { number: 9, title: 'feat(hex): decode upper case digits' },
       ]);
     });
@@ -99,7 +86,7 @@ describe('mergeLogArguments', () =>
   {
     await withTestRepository(async (repositoryFolder) =>
     {
-      mergeTestPullRequest(repositoryFolder);
+      mergeAheadOfCheckout(repositoryFolder);
 
       const signature = 'gpgsig -----BEGIN PGP SIGNATURE-----\n \n dGVzdA==\n -----END PGP SIGNATURE-----\n';
       const merge = runGit(repositoryFolder, ['cat-file', 'commit', 'origin/main']);
@@ -116,7 +103,7 @@ describe('mergeLogArguments', () =>
       runGit(repositoryFolder, ['config', 'gpg.program', gpgPath]);
       runGit(repositoryFolder, ['config', 'log.showSignature', 'true']);
 
-      assert.deepEqual(parseMergeLog(runGit(repositoryFolder, mergeLogArguments)), [
+      assert.deepEqual(parseMergeLog(runGit(repositoryFolder, buildMergeLogArguments('origin/main'))), [
         { number: 9, title: 'feat(hex): decode upper case digits' },
       ]);
     });
@@ -266,10 +253,39 @@ describe('findUnreleasedChanges', () =>
       ),
       {
         entries: [{ group: 'fixes', summary: 'refuse an odd count of digits', pullRequestNumbers: [7] }],
-        pullRequestsToWriteByHand: [{ number: 8, title: 'fix(hex): accept `<` before a digit', group: 'fixes' }],
+        pullRequestsToWriteByHand: [
+          { number: 8, title: 'fix(hex): accept `<` before a digit', reason: 'summary-markup', group: 'fixes' },
+        ],
       },
     );
   });
+
+  const revertTitles = [
+    'revert(hex): decode upper case digits',
+    'revert(hex)!: decode upper case digits',
+    'revert(hex): accept `<` before a digit',
+  ];
+
+  for (const title of revertTitles)
+  {
+    it(`gives ${title} as a pull request to write by hand until a line names its number`, () =>
+    {
+      const pullRequests = [{ number: 6, title: title }];
+      const namingChangelog = insertChangelogSection(
+        releasedChangelog,
+        ['## 0.2.0', '', '- take back the upper case digits (#5, #6)'].join('\n'),
+      );
+
+      assert.deepEqual(buildChanges(pullRequests, releasedChangelog, '0.2.0'), {
+        entries: [],
+        pullRequestsToWriteByHand: [{ number: 6, title: title, reason: 'revert' }],
+      });
+      assert.deepEqual(buildChanges(pullRequests, namingChangelog, '0.2.0'), {
+        entries: [],
+        pullRequestsToWriteByHand: [],
+      });
+    });
+  }
 
   it('gives no entry for a pull request whose line formatChangelogSection wrote', () =>
   {
@@ -367,6 +383,11 @@ describe('findUnreleasedChanges of a first release', () =>
       line: '- add the package rattlebell__hex (#9, #12, #15)',
     },
     {
+      name: 'the number of a revert too',
+      pullRequests: [{ number: 16, title: 'revert(hex): decode upper case digits' }, ...pullRequests],
+      line: '- add the package rattlebell__hex (#9, #12, #15, #16)',
+    },
+    {
       name: 'no parenthesis for a package with no pull request of a group',
       pullRequests: [{ number: 11, title: 'ci(hex): pin the runner' }],
       line: '- add the package rattlebell__hex',
@@ -405,7 +426,9 @@ describe('findUnreleasedChanges of a first release', () =>
         { group: 'fixes', summary: 'keep the padding', pullRequestNumbers: [15] },
         { group: 'features', summary: 'decode upper case digits', pullRequestNumbers: [9] },
       ],
-      pullRequestsToWriteByHand: [{ number: 12, title: 'fix(hex): accept `<` before a digit', group: 'fixes' }],
+      pullRequestsToWriteByHand: [
+        { number: 12, title: 'fix(hex): accept `<` before a digit', reason: 'summary-markup', group: 'fixes' },
+      ],
     });
   });
 });

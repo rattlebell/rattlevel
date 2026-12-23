@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { cp, mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { devNull, tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -24,6 +24,42 @@ export const runGit = (repositoryFolder, gitArguments, input = '') =>
     input: input,
     stdio: 'pipe',
   });
+};
+
+// Merges a pull request of an empty commit into the branch main, which is checked out and holds a commit, and moves
+// origin/main there.
+export const mergeTestPullRequest = (repositoryFolder, pullRequest) =>
+{
+  const branch = `feat/pull-request-${pullRequest.number}`;
+
+  runGit(repositoryFolder, ['checkout', '--quiet', '-b', branch]);
+  runGit(repositoryFolder, ['commit', '--quiet', '--allow-empty', '--message', 'chore(repo): change nothing']);
+  runGit(repositoryFolder, ['checkout', '--quiet', 'main']);
+  runGit(repositoryFolder, [
+    'merge',
+    '--quiet',
+    '--no-ff',
+    '--message',
+    `Merge pull request #${pullRequest.number} from rattlebell/${branch}`,
+    '--message',
+    pullRequest.title,
+    branch,
+  ]);
+  runGit(repositoryFolder, ['update-ref', 'refs/remotes/origin/main', 'main']);
+};
+
+// Commits the scripts and the package hex at 0.1.0 with the changelog to main, and moves origin/main there.
+export const commitTestPackage = async (repositoryFolder, changelog) =>
+{
+  const packageFolder = join(repositoryFolder, 'packages', 'hex');
+
+  await cp(join(import.meta.dirname, '..'), join(repositoryFolder, 'scripts'), { recursive: true });
+  await mkdir(packageFolder, { recursive: true });
+  await writeFile(join(packageFolder, 'rattlebell.json'), '{ "name": "rattlebell__hex", "version": "0.1.0" }\n');
+  await writeFile(join(packageFolder, 'CHANGELOG.md'), changelog);
+  runGit(repositoryFolder, ['add', '.']);
+  runGit(repositoryFolder, ['commit', '--quiet', '--message', 'feat(hex): add the package']);
+  runGit(repositoryFolder, ['update-ref', 'refs/remotes/origin/main', 'main']);
 };
 
 // Hands the folder of a new repository with the branch main to the test, and deletes it after the test.

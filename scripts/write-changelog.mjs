@@ -8,6 +8,7 @@ import {
 } from './release/changelog.mjs';
 import {
   formatManifestFailure,
+  formatMergedPullRequestsFailure,
   loadChangelog,
   loadManifest,
   loadMergedPullRequests,
@@ -20,6 +21,19 @@ const refuse = (message) =>
   process.exitCode = 1;
 };
 
+const formatHandwritingRequest = (pullRequest, version) =>
+{
+  switch (pullRequest.reason)
+  {
+    case 'summary-markup':
+      return `#${pullRequest.number} ${pullRequest.title}: its summary holds a mark of Markdown, so it got no line. Write its line by hand into the section of ${version} under ${formatGroupHeading(pullRequest.group)}, adding that heading where the section lacks it, without the marks and ending in (#${pullRequest.number}), so that the next run takes it as released.`;
+    case 'revert':
+      return `#${pullRequest.number} ${pullRequest.title}: it takes back another pull request, so it got no line. Where the line of the pull request it reverts stands in no released section, put in its place one line in the section of ${version} that says it was taken back, ending in both numbers, such as (#5, #6) where #6 reverts #5. Else write a line into that section for what is gone, ending in (#${pullRequest.number}). The next run then takes it as released.`;
+    default:
+      throw new Error(`No text for the reason ${pullRequest.reason}.`);
+  }
+};
+
 const writeChangelog = async () =>
 {
   if (process.argv.length !== 3)
@@ -30,15 +44,6 @@ const writeChangelog = async () =>
   }
 
   const packageName = process.argv[2];
-
-  // The rule of a package folder, as scripts/check-tag.sh holds it; it also keeps the paths below inside packages/.
-  if (!/^[a-z0-9_]+$/u.test(packageName))
-  {
-    refuse(`${packageName} names no package folder: <name> takes a-z, 0-9 and _ only`);
-
-    return;
-  }
-
   const manifestLoad = await loadManifest(packageName);
 
   if (!manifestLoad.isLoaded)
@@ -48,12 +53,23 @@ const writeChangelog = async () =>
     return;
   }
 
+  // Not HEAD: a release branch may stand behind main, and a pull request that merged since is part of the release all
+  // the same.
+  const pullRequestsLoad = loadMergedPullRequests('origin/main');
+
+  if (!pullRequestsLoad.isLoaded)
+  {
+    refuse(formatMergedPullRequestsFailure(pullRequestsLoad.failure));
+
+    return;
+  }
+
   const manifest = manifestLoad.manifest;
   const changelogPath = `packages/${packageName}/CHANGELOG.md`;
   const changelog = (await loadChangelog(packageName)) ?? formatChangelogHead(manifest.name);
   const changes = findUnreleasedChanges({
     changelog: changelog,
-    mergedPullRequests: loadMergedPullRequests(),
+    mergedPullRequests: pullRequestsLoad.mergedPullRequests,
     packageName: packageName,
     version: manifest.version,
     crateName: manifest.name,
@@ -89,9 +105,7 @@ const writeChangelog = async () =>
   for (const pullRequest of changes.pullRequestsToWriteByHand)
   {
     console.log('');
-    console.log(
-      `#${pullRequest.number} ${pullRequest.title}: its summary holds a mark of Markdown, so it got no line. Write its line by hand into the section of ${manifest.version} under ${formatGroupHeading(pullRequest.group)}, adding that heading where the section lacks it, without the marks and ending in (#${pullRequest.number}), so that the next run takes it as released.`,
-    );
+    console.log(formatHandwritingRequest(pullRequest, manifest.version));
     process.exitCode = 1;
   }
 };

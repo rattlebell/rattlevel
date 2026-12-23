@@ -2,18 +2,19 @@
 # The check of the repository that builds and tests, the same on a machine and in CI, with no
 # argument: the tests of the release scripts in scripts/release pass; every package is wired into the
 # test program, depends on nothing but packages of the scope rattlebell and beasync at its one version,
-# carries the root LICENSE and proofs/Lib.antt, and passes the local rules of a publish; then each example
-# pins the toolchain of the test program and builds, and the test program builds and runs. Exit 0 is a
-# pass. scripts/check-verified-build.sh is the other check.
+# carries the root LICENSE and proofs/Lib.antt, starts each module but src/lib.rt with the dialect line,
+# holds no unsafe, and passes the local rules of a publish; then each example pins the toolchain of the test
+# program and builds, and the test program builds and runs. Exit 0 is a pass.
+# scripts/check-verified-build.sh is the other check.
 set -eu
 
 # Without the CDPATH of the caller, under which cd may find another folder and print it.
 root=$(CDPATH= cd -- "$(dirname "$0")/.." && pwd)
 bell="$root/node_modules/.bin/bell"
 
-# The distroless image bell builds in. A copy of COMPILER_CONTAINER_IMAGE in
-# apps/cli/src/toolchain/container.ts of rattlebell/rattlebell at the bell version package.json pins;
-# no command of bell prints it, so renew it with that version.
+# The distroless image bell builds in: COMPILER_CONTAINER_IMAGE in apps/cli/src/toolchain/container.ts of
+# rattlebell/rattlebell at the bell version package.json pins. No command of bell prints it, so the step
+# that compares the runner image with the one of bell holds it to the copy in node_modules of that bell.
 runner_image="gcr.io/distroless/static-debian13@sha256:7f8dc7b7524fd10b4b855490a1837aacb4fb0be153f80e181c56902210f6a94f"
 
 finish() {
@@ -35,6 +36,10 @@ node --test "$root"/scripts/release/*.test.mjs
 
 step="find bell"
 [ -x "$bell" ] || fail "no bell at node_modules/.bin/bell: run pnpm install --frozen-lockfile"
+
+step="compare the runner image with the one of bell"
+grep -Fq "$runner_image" "$root/node_modules/rattlebell/dist/bell.mjs" ||
+  fail "runner_image is not COMPILER_CONTAINER_IMAGE of node_modules/rattlebell/dist/bell.mjs: copy that constant into it"
 
 step="wire every package into the test program"
 for dir in "$root"/packages/*/; do
@@ -77,6 +82,25 @@ for dir in "$root"/packages/*/; do
       fail "packages/$(basename "$dir")/$file is missing or differs from the root $file"
   done
 done
+
+step="hold each module of a package to the dialect and to no unsafe"
+faults=$(node -e '
+  const { globSync, readFileSync } = require("node:fs");
+  const { join } = require("node:path");
+  const root = process.argv[1];
+  const unsafeUse = /\bunsafe\s*(?:[{(]|fn\b|impl\b|trait\b|extern\b)/;
+  const found = [];
+  for (const file of globSync("packages/*/src/**/*.rt", { cwd: root }).sort()) {
+    const text = readFileSync(join(root, file), "utf8");
+    // The plain root is src/lib.rt alone; every other module starts with the dialect line.
+    const plainRoot = file.split("/").slice(2).join("/") === "src/lib.rt";
+    if (!plainRoot && text.split("\n", 1)[0].replace(/\r$/, "") !== "#![dialect(Rust)]")
+      found.push(`${file}: does not start with #![dialect(Rust)], which rule 1 asks of every module but src/lib.rt`);
+    if (unsafeUse.test(text)) found.push(`${file}: holds unsafe, which rule 6 forbids`);
+  }
+  console.log(found.join("\n"));
+' "$root")
+[ -z "$faults" ] || { printf "%s\n" "$faults" >&2; fail "the modules named above break rules 1 and 6 of CONTRIBUTING.md"; }
 
 # Packs each package in memory and checks it by the rules of a publish, with no login, no request, and no file.
 step="check each package as a publish would"

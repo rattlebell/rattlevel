@@ -105,8 +105,9 @@ the machine. On another machine, the run of CI on your pull request gives the ve
    nothing needs none.
 3. Tag the merge on `main` with `<name>-v<version>`, such as `rattlevel_http-v0.1.0`, and push the tag.
 4. `.github/workflows/publish.yml` runs the check of CI, then, in the environment `release`, checks the tag with
-   `scripts/check-tag.sh`, which refuses a version without its section in the changelog, and runs `bell publish` in
-   the package folder. No token is stored: bell publishes through the trusted publisher of the package.
+   `scripts/check-tag.sh`, which refuses a version without its section in the changelog and one whose changelog leaves
+   out a pull request of the package that the tag holds, and runs `bell publish` in the package folder. No token is
+   stored: bell publishes through the trusted publisher of the package.
 
 A package publishes after the packages it depends on, since a publish refuses a dependency with no published version in
 its range. Push one release tag at a time and wait for its run to end: of the runs that wait behind a running publish,
@@ -114,11 +115,14 @@ GitHub keeps only the newest and cancels the others.
 
 ## What the owner sets up
 
-A release tag fails at the publish until both stand.
+In this order, and both before the first release tag:
 
-- On rattlebell.com, once per package: a trusted publisher of the package that names the repository
-  `rattlebell/rattlevel`, the workflow `publish.yml`, and the environment `release`.
-- On GitHub, once for the repository: the environment `release`, guarded by a required reviewer.
+1. On GitHub, once for the repository: the environment `release`, guarded by a required reviewer. GitHub creates an
+   environment that a workflow names and the repository lacks, and gives it no reviewer. So without this step a release
+   tag does not fail: it publishes with nobody asked, once the second step is done.
+2. On rattlebell.com, once per package: a trusted publisher of the package that names the repository
+   `rattlebell/rattlevel`, the workflow `publish.yml`, and the environment `release`. Until it stands, a release tag
+   fails at the publish.
 
 ## License
 
