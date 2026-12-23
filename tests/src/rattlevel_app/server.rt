@@ -291,25 +291,38 @@ fn request_under_way_at_the_stop() {
     assert!(output.lines()[0].contains("http.response.status_code=200"));
 }
 
-/// A listener that counts the connections it gave.
-struct Counting {
+/// A listener that gives each of its errors first, the last one first, and counts the connections it gave.
+struct Rigged {
     inner: Listening,
+    errors: Mutex<Vec<io::Error>>,
     accepted: Arc<AtomicUsize>,
 }
 
-impl Listener for Counting {
+impl Rigged {
+    /// One whose count nobody reads.
+    fn failing(inner: Listening, errors: Vec<io::Error>) -> Rigged {
+        Rigged { inner, errors: Mutex::new(errors), accepted: Arc::new(AtomicUsize::new(0)) }
+    }
+}
+
+impl Listener for Rigged {
     type Socket = Stream;
 
     async fn accept(&self) -> io::Result<Stream> {
+        // A statement of its own, so that the lock is not held while the listener waits.
+        let error = self.errors.lock().unwrap().pop();
+        if let Some(error) = error {
+            return Err(error);
+        }
         let socket = self.inner.accept().await?;
         self.accepted.fetch_add(1, Ordering::SeqCst);
         Ok(socket)
     }
 }
 
-impl AppListener for Counting {
-    fn bind(handle: &Handle, address: SocketAddr) -> io::Result<Counting> {
-        Ok(Counting { inner: Listening::bind(handle, address)?, accepted: Arc::new(AtomicUsize::new(0)) })
+impl AppListener for Rigged {
+    fn bind(handle: &Handle, address: SocketAddr) -> io::Result<Rigged> {
+        Ok(Rigged::failing(Listening::bind(handle, address)?, Vec::new()))
     }
 
     fn peer_of(socket: &Stream) -> io::Result<SocketAddr> {
@@ -324,7 +337,7 @@ fn request_without_a_turn_at_the_stop() {
     });
     let accepted = Arc::new(AtomicUsize::new(0));
     let seen = accepted.clone();
-    let wrap = move |inner| Counting { inner, accepted };
+    let wrap = move |inner| Rigged { inner, errors: Mutex::new(Vec::new()), accepted };
     serve_on(Runtime::with_workers(1).unwrap(), application, wrap, |visit| async move {
         let (holding, held) = oneshot::channel::<()>();
         let (release, released) = mpsc::channel::<()>();
@@ -366,34 +379,6 @@ fn past_the_deadline() {
     assert_eq!(output.text(), "");
 }
 
-/// A listener that gives each of its errors first, the last one first.
-struct Faulty {
-    inner: Listening,
-    errors: Mutex<Vec<io::Error>>,
-}
-
-impl Listener for Faulty {
-    type Socket = Stream;
-
-    async fn accept(&self) -> io::Result<Stream> {
-        let error = self.errors.lock().unwrap().pop();
-        match error {
-            Some(error) => Err(error),
-            None => self.inner.accept().await,
-        }
-    }
-}
-
-impl AppListener for Faulty {
-    fn bind(handle: &Handle, address: SocketAddr) -> io::Result<Faulty> {
-        Ok(Faulty { inner: Listening::bind(handle, address)?, errors: Mutex::new(Vec::new()) })
-    }
-
-    fn peer_of(socket: &Stream) -> io::Result<SocketAddr> {
-        Listening::peer_of(socket)
-    }
-}
-
 const EMFILE: i32 = 24;
 const ECONNABORTED: i32 = 103;
 
@@ -403,7 +388,7 @@ fn accept_that_fails() {
         routes.get("/", || async { "home" });
     });
     let errors = vec![io::Error::from_raw_os_error(EMFILE), io::Error::from_raw_os_error(ECONNABORTED)];
-    let wrap = move |inner| Faulty { inner, errors: Mutex::new(errors) };
+    let wrap = move |inner| Rigged::failing(inner, errors);
     serve_through(application, wrap, |visit| async move {
         assert!(visit.ask("/").await.ends_with("home"));
     })
@@ -418,7 +403,7 @@ fn accept_that_fails() {
 fn accept_that_breaks() {
     let (output, steps) = (Output::new(), Steps::new());
     let application = gated(&output, &steps, &Gate::new());
-    let wrap = |inner| Faulty { inner, errors: Mutex::new(vec![io::Error::from(io::ErrorKind::BrokenPipe)]) };
+    let wrap = |inner| Rigged::failing(inner, vec![io::Error::from(io::ErrorKind::BrokenPipe)]);
     // The application ends by itself, and its hooks run.
     let outcome = serve_through(application, wrap, |visit| async move {
         until(&visit.handle, "the end", || visit.stop.is_closed()).await;
