@@ -98,8 +98,8 @@ assert_eq!(raw.build(Dialect::Postgres).unwrap().text(), "votes * $1 > 10 and se
 - `Statement`, `Parameters`, `Row`, `Columns`, `Value`: see "For a package that runs statements".
 - `Date`, `Time`, `Decimal`, `Uuid`, and `Json<T>`, the values neither std nor `@rattlebell/datetime` and
   `@rattlebell/timezone` have.
-- `BuildError`, `PageError`, `RowError`, `ValueError`, `DecimalError`, and `UuidError`, with `Display`. They name
-  tables, columns, features, and types, never a value.
+- `BuildError`, `PageError`, `RowError`, `ValueError`, `DecimalError`, and `UuidError`, each a `std::error::Error`.
+  They name tables, columns, features, and types, never a value, so their texts may stand in a log.
 
 The calls take what they get, and `build` answers the first thing that is wrong. `Dialect::supports(Feature)` tells
 before what a database lacks.
