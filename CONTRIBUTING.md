@@ -169,6 +169,13 @@ leaves a crate undecided, and so fails, at forms that `bell build` takes. `rattl
   generated yet for sending this future". Await or `join` it, and say so in its doc.
 - **A pointer to a generic function**, such as `read::<T>` kept in a struct: "no proof can be generated yet for a
   pointer to a function that needs `T` or its bounds to last". Bound the type by `T: 'static`.
+- **A function that makes a trait object of what does IO** and has no mark itself, be it a type with an
+  `#[unconfined]` method or a closure that calls one, such as a `Box<dyn FnOnce(&mut Request)>` that asks a database:
+  "the function around this uses" it, "which may do any IO". Making the object counts as its IO, though nothing is
+  called, so mark the function and what calls it.
+- **A macro of a package that writes a function with IO, called in a library**: it can neither write the mark
+  `#[unconfined]` nor take it from its caller. So `input!` works in a program, which needs no mark, and in no library.
+  Say so in the doc of such a macro.
 
 Where the verified build takes a part in no form, leave the part out and say so in the README of the package. No rule is
 loosened for it.

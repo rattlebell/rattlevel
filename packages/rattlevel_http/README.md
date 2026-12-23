@@ -99,6 +99,7 @@ order, and the first that fails answers the request:
 | `Query<T>`                               | the query as a struct                               | 400, 422      |
 | `Form<T>`                                | the fields of a form                                | 400, 415, 422 |
 | `Json<T>`                                | the value of a JSON body                            | 400, 415, 422 |
+| `Valid<T>`                               | an input that passed every rule, see "Validation"   | these, 403    |
 | `Text`, `Bytes`                          | the whole body, of any content type                 | 400           |
 | `Multipart`                              | the parts of a form with files, one after the other | 400, 415      |
 | `Cookies`, `Headers`                     | what the client sent                                |               |
@@ -119,7 +120,7 @@ The JSON of a 422 names the field and what is wrong with it, and never its value
 ```json
 {
   "message": "A value of the request does not fit.",
-  "errors": { "items[0].price": ["expected a float, found a text"] }
+  "errors": { "items[0].price": ["This must be a number."] }
 }
 ```
 
@@ -135,6 +136,159 @@ streams, `(Status, T)`, a `Response`, or a `Result` of one of them. `Redirect::t
 refuses every text that a browser would take for another; `Redirect::away` names another site on purpose.
 `Response::as_download` has the browser save what it gets under a name. A 1xx ends no request, so a response with one
 becomes a 500.
+
+## Validation
+
+`input!` declares an input as a struct with the rules of each field, and `Valid` gives it to a handler, which runs only
+once the request fits the struct and passes every rule:
+
+```rust
+input! {
+    #[derive(Debug, Clone)]
+    pub struct StoreBooking by may_book {
+        pub title: String = [required => "Give it a title.", max_length(80), passes(is_calm)] then [is_free],
+        pub starts: DateTime = [min(today())],
+        pub ends: DateTime = [above(starts)],
+        pub delivery: Option<String> = [required if plan.is_filled(), one_of(&["post", "bike"])],
+        pub plan: Option<Upload> = [max_length(1_000_000), file_kind(&[FileKind::Pdf])],
+        pub tags: Vec<String> = [max_length(5), distinct] each [required, max_length(20)] or Vec::new(),
+        pub address: Address,
+    }
+}
+
+input! {
+    #[derive(Debug, Clone)]
+    pub struct Address {
+        pub city: String = [required],
+        pub post_code: String as "postCode" = [required, digits],
+    }
+}
+
+/// Who may submit it. A `false` is a 403.
+async fn may_book(Path(room): Path<u64>, State(rooms): State<Rooms>) -> Result<bool> {
+    Ok(rooms.is_open(room))
+}
+
+/// A rule of the application.
+fn is_calm(title: &String) -> Option<FaultKind> {
+    title.contains('!').then(|| FaultKind::new("calm", "This must hold no exclamation mark."))
+}
+
+/// A rule of the application that asks somebody.
+async fn is_free(title: String, State(bookings): State<Bookings>) -> Result<Option<FaultKind>> {
+    let is_taken = bookings.has(&title).await?;
+    Ok(is_taken.then(|| FaultKind::new("taken", "This title is taken.")))
+}
+
+async fn store(Valid(booking): Valid<StoreBooking>) -> Result<Redirect> {
+    …
+}
+```
+
+- **Every input says who may submit it**, by `by`: `Anyone`, an async function that takes extractors as a handler does,
+  or a value with the trait `Submitter`. `Valid` takes no input without it, so one that says nothing does not compile.
+  It is asked before a byte of the body is read. A struct within another input leaves `by` out.
+- **One extractor for every source.** `Valid` reads the query of a `GET` or a `HEAD`, and the body of any other request
+  by its content type: JSON, a form, or `multipart/form-data` with files. A field that the struct does not name is
+  passed over.
+- **All faults are told at once**, up to 100, each under the path of its field. A rule about a value holds for a field
+  that has none, so `required` alone asks for one, and its fault ends the rules of its field. An item of a list that is
+  null is judged like a field that is, and where one cannot be read, the rules behind `each` judge the others.
+- **The rules behind `then` are async**, and get the value and up to eight extractors. They run last, one after the
+  other, for each value without a fault. An input without a fault may ask 1000 of them and is a 413 above. For a list,
+  let one function look up all items: it gives a `Vec<InputFault>`, each `in_index` of its item. Put a `max_length`
+  before it.
+- What an extractor of `by` or `then` lacks, such as a state nobody gave, is a fault of the build.
+- `Valid` takes forms, and a browser sends one from any site: a route that trusts a cookie needs a guard against forged
+  forms before it, which is not in this package.
+
+### The types of a field
+
+| Type                                         | Takes                                                                  |
+| -------------------------------------------- | ---------------------------------------------------------------------- |
+| `String`, `bool`, the integers, `f32`, `f64` | the value, in a query and a form from its text                         |
+| `DateTime`                                   | a time of RFC 3339 with its offset, held in UTC                        |
+| `Url`                                        | a URL with a scheme and a host, but none that runs a script            |
+| `IpAddr`, `Ipv4Addr`, `Ipv6Addr`             | an IP address                                                          |
+| `Upload`                                     | a file of a form, whole in memory, within the limit of the body        |
+| `Option<T>`                                  | the same, or `None` for a field not sent, a null, or a blank one       |
+| `Patch<T>`                                   | the same, `Null` for a null or a blank one, and `Missing` for no field |
+| `Vec<T>`, `BTreeMap<String, T>`              | a list, or a map with keys of up to 255 bytes; `each` judges the items |
+| a struct of `input!`                         | a nested one with rules of its own; `Box` it where it holds itself     |
+| a type behind `field_type!`                  | what the `Deserialize` of a type of the application reads, as an enum  |
+| `Parsed<T>`                                  | what the `Deserialize` of a type of another package reads              |
+
+- `Patch` is what a partial update needs: a field that is not sent stays as it is, and a null clears it.
+- `Upload::kind` reads the kind of a file from its first bytes. Its name and its content type are claims of the client,
+  so `image` and `file_kind` go by the content, and only `extension` by the name.
+- A field without rules has to be sent all the same, unless its type has a value for one that is not, or `or` gives one.
+  `required`, `filled`, and their kin go by what was sent, whatever its type makes of it: null, a blank text, and an
+  empty list, map, or file fill no field, and neither does the value of an `or`.
+
+### The rules
+
+Each is a function of the module `rules`. A text behind `=>` takes the place of its own, and `if` in front of that says
+when it counts, by any field of the struct:
+
+| About           | Rules                                                                                       |
+| --------------- | ------------------------------------------------------------------------------------------- |
+| presence        | `required`, `filled`, `present`, `missing`, `prohibited`, `accepted`, `declined`            |
+| length          | `min_length`, `max_length`: characters of a text, items of a list or a map, bytes of a file |
+| order           | `min`, `max`, `above`, `below`, each against a value, another field, or `today()`           |
+| numbers         | `multiple_of`, and `decimal` for an amount of money as a text                               |
+| texts           | `alpha`, `alpha_num`, `alpha_dash`, `ascii`, `digits`, `lowercase`, `uppercase`             |
+| ends of a text  | `starts_with`, `ends_with`, `doesnt_start_with`, `doesnt_end_with`                          |
+| passwords       | `letters`, `mixed_case`, `numbers`, `symbols`                                               |
+| formats         | `email`, `date`, `json`, `base64`, `hex_color`, `mac_address`, and `schemes` of a `Url`     |
+| ids             | `uuid`, `uuid_version`, `ulid`                                                              |
+| choices         | `one_of`, `not_one_of`, `same`, `different`                                                 |
+| lists and maps  | `distinct`, `contains`, `doesnt_contain`, `required_keys`, `allowed_keys`                   |
+| files           | `image`, `file_kind`, `extension`                                                           |
+| the application | `passes(function)`, and `holds(rule)` for a type with the trait `Rule`                      |
+
+`alpha` and its kin take the letters of any script, as `char::is_alphabetic` knows them. A mark that is a character of
+its own can be none there, such as a tone mark of Thai, the virama of Hindi, or an accent sent behind its letter, so
+many a word with one is refused. For the name of a person, take `passes` with a function that says what the application
+allows. The rules of order hold for a blank text, whatever they compare it with.
+
+Whoever knows the rules of the model finds most under their name. The others are said by these:
+
+| In the model                           | Here                                                           |
+| -------------------------------------- | -------------------------------------------------------------- |
+| `min`, `max`, `size` of a text or list | `min_length`, `max_length`, or both                            |
+| `between`                              | `min` and `max`                                                |
+| `gt`, `gte`, `lt`, `lte`               | `above(field)`, `min(field)`, `below(field)`, `max(field)`     |
+| `after_or_equal:today`                 | `min(today())`                                                 |
+| `confirmed`                            | `same(field)` on the repetition                                |
+| `required_with`, `required_if`, …      | `required if field.is_filled()`, `required if field.is(value)` |
+| `integer`, `boolean`, `ip`, `url`, …   | the type of the field                                          |
+| `nullable`, `sometimes`                | `Option`, `Patch`                                              |
+| `in`, `not_in`                         | `one_of`, `not_one_of`, or better an enum behind `field_type!` |
+| `mimes`, `mimetypes`                   | `file_kind`                                                    |
+
+### What the client gets
+
+Each fault is a `FaultKind`: a name, parameters, and a text. `Messages`, a value for the state of the router, words them
+anew by the name and the parameters, such as in the language of the client. No text and no parameter of this package
+holds a value that the client sent.
+
+- A client that wants JSON gets the 422 with the member `errors` that stands above. Any other gets a page that lists the
+  faults.
+- The `InputErrors` in the extensions of that response hold the faults, and for a client that wants a page also what it
+  had filled in, in a form or in a query. A file is not among it, and neither is a list or a struct that a `Deserialize`
+  reads as a whole, since a part of it can be a secret that its type alone knows of. The middleware of a session takes
+  both from there, keeps them for the next request, and answers with a redirect to the form.
+- A handler that finds a fault itself answers in the same form by `InputErrors::new(vec![fault]).into_error()`.
+
+### For other packages
+
+- **Who may submit**: a type with the trait `Submitter`, which takes the user out of the extensions of the request.
+- **A rule that asks a database**: a type with the trait `AsyncRule`, which finds its pool by `request.state()` or
+  through an extractor, and says in `check` that it needs it.
+- **A type of a field**: `FieldType`, by `field_type!` for one with a `Deserialize`, and by hand for a wrapper.
+  `Reading::without_old_input` keeps what it reads out of the old input, as a wrapper of a secret has to.
+- `input!` works in a program and not in a library, since its functions need the mark `#[unconfined]` there, which no
+  macro of another package can write. A library that offers an input writes its `FieldType` and its `Input` by hand.
 
 ## Errors
 
@@ -295,12 +449,20 @@ folder, by `..` or by a link, is the same 404 as a missing one, and so is a hidd
 - `Error`, `Response`, `Request`, `RequestParts`, and `TypeMap` hold bodies, closures, or values of any type, so they
   derive no comparison, and all but `Error` no `Debug`. That of `Error` leaves its members and its extensions out.
   `Cookies` has neither, since a cookie is often the key to a session. Nor have `UrlSigner` and `RequireSignature`,
-  which hold keys, and `Urls`, `Files`, and `Maintenance`, whose clones share one thing.
+  which hold keys, and `Urls`, `Files`, and `Maintenance`, whose clones share one thing. `Messages` holds a closure, and
+  `Field`, `Reading`, `Members`, and `Slot` live for one request alone, so they have neither too. `Anyone` and `Today`
+  say one thing and have nothing to compare.
+- The `Debug` of `InputFault`, `InputErrors`, and `Upload` leaves out what the client sent: a path, whose keys a client
+  can choose, the old input, and the name and the content of a file.
 
 ## Not here
 
-- No protection against forged forms, and no login: `Cors` and `RequireSignature` take the place of neither. The
-  validation of input is still to come here, and other [packages of rattlevel][packages] bring the rest.
+- No protection against forged forms, and no login: `Cors` and `RequireSignature` take the place of neither. Other
+  [packages of rattlevel][packages] bring both, and with a database the rules that ask one, such as whether an address
+  is taken.
+- No rule by a regular expression, since no package for one is published, none about a time zone, since none knows their
+  names, and none about the dimensions of an image. `passes` takes a function for each of them. No format of a date but
+  that of a browser, `2026-12-23`, and no change of a value on its way, such as a trim: a handler does that.
 - No deadline for a handler, no compression, no ranges or conditional requests, no routes by host, no HTTP/2, and no
   WebSockets.
 - No constraint by a regular expression or a function: a closed set is what lets the table find every collision before
