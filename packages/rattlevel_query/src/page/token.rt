@@ -6,10 +6,10 @@ use rattlebell__base64::URL_SAFE_NO_PAD;
 use rattlebell__checksum::crc32;
 use rattlebell__json as json;
 
-use crate::name::Name;
+use crate::dialect::Dialect;
 use crate::page::keyset::Key;
 use crate::page::PageError;
-use crate::value::{SqliteParameter, Value};
+use crate::value::{json_number, Parameters, Value};
 
 /// The most characters of a token, which leaves room for it in the line of a request.
 const MAX_TOKEN_LENGTH: usize = 4_096;
@@ -24,11 +24,12 @@ pub(super) enum Heading {
 }
 
 /// The token of the page that lies towards `heading` from the row with these `values` of the keys.
-pub(super) fn write_token(keys: &[(Key, Name)], heading: Heading, values: &[Value]) -> Result<String, PageError> {
+pub(super) fn write_token(keys: &[Key], heading: Heading, values: &[Value]) -> Result<String, PageError> {
     let mut items = Vec::new();
-    for ((_, name), value) in keys.iter().zip(values) {
-        let item = to_json(value).ok_or_else(|| PageError::UnfitKey { column: String::from(name.last()) })?;
-        items.push(item);
+    for (key, value) in keys.iter().zip(values) {
+        // The type of the column decides the form, since a database may answer it in another one.
+        let item = key.read(value).and_then(|value| to_json(&value));
+        items.push(item.ok_or_else(|| PageError::UnfitKey { column: String::from(key.name.last()) })?);
     }
     let document = json::Value::Array(vec![
         json::Value::Bool(heading == Heading::Previous),
@@ -44,14 +45,14 @@ pub(super) fn write_token(keys: &[(Key, Name)], heading: Heading, values: &[Valu
 
 /// What a token holds, each value read as one of the type of its key. All a forged token can reach is
 /// another page.
-pub(super) fn read_token(keys: &[(Key, Name)], token: &str) -> Result<(Heading, Vec<Value>), PageError> {
+pub(super) fn read_token(keys: &[Key], token: &str) -> Result<(Heading, Vec<Value>), PageError> {
     if token.len() > MAX_TOKEN_LENGTH {
         return Err(PageError::InvalidToken);
     }
     parse_token(keys, token).ok_or(PageError::InvalidToken)
 }
 
-fn parse_token(keys: &[(Key, Name)], token: &str) -> Option<(Heading, Vec<Value>)> {
+fn parse_token(keys: &[Key], token: &str) -> Option<(Heading, Vec<Value>)> {
     let text = String::from_utf8(URL_SAFE_NO_PAD.decode(token).ok()?).ok()?;
     let document = json::parse(&text).ok()?;
     let [json::Value::Bool(is_previous), json::Value::Number(found), json::Value::Array(items)] =
@@ -62,36 +63,54 @@ fn parse_token(keys: &[(Key, Name)], token: &str) -> Option<(Heading, Vec<Value>
     if found.as_u64() != Some(u64::from(fingerprint(keys))) || items.len() != keys.len() {
         return None;
     }
-    let read = |((key, _), item): (&(Key, Name), &json::Value)| key.read(&from_json(item)?);
+    let read = |(key, item): (&Key, &json::Value)| {
+        let value = key.read(&from_json(item)?)?;
+        // A value that no token holds is a forged one.
+        to_json(&value).map(|_| value)
+    };
     let values = keys.iter().zip(items).map(read).collect::<Option<Vec<Value>>>()?;
     Some((if *is_previous { Heading::Previous } else { Heading::Next }, values))
 }
 
 /// A number that differs for keys of other columns, another order, or another format.
-fn fingerprint(keys: &[(Key, Name)]) -> u32 {
+fn fingerprint(keys: &[Key]) -> u32 {
     let mut text = String::from(FORMAT);
-    for (key, name) in keys {
-        text.push_str(&format!(" {:?} {:?}", name.parts(), key.direction));
+    for key in keys {
+        text.push_str(&format!(" {:?} {:?}", key.name.parts(), key.direction));
     }
     crc32(text.as_bytes())
 }
 
-/// `value` as JSON, in the form in which SQLite holds it, since every type reads that one back.
+/// `value` as JSON, or `None` for one that is no key or that would fail in the statement of the next page.
 fn to_json(value: &Value) -> Option<json::Value> {
-    match SqliteParameter::of(value).ok()? {
-        SqliteParameter::Integer(integer) => Some(json::Value::from(integer)),
-        SqliteParameter::Real(float) => json::Number::from_f64(float).map(json::Value::Number),
-        SqliteParameter::Text(text) => Some(json::Value::String(text)),
-        SqliteParameter::Null | SqliteParameter::Blob(_) => None,
+    // SQLite takes fewer numbers, which other databases have as keys.
+    for dialect in [Dialect::Postgres, Dialect::MySql] {
+        Parameters::new(dialect).push(value).ok()?;
+    }
+    match value {
+        Value::Bool(value) => Some(json::Value::Bool(*value)),
+        Value::SmallInt(value) => Some(json::Value::from(i64::from(*value))),
+        Value::Int(value) => Some(json::Value::from(i64::from(*value))),
+        Value::BigInt(value) => Some(json::Value::from(*value)),
+        Value::UnsignedBigInt(value) => Some(json::Value::from(*value)),
+        Value::Real(value) => json::Number::from_f64(f64::from(*value)).map(json::Value::Number),
+        Value::Double(value) => json::Number::from_f64(*value).map(json::Value::Number),
+        Value::Decimal(value) => Some(json::Value::String(value.to_string())),
+        Value::Text(value) => Some(json::Value::String(value.clone())),
+        Value::Uuid(value) => Some(json::Value::String(value.to_string())),
+        Value::Date(value) => Some(json::Value::String(value.to_string())),
+        Value::Time(value) => Some(json::Value::String(value.to_string())),
+        Value::LocalDateTime(value) => Some(json::Value::String(value.to_string())),
+        Value::Timestamp(value) => Some(json::Value::String(value.to_string())),
+        Value::Null | Value::Bytes(_) | Value::Json(_) => None,
     }
 }
 
 fn from_json(item: &json::Value) -> Option<Value> {
     match item {
-        json::Value::Number(number) => {
-            Some(number.as_i64().map_or_else(|| Value::Double(number.as_f64()), Value::BigInt))
-        }
+        json::Value::Bool(value) => Some(Value::Bool(*value)),
+        json::Value::Number(number) => Some(json_number(number)),
         json::Value::String(text) => Some(Value::Text(text.clone())),
-        _ => None,
+        json::Value::Null | json::Value::Array(_) | json::Value::Object(_) => None,
     }
 }

@@ -1,11 +1,11 @@
 //! Conditions, arithmetic, and texts.
 
 use rattlebell__rattlevel_query::{
-    all, any, case_when, col, select, sql, table, value, BuildError, Dialect, Expr, Pattern, Query,
+    all, any, case_when, col, select, sql, table, value, BuildError, Decimal, Dialect, Expr, Feature, Pattern, Query,
 };
 
 use crate::rattlevel_query::case::Case;
-use crate::rattlevel_query::fixture::Users;
+use crate::rattlevel_query::fixture::{decimal, Users};
 
 /// The names of the users for whom `condition` holds.
 fn names(condition: Expr<bool>) -> Query {
@@ -68,20 +68,16 @@ fn comparisons() -> Vec<Case> {
             let texts = value("a").eq("a") & value("b").is_in(["a", "b"]) & value("b").between("a", "c");
             names(texts & value(None::<String>).is_null() & value(1).eq(1)).build(dialect)
         })
+        .all(
+            "select `name` from `users` where ? = ? and ? in (?, ?) and ? between ? and ? and ? is null and ? = ? \
+             order by `id` asc ['a', 'a', 'b', 'a', 'b', 'b', 'a', 'c', null, 1, 1]",
+        )
         .postgres(
             "select \"name\" from \"users\" where cast($1 as text) = cast($2 as text) \
              and cast($3 as text) in (cast($4 as text), cast($5 as text)) \
              and cast($6 as text) between cast($7 as text) and cast($8 as text) \
              and cast($9 as text) is null and $10 = $11 order by \"id\" asc \
              ['a', 'a', 'b', 'a', 'b', 'b', 'a', 'c', null, 1, 1]",
-        )
-        .mysql(
-            "select `name` from `users` where ? = ? and ? in (?, ?) and ? between ? and ? and ? is null and ? = ? \
-             order by `id` asc ['a', 'a', 'b', 'a', 'b', 'b', 'a', 'c', null, 1, 1]",
-        )
-        .sqlite(
-            "select `name` from `users` where ? = ? and ? in (?, ?) and ? between ? and ? and ? is null and ? = ? \
-             order by `id` asc ['a', 'a', 'b', 'a', 'b', 'b', 'a', 'c', null, 1, 1]",
         )
         .rows("Ada\nBob\nCyd"),
     ]
@@ -146,6 +142,20 @@ fn conditions() -> Vec<Case> {
         })
         .all("select `name` from `users` where (votes = 10 or votes = ?) and `active` = ? [5, 0]")
         .rows("Bob"),
+        // SQLite nests each `or` of a list one deeper, and takes no more than 1,000 levels.
+        Case::new("more conditions than a database nests", |dialect| {
+            table("users").select("name").filter(any((1..=1_100).map(|id| col("id").eq(id)))).order_by("id").build(dialect)
+        })
+        .all(&{
+            let ids: Vec<i32> = (1..=1_100).collect();
+            let groups = ids.chunks(18).map(|group| format!("({})", vec!["`id` = ?"; group.len()].join(" or ")));
+            format!(
+                "select `name` from `users` where {} order by `id` asc {:?}",
+                groups.collect::<Vec<String>>().join(" or "),
+                ids
+            )
+        })
+        .rows("Ada\nBob\nCyd"),
     ]
 }
 
@@ -198,8 +208,36 @@ fn computations() -> Vec<Case> {
             table("users").select(Users::votes() / 4).filter(col("id").eq(1)).build(dialect)
         })
         .all("select `users`.`votes` / ? from `users` where `id` = ? [4, 1]")
+        .postgres("select div(\"users\".\"votes\", $1) from \"users\" where \"id\" = $2 [4, 1]")
         .mysql("select `users`.`votes` div ? from `users` where `id` = ? [4, 1]")
         .rows("2"),
+        // PostgreSQL gives such a sum as a numeric, whose `/` keeps the fraction.
+        Case::new("division of a sum of integers", |dialect| {
+            table("users").select(Users::id().sum() / 4).build(dialect)
+        })
+        .all("select sum(`users`.`id`) / ? from `users` [4]")
+        .postgres("select div(sum(\"users\".\"id\"), $1) from \"users\" [4]")
+        .mysql("select sum(`users`.`id`) div ? from `users` [4]")
+        .rows("1"),
+        Case::new("division of decimals without a fraction", |dialect| {
+            let share = value(decimal("12")).as_type::<Decimal>() / decimal("5");
+            select(share.eq(decimal("2.4"))).build(dialect)
+        })
+        .all("select ? / ? = ? [12, 5, 2.4]")
+        .sqlite("select cast(? as real) / ? = ? [12, 5, 2.4]")
+        .rows("true"),
+        Case::new("remainder of decimals and of floats", |dialect| {
+            let exact = value(decimal("5.5")).as_type::<Decimal>() % decimal("2");
+            let float = value(5.5).as_type::<f64>() % 2.0;
+            select((exact.eq(decimal("1.5")), float.eq(1.5))).build(dialect)
+        })
+        .postgres(
+            "select cast($1 as numeric) % cast($2 as numeric) = $3, cast($4 as numeric) % cast($5 as numeric) = $6 \
+             [5.5, 2, 1.5, 5.5, 2, 1.5]",
+        )
+        .mysql("select ? % ? = ?, ? % ? = ? [5.5, 2, 1.5, 5.5, 2, 1.5]")
+        .lacking(Feature::FractionalRemainder, &[Dialect::Sqlite])
+        .rows("true|true"),
         Case::new("negative of a negative", |dialect| {
             table("users").select(-(-col("votes"))).filter(col("id").eq(1)).build(dialect)
         })
@@ -229,6 +267,12 @@ fn computations() -> Vec<Case> {
     ]
 }
 
+/// A chain of 1,100 texts: 61 groups of 18, and the two that are left.
+fn grouped_texts() -> String {
+    let group = |count: usize| format!("({})", vec!["cast(? as text)"; count].join(" || "));
+    format!("{} || {}", vec![group(18); 61].join(" || "), group(2))
+}
+
 fn texts() -> Vec<Case> {
     vec![
         Case::new("functions of a text", |dialect| {
@@ -250,18 +294,26 @@ fn texts() -> Vec<Case> {
             let shown = Users::name().concat(" <").concat(Users::email()).concat(">");
             table("users").select(shown).order_by("id").build(dialect)
         })
-        .postgres(
-            "select cast(\"users\".\"name\" as text) || cast($1 as text) || cast(\"users\".\"email\" as text) \
-             || cast($2 as text) from \"users\" order by \"id\" asc [' <', '>']",
+        .all(
+            "select cast(`users`.`name` as text) || cast(? as text) || cast(`users`.`email` as text) \
+             || cast(? as text) from `users` order by `id` asc [' <', '>']",
         )
         .mysql(
             "select concat(`users`.`name`, ?, `users`.`email`, ?) from `users` order by `id` asc [' <', '>']",
         )
-        .sqlite(
-            "select cast(`users`.`name` as text) || cast(? as text) || cast(`users`.`email` as text) \
-             || cast(? as text) from `users` order by `id` asc [' <', '>']",
-        )
         .rows("Ada <ada@example.com>\nNULL\nCyd <cyd@example.com>"),
+        Case::new("concatenation of more texts than a database nests", |dialect| {
+            let text = (1..1_100).fold(value("a").as_type::<String>(), |text, _| text.concat("a"));
+            select(text.length()).build(dialect)
+        })
+        .all(&format!("select char_length({}) [{}]", grouped_texts(), vec!["'a'"; 1_100].join(", ")))
+        .mysql(&format!(
+            "select char_length(concat({})) [{}]",
+            vec!["?"; 1_100].join(", "),
+            vec!["'a'"; 1_100].join(", ")
+        ))
+        .sqlite(&format!("select length({}) [{}]", grouped_texts(), vec!["'a'"; 1_100].join(", ")))
+        .rows("1100"),
         Case::new("contains, in either case", |dialect| names(Users::name().contains("D")).build(dialect))
             .all("select `name` from `users` where `users`.`name` like ? escape '!' order by `id` asc ['%D%']")
             .postgres(

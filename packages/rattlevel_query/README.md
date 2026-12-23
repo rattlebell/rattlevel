@@ -79,7 +79,8 @@ assert_eq!(raw.build(Dialect::Postgres).unwrap().text(), "votes * $1 > 10 and se
     lists with `all` and `any`.
   - `like(Pattern)`, `contains`, `starts_with`, `ends_with`, `lower`, `upper`, `trim`, `length`, `concat`,
     `coalesce`, `abs`, and `+`, `-`, `*`, `/`, `%`.
-  - `date`, `time`, `year`, `month`, `day`, `weekday`, `hour`, `minute`, `second`.
+  - `date`, `year`, `month`, `day`, `weekday` of a date, `time`, `hour`, `minute`, `second` of a time, and all of
+    them of an instant.
   - `json()`, then `at(key or index)` as often as needed, and `as_text`, `as_integer`, `as_number`, `as_bool`,
     `length`, `is_present`, or `contains(item)`.
   - `count`, `count_distinct`, `min`, `max`, `sum`, `average`, `count_rows()`, each with `filter_rows(condition)`.
@@ -117,6 +118,8 @@ changes the type of an expression with nobody to check it.
   `star()`, `alias`, and the functions above.
 - `eq(None)` is `is null` and `ne(None)` is `is not null`. `is_in` of an empty list is `1 = 0`, and a `None` in the
   list finds NULL.
+- `/` and `%` leave the fraction out between columns of integers and keep it between those of `f64` or `Decimal`, on
+  each database. Between columns of `Dynamic` they do what the database does with the types it finds there.
 - In `like` a `%` or `_` of a text is that character; wildcards are `Pattern::any()` and `one()`.
 - `Users` as a table is read with its columns by name in place of `*`.
 
@@ -166,6 +169,7 @@ repository runs every statement of the tests on the oldest and the newest of the
 | an outer join in an update or a delete, its order, and its limit | PostgreSQL, SQLite |
 | a join in a delete | SQLite |
 | full text search, and `contains` of a JSON array or object | SQLite |
+| `%` between columns of `f64` or `Decimal`, and a zero byte in a pattern | SQLite, which would cut both |
 
 What the databases do differently and this package does not hide:
 
@@ -179,6 +183,9 @@ What the databases do differently and this package does not hide:
 - A search finds rows with all words on PostgreSQL and with one on MySQL and MariaDB, which need a full text index
   over exactly the columns of the search.
 - PostgreSQL takes an expression with a bound value in the select list and in `group by` for two. Group by its alias.
+- MySQL and MariaDB take no two columns of one name in a query that another one reads as a table. `count()` and an
+  insert from a query rename such columns, but not the ones behind a `star()`, such as one over a join of two tables
+  with an `id`, nor those of a side of a union, whose names the rows show. Name the columns, with an `alias`.
 - A name longer than the database keeps is an `Err`: 63 bytes on PostgreSQL, 64 characters on MySQL and MariaDB.
 
 ### JSON
@@ -190,6 +197,11 @@ is an `Err`: one with a zero byte, on SQLite one with a `"`, on MariaDB one that
 find a key that the document writes with a `\u` escape, which it keeps as written; `Json<T>` writes one only for a
 control character.
 
+- `contains(item)` finds a number, a text, a boolean, or `null` among the items of the array itself. An array or an
+  object is contained as the database says: MySQL and MariaDB look into nested arrays too, PostgreSQL does not.
+- `eq` between two whole documents is one of their values on PostgreSQL, MySQL, and MariaDB. SQLite compares their
+  texts, without the blanks, so the order of the keys and the form of a number count: `1.0` is not `1`.
+
 ## Raw SQL
 
 `sql!` takes string literals, and between them `{value}`, which becomes a parameter, or the expression it is, and
@@ -199,9 +211,9 @@ program runs becomes SQL through `Raw::from_trusted` alone, whose name says who 
 never does by accident.
 
 A mark in the text that the database would read as a parameter is `BuildError::ParameterMark`, since it would shift
-each value behind it: `$1` on PostgreSQL, `?` on the other three, and `:name`, `@name`, and `$name` on SQLite. The
-check does not read the SQL, so it also counts a mark in a quoted literal, such as the one in `'12:30'` on SQLite.
-Bind such a literal: `{"12:30"}`.
+each value behind it: `$1` on PostgreSQL, `?` on the other three, and `:name`, `@name`, `#name`, and `$name` on
+SQLite. The check does not read the SQL, so it also counts a mark in a quoted literal, such as the one in `'12:30'`
+on SQLite. Bind such a literal: `{"12:30"}`.
 
 ## Limits
 
@@ -224,13 +236,14 @@ Expressions and queries nest 256 levels deep at most, else `BuildError::TooDeep`
 
 `Keyset::new().descending(Users::created_at()).ascending(Users::id())` names the columns of the order. They have to
 be typed columns, not `col(..)`, since the type is what a token is held to. Together they have to tell each two rows
-apart, and none may be NULL.
+apart, and none may be NULL. A query with an order, a limit, or a `distinct_on` of its own is a `PageError`.
 
 A token comes from a client, so nothing trusts it: its length is bounded, it has to be one for these columns and this
 order, and each value in it is read as one of the type of its column and then bound. A forged one leads to another
 page of the same query and to nothing else, so the filters of the query, not the token, decide what a user may see.
 It is not encrypted: whoever has it can read the values of the keys, so no key may be a secret. A token that is none
-is `PageError::InvalidToken`.
+is `PageError::InvalidToken`. One case is left to `build`: a forged number that SQLite alone cannot hold is
+`BuildError::UnfitValue` there, which answers a request as well.
 
 ## For a package that runs statements
 
@@ -267,8 +280,8 @@ What `rattlevel_model` can rest on:
 - `IntoAssignments` turns a model into a row of `insert` or the change of `update`.
 - `#[database(rename = "..")]` is the one attribute, on a field of a row, on a column of `table!`, and on a variant
   of a `DatabaseEnum`.
-- `ToValue` and `FromValue` are the two ways of a type of the application. `Numeric`, `Textual`, `Temporal`, and
-  `Document` give its columns the operators of numbers, texts, dates, and JSON documents.
+- `ToValue` and `FromValue` are the two ways of a type of the application. `Numeric`, `Textual`, `Dated`, `Timed`,
+  and `Document` give its columns the operators of numbers, texts, dates, times, and JSON documents.
 - `expression.in_table("alias")` moves a typed column to the alias of its table, for a table that is read twice.
 - A `Query` is a value that can be cloned, so a scope is a function from `Query` to `Query`, and `when` applies one
   by a condition.
@@ -281,7 +294,6 @@ A public type that is a value derives `PartialEq`, `Eq`, `PartialOrd`, `Ord`, an
 - `Value`, `PostgresParameter`, `MySqlParameter`, `SqliteParameter`, `Parameters`, `Statement`, and `Row` hold
   floats, which equal by the loose `PartialEq` alone.
 - `Decimal` has no order, since `1.10` and `1.1` differ in their digits and an order would have to call them equal.
-- `FrameBound` is an argument and derives the two of equality.
 - The builders, such as `Query`, `Expr`, `Raw`, and `Keyset`, are statements under construction and no values; they
   are `Clone` and `Debug`.
 

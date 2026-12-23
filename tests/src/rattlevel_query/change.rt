@@ -2,12 +2,16 @@
 
 use rattlebell__datetime::DateTime;
 use rattlebell__rattlevel_query::{
-    col, count_rows, incoming, set, source, sql, table, Assignments, BuildError, Dialect, Feature, Insert, Query,
-    RowLock, Statement,
+    col, count_rows, incoming, set, source, sql, table, Assignments, BuildError, Dialect, Feature, Insert, Parameters,
+    Query, RowLock, SqliteParameter, Statement,
 };
 
 use crate::rattlevel_query::case::{Case, MYSQL_LIKE, POSTGRES_LIKE};
 use crate::rattlevel_query::fixture::{Posts, Users};
+
+pub fn run() {
+    restarts_in_a_schema();
+}
 
 pub fn cases() -> Vec<Case> {
     let mut cases = inserts();
@@ -198,19 +202,51 @@ fn upserts() -> Vec<Case> {
              (`id`, `user_id`, `title`, `body`, `likes`) on duplicate key update `likes` = `new`.`likes` + ? [1]",
         )
         .mariadb(
-            "insert into `posts` (`id`, `user_id`, `title`, `body`, `likes`) \
-             select `posts`.`id`, `user_id`, `title`, `body`, `votes` from `users` \
-             inner join `posts` on `posts`.`user_id` = `users`.`id` \
+            "insert into `posts` (`id`, `user_id`, `title`, `body`, `likes`) select * from \
+             (select `posts`.`id`, `user_id`, `title`, `body`, `votes` from `users` \
+             inner join `posts` on `posts`.`user_id` = `users`.`id`) as `new` where true \
              on duplicate key update `likes` = values(`likes`) + ? [1]",
         )
         .sqlite(
             "insert into `posts` (`id`, `user_id`, `title`, `body`, `likes`) select * from \
              (select `posts`.`id`, `user_id`, `title`, `body`, `votes` from `users` \
-             inner join `posts` on `posts`.`user_id` = `users`.`id`) where true \
+             inner join `posts` on `posts`.`user_id` = `users`.`id`) as `new` where true \
              on conflict (`id`) do update set `likes` = excluded.`likes` + ? [1]",
         )
         .then(posts)
         .rows("1|First steps|11\n2|Second steps|11\n3|Notes|6"),
+        // Without its condition the `on` of the conflict would be that of the join.
+        Case::new("insert or ignore from a query that ends in a cross join", |dialect| {
+            let copied = (Posts::id() + 3, Users::id(), "title", "body", Posts::id());
+            let copied = table("posts").cross_join("users").select(copied);
+            let columns = ["id", "user_id", "title", "body", "likes"];
+            table("posts").insert_from(columns, copied).or_ignore().build(dialect)
+        })
+        .postgres(
+            "insert into \"posts\" (\"id\", \"user_id\", \"title\", \"body\", \"likes\") \
+             select \"posts\".\"id\" + $1, \"users\".\"id\", \"title\", \"body\", \"posts\".\"id\" from \"posts\" \
+             cross join \"users\" on conflict do nothing [3]",
+        )
+        .mysql(
+            "insert into `posts` (`id`, `user_id`, `title`, `body`, `likes`) select * from \
+             (select `posts`.`id` + ?, `users`.`id`, `title`, `body`, `posts`.`id` from `posts` cross join `users`) \
+             as `new` (`id`, `user_id`, `title`, `body`, `likes`) \
+             on duplicate key update `posts`.`id` = `posts`.`id` [3]",
+        )
+        .mariadb(
+            "insert into `posts` (`id`, `user_id`, `title`, `body`, `likes`) select * from \
+             (select `posts`.`id` + ? as `column_1`, `users`.`id` as `column_2`, `title`, `body`, \
+             `posts`.`id` as `column_3` from `posts` cross join `users`) as `new` where true \
+             on duplicate key update `posts`.`id` = `posts`.`id` [3]",
+        )
+        .sqlite(
+            "insert into `posts` (`id`, `user_id`, `title`, `body`, `likes`) select * from \
+             (select `posts`.`id` + ? as `column_1`, `users`.`id` as `column_2`, `title`, `body`, \
+             `posts`.`id` as `column_3` from `posts` cross join `users`) as `new` where true \
+             on conflict do nothing [3]",
+        )
+        .then(posts)
+        .rows("1|First steps|3\n2|Second steps|7\n3|Notes|0\n4|First steps|1\n5|Second steps|2\n6|Notes|3"),
     ]
 }
 
@@ -252,11 +288,11 @@ fn updates() -> Vec<Case> {
         .rows("1|First steps|13\n2|Second steps|17\n3|Notes|0"),
         Case::new("update of an alias", |dialect| {
             let query = table(source("posts").alias("p")).filter(col("p.id").eq(1));
-            query.update(set! { likes: col("p.likes") + 1 }).build(dialect)
+            query.update(set! { "p.likes": col("p.likes") + 1, "posts.title": "One" }).build(dialect)
         })
-        .all("update `posts` as `p` set `likes` = `p`.`likes` + ? where `p`.`id` = ? [1, 1]")
+        .all("update `posts` as `p` set `likes` = `p`.`likes` + ?, `title` = ? where `p`.`id` = ? [1, 'One', 1]")
         .then(posts)
-        .rows("1|First steps|4\n2|Second steps|7\n3|Notes|0"),
+        .rows("1|One|4\n2|Second steps|7\n3|Notes|0"),
         Case::new("update with a join and a cross join of a query", |dialect| {
             let best = table("posts").select(Posts::likes().max().alias("likes")).named("best");
             posts_of_ada().cross_join(best).update(set! { likes: col("best.likes") }).build(dialect)
@@ -315,7 +351,6 @@ fn updates() -> Vec<Case> {
 }
 
 fn deletes() -> Vec<Case> {
-    let hidden = |statement| BuildError::MisplacedClause { clause: "returning", statement };
     vec![
         Case::new("delete", |dialect| table("posts").filter(col("likes").lt(5)).delete().build(dialect))
             .all("delete from `posts` where `likes` < ? [5]")
@@ -359,8 +394,18 @@ fn deletes() -> Vec<Case> {
         })
         .postgres("delete from \"posts\" as \"p\" where \"p\".\"id\" = $1 returning \"p\".\"title\" [2]")
         .lacking(Feature::DeleteReturning, &[Dialect::MySql])
-        .refused(Dialect::MariaDb, hidden("delete with a join or an alias"))
-        .refused(Dialect::Sqlite, hidden("change of an alias"))
+        .lacking(Feature::ReturningBesideAlias, &[Dialect::MariaDb, Dialect::Sqlite])
+        .rows("Second steps"),
+        Case::new("delete with a join and an answer", |dialect| {
+            posts_of_ada().filter(Posts::likes().gt(5)).delete().returning(Posts::title()).build(dialect)
+        })
+        .postgres(
+            "delete from \"posts\" using \"users\" where \"posts\".\"user_id\" = \"users\".\"id\" \
+             and \"users\".\"name\" = $1 and \"posts\".\"likes\" > $2 returning \"posts\".\"title\" ['Ada', 5]",
+        )
+        .lacking(Feature::DeleteReturning, &[Dialect::MySql])
+        .lacking(Feature::DeleteReturningBesideJoin, &[Dialect::MariaDb])
+        .lacking(Feature::JoinInDelete, &[Dialect::Sqlite])
         .rows("Second steps"),
     ]
 }
@@ -377,7 +422,6 @@ fn truncates() -> Vec<Case> {
             Ok(statements)
         })
         .all("insert into `notes` (`note`) values (?) ['one']; truncate table `notes`")
-        .postgres("insert into \"notes\" (\"note\") values ($1) ['one']; truncate table \"notes\"")
         .sqlite("insert into `notes` (`note`) values (?) ['one']; delete from `notes`")
         .then(|dialect| table("notes").select(count_rows()).build(dialect))
         .rows("0"),
@@ -387,10 +431,9 @@ fn truncates() -> Vec<Case> {
             statements.push(note("three").build(dialect)?);
             Ok(statements)
         })
-        .postgres(
-            "insert into \"notes\" (\"note\") values ($1) ['one']; \
-             insert into \"notes\" (\"note\") values ($1) ['two']; \
-             truncate table \"notes\" restart identity; insert into \"notes\" (\"note\") values ($1) ['three']",
+        .all(
+            "insert into `notes` (`note`) values (?) ['one']; insert into `notes` (`note`) values (?) ['two']; \
+             truncate table `notes` restart identity; insert into `notes` (`note`) values (?) ['three']",
         )
         .mysql(
             "insert into `notes` (`note`) values (?) ['one']; insert into `notes` (`note`) values (?) ['two']; \
@@ -398,12 +441,22 @@ fn truncates() -> Vec<Case> {
         )
         .sqlite(
             "insert into `notes` (`note`) values (?) ['one']; insert into `notes` (`note`) values (?) ['two']; \
-             delete from `notes`; delete from `sqlite_sequence` where `name` = ? ['notes']; \
+             delete from `notes`; delete from `sqlite_sequence` where `name` = ? collate nocase ['notes']; \
              insert into `notes` (`note`) values (?) ['three']",
         )
         .then(|dialect| table("notes").select(["id", "note"]).build(dialect))
         .rows("1|three"),
     ]
+}
+
+/// SQLite counts in a table of each schema, under the name the table was made with. No server of the cases has
+/// a second schema.
+fn restarts_in_a_schema() {
+    let statements = table("archive.Users").truncate().restart_identity().build(Dialect::Sqlite).unwrap();
+    let texts: Vec<&str> = statements.iter().map(Statement::text).collect();
+    let restart = "delete from `archive`.`sqlite_sequence` where `name` = ? collate nocase";
+    assert_eq!(texts, ["delete from `archive`.`Users`", restart]);
+    assert_eq!(statements[1].parameters(), &Parameters::Sqlite(vec![SqliteParameter::Text(String::from("Users"))]));
 }
 
 /// A clause of a query for which a change has no place is refused, not dropped.
@@ -440,6 +493,7 @@ fn misplaced_clauses() -> Vec<Case> {
 
 fn incomplete_changes() -> Vec<Case> {
     let uneven = || BuildError::UnevenRows { column: String::from("note") };
+    let foreign = |column: &str| BuildError::ColumnOfAnotherTable { column: String::from(column) };
     vec![
         Case::new("insert of no row", |dialect| table("posts").insert(Vec::<Assignments>::new()).build(dialect))
             .refused_by_all(BuildError::NothingToWrite),
@@ -463,6 +517,28 @@ fn incomplete_changes() -> Vec<Case> {
             table("posts").update((Posts::likes() + 1).set(1)).build(dialect)
         })
         .refused_by_all(BuildError::NotAColumn),
+        Case::new("insert from a query into a column twice", |dialect| {
+            let copied = table("posts").select(["id", "title", "body"]);
+            table("notes").insert_from(["id", "note", "notes.note"], copied).build(dialect)
+        })
+        .refused_by_all(BuildError::AssignedTwice { column: String::from("note") }),
+        Case::new("update of a column of a joined table", |dialect| {
+            posts_of_ada().update(Users::votes().set(1)).build(dialect)
+        })
+        .refused_by_all(foreign("users.votes")),
+        Case::new("insert of a column of another table", |dialect| {
+            table("posts").insert([Users::votes().set(1)]).build(dialect)
+        })
+        .refused_by_all(foreign("users.votes")),
+        Case::new("upsert with a column of another table", |dialect| {
+            let insert = table("posts").insert([post(1, "", 0)]).on_conflict("id").or_any_unique();
+            insert.set(Users::votes().set(1)).build(dialect)
+        })
+        .refused_by_all(foreign("users.votes")),
+        Case::new("update of an alias by the name of another table", |dialect| {
+            table(source("posts").alias("p")).update(set! { "q.likes": 1 }).build(dialect)
+        })
+        .refused_by_all(foreign("q.likes")),
         Case::new("upsert of no key", |dialect| {
             let insert = table("posts").insert([post(1, "", 0)]).on_conflict(Vec::<&str>::new());
             insert.or_any_unique().update("likes").build(dialect)

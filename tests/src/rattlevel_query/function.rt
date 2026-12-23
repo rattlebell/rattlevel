@@ -2,11 +2,11 @@
 
 use rattlebell__datetime::parse_rfc3339;
 use rattlebell__rattlevel_query::{
-    col, count_rows, cumulative_distribution, dense_rank, ntile, percent_rank, rank, row_number, search, select, table,
-    BuildError, Date, Dialect, Feature, FrameBound, JsonPart, Query, SearchLanguage, Time, Window,
+    col, count_rows, cumulative_distribution, dense_rank, ntile, percent_rank, rank, row_number, search, select, star,
+    table, value, BuildError, Date, Dialect, Feature, FrameBound, JsonPart, Query, SearchLanguage, Time, Window,
 };
 
-use crate::rattlevel_query::case::Case;
+use crate::rattlevel_query::case::{json_text, Case};
 use crate::rattlevel_query::fixture::{Posts, Users};
 
 pub fn cases() -> Vec<Case> {
@@ -69,10 +69,21 @@ fn dates() -> Vec<Case> {
         )
         .sqlite(
             "select `name` from `users` where substr(`users`.`created_at`, 1, 10) = ? \
-             or substr(`users`.`created_at` || '.000000', 12, 15) = ? order by `id` asc \
-             ['2026-12-31', '08:00:00.000000']",
+             or substr(`users`.`created_at` || '.000000', instr(`users`.`created_at`, ' ') + 1, 15) = ? \
+             order by `id` asc ['2026-12-31', '08:00:00.000000']",
         )
         .rows("Ada\nCyd"),
+        Case::new("the time of a time", |dialect| {
+            let at_half_past_six = Users::wakes().time().eq(Time::new(6, 30, 0, 0).unwrap());
+            table("users").select("name").filter(at_half_past_six).build(dialect)
+        })
+        .postgres("select \"name\" from \"users\" where cast(\"users\".\"wakes at\" as time) = $1 ['06:30:00']")
+        .mysql("select `name` from `users` where cast(`users`.`wakes at` as time(6)) = ? ['06:30:00']")
+        .sqlite(
+            "select `name` from `users` where substr(`users`.`wakes at` || '.000000', \
+             instr(`users`.`wakes at`, ' ') + 1, 15) = ? ['06:30:00.000000']",
+        )
+        .rows("Ada"),
         Case::new("an instant to the microsecond", |dialect| {
             let last = parse_rfc3339("2026-02-28T23:59:59.999999999Z").unwrap();
             let is_last = Users::created_at().eq(last) & Users::created_at().ge(last);
@@ -123,6 +134,25 @@ fn read(part: fn(JsonPart) -> Query) -> Query {
     part(Users::meta().json()).order_by("id")
 }
 
+/// The known answer of a database that reads a JSON path, for the texts of the documents.
+fn select_texts(dialect: Dialect) -> String {
+    let paths = ["$.\"city\"", "$.\"age\"", "$.\"address\".\"zip\"", "$.\"tags\"[1]"];
+    let texts = paths.map(|path| json_text(dialect, &format!("'{}'", path))).join(", ");
+    format!("select {} from `users` order by `id` asc", texts)
+}
+
+/// How SQLite asks whether the value at `path` of the documents of the users has an item, by the `test` of it.
+fn sqlite_contains(path: &str, test: &str) -> String {
+    let kind = format!("json_type(`users`.`meta`, '{}')", path);
+    format!(
+        "case when {kind} is not null then {kind} <> 'object' and exists (select 1 from \
+         json_each(`users`.`meta`, '{path}') as `item` where `item`.`type` {test}) end",
+        kind = kind,
+        path = path,
+        test = test
+    )
+}
+
 fn documents() -> Vec<Case> {
     vec![
         Case::new("JSON texts", |dialect| {
@@ -134,49 +164,55 @@ fn documents() -> Vec<Case> {
             read(query).build(dialect)
         })
         .postgres(&{
-            let meta = "\"users\".\"meta\"";
-            let text = |path: &str| {
-                let part = format!("({} -> {})", meta, path);
-                format!("case when jsonb_typeof({part}) = 'string' then {part} #>> '{{}}' end", part = part)
+            let texts = ["'city'", "'age'", "'address' -> 'zip'", "'tags' -> 1"];
+            let texts = texts.map(|path| json_text(Dialect::Postgres, path)).join(", ");
+            format!("select {} from \"users\" order by \"id\" asc", texts)
+        })
+        .mysql(&select_texts(Dialect::MySql))
+        .sqlite(&select_texts(Dialect::Sqlite))
+        .rows("London|NULL|W1|code\nBerlin|old|NULL|NULL\nNULL|NULL|NULL|NULL"),
+        // An item of a value that is no array is none, and no index is too large.
+        Case::new("JSON items", |dialect| {
+            let query = |meta: JsonPart| {
+                let has_item = |key: &str, index: u32| meta.clone().at(key).at(index).is_present();
+                let large = 3_000_000_000;
+                let columns = (has_item("tags", 0), has_item("city", 0), has_item("address", 0), has_item("tags", large));
+                table("users").select(columns).filter(col("id").eq(1))
+            };
+            read(query).build(dialect)
+        })
+        .postgres(&{
+            let has_first = |key: &str| {
+                let value = format!("\"users\".\"meta\" -> '{}'", key);
+                format!("(jsonb_path_query_first({}, 'strict $[0]', '{{}}', true)) is not null", value)
             };
             format!(
-                "select {}, {}, {}, {} from \"users\" order by \"id\" asc",
-                text("'city'"),
-                text("'age'"),
-                text("'address' -> 'zip'"),
-                text("'tags' -> 1")
+                "select {}, {}, {}, (\"users\".\"meta\" -> 'tags' -> 2147483647) is not null \
+                 from \"users\" where \"id\" = $1 order by \"id\" asc [1]",
+                has_first("tags"),
+                has_first("city"),
+                has_first("address")
             )
         })
         .mysql(&{
-            let text = |path: &str| {
-                let part = format!("json_extract(`users`.`meta`, {})", path);
-                format!("case when json_type({part}) = 'STRING' then json_unquote({part}) end", part = part)
+            let has_first = |key: &str| {
+                let items = format!("json_extract(`users`.`meta`, '$.\"{}\"[*]')", key);
+                format!("json_extract({}, '$[0]') is not null", items)
             };
             format!(
-                "select {}, {}, {}, {} from `users` order by `id` asc",
-                text("'$.\"city\"'"),
-                text("'$.\"age\"'"),
-                text("'$.\"address\".\"zip\"'"),
-                text("'$.\"tags\"[1]'")
+                "select {}, {}, {}, json_extract(`users`.`meta`, '$.\"tags\"[3000000000]') is not null \
+                 from `users` where `id` = ? order by `id` asc [1]",
+                has_first("tags"),
+                has_first("city"),
+                has_first("address")
             )
         })
         .sqlite(&{
-            let text = |path: &str| {
-                format!(
-                    "case when json_type(`users`.`meta`, {path}) = 'text' \
-                     then json_extract(`users`.`meta`, {path}) end",
-                    path = path
-                )
-            };
-            format!(
-                "select {}, {}, {}, {} from `users` order by `id` asc",
-                text("'$.\"city\"'"),
-                text("'$.\"age\"'"),
-                text("'$.\"address\".\"zip\"'"),
-                text("'$.\"tags\"[1]'")
-            )
+            let paths = ["$.\"tags\"[0]", "$.\"city\"[0]", "$.\"address\"[0]", "$.\"tags\"[3000000000]"];
+            let tests = paths.map(|path| format!("json_type(`users`.`meta`, '{}') is not null", path)).join(", ");
+            format!("select {} from `users` where `id` = ? order by `id` asc [1]", tests)
         })
-        .rows("London|NULL|W1|code\nBerlin|old|NULL|NULL\nNULL|NULL|NULL|NULL"),
+        .rows("true|false|false|false"),
         Case::new("JSON integers", |dialect| {
             let query = |meta: JsonPart| {
                 let (age, ratio) = (meta.clone().at("age"), meta.clone().at("ratio"));
@@ -267,7 +303,7 @@ fn documents() -> Vec<Case> {
              case when json_type(`users`.`meta`, '$.\"ratio\"') in ('integer', 'real') \
              then json_extract(`users`.`meta`, '$.\"ratio\"') end = ?, \
              case when json_type(`users`.`meta`, '$.\"tags\"') = 'array' \
-             then json_array_length(`users`.`meta`, '$.\"tags\"') end from `users` \
+             then json_array_length(json_extract(`users`.`meta`, '$.\"tags\"')) end from `users` \
              where json_type(`users`.`meta`, '$.\"city\"') is not null order by `id` asc [1.5]",
         )
         .rows("true|true|3\nfalse|NULL|0"),
@@ -310,36 +346,79 @@ fn documents() -> Vec<Case> {
              ['\"code\"', '7', '\"7\"', '\"London\"', '\"London\"', 'true']",
         )
         .mysql(
-            "select `name` from `users` where json_contains(json_extract(`users`.`meta`, '$.\"tags\"'), ?) \
-             and json_contains(json_extract(`users`.`meta`, '$.\"tags\"'), ?) \
-             and not (json_contains(json_extract(`users`.`meta`, '$.\"tags\"'), ?)) \
-             and json_contains(json_extract(`users`.`meta`, '$.\"city\"'), ?) \
-             and not (json_contains(json_extract(`users`.`meta`, '$'), ?)) \
-             and json_contains(json_extract(`users`.`meta`, '$.\"admin\"'), ?) order by `id` asc \
+            "select `name` from `users` where json_overlaps(json_extract(`users`.`meta`, '$.\"tags\"'), ?) \
+             and json_overlaps(json_extract(`users`.`meta`, '$.\"tags\"'), ?) \
+             and not (json_overlaps(json_extract(`users`.`meta`, '$.\"tags\"'), ?)) \
+             and json_overlaps(json_extract(`users`.`meta`, '$.\"city\"'), ?) \
+             and not (json_overlaps(json_extract(`users`.`meta`, '$'), ?)) \
+             and json_overlaps(json_extract(`users`.`meta`, '$.\"admin\"'), ?) order by `id` asc \
              ['\"code\"', '7', '\"7\"', '\"London\"', '\"London\"', 'true']",
         )
         .sqlite(&{
-            let contains = |path: &str, test: &str| {
-                format!(
-                    "(json_type(`users`.`meta`, '{path}') <> 'object' and exists (select 1 from \
-                     json_each(`users`.`meta`, '{path}') as `item` where `item`.`type` {test}))",
-                    path = path,
-                    test = test
-                )
-            };
             let text = "= 'text' and `item`.`atom` = ?";
             format!(
                 "select `name` from `users` where {} and {} and not ({}) and {} and not ({}) and {} order by `id` asc \
                  ['code', 7, '7', 'London', 'London']",
-                contains("$.\"tags\"", text),
-                contains("$.\"tags\"", "in ('integer', 'real') and `item`.`atom` = ?"),
-                contains("$.\"tags\"", text),
-                contains("$.\"city\"", text),
-                contains("$", text),
-                contains("$.\"admin\"", "= 'true'")
+                sqlite_contains("$.\"tags\"", text),
+                sqlite_contains("$.\"tags\"", "in ('integer', 'real') and `item`.`atom` = ?"),
+                sqlite_contains("$.\"tags\"", text),
+                sqlite_contains("$.\"city\"", text),
+                sqlite_contains("$", text),
+                sqlite_contains("$.\"admin\"", "= 'true'")
             )
         })
         .rows("Ada"),
+        Case::new("JSON contains, of no value and of no document", |dialect| {
+            let is_without = |key: &str| !Users::meta().json().at(key).contains("x");
+            table("users").select("name").filter(is_without("nothing") | is_without("none")).build(dialect)
+        })
+        .postgres(
+            "select \"name\" from \"users\" where not ((\"users\".\"meta\" -> 'nothing') @> cast($1 as jsonb)) \
+             or not ((\"users\".\"meta\" -> 'none') @> cast($2 as jsonb)) ['\"x\"', '\"x\"']",
+        )
+        .mysql(
+            "select `name` from `users` where not (json_overlaps(json_extract(`users`.`meta`, '$.\"nothing\"'), ?)) \
+             or not (json_overlaps(json_extract(`users`.`meta`, '$.\"none\"'), ?)) ['\"x\"', '\"x\"']",
+        )
+        .sqlite(&{
+            let text = "= 'text' and `item`.`atom` = ?";
+            format!(
+                "select `name` from `users` where not ({}) or not ({}) ['x', 'x']",
+                sqlite_contains("$.\"nothing\"", text),
+                sqlite_contains("$.\"none\"", text)
+            )
+        })
+        .rows("Ada"),
+        Case::list("JSON contains, and an array in the array", |dialect| {
+            let user = || table("users").filter(col("id").eq(3));
+            let document = rattlebell__json::parse("{\"tags\": [[\"deep\"], \"flat\"]}").unwrap();
+            let tags = || Users::meta().json().at("tags");
+            Ok(vec![
+                user().update(Users::meta().set(document)).build(dialect)?,
+                user().select((tags().contains("deep"), tags().contains("flat"))).build(dialect)?,
+            ])
+        })
+        .postgres(
+            "update \"users\" set \"meta\" = $1 where \"id\" = $2 ['{\"tags\":[[\"deep\"],\"flat\"]}', 3]; \
+             select (\"users\".\"meta\" -> 'tags') @> cast($1 as jsonb), \
+             (\"users\".\"meta\" -> 'tags') @> cast($2 as jsonb) from \"users\" where \"id\" = $3 \
+             ['\"deep\"', '\"flat\"', 3]",
+        )
+        .mysql(
+            "update `users` set `meta` = ? where `id` = ? ['{\"tags\":[[\"deep\"],\"flat\"]}', 3]; \
+             select json_overlaps(json_extract(`users`.`meta`, '$.\"tags\"'), ?), \
+             json_overlaps(json_extract(`users`.`meta`, '$.\"tags\"'), ?) from `users` where `id` = ? \
+             ['\"deep\"', '\"flat\"', 3]",
+        )
+        .sqlite(&{
+            let contains = sqlite_contains("$.\"tags\"", "= 'text' and `item`.`atom` = ?");
+            format!(
+                "update `users` set `meta` = ? where `id` = ? ['{{\"tags\":[[\"deep\"],\"flat\"]}}', 3]; \
+                 select {contains}, {contains} from `users` where `id` = ? ['deep', 'flat', 3]",
+                contains = contains
+            )
+        })
+        .rows("false|true"),
         Case::new("JSON contains a document", |dialect| {
             let query = |meta: JsonPart| table("users").select("name").filter(meta.at("tags").contains(vec!["math"]));
             read(query).build(dialect)
@@ -378,6 +457,17 @@ fn documents() -> Vec<Case> {
              ['{\"b\":[1,2],\"a\":null}', '{\"b\":[1,2],\"a\":null}']",
         )
         .rows("Cyd"),
+        // SQLite has no form of a document that leaves the order of the keys out.
+        Case::new("JSON documents that are equal but for the order of their keys", |dialect| {
+            let document = |text: &str| value(rattlebell__json::parse(text).unwrap()).as_type::<rattlebell__json::Value>();
+            select(document("{\"a\": 1, \"b\": 2}").eq(document("{\"b\": 2, \"a\": 1}"))).build(dialect)
+        })
+        .postgres("select cast($1 as jsonb) = cast($2 as jsonb) ['{\"a\":1,\"b\":2}', '{\"b\":2,\"a\":1}']")
+        .mysql("select cast(? as json) = cast(? as json) ['{\"a\":1,\"b\":2}', '{\"b\":2,\"a\":1}']")
+        .mariadb("select json_normalize(?) = json_normalize(?) ['{\"a\":1,\"b\":2}', '{\"b\":2,\"a\":1}']")
+        .sqlite("select json(?) = json(?) ['{\"a\":1,\"b\":2}', '{\"b\":2,\"a\":1}']")
+        .rows("true")
+        .rows_on(Dialect::Sqlite, "false"),
     ]
 }
 
@@ -450,7 +540,8 @@ fn aggregates() -> Vec<Case> {
         Case::new("aggregates of some rows", |dialect| {
             let is_active = || Users::active().eq(true);
             let sum = Users::votes().sum().filter_rows(is_active()).filter_rows(Users::id().gt(1));
-            let columns = (count_rows().filter_rows(is_active()), sum, Users::votes().max().filter_rows(Users::id().gt(9)));
+            let most = Users::votes().max().filter_rows(Users::id().gt(9));
+            let columns = (star().count().filter_rows(is_active()), sum, most);
             table("users").select(columns).build(dialect)
         })
         .all(
@@ -522,14 +613,30 @@ fn windows() -> Vec<Case> {
         )
         .rows("NULL|Bob|Ada|Cyd|Bob|15|20\nAda|Cyd|Ada|Cyd|Cyd|20|10\nBob|NULL|Bob|Cyd|NULL|10|10"),
         Case::new("a window of all rows, and a value alone in it", |dialect| {
-            let texts = (count_rows().over(Window::new()), rattlebell__rattlevel_query::value("x").first_value());
+            let texts = (count_rows().over(Window::new()), value("x").first_value());
             table("users").select(texts).filter(col("id").eq(1)).build(dialect)
         })
         .all("select count(*) over (), first_value(?) over () from `users` where `id` = ? ['x', 1]")
         .postgres(
             "select count(*) over (), first_value(cast($1 as text)) over () from \"users\" where \"id\" = $2 ['x', 1]",
         )
+        .mariadb("select count(*) over (), first_value(?) over (order by null) from `users` where `id` = ? ['x', 1]")
         .rows("1|x"),
+        Case::new("ranks without an order", |dialect| {
+            let by_votes = Window::new().partition_by("votes");
+            let columns = (rank(), dense_rank(), percent_rank().eq(0.0), rank().over(by_votes));
+            table("users").select(columns).build(dialect)
+        })
+        .all(
+            "select rank() over (), dense_rank() over (), percent_rank() over () = ?, \
+             rank() over (partition by `votes`) from `users` [0]",
+        )
+        .mariadb(
+            "select rank() over (order by null), dense_rank() over (order by null), \
+             percent_rank() over (order by null) = ?, rank() over (partition by `votes` order by null) \
+             from `users` [0]",
+        )
+        .rows("1|1|true|1\n1|1|true|1\n1|1|true|1"),
         Case::new("a frame on a function that looks at none", |dialect| {
             let frame = Window::new().rows(FrameBound::PartitionStart, FrameBound::CurrentRow);
             select(row_number().over(frame)).build(dialect)

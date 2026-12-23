@@ -1,13 +1,13 @@
 #![dialect(Rust)]
 
-use std::lang::rust::native::{Eq, PartialEq};
+use std::lang::rust::native::{Eq, Hash, Ord, PartialEq, PartialOrd};
 
 use crate::dialect::{Dialect, Feature};
 use crate::error::BuildError;
 use crate::name::Name;
 use crate::tree::order::Order;
-use crate::tree::raw::{self, RawPart};
-use crate::tree::{Level, Node};
+use crate::tree::raw::{write_raw, RawPart};
+use crate::tree::{depth_over, expressions, Level, Node, Part, Tree, MAX_DEPTH};
 use crate::value::Value;
 use crate::writer::Writer;
 
@@ -16,29 +16,40 @@ const COMPOUND_NAME: &str = "combined";
 /// The name of one side of a union that has to stand as a table of its own.
 const SIDE_NAME: &str = "side";
 
-/// A query as plain data.
+/// A query, and the start of an insert, an update, or a delete of its table.
+///
+/// Each call that takes a list or a condition adds to what is there already. `build` answers the first
+/// thing the database has not or that has no meaning.
 #[derive(Debug, Clone, Default)]
-pub(crate) struct Select {
+pub struct Query {
     pub(crate) common_tables: Vec<CommonTable>,
     pub(crate) distinct: Distinct,
     /// What the query answers, or none for every column.
     pub(crate) columns: Vec<Selected>,
     pub(crate) source: Source,
     pub(crate) joins: Vec<Join>,
-    pub(crate) filters: Vec<Node>,
-    pub(crate) groups: Vec<Node>,
-    pub(crate) group_filters: Vec<Node>,
+    pub(crate) filters: Vec<Tree>,
+    pub(crate) groups: Vec<Tree>,
+    pub(crate) group_filters: Vec<Tree>,
     pub(crate) orders: Vec<Order>,
     pub(crate) limit: Option<u64>,
     pub(crate) offset: Option<u64>,
     pub(crate) lock: Option<RowLock>,
 }
 
+/// A query inside an expression or another query, no deeper than `MAX_DEPTH`: one that would be fails to build
+/// with `BuildError::TooDeep`.
+#[derive(Debug, Clone)]
+pub(crate) struct SubQuery {
+    query: Box<Query>,
+    depth: usize,
+}
+
 /// A query with a name, before the statement that reads it.
 #[derive(Debug, Clone)]
 pub(crate) struct CommonTable {
     pub(crate) name: String,
-    pub(crate) query: Select,
+    pub(crate) query: SubQuery,
     pub(crate) is_recursive: bool,
 }
 
@@ -48,13 +59,13 @@ pub(crate) enum Distinct {
     None,
     Rows,
     /// The first row of each group of equal values.
-    On(Vec<Node>),
+    On(Vec<Tree>),
 }
 
 /// An expression a query answers, with its name in the row. `Expr::alias` makes it.
 #[derive(Debug, Clone)]
 pub struct Selected {
-    pub(crate) node: Node,
+    pub(crate) expression: Tree,
     pub(crate) alias: Option<String>,
 }
 
@@ -73,9 +84,9 @@ pub(crate) enum Origin {
     None,
     Table(Name),
     Raw(Vec<RawPart>),
-    Query { query: Box<Select>, is_lateral: bool },
+    Query { query: SubQuery, is_lateral: bool },
     /// A query with others joined to it by set operators, from left to right.
-    Compound { first: Box<Select>, rest: Vec<(SetOperator, Select)> },
+    Compound { first: SubQuery, rest: Vec<(SetOperator, SubQuery)> },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -91,7 +102,7 @@ pub(crate) struct Join {
     pub(crate) kind: JoinKind,
     pub(crate) source: Source,
     /// None for a cross join.
-    pub(crate) condition: Option<Node>,
+    pub(crate) condition: Option<Tree>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -104,44 +115,69 @@ pub(crate) enum JoinKind {
 }
 
 /// A lock on the rows a query reads, until the end of its transaction.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct RowLock {
     pub(crate) strength: LockStrength,
     pub(crate) wait: LockWait,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(crate) enum LockStrength {
     Update,
     Share,
 }
 
 /// What happens at a row another transaction holds.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(crate) enum LockWait {
     Wait,
     SkipLocked,
     NoWait,
 }
 
-impl Select {
+impl SubQuery {
+    pub(crate) fn new(query: Query) -> SubQuery {
+        let depth = depth_over(&query.parts());
+        if depth > MAX_DEPTH {
+            let fault = Query { filters: vec![Tree::fault(BuildError::TooDeep)], ..Query::default() };
+            return SubQuery::new(fault);
+        }
+        SubQuery { query: Box::new(query), depth }
+    }
+
+    pub(super) fn depth(&self) -> usize {
+        self.depth
+    }
+
+    pub(super) fn is_limited(&self) -> bool {
+        self.query.is_limited()
+    }
+
+    /// Changes the query in a way that nests it no deeper.
+    pub(crate) fn change(&mut self, change: fn(&mut Query)) {
+        change(&mut self.query);
+    }
+
+    pub(super) fn write_in_parentheses(&self, writer: &mut Writer) -> Result<(), BuildError> {
+        writer.push_enclosed("(", ")", |writer| self.query.write(writer))
+    }
+
+    pub(super) fn write_as_table(&self, name: &str, writer: &mut Writer) -> Result<(), BuildError> {
+        self.query.write_as_table(name, writer)
+    }
+}
+
+impl Query {
     /// Whether the query is a union and nothing more than its order and its limit.
     pub(crate) fn is_plain_compound(&self) -> bool {
-        let has_more = !self.columns.is_empty()
-            || !self.joins.is_empty()
-            || !self.filters.is_empty()
-            || !self.groups.is_empty()
-            || !self.group_filters.is_empty()
-            || !matches!(self.distinct, Distinct::None)
-            || self.lock.is_some();
-        matches!(self.source.origin, Origin::Compound { .. }) && !has_more
+        let allowed = ["with", "order by", "limit", "offset"];
+        matches!(self.source.origin, Origin::Compound { .. }) && self.first_clause_beside(&allowed).is_none()
     }
 
     /// Whether the query is a union by `operator` alone, so that one more query by it joins the others.
     pub(crate) fn can_continue(&self, operator: SetOperator) -> bool {
-        let has_end = !self.orders.is_empty() || self.is_limited() || !self.common_tables.is_empty();
         match &self.source.origin {
-            Origin::Compound { rest, .. } if self.is_plain_compound() && !has_end => {
+            Origin::Compound { rest, .. } if self.first_clause_beside(&[]).is_none() => {
                 rest.iter().all(|(own, _)| *own == operator)
             }
             _ => false,
@@ -152,27 +188,79 @@ impl Select {
         self.limit.is_some() || self.offset.is_some()
     }
 
-    /// Whether the query can stand beside a set operator as it is.
-    fn is_side(&self) -> bool {
-        self.common_tables.is_empty()
-            && self.orders.is_empty()
-            && !self.is_limited()
-            && self.lock.is_none()
-            && !self.is_plain_compound()
+    /// The first clause of the query that is none of `allowed`, as SQL calls it.
+    pub(crate) fn first_clause_beside(&self, allowed: &[&'static str]) -> Option<&'static str> {
+        let clauses = [
+            ("with", !self.common_tables.is_empty()),
+            ("join", !self.joins.is_empty()),
+            ("where", !self.filters.is_empty()),
+            ("order by", !self.orders.is_empty()),
+            ("limit", self.limit.is_some()),
+            ("as", self.source.alias.is_some()),
+            ("select", !self.columns.is_empty()),
+            ("distinct", !matches!(self.distinct, Distinct::None)),
+            ("group by", !self.groups.is_empty()),
+            ("having", !self.group_filters.is_empty()),
+            ("offset", self.offset.is_some()),
+            ("for update", self.lock.is_some()),
+        ];
+        let is_due = |(clause, stands): &&(&'static str, bool)| *stands && !allowed.contains(clause);
+        clauses.iter().find(is_due).map(|(clause, _)| *clause)
     }
 
-    pub(crate) fn write_in_parentheses(&self, writer: &mut Writer) -> Result<(), BuildError> {
-        writer.push("(");
-        self.write(writer)?;
-        writer.push(")");
-        Ok(())
+    /// Gives each answered column a name that no other has, since MySQL and MariaDB take no two columns of one
+    /// name in a table. What a star or raw SQL answers is not known here and stays as it is.
+    pub(crate) fn name_columns_apart(&mut self) {
+        // A union has the names of its first query.
+        if self.is_plain_compound() {
+            if let Origin::Compound { first, .. } = &mut self.source.origin {
+                first.change(Query::name_columns_apart);
+            }
+            return;
+        }
+        let names: Vec<String> = self.columns.iter().filter_map(Selected::name).map(str::to_lowercase).collect();
+        let is_alone = |name: &str| names.iter().filter(|other| **other == name.to_lowercase()).count() == 1;
+        let mut free_names = (1..=usize::MAX).map(|index| format!("column_{}", index));
+        for selected in &mut self.columns {
+            let keeps_name = match selected.expression.root() {
+                _ if selected.alias.is_some() => true,
+                Node::Star(_) | Node::Raw(_) => true,
+                Node::Column(name) => is_alone(name.last()),
+                _ => false,
+            };
+            if !keeps_name {
+                selected.alias = free_names.find(|name| !names.contains(name));
+            }
+        }
+    }
+
+    /// Whether the query can stand beside a set operator as it is.
+    fn is_side(&self) -> bool {
+        let allowed = ["join", "where", "as", "select", "distinct", "group by", "having"];
+        self.first_clause_beside(&allowed).is_none() && !self.is_plain_compound()
+    }
+
+    fn parts(&self) -> Vec<Part<'_>> {
+        let distinct = match &self.distinct {
+            Distinct::On(keys) => keys.as_slice(),
+            Distinct::None | Distinct::Rows => &[],
+        };
+        let mut parts: Vec<Part<'_>> = self.common_tables.iter().map(|table| Part::Query(&table.query)).collect();
+        parts.extend(expressions(distinct));
+        parts.extend(self.columns.iter().map(|selected| Part::Expression(&selected.expression)));
+        parts.extend(self.source.origin.parts());
+        for join in &self.joins {
+            parts.extend(join.source.origin.parts());
+            parts.extend(join.condition.as_ref().map(Part::Expression));
+        }
+        parts.extend(expressions(&self.filters));
+        parts.extend(expressions(&self.groups));
+        parts.extend(expressions(&self.group_filters));
+        parts.extend(self.orders.iter().map(|order| Part::Expression(&order.expression)));
+        parts
     }
 
     pub(crate) fn write(&self, writer: &mut Writer) -> Result<(), BuildError> {
-        writer.nest(|writer| self.write_nested(writer))
-    }
-
-    fn write_nested(&self, writer: &mut Writer) -> Result<(), BuildError> {
         write_common_tables(&self.common_tables, writer)?;
         match &self.source.origin {
             Origin::Compound { first, rest } if self.is_plain_compound() => write_compound(first, rest, writer)?,
@@ -186,17 +274,23 @@ impl Select {
         }
     }
 
+    /// Writes a query of every row of this one, which is the table `name` in it.
+    pub(crate) fn write_as_table(&self, name: &str, writer: &mut Writer) -> Result<(), BuildError> {
+        writer.push_enclosed("select * from (", ")", |writer| self.write(writer))?;
+        writer.push_alias(name)
+    }
+
     /// The query from `select` to `having`.
     fn write_body(&self, writer: &mut Writer) -> Result<(), BuildError> {
         writer.push("select ");
         match &self.distinct {
             Distinct::None => {}
             Distinct::Rows => writer.push("distinct "),
-            Distinct::On(nodes) => {
+            Distinct::On(keys) => {
                 writer.require(Feature::DistinctOn)?;
-                writer.push("distinct on (");
-                writer.push_list(nodes, ", ", |node, writer| node.write(writer))?;
-                writer.push(") ");
+                writer.push_enclosed("distinct on (", ") ", |writer| {
+                    writer.push_list(keys, ", ", |key, writer| key.write(writer))
+                })?;
             }
         }
         match (self.columns.as_slice(), self.source.columns.as_slice()) {
@@ -220,9 +314,33 @@ impl Select {
         write_filters(" where ", &self.filters, writer)?;
         if !self.groups.is_empty() {
             writer.push(" group by ");
-            writer.push_list(&self.groups, ", ", |node, writer| node.write(writer))?;
+            writer.push_list(&self.groups, ", ", |group, writer| group.write(writer))?;
         }
         write_filters(" having ", &self.group_filters, writer)
+    }
+}
+
+impl Selected {
+    /// The name of the column in the rows, where the query says it.
+    fn name(&self) -> Option<&str> {
+        match (&self.alias, self.expression.root()) {
+            (Some(alias), _) => Some(alias),
+            (None, Node::Column(name)) => Some(name.last()),
+            (None, _) => None,
+        }
+    }
+}
+
+impl Origin {
+    fn parts(&self) -> Vec<Part<'_>> {
+        match self {
+            Origin::None | Origin::Table(_) => Vec::new(),
+            Origin::Raw(parts) => parts.iter().flat_map(RawPart::parts).collect(),
+            Origin::Query { query, .. } => vec![Part::Query(query)],
+            Origin::Compound { first, rest } => {
+                std::iter::once(first).chain(rest.iter().map(|(_, query)| query)).map(Part::Query).collect()
+            }
+        }
     }
 }
 
@@ -232,7 +350,7 @@ impl Source {
         match &self.origin {
             Origin::None => {}
             Origin::Table(name) => writer.push_name(name)?,
-            Origin::Raw(parts) => raw::write_parts(parts, writer)?,
+            Origin::Raw(parts) => write_raw(parts, writer)?,
             Origin::Query { query, is_lateral } => {
                 if *is_lateral {
                     writer.require(Feature::LateralJoin)?;
@@ -241,17 +359,11 @@ impl Source {
                 query.write_in_parentheses(writer)?;
             }
             Origin::Compound { first, rest } => {
-                writer.push("(");
-                write_compound(first, rest, writer)?;
-                writer.push(")");
+                writer.push_enclosed("(", ")", |writer| write_compound(first, rest, writer))?;
                 alias = alias.or(Some(COMPOUND_NAME));
             }
         }
-        if let Some(alias) = alias {
-            writer.push(" as ");
-            writer.push_part(alias)?;
-        }
-        Ok(())
+        alias.map_or(Ok(()), |alias| writer.push_alias(alias))
     }
 }
 
@@ -295,8 +407,8 @@ impl RowLock {
 
 /// The queries of a union without parentheses around it, as the body of a recursive query needs it.
 fn write_compound(
-    first: &Select,
-    rest: &[(SetOperator, Select)],
+    first: &SubQuery,
+    rest: &[(SetOperator, SubQuery)],
     writer: &mut Writer,
 ) -> Result<(), BuildError> {
     write_side(first, writer)?;
@@ -314,14 +426,8 @@ fn write_compound(
 
 /// One query of a union. SQLite takes no parentheses there, so one with an order, a limit, or a union of
 /// its own is read as a table.
-fn write_side(query: &Select, writer: &mut Writer) -> Result<(), BuildError> {
-    if query.is_side() {
-        return query.write(writer);
-    }
-    writer.push("select * from ");
-    query.write_in_parentheses(writer)?;
-    writer.push(" as ");
-    writer.push_part(SIDE_NAME)
+fn write_side(side: &SubQuery, writer: &mut Writer) -> Result<(), BuildError> {
+    if side.query.is_side() { side.query.write(writer) } else { side.query.write_as_table(SIDE_NAME, writer) }
 }
 
 pub(crate) fn write_common_tables(tables: &[CommonTable], writer: &mut Writer) -> Result<(), BuildError> {
@@ -341,24 +447,20 @@ pub(crate) fn write_common_tables(tables: &[CommonTable], writer: &mut Writer) -
 
 pub(crate) fn write_selected(columns: &[Selected], writer: &mut Writer) -> Result<(), BuildError> {
     writer.push_list(columns, ", ", |selected, writer| {
-        selected.node.write(writer)?;
-        if let Some(alias) = &selected.alias {
-            writer.push(" as ");
-            writer.push_part(alias)?;
-        }
-        Ok(())
+        selected.expression.write(writer)?;
+        selected.alias.as_ref().map_or(Ok(()), |alias| writer.push_alias(alias))
     })
 }
 
 /// Writes `keyword` and the conditions, which all have to hold, or nothing where there is none.
-pub(crate) fn write_filters(keyword: &str, filters: &[Node], writer: &mut Writer) -> Result<(), BuildError> {
+pub(crate) fn write_filters(keyword: &str, filters: &[Tree], writer: &mut Writer) -> Result<(), BuildError> {
     if filters.is_empty() {
         return Ok(());
     }
     writer.push(keyword);
     // One alone needs no parentheses, whatever it is.
     let minimum = if filters.len() == 1 { Level::Any } else { Level::Not };
-    writer.push_list(filters, " and ", |filter, writer| filter.write_at(minimum, writer))
+    writer.push_chain(filters, " and ", &|filter: &Tree, writer: &mut Writer| filter.write_at(minimum, writer))
 }
 
 pub(crate) fn write_orders(orders: &[Order], writer: &mut Writer) -> Result<(), BuildError> {

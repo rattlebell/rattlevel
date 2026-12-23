@@ -1,13 +1,15 @@
 //! The three kinds of pages, and the tokens of cursors.
 
+use rattlebell__base64::URL_SAFE_NO_PAD;
 use rattlebell__datetime::parse_rfc3339;
 use rattlebell__rattlevel_query::{
-    col, table, Columns, Cursors, Date, Decimal, Dialect, Expr, FromValue, Keyset, Page, PageError, Query, Row,
-    RowError, Statement, ToValue, Uuid, Value,
+    col, table, Cursors, Date, Decimal, Dialect, Expr, FromValue, Keyset, Page, PageError, Query, Row, RowError,
+    Statement, Time, ToValue, Uuid, Value,
 };
+use rattlebell__timezone::LocalDateTime;
 
 use crate::rattlevel_query::case::{Case, DIALECTS};
-use crate::rattlevel_query::fixture::Posts;
+use crate::rattlevel_query::fixture::{decimal, row, Posts};
 
 pub fn run() {
     numbered_pages();
@@ -99,12 +101,6 @@ fn post(id: i64, likes: i32) -> Row {
     row(vec![("id", Value::BigInt(id)), ("likes", Value::Int(likes))])
 }
 
-fn row(cells: Vec<(&str, Value)>) -> Row {
-    let (names, values): (Vec<String>, Vec<Value>) =
-        cells.into_iter().map(|(name, value)| (String::from(name), value)).unzip();
-    Row::new(Columns::new(names), values).unwrap()
-}
-
 fn numbered_pages() {
     let page = table("posts").paginate(2, 2).unwrap().finish(vec!["c", "d"], 5);
     assert_eq!((page.page(), page.per_page(), page.total(), page.last_page(), page.has_more()), (2, 2, 5, 3, true));
@@ -146,6 +142,7 @@ fn refused_pages() {
     assert_eq!(by_cursor(table("posts"), by_likes(), 0), PageError::EmptyPage);
     assert_eq!(by_cursor(table("posts").limit(5), by_likes(), 2), PageError::OwnLimit);
     assert_eq!(by_cursor(table("posts").order_by("id"), by_likes(), 2), PageError::OwnOrder);
+    assert_eq!(by_cursor(table("posts").distinct_on("user_id"), by_likes(), 2), PageError::DistinctOn);
     assert_eq!(by_cursor(table("posts"), Keyset::new(), 2), PageError::InvalidKeyset);
     assert_eq!(by_cursor(table("posts"), Keyset::new().ascending(Posts::id() + 1), 2), PageError::InvalidKeyset);
 }
@@ -171,20 +168,23 @@ fn walk_by_cursor() {
     assert_eq!((empty.previous(), empty.next(), empty.has_more()), (None, None, false));
 }
 
-/// The parameters of the page behind `key`, once by its token and once as a plain comparison.
 fn keys_of_each_type() {
-    fn check<T: FromValue + ToValue + 'static>(key: T) {
-        let column = || Expr::<T>::column("key");
-        let keyset = Keyset::new().ascending(column());
-        let pages = || table("rows").cursor_paginate(&keyset, 1, None).unwrap();
-        let rows = || vec![row(vec![("key", key.to_value().unwrap())]), row(vec![("key", Value::Null)])];
-        let token = pages().finish(rows()).unwrap();
+    /// Compares the page behind `key`, which the database answers as `answered`, with that of a plain comparison.
+    fn check_answered<T: FromValue + ToValue + 'static>(key: T, answered: Value) {
+        let keyset = Keyset::new().ascending(Expr::<T>::column("key"));
+        let rows = vec![row(vec![("key", answered)]), row(vec![("key", Value::Null)])];
+        let first = table("rows").cursor_paginate(&keyset, 1, None).unwrap().finish(rows).unwrap();
         for dialect in DIALECTS {
-            let next = table("rows").cursor_paginate(&keyset, 1, token.next()).unwrap().rows().build(dialect);
+            let next = table("rows").cursor_paginate(&keyset, 1, first.next()).unwrap().rows().build(dialect);
             let same = col("key").gt(key.to_value().unwrap());
             let same = table("rows").filter(same).order_by("key").limit(2).build(dialect);
             assert_eq!(next, same);
         }
+    }
+
+    fn check<T: FromValue + ToValue + 'static>(key: T) {
+        let answered = key.to_value().unwrap();
+        check_answered(key, answered);
     }
 
     check(true);
@@ -194,12 +194,18 @@ fn keys_of_each_type() {
     check(0.1f64);
     check(-1e300f64);
     check(0.1f32);
-    check(Decimal::parse("12.5").unwrap());
-    check(Decimal::parse("-7").unwrap());
+    check(decimal("12.5"));
+    check(decimal("-7"));
     check(String::from("it's \"\\ \u{1f980}\n"));
     check(Uuid::from_bytes([7; 16]));
     check(Date::new(2026, 2, 28).unwrap());
+    check(Time::new(23, 59, 59, 999_999_000).unwrap());
+    check(LocalDateTime::new(2026, 2, 28, 23, 59, 59, 0).unwrap());
     check(parse_rfc3339("2026-02-28T23:59:59.999999Z").unwrap());
+    // PostgreSQL has a `u64` as a numeric, and SQLite an instant as a text.
+    check_answered(u64::MAX - 1, Value::Decimal(decimal("18446744073709551614")));
+    let instant = parse_rfc3339("2026-02-28T04:05:06.07Z").unwrap();
+    check_answered(instant, Value::Text(String::from("2026-02-28 04:05:06.070000")));
 }
 
 fn refused_keys() {
@@ -209,7 +215,15 @@ fn refused_keys() {
         table("rows").cursor_paginate(&keyset, 1, None).unwrap().finish(rows).unwrap_err()
     };
     let unfit = PageError::UnfitKey { column: String::from("key") };
-    for key in [Value::Null, Value::Bytes(vec![1]), Value::UnsignedBigInt(u64::MAX), Value::Double(f64::INFINITY)] {
+    let keys = [
+        Value::Null,
+        Value::Bytes(vec![1]),
+        Value::Double(f64::INFINITY),
+        // The statement of the next page could not bind these in every database.
+        Value::Text(String::from("a\0b")),
+        Value::Decimal(decimal(&"9".repeat(66))),
+    ];
+    for key in keys {
         assert_eq!(finish(key), unfit);
     }
     assert_eq!(finish(Value::Text("a".repeat(5_000))), PageError::TokenTooLong);
@@ -249,7 +263,19 @@ fn hostile_tokens() {
     invalid(number_keys, forged.next().unwrap());
 
     // Where the type is a text, the value is a parameter as every other.
-    let statement: Statement = read(text_keys, forged.next().unwrap()).unwrap().unwrap();
+    let text_token = forged.next().unwrap();
+    let statement: Statement = read(text_keys.clone(), text_token).unwrap().unwrap();
     assert_eq!(statement.text(), "select * from `posts` where `id` > ? order by `id` asc limit ?");
     assert_eq!(statement.parameters().len(), 2);
+
+    // A value of the right type that a database would refuse in the statement.
+    let forge = |token: &str, value: &str| {
+        let document = String::from_utf8(URL_SAFE_NO_PAD.decode(token).unwrap()).unwrap();
+        URL_SAFE_NO_PAD.encode(document.replace("1 or 1 = 1", value).as_bytes())
+    };
+    assert!(read(text_keys.clone(), &forge(text_token, "2")).is_ok());
+    invalid(text_keys, &forge(text_token, "a\\u0000b"));
+    let decimal_keys = Keyset::new().ascending(Expr::<Decimal>::column("id"));
+    assert!(read(decimal_keys.clone(), &forge(text_token, "2")).is_ok());
+    invalid(decimal_keys, &forge(text_token, &"9".repeat(66)));
 }

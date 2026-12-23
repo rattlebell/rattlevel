@@ -1,30 +1,31 @@
 #![dialect(Rust)]
 
-use crate::dialect::Dialect;
+use crate::dialect::{Dialect, Feature};
 use crate::error::BuildError;
-use crate::tree::raw;
-use crate::tree::select::Select;
-use crate::tree::{Arithmetic, Comparison, Level, Node};
+use crate::tree::query::SubQuery;
+use crate::tree::raw::write_raw;
+use crate::tree::{Arithmetic, Comparison, Division, Level, Node, Tree};
 use crate::value::Value;
-use crate::writer::Writer;
+use crate::writer::{Writer, NEW_ROW};
 
 /// How the operands of one comparison are written.
 #[derive(Clone, Copy)]
 enum OperandForm {
     /// As they are.
     Plain,
-    /// One is a JSON document, so each is brought into one form, in which equal documents are equal.
+    /// One is a JSON document, so each is brought into one form, in which equal documents are equal. On SQLite
+    /// that is their text without blanks.
     Document,
     /// All are values whose type PostgreSQL would infer, and none gives it a type to infer.
     Typeless,
 }
 
 impl OperandForm {
-    fn of(operands: &[&Node]) -> OperandForm {
-        if operands.iter().any(|operand| matches!(operand, Node::Value(Value::Json(_)))) {
+    fn of(operands: &[&Tree]) -> OperandForm {
+        if operands.iter().any(|operand| matches!(operand.root(), Node::Value(Value::Json(_)))) {
             return OperandForm::Document;
         }
-        if operands.iter().all(|operand| matches!(operand, Node::Value(Value::Text(_) | Value::Null))) {
+        if operands.iter().all(|operand| matches!(operand.root(), Node::Value(Value::Text(_) | Value::Null))) {
             return OperandForm::Typeless;
         }
         OperandForm::Plain
@@ -46,26 +47,31 @@ impl Node {
             | Node::Like { .. }
             | Node::Matches(_) => Level::Comparison,
             Node::Json(read) => read.level(),
-            Node::Arithmetic { .. } | Node::Negate(_) => Level::Operator,
-            Node::Call { function, .. } => function.level(),
-            _ => Level::Atom,
+            Node::Arithmetic { .. } | Node::Negate(_) | Node::Concatenation(_) => Level::Operator,
+            Node::Column(_)
+            | Node::Star(_)
+            | Node::Value(_)
+            | Node::Fault(_)
+            | Node::Exists(_)
+            | Node::Query(_)
+            | Node::Call { .. }
+            | Node::Aggregate(_)
+            | Node::Window(_)
+            | Node::Case { .. }
+            | Node::DatePart { .. }
+            | Node::Relevance(_)
+            | Node::Incoming(_) => Level::Atom,
         }
     }
+}
 
+impl Tree {
     /// Writes the expression, in parentheses if it is looser than `minimum`.
     pub(crate) fn write_at(&self, minimum: Level, writer: &mut Writer) -> Result<(), BuildError> {
-        if self.level() >= minimum {
+        if self.root().level() >= minimum {
             return self.write(writer);
         }
-        writer.push("(");
-        self.write(writer)?;
-        writer.push(")");
-        Ok(())
-    }
-
-    /// Writes the expression for a place of its own, such as an item of a list.
-    pub(crate) fn write(&self, writer: &mut Writer) -> Result<(), BuildError> {
-        writer.nest(|writer| self.write_nested(writer))
+        writer.push_enclosed("(", ")", |writer| self.write(writer))
     }
 
     /// Writes the only operand of a construct from which PostgreSQL cannot infer a type.
@@ -73,8 +79,9 @@ impl Node {
         write_operand(self, OperandForm::of(&[self]), writer)
     }
 
-    fn write_nested(&self, writer: &mut Writer) -> Result<(), BuildError> {
-        match self {
+    /// Writes the expression for a place of its own, such as an item of a list.
+    pub(crate) fn write(&self, writer: &mut Writer) -> Result<(), BuildError> {
+        match self.root() {
             Node::Column(name) => writer.push_name(name),
             Node::Star(None) => {
                 writer.push("*");
@@ -87,29 +94,24 @@ impl Node {
             }
             Node::Value(value) => writer.push_value(value),
             Node::Fault(error) => Err(error.clone()),
-            Node::Raw(parts) => raw::write_parts(parts, writer),
-            Node::Not(node) => write_not(node, writer),
-            Node::All(nodes) if nodes.is_empty() => {
+            Node::Raw(parts) => write_raw(parts, writer),
+            Node::Not(tree) => write_not(tree, writer),
+            Node::All(trees) if trees.is_empty() => {
                 writer.push("1 = 1");
                 Ok(())
             }
-            Node::All(nodes) => writer.push_list(nodes, " and ", |node, writer| node.write_at(Level::Not, writer)),
-            Node::Any(nodes) if nodes.is_empty() => {
+            Node::All(trees) => write_chain(trees, " and ", Level::Not, writer),
+            Node::Any(trees) if trees.is_empty() => {
                 writer.push("1 = 0");
                 Ok(())
             }
-            Node::Any(nodes) => writer.push_list(nodes, " or ", |node, writer| node.write_at(Level::All, writer)),
-            Node::Compare { operator, left, right } => {
-                write_pair(left, operator.text(), right, writer)
-            }
+            Node::Any(trees) => write_chain(trees, " or ", Level::All, writer),
+            Node::Compare { operator, left, right } => write_pair(left, operator.text(), right, writer),
             Node::Distinct { left, right } if writer.dialect().is_mysql_like() => {
-                writer.push("not (");
-                write_pair(left, "<=>", right, writer)?;
-                writer.push(")");
-                Ok(())
+                writer.push_enclosed("not (", ")", |writer| write_pair(left, "<=>", right, writer))
             }
             Node::Distinct { left, right } => write_pair(left, "is distinct from", right, writer),
-            Node::IsNull(node) => write_is_null(node, "is null", writer),
+            Node::IsNull(tree) => write_is_null(tree, "is null", writer),
             Node::Between { value, low, high } => {
                 let form = OperandForm::of(&[value, low, high]);
                 write_operand(value, form, writer)?;
@@ -126,16 +128,13 @@ impl Node {
             }
             Node::Query(query) => query.write_in_parentheses(writer),
             Node::Like { text, pattern } => pattern.write(text, writer),
-            Node::Arithmetic { operator, left, right } => {
-                left.write_at(Level::Atom, writer)?;
-                writer.push(&format!(" {} ", operator.text(writer.dialect())));
-                right.write_at(Level::Atom, writer)
-            }
-            Node::Negate(node) => {
+            Node::Arithmetic { operator, left, right } => write_arithmetic(*operator, left, right, writer),
+            Node::Negate(tree) => {
                 writer.push("-");
-                node.write_at(Level::Atom, writer)
+                tree.write_at(Level::Atom, writer)
             }
             Node::Call { function, arguments } => function.write(arguments, writer),
+            Node::Concatenation(texts) => write_concatenation(texts, writer),
             Node::Aggregate(aggregate) => aggregate.write(writer),
             Node::Window(call) => call.write(writer),
             Node::Case { branches, otherwise } => write_case(branches, otherwise.as_deref(), writer),
@@ -161,75 +160,90 @@ impl Comparison {
     }
 }
 
-impl Arithmetic {
-    fn text(self, dialect: Dialect) -> &'static str {
-        match self {
-            Arithmetic::Add => "+",
-            Arithmetic::Subtract => "-",
-            Arithmetic::Multiply => "*",
-            // `/` of two integers gives a decimal there, and an integer in the others.
-            Arithmetic::DivideWhole if dialect.is_mysql_like() => "div",
-            Arithmetic::Divide | Arithmetic::DivideWhole => "/",
-            Arithmetic::Remainder => "%",
-        }
-    }
+/// Writes conditions with `operator` between them, each in parentheses if it is looser than `minimum`.
+fn write_chain(trees: &[Tree], operator: &str, minimum: Level, writer: &mut Writer) -> Result<(), BuildError> {
+    writer.push_chain(trees, operator, &|tree: &Tree, writer: &mut Writer| tree.write_at(minimum, writer))
 }
 
-/// Writes the opposite of `node`.
-fn write_not(node: &Node, writer: &mut Writer) -> Result<(), BuildError> {
-    match node {
-        Node::IsNull(node) => write_is_null(node, "is not null", writer),
+/// Writes the two numbers with their operator, or the function a database has in its place.
+fn write_arithmetic(
+    operator: Arithmetic,
+    left: &Tree,
+    right: &Tree,
+    writer: &mut Writer,
+) -> Result<(), BuildError> {
+    let (before, between, after) = match (operator, writer.dialect()) {
+        (Arithmetic::Add, _) => ("", " + ", ""),
+        (Arithmetic::Subtract, _) => ("", " - ", ""),
+        (Arithmetic::Multiply, _) => ("", " * ", ""),
+        // `/` keeps the fraction of a sum of integers on PostgreSQL, and that of integers on MySQL and MariaDB.
+        (Arithmetic::Divide(Division::Whole), Dialect::Postgres) => ("div(", ", ", ")"),
+        (Arithmetic::Divide(Division::Whole), Dialect::MySql | Dialect::MariaDb) => ("", " div ", ""),
+        // SQLite holds a decimal without a fraction as an integer, and divides it as one.
+        (Arithmetic::Divide(Division::Fractional), Dialect::Sqlite) => ("cast(", " as real) / ", ""),
+        (Arithmetic::Divide(_), _) => ("", " / ", ""),
+        // PostgreSQL has no `%` of floats.
+        (Arithmetic::Remainder(Division::Fractional), Dialect::Postgres) => {
+            ("cast(", " as numeric) % cast(", " as numeric)")
+        }
+        // `%` of SQLite cuts both numbers to integers first.
+        (Arithmetic::Remainder(Division::Fractional), Dialect::Sqlite) => {
+            return writer.require(Feature::FractionalRemainder);
+        }
+        (Arithmetic::Remainder(_), _) => ("", " % ", ""),
+    };
+    writer.push(before);
+    left.write_at(Level::Atom, writer)?;
+    writer.push(between);
+    right.write_at(Level::Atom, writer)?;
+    writer.push(after);
+    Ok(())
+}
+
+/// Writes the opposite of `tree`.
+fn write_not(tree: &Tree, writer: &mut Writer) -> Result<(), BuildError> {
+    match tree.root() {
+        Node::IsNull(tree) => write_is_null(tree, "is not null", writer),
         Node::In { value, items } => write_in(value, "not in", items, writer),
         Node::InQuery { value, query } => write_in_query(value, "not in", query, writer),
-        node => {
-            // The parentheses always stand, because a mode of MySQL lets `not` bind tighter than `=`.
-            writer.push("not (");
-            node.write(writer)?;
-            writer.push(")");
-            Ok(())
-        }
+        // The parentheses always stand, because a mode of MySQL lets `not` bind tighter than `=`.
+        _ => writer.push_enclosed("not (", ")", |writer| tree.write(writer)),
     }
 }
 
-fn write_is_null(node: &Node, test: &str, writer: &mut Writer) -> Result<(), BuildError> {
-    node.write_alone(writer)?;
+fn write_is_null(tree: &Tree, test: &str, writer: &mut Writer) -> Result<(), BuildError> {
+    tree.write_alone(writer)?;
     writer.push(&format!(" {}", test));
     Ok(())
 }
 
-fn write_in(value: &Node, test: &str, items: &[Node], writer: &mut Writer) -> Result<(), BuildError> {
-    let operands: Vec<&Node> = std::iter::once(value).chain(items).collect();
+fn write_in(value: &Tree, test: &str, items: &[Tree], writer: &mut Writer) -> Result<(), BuildError> {
+    let operands: Vec<&Tree> = std::iter::once(value).chain(items).collect();
     let form = OperandForm::of(&operands);
     write_operand(value, form, writer)?;
-    writer.push(&format!(" {} (", test));
-    writer.push_list(items, ", ", |item, writer| write_operand(item, form, writer))?;
-    writer.push(")");
-    Ok(())
+    writer.push_enclosed(&format!(" {} (", test), ")", |writer| {
+        writer.push_list(items, ", ", |item, writer| write_operand(item, form, writer))
+    })
 }
 
-fn write_in_query(value: &Node, test: &str, query: &Select, writer: &mut Writer) -> Result<(), BuildError> {
+fn write_in_query(value: &Tree, test: &str, query: &SubQuery, writer: &mut Writer) -> Result<(), BuildError> {
     value.write_at(Level::Operator, writer)?;
     writer.push(&format!(" {} ", test));
     // MySQL and MariaDB refuse a limit in the query of an `in` itself.
     if writer.dialect().is_mysql_like() && query.is_limited() {
-        writer.push("(select * from ");
-        query.write_in_parentheses(writer)?;
-        writer.push(" as ");
-        writer.push_part("limited")?;
-        writer.push(")");
-        return Ok(());
+        return writer.push_enclosed("(", ")", |writer| query.write_as_table("limited", writer));
     }
     query.write_in_parentheses(writer)
 }
 
-fn write_pair(left: &Node, operator: &str, right: &Node, writer: &mut Writer) -> Result<(), BuildError> {
+fn write_pair(left: &Tree, operator: &str, right: &Tree, writer: &mut Writer) -> Result<(), BuildError> {
     let form = OperandForm::of(&[left, right]);
     write_operand(left, form, writer)?;
     writer.push(&format!(" {} ", operator));
     write_operand(right, form, writer)
 }
 
-fn write_operand(operand: &Node, form: OperandForm, writer: &mut Writer) -> Result<(), BuildError> {
+fn write_operand(operand: &Tree, form: OperandForm, writer: &mut Writer) -> Result<(), BuildError> {
     let (before, after) = match (form, writer.dialect()) {
         (OperandForm::Document, Dialect::Postgres) => ("cast(", " as jsonb)"),
         (OperandForm::Document, Dialect::MySql) => ("cast(", " as json)"),
@@ -238,15 +252,24 @@ fn write_operand(operand: &Node, form: OperandForm, writer: &mut Writer) -> Resu
         (OperandForm::Typeless, Dialect::Postgres) => ("cast(", " as text)"),
         _ => return operand.write_at(Level::Operator, writer),
     };
-    writer.push(before);
-    operand.write(writer)?;
-    writer.push(after);
-    Ok(())
+    writer.push_enclosed(before, after, |writer| operand.write(writer))
+}
+
+/// `concat` of PostgreSQL and SQLite leaves NULL out, so both take `||`.
+fn write_concatenation(texts: &[Tree], writer: &mut Writer) -> Result<(), BuildError> {
+    if writer.dialect().is_mysql_like() {
+        return writer.push_enclosed("concat(", ")", |writer| {
+            writer.push_list(texts, ", ", |text, writer| text.write(writer))
+        });
+    }
+    writer.push_chain(texts, " || ", &|text: &Tree, writer: &mut Writer| {
+        writer.push_enclosed("cast(", " as text)", |writer| text.write(writer))
+    })
 }
 
 fn write_case(
-    branches: &[(Node, Node)],
-    otherwise: Option<&Node>,
+    branches: &[(Tree, Tree)],
+    otherwise: Option<&Tree>,
     writer: &mut Writer,
 ) -> Result<(), BuildError> {
     writer.push("case");
@@ -265,13 +288,13 @@ fn write_case(
 }
 
 fn write_incoming(column: &str, writer: &mut Writer) -> Result<(), BuildError> {
-    if writer.dialect() == Dialect::MariaDb {
-        writer.push("values(");
-        writer.push_part(column)?;
-        writer.push(")");
-        return Ok(());
+    match writer.dialect() {
+        Dialect::Postgres | Dialect::Sqlite => writer.push("excluded."),
+        Dialect::MySql => {
+            writer.push_part(NEW_ROW)?;
+            writer.push(".");
+        }
+        Dialect::MariaDb => return writer.push_enclosed("values(", ")", |writer| writer.push_part(column)),
     }
-    // `new` is the name an insert of this package gives the row on MySQL.
-    writer.push(if writer.dialect() == Dialect::MySql { "`new`." } else { "excluded." });
     writer.push_part(column)
 }

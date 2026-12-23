@@ -1,7 +1,7 @@
 // Holds each program in tests/refused to the errors its comments name, with no argument: a line that ends in
-// `//~ <text>` is refused with an error that holds the text, and no other line is refused. So what a type of a package
-// keeps out stays out. Each program builds in place of src/main.rt, with the dependencies of the test program, in a
-// folder below tests/.rattlebell, which no commit holds. Exit 0 is a pass.
+// `//~ <text>` is refused, by errors that all hold the text, and no other line is refused. So what a type of a package
+// keeps out stays out. Each program builds in place of src/main.rt, with the dependencies of the test program and their
+// lock, in a folder below tests/.rattlebell, which no commit holds. Exit 0 is a pass.
 import { spawnSync } from "node:child_process";
 import { copyFileSync, globSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
@@ -18,27 +18,27 @@ const runBell = (...command) => {
   return { hasPassed: run.status === 0, output: run.stdout + run.stderr };
 };
 
-/** Makes the folder of the project, whose path dependencies lie two folders further away. */
+/** Copies a manifest or a lock of the test program into the project, which lies two folders further below. */
+const copyWithMovedPaths = (file) => {
+  const movePath = (key, value) => (key === "path" ? join("../..", value) : value);
+  const content = JSON.parse(readFileSync(join(tests, file), "utf8"), movePath);
+  writeFileSync(join(project, file), `${JSON.stringify(content, null, 2)}\n`);
+};
+
 const prepareProject = () => {
   rmSync(project, { recursive: true, force: true });
   mkdirSync(join(project, "src"), { recursive: true });
-  const manifest = JSON.parse(readFileSync(join(tests, "rattlebell.json"), "utf8"));
-  for (const wanted of Object.values(manifest.dependencies)) {
-    if (wanted.path) wanted.path = join("../..", wanted.path);
-  }
-  writeFileSync(join(project, "rattlebell.json"), JSON.stringify(manifest, null, 2));
-  for (const install of [runBell("toolchain", "install"), runBell("install")]) {
+  copyWithMovedPaths("rattlebell.json");
+  copyWithMovedPaths("rattlebell.lock");
+  for (const command of [["toolchain", "install"], ["install"]]) {
+    const install = runBell(...command, "--frozen-lockfile");
     if (!install.hasPassed) throw new Error(`the install failed in ${project}:\n${install.output}`);
   }
 };
 
-/** The errors of the compiler by the number of their line, each as its message. */
 const readErrors = (output) => {
-  const errors = new Map();
-  for (const [, message, line] of output.matchAll(/^error: (.*)\n +--> .*\/src\/main\.rt:(\d+):\d+$/gm)) {
-    errors.set(Number(line), [...(errors.get(Number(line)) ?? []), message]);
-  }
-  return errors;
+  const found = output.matchAll(/^error: (.*)\n +--> .*\/src\/main\.rt:(\d+):\d+$/gm);
+  return [...found].map(([, message, line]) => ({ line: Number(line), message }));
 };
 
 /** The texts the comments of a program name, by the number of their line. */
@@ -55,12 +55,15 @@ const findFaults = (file) => {
   const errors = readErrors(build.output);
   if (due.size === 0) return [`${file}: names no error`];
   if (build.hasPassed) return [`${file}: builds`];
-  if (errors.size === 0) return [`${file}: fails without an error in the program:\n${build.output}`];
-  const missing = [...due].filter(([line, text]) => !(errors.get(line) ?? []).some((error) => error.includes(text)));
-  const unexpected = [...errors].filter(([line]) => !due.has(line));
+  if (errors.length === 0) return [`${file}: fails without an error in the program:\n${build.output}`];
+  const missing = [...due].filter(([dueLine]) => !errors.some(({ line }) => line === dueLine));
+  const unexpected = errors.filter(({ line, message }) => !due.has(line) || !message.includes(due.get(line)));
   return [
-    ...missing.map(([line, text]) => `${file}:${line}: not refused with "${text}", but with ${JSON.stringify(errors.get(line) ?? [])}`),
-    ...unexpected.map(([line, messages]) => `${file}:${line}: refused with ${JSON.stringify(messages)}`),
+    ...missing.map(([line, text]) => `${file}:${line}: not refused with "${text}"`),
+    ...unexpected.map(({ line, message }) => {
+      const dueText = due.has(line) ? `, and due is "${due.get(line)}"` : "";
+      return `${file}:${line}: refused with "${message}"${dueText}`;
+    }),
   ];
 };
 

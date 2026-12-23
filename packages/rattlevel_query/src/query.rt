@@ -2,12 +2,12 @@
 
 use crate::dialect::Dialect;
 use crate::error::BuildError;
-use crate::expression::{count_rows, Expr, ExprList, Operand, OrderList, SelectList};
+use crate::expression::{count_rows, value, Expr, ExprList, Operand, OrderList, SelectList};
 use crate::tree::{
-    CommonTable, Distinct, Join, JoinKind, LockStrength, LockWait, Node, Origin, RowLock, Select, SetOperator,
-    Source,
+    CommonTable, Distinct, Join, JoinKind, LockStrength, LockWait, Node, Origin, Query, RowLock, SetOperator, Source,
+    SubQuery, Tree,
 };
-use crate::writer::{Statement, Writer};
+use crate::writer::Statement;
 
 mod assignment;
 mod change;
@@ -27,18 +27,9 @@ pub use update::Update;
 /// The name of a query whose rows an aggregate reads as a table.
 const AGGREGATED_NAME: &str = "aggregated";
 
-/// A query, and the start of an insert, an update, or a delete of its table.
-///
-/// Each call that takes a list or a condition adds to what is there already. `build` answers the first
-/// thing the database has not or that has no meaning.
-#[derive(Debug, Clone, Default)]
-pub struct Query {
-    select: Select,
-}
-
 /// A query of `source`: a table by its name, a `Table`, or a `Source`.
 pub fn table(source: impl IntoSource) -> Query {
-    Query { select: Select { source: source.into_source(), ..Select::default() } }
+    Query { source: source.into_source(), ..Query::default() }
 }
 
 /// A query of expressions alone, which answers one row.
@@ -48,32 +39,32 @@ pub fn select(columns: impl SelectList) -> Query {
 
 /// Whether `query` answers a row.
 pub fn exists(query: Query) -> Expr<bool> {
-    Expr::of(Node::Exists(Box::new(query.select)))
+    Expr::of(Node::Exists(SubQuery::new(query)))
 }
 
 impl Query {
     /// Answers `columns`, and not every column of the source.
     pub fn select(mut self, columns: impl SelectList) -> Query {
-        self.select.columns.extend(columns.into_all_selected());
+        self.columns.extend(columns.into_all_selected());
         self
     }
 
     /// Answers equal rows once.
     pub fn distinct(mut self) -> Query {
-        self.select.distinct = Distinct::Rows;
+        self.distinct = Distinct::Rows;
         self
     }
 
     /// Answers of the rows with equal `keys` the first in the order, which has to start with `keys`.
     /// PostgreSQL alone has it.
     pub fn distinct_on(mut self, keys: impl ExprList) -> Query {
-        self.select.distinct = Distinct::On(into_nodes(keys));
+        self.distinct = Distinct::On(into_trees(keys));
         self
     }
 
     /// Reads the rows alone for which `condition` holds.
     pub fn filter(mut self, condition: impl Operand<bool>) -> Query {
-        push_condition(&mut self.select.filters, condition);
+        push_condition(&mut self.filters, condition);
         self
     }
 
@@ -100,43 +91,43 @@ impl Query {
 
     /// Joins each row of `source` to each one before it.
     pub fn cross_join(mut self, source: impl IntoSource) -> Query {
-        self.select.joins.push(Join { kind: JoinKind::Cross, source: source.into_source(), condition: None });
+        self.joins.push(Join { kind: JoinKind::Cross, source: source.into_source(), condition: None });
         self
     }
 
     /// Makes one row of the rows with equal `keys`.
     pub fn group_by(mut self, keys: impl ExprList) -> Query {
-        self.select.groups.extend(into_nodes(keys));
+        self.groups.extend(into_trees(keys));
         self
     }
 
     /// Answers the groups alone for which `condition` holds.
     pub fn having(mut self, condition: impl Operand<bool>) -> Query {
-        push_condition(&mut self.select.group_filters, condition);
+        push_condition(&mut self.group_filters, condition);
         self
     }
 
     /// Orders the rows, by the first key first.
     pub fn order_by(mut self, orders: impl OrderList) -> Query {
-        self.select.orders.extend(orders.into_orders());
+        self.orders.extend(orders.into_orders());
         self
     }
 
     /// Answers `limit` rows at most.
     pub fn limit(mut self, limit: u64) -> Query {
-        self.select.limit = Some(limit);
+        self.limit = Some(limit);
         self
     }
 
     /// Leaves out the first `offset` rows.
     pub fn offset(mut self, offset: u64) -> Query {
-        self.select.offset = Some(offset);
+        self.offset = Some(offset);
         self
     }
 
     /// Locks the rows it reads. SQLite has no lock of a row.
     pub fn lock(mut self, lock: RowLock) -> Query {
-        self.select.lock = Some(lock);
+        self.lock = Some(lock);
         self
     }
 
@@ -179,38 +170,41 @@ impl Query {
     /// The query as a source with the name `alias`.
     pub fn named(self, alias: impl Into<String>) -> Source {
         Source {
-            origin: Origin::Query { query: Box::new(self.select), is_lateral: false },
+            origin: Origin::Query { query: SubQuery::new(self), is_lateral: false },
             alias: Some(alias.into()),
             columns: Vec::new(),
         }
     }
 
     /// The query of how many rows this one answers, as the column `count`.
-    pub fn count(self) -> Query {
+    pub fn count(mut self) -> Query {
+        // Every column of a join may have two of one name, which no table has, and nobody reads them here.
+        let decides_by_columns = !matches!(self.distinct, Distinct::None) || self.is_plain_compound();
+        if self.columns.is_empty() && !decides_by_columns {
+            self.columns.push(value(1).alias("one"));
+        }
         self.aggregate(count_rows().alias("count"))
     }
 
     /// The query of `aggregates` over the rows of this one, in place of its columns.
     ///
-    /// A query with groups, `distinct`, a limit, or a union is read as a table, so the names in `aggregates`
-    /// are then those of its rows.
-    pub fn aggregate(self, aggregates: impl SelectList) -> Query {
-        let mut select = self.select;
-        select.lock = None;
+    /// A query with groups, an aggregate, `distinct`, a limit, or a union is read as a table, so the names in
+    /// `aggregates` are then those of its rows. There an expression has a name by its alias alone.
+    pub fn aggregate(mut self, aggregates: impl SelectList) -> Query {
+        self.lock = None;
         // The order changes no aggregate, unless it decides which rows there are.
-        if !select.is_limited() && !matches!(select.distinct, Distinct::On(_)) {
-            select.orders.clear();
+        if !self.is_limited() && !matches!(self.distinct, Distinct::On(_)) {
+            self.orders.clear();
         }
-        let is_plain = select.groups.is_empty()
-            && select.group_filters.is_empty()
-            && matches!(select.distinct, Distinct::None)
-            && !select.is_limited()
-            && !select.is_plain_compound();
+        let is_plain = self.first_clause_beside(&["with", "join", "where", "as", "select"]).is_none()
+            && !self.is_plain_compound()
+            && !self.columns.iter().any(|selected| selected.expression.may_aggregate());
         if is_plain {
-            select.columns = aggregates.into_all_selected();
-            return Query { select };
+            self.columns = aggregates.into_all_selected();
+            return self;
         }
-        table(Query { select }.named(AGGREGATED_NAME)).select(aggregates)
+        self.name_columns_apart();
+        table(self.named(AGGREGATED_NAME)).select(aggregates)
     }
 
     /// The query of whether this one answers a row, as the column `exists`.
@@ -220,17 +214,7 @@ impl Query {
 
     /// The statement for the database.
     pub fn build(&self, dialect: Dialect) -> Result<Statement, BuildError> {
-        let mut writer = Writer::new(dialect);
-        self.select.write(&mut writer)?;
-        writer.finish()
-    }
-
-    pub(crate) fn is_limited(&self) -> bool {
-        self.select.is_limited()
-    }
-
-    pub(crate) fn is_ordered(&self) -> bool {
-        !self.select.orders.is_empty()
+        Statement::build(dialect, |writer| self.write(writer))
     }
 
     fn join_as(
@@ -239,52 +223,52 @@ impl Query {
         source: impl IntoSource,
         condition: impl Operand<bool>,
     ) -> Query {
-        let condition = Some(condition.into_expr().into_node());
-        self.select.joins.push(Join { kind, source: source.into_source(), condition });
+        let condition = Some(condition.into_expr().into_tree());
+        self.joins.push(Join { kind, source: source.into_source(), condition });
         self
     }
 
     fn with_common_table(mut self, name: String, query: Query, is_recursive: bool) -> Query {
-        self.select.common_tables.push(CommonTable { name, query: query.select, is_recursive });
+        self.common_tables.push(CommonTable { name, query: SubQuery::new(query), is_recursive });
         self
     }
 
-    fn combine(self, operator: SetOperator, other: Query) -> Query {
-        let mut select = self.select;
-        if select.can_continue(operator) {
-            if let Origin::Compound { rest, .. } = &mut select.source.origin {
-                rest.push((operator, other.select));
+    fn combine(mut self, operator: SetOperator, other: Query) -> Query {
+        let other = SubQuery::new(other);
+        if self.can_continue(operator) {
+            if let Origin::Compound { rest, .. } = &mut self.source.origin {
+                rest.push((operator, other));
             }
-            return Query { select };
+            return self;
         }
-        let origin = Origin::Compound { first: Box::new(select), rest: vec![(operator, other.select)] };
-        Query { select: Select { source: Source { origin, ..Source::default() }, ..Select::default() } }
+        let origin = Origin::Compound { first: SubQuery::new(self), rest: vec![(operator, other)] };
+        table(Source { origin, ..Source::default() })
     }
 }
 
 /// Adds `condition` to `conditions`, the parts of an `and` one by one.
-fn push_condition(conditions: &mut Vec<Node>, condition: impl Operand<bool>) {
-    match condition.into_expr().into_node() {
+fn push_condition(conditions: &mut Vec<Tree>, condition: impl Operand<bool>) {
+    match condition.into_expr().into_tree().into_root() {
         Node::All(parts) => conditions.extend(parts),
-        condition => conditions.push(condition),
+        root => conditions.push(Tree::new(root)),
     }
 }
 
-fn into_nodes(expressions: impl ExprList) -> Vec<Node> {
-    expressions.into_exprs().into_iter().map(Expr::into_node).collect()
+fn into_trees(expressions: impl ExprList) -> Vec<Tree> {
+    expressions.into_exprs().into_iter().map(Expr::into_tree).collect()
 }
 
 /// The one value `Query` answers, NULL where it answers no row.
 impl<T> Operand<T> for Query {
     fn into_expr(self) -> Expr<T> {
-        Expr::of(Node::Query(Box::new(self.select)))
+        Expr::of(Node::Query(SubQuery::new(self)))
     }
 }
 
 impl<T> Expr<T> {
     /// Whether this one is among the rows of `query`, which answers one column.
     pub fn is_in_query(self, query: Query) -> Expr<bool> {
-        Expr::of(Node::InQuery { value: Box::new(self.into_node()), query: Box::new(query.select) })
+        Expr::of(Node::InQuery { value: Box::new(self.into_tree()), query: SubQuery::new(query) })
     }
 
     /// Whether this one is not among the rows of `query`, which SQL does not say where one of them is NULL.

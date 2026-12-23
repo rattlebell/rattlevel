@@ -1,23 +1,18 @@
 #!/usr/bin/env bash
 # The check of the repository that builds and tests, the same on a machine and in CI, with no
-# argument: the tests of the release scripts in scripts/release and of scripts/check-modules.mjs pass; every
-# package is wired into the test program, depends on nothing but packages of the scope rattlebell and beasync at
-# its one version, carries the root LICENSE and proofs/Lib.antt, starts each module but src/lib.rt with the dialect
-# line, holds no unsafe and no circle of modules, and passes the local rules of a publish; then each example pins
-# the toolchain of the test program, builds, and passes the check it runs on itself with the argument test, the test
-# program builds and runs, on x86-64 Linux both start and end as processes of their own as
-# scripts/check-processes.mjs asks, and each program in tests/refused is refused. Exit 0 is a pass.
-# scripts/check-verified-build.sh and scripts/check-databases.sh are the other checks.
+# argument: the tests of the scripts pass; every package has its row in README.md, is wired into the test
+# program, depends on nothing but packages of the scope rattlebell and beasync at its one version, carries the
+# root LICENSE and proofs/Lib.antt, starts each module but src/lib.rt with the dialect line, holds no unsafe and
+# no circle of modules, and passes the local rules of a publish; then each example pins the toolchain of the
+# test program, builds, and passes the check it runs on itself with the argument test, the test program builds
+# and runs, on x86-64 Linux both start and end as processes of their own as scripts/check-processes.mjs asks,
+# and each program in tests/refused is refused. Exit 0 is a pass. scripts/check-verified-build.sh and
+# scripts/check-databases.sh are the other checks.
 set -eu
 
 # Without the CDPATH of the caller, under which cd may find another folder and print it.
 root=$(CDPATH= cd -- "$(dirname "$0")/.." && pwd)
 bell="$root/node_modules/.bin/bell"
-
-# The distroless image bell builds in: COMPILER_CONTAINER_IMAGE in apps/cli/src/toolchain/container.ts of
-# rattlebell/rattlebell at the bell version package.json pins. No command of bell prints it, so the step
-# that compares the runner image with the one of bell holds it to the copy in node_modules of that bell.
-runner_image="gcr.io/distroless/static-debian13@sha256:7f8dc7b7524fd10b4b855490a1837aacb4fb0be153f80e181c56902210f6a94f"
 
 finish() {
   status=$?
@@ -33,15 +28,19 @@ fail() {
   exit 1
 }
 
-step="test the release scripts and scripts/check-modules.mjs"
-node --test "$root"/scripts/release/*.test.mjs "$root"/scripts/check-modules.test.mjs
+step="test the scripts"
+node --test "$root"/scripts/*.test.mjs "$root"/scripts/release/*.test.mjs
 
 step="find bell"
 [ -x "$bell" ] || fail "no bell at node_modules/.bin/bell: run pnpm install --frozen-lockfile"
 
-step="compare the runner image with the one of bell"
-grep -Fq "$runner_image" "$root/node_modules/rattlebell/dist/bell.mjs" ||
-  fail "runner_image is not COMPILER_CONTAINER_IMAGE of node_modules/rattlebell/dist/bell.mjs: copy that constant into it"
+step="name every package in README.md"
+for dir in "$root"/packages/*/; do
+  [ -d "$dir" ] || continue
+  name=$(basename "$dir")
+  grep -Fq "](packages/$name/README.md)" "$root/README.md" ||
+    fail "packages/$name: the table under \"State\" in README.md has no row that links packages/$name/README.md"
+done
 
 step="wire every package into the test program"
 for dir in "$root"/packages/*/; do
@@ -115,26 +114,7 @@ for dir in "$root"/packages/*/; do
   (cd "$dir" && "$bell" publish --dry-run)
 done
 
-# The programs bell builds are for x86-64 Linux; elsewhere they run in a container.
-runs_without_container() {
-  [ "$(uname -s)" = Linux ] && [ "$(uname -m)" = x86_64 ]
-}
-
-# Runs the program that bell built in the folder $1, with the other arguments. It reaches no host but the loopback
-# interface, which stands without a network too.
-run_program() {
-  build="$1/.rattlebell/build"
-  name=$(node -p 'require(process.argv[1]).name' "$1/rattlebell.json")
-  shift
-  if runs_without_container; then
-    "$build/$name" "$@"
-  else
-    docker run --rm --platform linux/amd64 --network none \
-      --volume "$build:/build:ro" "$runner_image" "/build/$name" "$@"
-  fi
-}
-
-for dir in "$root"/examples/*/ "$root"/tests/; do
+for dir in "$root"/examples/*/; do
   [ -d "$dir" ] || continue
   program=${dir#"$root/"}
   program=${program%/}
@@ -144,26 +124,15 @@ for dir in "$root"/examples/*/ "$root"/tests/; do
     process.exit(require(manifest).rattle === require(tests).rattle ? 0 : 1);
   ' "$dir/rattlebell.json" "$root/tests/rattlebell.json" ||
     fail "$program/rattlebell.json pins another toolchain than tests/rattlebell.json"
-  cd "$dir"
-  step="bell toolchain install in $program"
-  "$bell" toolchain install
-  step="bell install in $program"
-  "$bell" install
-  step="bell build in $program"
-  "$bell" build
+  step="build $program and run it with the argument test"
+  "$root/scripts/run-program.sh" "$program" test
 done
 
-for dir in "$root"/examples/*/; do
-  [ -d "$dir" ] || continue
-  step="run examples/$(basename "$dir") with the argument test"
-  run_program "${dir%/}" test
-done
-
-step="run the test program"
-run_program "$root/tests"
+step="build and run the test program"
+"$root/scripts/run-program.sh" tests
 
 step="start and end the programs as processes"
-if runs_without_container; then
+if [ "$(uname -s)" = Linux ] && [ "$(uname -m)" = x86_64 ]; then
   node "$root/scripts/check-processes.mjs" "$root/examples/hello/.rattlebell/build/hello" \
     "$root/tests/.rattlebell/build/rattlevel_tests"
 else

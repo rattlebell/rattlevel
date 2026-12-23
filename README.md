@@ -68,8 +68,9 @@ hold applies to it here. What a package takes from the registry is held, which r
 | `examples/<name>`                 | a private program that shows the packages at work, and checks itself                   |
 | `proofs/Lib.antt`                 | the default tactic of the verified build, which each package carries a copy of         |
 | `scripts/check.sh`                | the check that builds and tests, the same on a machine and in CI                       |
+| `scripts/run-program.sh`          | the part of that check which builds and runs the test program and each example         |
 | `scripts/check-refused.mjs`       | the part of that check which builds the programs of `tests/refused`                    |
-| `scripts/check-databases.sh`      | runs the statements of `rattlevel_query` on real databases, the same on both           |
+| `scripts/check-databases.sh`      | the statements of `rattlevel_query` on real databases, on a machine and in CI alike    |
 | `scripts/check-verified-build.sh` | the verified build of every package and every program, the same on a machine and in CI |
 | `scripts/check-modules.mjs`       | the check that refuses a circle of modules in a package, with its test                |
 | `scripts/check-processes.mjs`     | the check of how a process with an application starts, and ends by a signal           |
@@ -102,7 +103,8 @@ A change of `rattlevel_query` takes a second check, since SQL that looks right c
 scripts/check-databases.sh
 ```
 
-It needs Docker on every machine, for the servers, and `sqlite3` from 3.45 on the PATH. Its header says what it runs.
+It needs Docker on every machine, for the servers, and on the PATH a `sqlite3` of a version the
+[package](packages/rattlevel_query/README.md) builds for. Its header says what it runs.
 
 The verified build is the third check:
 

@@ -1,10 +1,10 @@
 #![dialect(Rust)]
 
-use std::fmt;
+use std::lang::rust::native::{Eq, Hash, Ord, PartialEq, PartialOrd};
 
 use crate::dialect::Dialect;
-use crate::error::BuildError;
-use crate::tree::{Level, Node};
+use crate::error::{BuildError, ValueFault};
+use crate::tree::{Hidden, Level, Tree};
 use crate::value::Value;
 use crate::writer::Writer;
 
@@ -12,29 +12,18 @@ use crate::writer::Writer;
 ///
 /// A `%` or a `_` in a text is that character and no wildcard. Upper and lower case are alike unless
 /// `case_sensitive` says otherwise, on SQLite for the letters of ASCII alone, and on MySQL and MariaDB as
-/// the collation of the column says.
-#[derive(Debug, Clone, Default)]
+/// the collation of the column says. SQLite takes no text with a zero byte.
+#[derive(Debug, Clone, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Pattern {
     parts: Vec<PatternPart>,
     is_case_sensitive: bool,
 }
 
-#[derive(Clone)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 enum PatternPart {
-    Text(String),
+    Text(Hidden<String>),
     Any,
     One,
-}
-
-/// The kind of the part alone, since a text may be personal.
-impl fmt::Debug for PatternPart {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}", match self {
-            PatternPart::Text(_) => "Text",
-            PatternPart::Any => "Any",
-            PatternPart::One => "One",
-        })
-    }
 }
 
 impl Pattern {
@@ -60,7 +49,7 @@ impl Pattern {
 
     /// Goes on with `text`.
     pub fn text(mut self, text: impl Into<String>) -> Pattern {
-        self.parts.push(PatternPart::Text(text.into()));
+        self.parts.push(PatternPart::Text(Hidden { content: text.into() }));
         self
     }
 
@@ -82,49 +71,57 @@ impl Pattern {
         self
     }
 
-    pub(super) fn write(&self, text: &Node, writer: &mut Writer) -> Result<(), BuildError> {
-        match writer.dialect() {
+    pub(super) fn write(&self, text: &Tree, writer: &mut Writer) -> Result<(), BuildError> {
+        let dialect = writer.dialect();
+        // SQLite would read the pattern up to the zero byte alone.
+        if dialect == Dialect::Sqlite && self.holds_zero_byte() {
+            return Err(BuildError::UnfitValue { fault: ValueFault::ZeroByte, dialect });
+        }
+        let operator = match dialect {
             Dialect::Sqlite if self.is_case_sensitive => {
                 text.write_at(Level::Operator, writer)?;
                 writer.push(" glob ");
                 return writer.push_value(&Value::Text(self.to_glob()));
             }
             Dialect::MySql | Dialect::MariaDb if self.is_case_sensitive => {
-                writer.push("convert(");
-                text.write(writer)?;
-                writer.push(" using utf8mb4) collate utf8mb4_bin like ");
-            }
-            Dialect::Postgres if !self.is_case_sensitive => {
-                text.write_at(Level::Operator, writer)?;
-                writer.push(" ilike ");
+                writer.push_enclosed("convert(", " using utf8mb4)", |writer| text.write(writer))?;
+                " collate utf8mb4_bin like "
             }
             _ => {
                 text.write_at(Level::Operator, writer)?;
-                writer.push(" like ");
+                let is_insensitive_apart = dialect == Dialect::Postgres && !self.is_case_sensitive;
+                if is_insensitive_apart { " ilike " } else { " like " }
             }
-        }
+        };
+        writer.push(operator);
         writer.push_value(&Value::Text(self.to_like()))?;
         // An escape of its own, because a backslash depends on the mode of the server.
         writer.push(" escape '!'");
         Ok(())
     }
 
+    fn holds_zero_byte(&self) -> bool {
+        self.parts.iter().any(|part| matches!(part, PatternPart::Text(text) if text.content.contains('\0')))
+    }
+
     /// The pattern as `like` takes it, with `!` as its escape.
     fn to_like(&self) -> String {
-        let part = |part: &PatternPart| match part {
-            PatternPart::Text(text) => text.replace('!', "!!").replace('%', "!%").replace('_', "!_"),
-            PatternPart::Any => String::from("%"),
-            PatternPart::One => String::from("_"),
-        };
-        self.parts.iter().map(part).collect()
+        let escape = |text: &str| text.replace('!', "!!").replace('%', "!%").replace('_', "!_");
+        self.join(escape, "%", "_")
     }
 
     /// The pattern as `glob` takes it, which knows no escape, so a wildcard stands in a set of its own.
     fn to_glob(&self) -> String {
+        let escape = |text: &str| text.replace('[', "[[]").replace('*', "[*]").replace('?', "[?]");
+        self.join(escape, "*", "?")
+    }
+
+    /// The parts in a row, with these wildcards and each text after `escape`.
+    fn join(&self, escape: impl Fn(&str) -> String, any: &str, one: &str) -> String {
         let part = |part: &PatternPart| match part {
-            PatternPart::Text(text) => text.replace('[', "[[]").replace('*', "[*]").replace('?', "[?]"),
-            PatternPart::Any => String::from("*"),
-            PatternPart::One => String::from("?"),
+            PatternPart::Text(text) => escape(&text.content),
+            PatternPart::Any => String::from(any),
+            PatternPart::One => String::from(one),
         };
         self.parts.iter().map(part).collect()
     }

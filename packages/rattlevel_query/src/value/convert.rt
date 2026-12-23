@@ -1,6 +1,7 @@
 #![dialect(Rust)]
 
 use rattlebell__datetime::DateTime;
+use rattlebell__json as json;
 use rattlebell__timezone::LocalDateTime;
 
 use crate::error::BuildError;
@@ -97,6 +98,7 @@ to_value! {
     String => Text(String),
     &str => Text(String),
     Vec<u8> => Bytes(Vec<u8>),
+    &[u8] => Bytes(Vec<u8>),
     Uuid => Uuid(Uuid),
     Date => Date(Date),
     Time => Time(Time),
@@ -104,9 +106,65 @@ to_value! {
     DateTime => Timestamp(DateTime),
 }
 
-impl ToValue for &[u8] {
+/// A document of whatever form.
+impl ToValue for json::Value {
     fn to_value(&self) -> Result<Value, BuildError> {
-        Ok(Value::Bytes(self.to_vec()))
+        Ok(Value::Json(self.to_string()))
+    }
+}
+
+/// `FromValue` for each type, by what its errors call it and the cases of `Value` it is read from, each with the
+/// reading, or `None` where the value does not fit.
+macro_rules! from_value {
+    ($($target:ty as $name:literal { $($case:ident($held:ident) => $reading:expr),+ $(,)? })*) => {
+        $(impl FromValue for $target {
+            type Base = $target;
+
+            fn from_value(value: &Value) -> Result<$target, ValueError> {
+                let reading: Option<$target> = match value {
+                    $(Value::$case($held) => $reading,)+
+                    _ => return Err(value.wrong_kind($name)),
+                };
+                reading.ok_or_else(|| value.unfit($name))
+            }
+        })*
+    };
+}
+
+from_value! {
+    String as "a text" {
+        Text(text) => Some(text.clone()),
+    }
+    Vec<u8> as "bytes" {
+        Bytes(bytes) => Some(bytes.clone()),
+    }
+    Uuid as "a UUID" {
+        Uuid(uuid) => Some(*uuid),
+        Text(text) => Uuid::parse(text).ok(),
+        Bytes(bytes) => bytes.clone().try_into().ok().map(Uuid::from_bytes),
+    }
+    json::Value as "a JSON document" {
+        Json(text) => json::parse(text).ok(),
+        // MariaDB and SQLite hold a document as text.
+        Text(text) => json::parse(text).ok(),
+    }
+    Date as "a date" {
+        Date(date) => Some(*date),
+        Text(text) => Date::parse(text).ok(),
+    }
+    Time as "a time" {
+        Time(time) => Some(*time),
+        Text(text) => Time::parse(text).ok(),
+    }
+    LocalDateTime as "a local date and time" {
+        LocalDateTime(local) => Some(*local),
+        Text(text) => parse_date_and_time(text).map(utc_to_local),
+    }
+    DateTime as "an instant" {
+        Timestamp(instant) => Some(*instant),
+        // MySQL and MariaDB hold an instant as a reading in UTC.
+        LocalDateTime(local) => local_to_utc(*local).ok(),
+        Text(text) => parse_date_and_time(text.strip_suffix('Z').unwrap_or(text)),
     }
 }
 
@@ -171,8 +229,11 @@ impl FromValue for f64 {
         match value {
             Value::Double(float) => Ok(*float),
             Value::Real(float) => Ok(f64::from(*float)),
-            Value::Decimal(decimal) => Ok(decimal.to_f64()),
-            value => read_integer(value, "a float").map(|integer| integer as f64),
+            Value::Decimal(decimal) => {
+                let float = decimal.to_f64();
+                if float.is_finite() { Ok(float) } else { Err(value.unfit("an f64")) }
+            }
+            value => read_integer(value, "an f64").map(|integer| integer as f64),
         }
     }
 }
@@ -181,7 +242,10 @@ impl FromValue for f32 {
     type Base = f32;
 
     fn from_value(value: &Value) -> Result<f32, ValueError> {
-        f64::from_value(value).map(|float| float as f32)
+        let wide = f64::from_value(value)?;
+        let float = wide as f32;
+        // An infinity is one only where it came as one.
+        if wide.is_finite() && !float.is_finite() { Err(value.unfit("an f32")) } else { Ok(float) }
     }
 }
 
@@ -198,91 +262,5 @@ impl FromValue for Decimal {
             value => Decimal::parse(&read_integer(value, "a decimal")?.to_string()).ok(),
         };
         decimal.ok_or_else(|| value.unfit("a decimal"))
-    }
-}
-
-/// `FromValue` for a type that comes as its own case of `Value` or as a text its `parse` reads.
-macro_rules! own_case_or_text {
-    ($($target:ident => $name:literal),* $(,)?) => {
-        $(impl FromValue for $target {
-            type Base = $target;
-
-            fn from_value(value: &Value) -> Result<$target, ValueError> {
-                match value {
-                    Value::$target(own) => Ok(own.clone()),
-                    Value::Text(text) => $target::parse(text).map_err(|_| value.unfit($name)),
-                    _ => Err(value.wrong_kind($name)),
-                }
-            }
-        })*
-    };
-}
-
-own_case_or_text! {
-    Date => "a date",
-    Time => "a time",
-}
-
-impl FromValue for Uuid {
-    type Base = Uuid;
-
-    fn from_value(value: &Value) -> Result<Uuid, ValueError> {
-        let uuid = match value {
-            Value::Uuid(uuid) => return Ok(*uuid),
-            Value::Text(text) => Uuid::parse(text).ok(),
-            Value::Bytes(bytes) => bytes.clone().try_into().ok().map(Uuid::from_bytes),
-            value => return Err(value.wrong_kind("a UUID")),
-        };
-        uuid.ok_or_else(|| value.unfit("a UUID"))
-    }
-}
-
-impl FromValue for LocalDateTime {
-    type Base = LocalDateTime;
-
-    fn from_value(value: &Value) -> Result<LocalDateTime, ValueError> {
-        const NAME: &str = "a local date and time";
-        match value {
-            Value::LocalDateTime(local) => Ok(*local),
-            Value::Text(text) => parse_date_and_time(text).map(utc_to_local).ok_or_else(|| value.unfit(NAME)),
-            _ => Err(value.wrong_kind(NAME)),
-        }
-    }
-}
-
-/// An instant, which MySQL and MariaDB hold as a reading in UTC.
-impl FromValue for DateTime {
-    type Base = DateTime;
-
-    fn from_value(value: &Value) -> Result<DateTime, ValueError> {
-        const NAME: &str = "an instant";
-        match value {
-            Value::Timestamp(instant) => Ok(*instant),
-            Value::LocalDateTime(local) => Ok(local_to_utc(*local)),
-            Value::Text(text) => parse_date_and_time(text).ok_or_else(|| value.unfit(NAME)),
-            _ => Err(value.wrong_kind(NAME)),
-        }
-    }
-}
-
-impl FromValue for String {
-    type Base = String;
-
-    fn from_value(value: &Value) -> Result<String, ValueError> {
-        match value {
-            Value::Text(text) => Ok(text.clone()),
-            _ => Err(value.wrong_kind("a text")),
-        }
-    }
-}
-
-impl FromValue for Vec<u8> {
-    type Base = Vec<u8>;
-
-    fn from_value(value: &Value) -> Result<Vec<u8>, ValueError> {
-        match value {
-            Value::Bytes(bytes) => Ok(bytes.clone()),
-            _ => Err(value.wrong_kind("bytes")),
-        }
     }
 }

@@ -9,6 +9,10 @@ the terms.
 The scripts are copies, since bell publishes packages of Rattle alone and `rattlebell/io` offers its scripts to no other
 repository. Mend a fault of one there too.
 
+**Differs:** `scripts/run-program.sh`, `scripts/check-refused.mjs`, `scripts/check-databases.sh`, and the tests beside
+them have no counterpart there: only here does a package promise what does not compile, and write text that a database
+reads.
+
 ## The rules of a package
 
 1. **A plain Rattle root, the code in dialect modules.** `src/lib.rt` is plain Rattle and holds only the crate doc,
@@ -193,6 +197,8 @@ rest. Beside them, the verified build has to accept the package: see "The verifi
   `bell install` in `tests/` to renew the lock.
 - In `tests/src/main.rt`, the line `mod <name>;` and, in `main`, the call `<name>::run();` on a line of its own, and
   the module `tests/src/<name>.rt`.
+- A program in `tests/refused/<name>/` where the package promises that something does not compile, as rule 7 says.
+- In `README.md`, a row of the table under "State" that links the README of the package.
 - The section `0.1.0` of `CHANGELOG.md`, which comes with the pull request that adds the package, once its number is
   known, so that the package stands on `main` ready for its release tag.
 - An example is a private program in `examples/<name>/`, with its own manifest and lock and the toolchain of
