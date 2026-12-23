@@ -65,6 +65,11 @@ repository. Mend a fault of one there too.
 
    **Differs:** a package here has more parts than one of `rattlebell/io`, so its `run` calls one submodule per part,
    `tests/src/<name>/<part>.rt`.
+
+   **Differs:** `scripts/check-processes.mjs`, which `scripts/check.sh` runs on x86-64 Linux, starts programs as
+   processes, sends them signals, and judges their end, since `std` can do neither of the first two. It starts the
+   example `hello`, and the test program with an argument, which is then one application of
+   `tests/src/rattlevel_app/processes.rt`.
 8. **`proofs/Lib.antt` and nothing else of proofs.** Safe code that calls the kernel or awaits a future leaves goals, so
    each package carries this one file, a copy of `proofs/Lib.antt` at the root, which has the default tactic of Rattle
    try them. No function states a contract yet, as "State" in the README says, so no manifest has a `proof` key.
@@ -143,7 +148,8 @@ leaves a crate undecided, and so fails, at forms that `bell build` takes. `rattl
   a name that ends in `by_lifetimes` "isn't bound". Put the function you need into the trait of `L`.
 - **A bound that sets an associated type with a bound of its own**, such as `F: Factory<Args, Service = ()>` where
   `Service: Any`: "proofs support an `Any` bound only on a type parameter with no `DynDrop` bound, or an associated
-  type". Give the other use a trait of its own, as `Hook` in `rattlevel_app` is.
+  type". Leave the associated type without a bound, and put the bound on a type parameter that it is set to, such as
+  `S: Any, F: ServiceFunction<Args, Output = Result<S>>` in `rattlevel_app`.
 - **A program that spawns the future of a large generic `async fn`**, such as `Application::serve`: "no proof can be
   generated yet for sending this future". Await or `join` it, and say so in its doc.
 

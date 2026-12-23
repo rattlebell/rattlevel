@@ -6,17 +6,18 @@ use std::fmt;
 use std::future::Future;
 use std::io;
 use std::net::SocketAddr;
-use std::sync::Arc;
+use std::sync::{mpsc, Arc};
+use std::thread;
 use std::time::Duration;
 
-use beasync::{block_on, race, Either, Handle, Runtime};
+use beasync::{block_on, Handle, Runtime};
 use rattlebell__http_async::Settings;
 use rattlebell__rattlevel_http::{BuildFault, Dispatcher, Error, Router};
 use rattlebell__tracing::EndedSpan;
 
 use crate::log::{describe_error, Log, Logger};
 use crate::server::serve_connections;
-use crate::services::{Container, Hook, Job, ServiceFault, Services};
+use crate::services::{Container, Job, ServiceFault, ServiceFunction, Services};
 use crate::shutdown::Shutdown;
 use crate::sockets::AppListener;
 use crate::ticks::{Tick, Ticking};
@@ -29,15 +30,15 @@ const APPLICATION: &str = "application";
 ///
 /// ```
 /// Application::new(router)
-///     .services(Services::new().single(connect_database).scoped(find_current_user))
+///     .services(Services::new().single(connect_database).scoped(find_visitor))
 ///     .on_start(warm_cache)
 ///     .on_stop(say_goodbye)
 ///     .every("prune sessions", Duration::from_secs(60), prune_sessions)
 ///     .run::<Listening>(address)
 /// ```
 ///
-/// A hook and a tick are async functions of services that give a `Result<()>`, see `Hook`. They run outside of any
-/// request, so they can need no scoped service.
+/// A hook and a tick are async functions of services that give a `Result<()>`, see `ServiceFunction`. They run outside
+/// of any request, so they can need no scoped service.
 ///
 /// The hooks form one list: at the start those of `on_start` run in its order, after the single services are built, and
 /// at the stop those of `on_stop` run against it, after the last request and the last tick. So an `on_stop` undoes what
@@ -97,19 +98,31 @@ impl Application {
 
     /// Runs `hook` before the first request. An `Err` of it ends the start.
     #[unconfined]
-    pub fn on_start<Args: 'static, H: Hook<Args>>(self, hook: H) -> Application {
+    pub fn on_start<Args, H>(self, hook: H) -> Application
+    where
+        Args: 'static,
+        H: ServiceFunction<Args, Output = Result<(), Error>>,
+    {
         self.add_hook(Moment::Start, hook)
     }
 
     /// Runs `hook` after the last request. An `Err` of it is logged, and the other hooks run all the same.
     #[unconfined]
-    pub fn on_stop<Args: 'static, H: Hook<Args>>(self, hook: H) -> Application {
+    pub fn on_stop<Args, H>(self, hook: H) -> Application
+    where
+        Args: 'static,
+        H: ServiceFunction<Args, Output = Result<(), Error>>,
+    {
         self.add_hook(Moment::Stop, hook)
     }
 
     /// Rattle tells no name of a function, so a hook is named by its place among those of its moment.
     #[unconfined]
-    fn add_hook<Args: 'static, H: Hook<Args>>(mut self, moment: Moment, hook: H) -> Application {
+    fn add_hook<Args, H>(mut self, moment: Moment, hook: H) -> Application
+    where
+        Args: 'static,
+        H: ServiceFunction<Args, Output = Result<(), Error>>,
+    {
         let before = self.steps.iter().filter(|step| step.moment == moment).count();
         let word = if moment == Moment::Start { "on_start" } else { "on_stop" };
         self.steps.push(Step { moment, job: Job::new(format!("{} hook {}", word, before + 1), hook) });
@@ -120,7 +133,11 @@ impl Application {
     /// two runs of it overlap, and a last time at the stop. An `Err` of it is logged under `name`, and the next run
     /// comes. A run that is under way at the stop ends first, and nothing but a second signal cuts it.
     #[unconfined]
-    pub fn every<Args: 'static, H: Hook<Args>>(mut self, name: &str, period: Duration, tick: H) -> Application {
+    pub fn every<Args, T>(mut self, name: &str, period: Duration, tick: T) -> Application
+    where
+        Args: 'static,
+        T: ServiceFunction<Args, Output = Result<(), Error>>,
+    {
         self.ticks.push(Tick { job: Job::new(name.to_string(), tick), period });
         self
     }
@@ -178,34 +195,62 @@ impl Application {
         let settings = self.settings;
         let log = self.logger.log();
         let started = self.start(handle).await.map_err(RunError::Start)?;
-        let served = serve_connections(handle, settings, listener, started.dispatcher(), &log, stop).await;
-        let stopped = started.stop().await;
-        served.map_err(|error| RunError::Accept(error.kind()))?;
-        stopped.map_err(RunError::Stop)
+        started.serve(handle, settings, &log, listener, stop).await
     }
 
-    /// Serves the application on `address` until the process gets `SIGTERM` or `SIGINT`, and then stops it in order: it
-    /// takes no new connection, lets the requests under way end for at most `Deadlines::stop`, runs each tick a last
-    /// time, and runs the hooks of the stop. A second signal ends every wait at once.
+    /// Starts the application, listens on `address`, and serves it until the process gets `SIGTERM` or `SIGINT`. Then
+    /// it stops in order: it takes no new connection, lets the requests under way end for at most `Deadlines::stop`,
+    /// runs each tick a last time, and runs the hooks of the stop. An address that cannot be listened on is told after
+    /// the start, and the application is stopped in order then too.
     ///
-    /// `L` is a type that `sockets!` declared. The process must not have started a thread before, so this is the last
-    /// call of its `main`.
+    /// A second signal gives `RunError::Cut` at once, whatever the application does. What still runs then ends with the
+    /// process, so this is the last call of its `main`.
+    ///
+    /// `L` is a type that `sockets!` declared. The process must not have started a thread before. The application runs
+    /// and is dropped on threads of its own, never on the one that calls this.
     #[unconfined]
     pub fn run<L: AppListener>(self, address: SocketAddr) -> Result<(), RunError> {
         let shutdown = Shutdown::subscribe().map_err(|error| RunError::Runtime(error.kind()))?;
+        let (ended, end) = mpsc::channel::<Result<(), RunError>>();
+        let cut = ended.clone();
+        let stop = shutdown
+            .watch(move || {
+                let _ = cut.send(Err(RunError::Cut));
+            })
+            .map_err(|error| RunError::Runtime(error.kind()))?;
+        // Nobody joins it, since a factory, a hook, or the drop of the runtime can hold it for ever.
+        thread::Builder::new()
+            .spawn(move || {
+                let _ = ended.send(self.run_to_end::<L, _>(address, stop));
+            })
+            .map_err(|error| RunError::Runtime(error.kind()))?;
+        // The thread of the application sends its end in any case.
+        end.recv().unwrap_or(Err(RunError::Runtime(io::ErrorKind::BrokenPipe)))
+    }
+
+    /// Runs the application on this thread, with a runtime of its own that is dropped at the end.
+    #[unconfined]
+    fn run_to_end<L: AppListener, P: Future>(self, address: SocketAddr, stop: P) -> Result<(), RunError> {
         let runtime = Runtime::new().map_err(|error| RunError::Runtime(error.kind()))?;
-        let handle = runtime.handle().clone();
-        // Before the start, so that a port that is taken is told before anything ran.
-        let listener =
-            L::bind(&handle, address).map_err(|error| RunError::Bind { address, kind: error.kind() })?;
-        let (first, second) = shutdown.watch().map_err(|error| RunError::Runtime(error.kind()))?;
-        match block_on(race(self.serve(&handle, listener, first), second)) {
-            Either::First(outcome) => outcome,
-            Either::Second(()) => {
-                // Its drop would wait for a handler that never gives its worker back, which may be why the second
-                // signal came.
-                std::mem::forget(runtime);
-                Err(RunError::Cut)
+        block_on(self.serve_on::<L, P>(runtime.handle(), address, stop))
+    }
+
+    #[unconfined]
+    async fn serve_on<L: AppListener, P: Future>(
+        self,
+        handle: &Handle,
+        address: SocketAddr,
+        stop: P,
+    ) -> Result<(), RunError> {
+        let settings = self.settings;
+        let log = self.logger.log();
+        let started = self.start(handle).await.map_err(RunError::Start)?;
+        match L::bind(handle, address) {
+            Ok(listener) => started.serve(handle, settings, &log, listener, stop).await,
+            Err(error) => {
+                // A hook that fails here is in the log.
+                let _ = started.stop().await;
+                Err(RunError::Bind { address, kind: error.kind() })
             }
         }
     }
@@ -276,6 +321,22 @@ impl Started {
         let mut hooks = self.hooks;
         self.ticking.stop().await;
         hooks.stop().await
+    }
+
+    /// Answers the connections of `listener` until `stop` is ready, and stops the application.
+    #[unconfined]
+    async fn serve<L: AppListener, P: Future>(
+        self,
+        handle: &Handle,
+        settings: Settings,
+        log: &Log,
+        listener: L,
+        stop: P,
+    ) -> Result<(), RunError> {
+        let served = serve_connections(handle, settings, listener, self.dispatcher(), log, stop).await;
+        let stopped = self.stop().await;
+        served.map_err(|error| RunError::Accept(error.kind()))?;
+        stopped.map_err(RunError::Stop)
     }
 }
 
@@ -368,7 +429,8 @@ pub enum RunError {
     /// The system gave no runtime or no signals. The kind is `Unsupported` where the process had started a thread
     /// before `Application::run`.
     Runtime(io::ErrorKind),
-    /// The address cannot be listened on, such as one another process has.
+    /// The address cannot be listened on, such as one another process has. The application had started, and was stopped
+    /// in order.
     Bind {
         /// The address.
         address: SocketAddr,
@@ -381,7 +443,7 @@ pub enum RunError {
     Accept(io::ErrorKind),
     /// A hook of the stop failed.
     Stop(StopFault),
-    /// A second signal ended the stop before it was done, so requests, ticks, and hooks may be missing.
+    /// A second signal came before the start or the stop was done, so requests, ticks, and hooks may be missing.
     Cut,
 }
 

@@ -7,9 +7,9 @@ use std::time::Duration;
 
 use beasync::Handle;
 use rattlebell__rattlevel_app::{Application, Context, Log, Service, ServiceFault, Services, StartFault};
-use rattlebell__rattlevel_http::{Error, Result, Status};
+use rattlebell__rattlevel_http::{Error, Extract, Next, Request, RequestParts, Response, Result, Status};
 
-use super::support::{application, client_of, refuse, start, with_runtime, Output, Steps};
+use super::support::{application, get, refuse, replies_of, Output, Steps};
 use crate::lawful::holds_laws;
 
 pub fn run() {
@@ -19,6 +19,7 @@ pub fn run() {
     scoped_once_per_request();
     scoped_of_scoped();
     scoped_that_fails();
+    head_of_the_request();
     eight_arguments();
     every_fault_at_once();
     circles();
@@ -66,12 +67,9 @@ fn singles_in_order() {
     let application = application(&output, |routes| {
         routes.get("/", show_store);
     });
-    with_runtime(|handle| async move {
-        let started = start(&handle, application.services(services)).await;
-        assert_eq!(steps.text(), "database store");
-        let reply = client_of(&started).get("/").await.unwrap();
-        assert_eq!(reply.text().unwrap(), "store in database of main");
-    });
+    let replies = replies_of(application.services(services), vec![get("/")]);
+    assert_eq!(replies[0].text().unwrap(), "store in database of main");
+    assert_eq!(steps.text(), "database store");
 }
 
 fn singles_once() {
@@ -80,13 +78,8 @@ fn singles_once() {
     let application = application(&output, |routes| {
         routes.get("/", show_store);
     });
-    with_runtime(|handle| async move {
-        let started = start(&handle, application.services(services)).await;
-        for _ in 0..3 {
-            client_of(&started).get("/").await.unwrap();
-        }
-        assert_eq!(steps.text(), "database store");
-    });
+    replies_of(application.services(services), vec![get("/"), get("/"), get("/")]);
+    assert_eq!(steps.text(), "database store");
 }
 
 #[derive(Clone)]
@@ -122,12 +115,9 @@ fn given_services() {
     let application = application(&output, |routes| {
         routes.get("/", show_trail);
     });
-    with_runtime(|handle| async move {
-        let services = Services::new().single(work).scoped(follow);
-        let started = start(&handle, application.services(services)).await;
-        let reply = client_of(&started).get("/").await.unwrap();
-        assert_eq!(reply.text().unwrap(), "true true");
-    });
+    let services = Services::new().single(work).scoped(follow);
+    let replies = replies_of(application.services(services), vec![get("/")]);
+    assert_eq!(replies[0].text().unwrap(), "true true");
     let lines = output.lines();
     assert_eq!(lines[0], "INFO  app: works");
     assert!(lines[1].starts_with("INFO  app: follows trace_id="));
@@ -182,14 +172,10 @@ fn scoped_once_per_request() {
         routes.get("/", show_twice);
         routes.get("/none", || async { "none" });
     });
-    with_runtime(|handle| async move {
-        let started = start(&handle, application.services(services)).await;
-        let client = client_of(&started);
-        assert_eq!(client.get("/").await.unwrap().text().unwrap(), "0 0");
-        assert_eq!(client.get("/none").await.unwrap().text().unwrap(), "none");
-        assert_eq!(client.get("/").await.unwrap().text().unwrap(), "1 1");
-        assert_eq!(made.load(Ordering::SeqCst), 2);
-    });
+    let replies = replies_of(application.services(services), vec![get("/"), get("/none"), get("/")]);
+    let shown: Vec<&str> = replies.iter().map(|reply| reply.text().unwrap()).collect();
+    assert_eq!(shown, ["0 0", "none", "1 1"]);
+    assert_eq!(made.load(Ordering::SeqCst), 2);
 }
 
 async fn show_cart(cart: Service<Cart>, account: Service<Account>) -> String {
@@ -204,12 +190,9 @@ fn scoped_of_scoped() {
     let application = application(&output, |routes| {
         routes.get("/", show_cart);
     });
-    with_runtime(|handle| async move {
-        let started = start(&handle, application.services(services)).await;
-        let reply = client_of(&started).get("/").await.unwrap();
-        assert_eq!(reply.text().unwrap(), "5 5 5");
-        assert_eq!(made.load(Ordering::SeqCst), 6);
-    });
+    let replies = replies_of(application.services(services), vec![get("/")]);
+    assert_eq!(replies[0].text().unwrap(), "5 5 5");
+    assert_eq!(made.load(Ordering::SeqCst), 6);
 }
 
 async fn refuse_user() -> Result<User> {
@@ -229,13 +212,77 @@ fn scoped_that_fails() {
         routes.get("/", show_cart);
         routes.get("/guest", show_guest);
     });
-    with_runtime(|handle| async move {
-        let services = Services::new().scoped(refuse_user).scoped(find_account).scoped(find_cart);
-        let started = start(&handle, application.services(services)).await;
-        let client = client_of(&started);
-        assert_eq!(client.get("/").await.unwrap().status(), Status::UNAUTHORIZED);
-        assert_eq!(client.get("/guest").await.unwrap().text().unwrap(), "guest 401");
+    let services = Services::new().scoped(refuse_user).scoped(find_account).scoped(find_cart);
+    let replies = replies_of(application.services(services), vec![get("/"), get("/guest")]);
+    assert_eq!(replies[0].status(), Status::UNAUTHORIZED);
+    assert_eq!(replies[1].text().unwrap(), "guest 401");
+}
+
+/// What a middleware tells of the request, such as who signed in.
+struct SignedIn(&'static str);
+
+#[derive(Clone)]
+struct Visitor {
+    name: String,
+}
+
+#[derive(Clone)]
+struct Language {
+    name: String,
+}
+
+fn name_of(parts: &RequestParts) -> &'static str {
+    parts.extensions().get::<SignedIn>().map_or("nobody", |signed_in| signed_in.0)
+}
+
+async fn find_visitor(parts: RequestParts, _counter: Counter) -> Result<Visitor> {
+    Ok(Visitor { name: name_of(&parts).to_string() })
+}
+
+/// It needs the head of the request a second time, by itself and through the visitor.
+async fn find_language(visitor: Visitor, parts: RequestParts) -> Result<Language> {
+    let header = parts.headers().all("accept-language").first().map(|value| String::from_utf8_lossy(value).to_string());
+    Ok(Language { name: format!("{} of {} on {}", header.unwrap_or_default(), visitor.name, parts.raw_path()) })
+}
+
+#[derive(Clone)]
+struct Arrival {
+    name: &'static str,
+}
+
+async fn note_arrival(parts: RequestParts) -> Result<Arrival> {
+    Ok(Arrival { name: name_of(&parts) })
+}
+
+/// Takes a service before it tells who signed in, so that the scope of the request is open by then.
+async fn sign_in(mut request: Request, next: Next) -> Result<Response> {
+    let arrival = Service::<Arrival>::extract(&mut request).await?;
+    assert_eq!(arrival.0.name, "nobody");
+    request.extensions_mut().insert(SignedIn("Ada"));
+    Ok(next.run(request).await)
+}
+
+async fn show_language(
+    language: Service<Language>,
+    visitor: Service<Visitor>,
+    arrival: Service<Arrival>,
+    parts: Service<RequestParts>,
+) -> String {
+    format!("{}, {}, {}, {}", language.0.name, visitor.0.name, arrival.0.name, name_of(&parts.0))
+}
+
+fn head_of_the_request() {
+    let services = Services::new()
+        .value(Counter { made: Arc::new(AtomicU32::new(0)) })
+        .scoped(find_language)
+        .scoped(find_visitor)
+        .scoped(note_arrival);
+    let application = application(&Output::new(), |routes| {
+        routes.get("/", show_language).middleware(sign_in);
     });
+    let replies = replies_of(application.services(services), vec![get("/").header("accept-language", "en")]);
+    // Each copy has what stood in the request when it was taken.
+    assert_eq!(replies[0].text().unwrap(), "en of Ada on /, Ada, nobody, Ada");
 }
 
 macro_rules! numbered {
@@ -267,17 +314,15 @@ fn eight_arguments() {
     let application = application(&output, |routes| {
         routes.get("/", show_sum);
     });
-    with_runtime(|handle| async move {
-        let started = start(&handle, application.services(numbers().single(add_eight))).await;
-        assert_eq!(client_of(&started).get("/").await.unwrap().text().unwrap(), "36");
-    });
+    let replies = replies_of(application.services(numbers().single(add_eight)), vec![get("/")]);
+    assert_eq!(replies[0].text().unwrap(), "36");
 }
 
 async fn open_with(_user: User, _store: Store) -> Result<()> {
     Ok(())
 }
 
-async fn beat_with(_context: Context) -> Result<()> {
+async fn beat_with(_context: Context, _parts: RequestParts) -> Result<()> {
     Ok(())
 }
 
@@ -299,14 +344,10 @@ fn twice<T: std::any::Any>() -> ServiceFault {
 
 /// The faults of the application, whose start has to be refused.
 fn faults_of(application: Application) -> (Vec<ServiceFault>, Vec<String>) {
-    with_runtime(|handle| async move {
-        match refuse(&handle, application).await {
-            StartFault::Refused { services, routes } => {
-                (services, routes.iter().map(|fault| fault.to_string()).collect())
-            }
-            fault => panic!("another fault: {}", fault),
-        }
-    })
+    match refuse(application) {
+        StartFault::Refused { services, routes } => (services, routes.iter().map(|fault| fault.to_string()).collect()),
+        fault => panic!("another fault: {}", fault),
+    }
 }
 
 fn faulty(output: &Output, steps: &Steps) -> Application {
@@ -339,6 +380,7 @@ fn every_fault_at_once() {
         outside::<User>("on_stop hook 1"),
         missing::<Store>("on_stop hook 1"),
         outside::<Context>("beat"),
+        outside::<RequestParts>("beat"),
     ];
     assert_eq!(services, expected);
     assert_eq!(routes.len(), 2);
@@ -349,13 +391,11 @@ fn every_fault_at_once() {
     assert_eq!(steps.count(), 0);
     assert_eq!(output.text(), "");
 
-    let shown = with_runtime(|handle| async move {
-        let fault = refuse(&handle, faulty(&Output::new(), &Steps::new())).await;
-        assert_eq!(format!("{:?}", fault), fault.to_string());
-        fault.to_string()
-    });
+    let fault = refuse(faulty(&output, &steps));
+    let shown = fault.to_string();
+    assert_eq!(format!("{:?}", fault), shown);
     let lines: Vec<&str> = shown.lines().collect();
-    assert_eq!(lines.len(), 9);
+    assert_eq!(lines.len(), 10);
     assert_eq!(lines[0], "the application has faults:");
     assert_eq!(lines[1], format!("- the service {} is registered twice", type_name::<Config>()));
     assert_eq!(
@@ -422,9 +462,12 @@ fn circles() {
 
 fn given_twice() {
     let output = Output::new();
-    let services = Services::new().value(output.logger().log()).scoped(|context: Context| async move { Ok(context) });
+    let services = Services::new()
+        .value(output.logger().log())
+        .scoped(|context: Context| async move { Ok(context) })
+        .scoped(|parts: RequestParts| async move { Ok(parts) });
     let (services, _) = faults_of(application(&output, |_| {}).services(services));
-    assert_eq!(services, vec![twice::<Log>(), twice::<Context>()]);
+    assert_eq!(services, vec![twice::<Log>(), twice::<Context>(), twice::<RequestParts>()]);
 }
 
 fn laws() {
