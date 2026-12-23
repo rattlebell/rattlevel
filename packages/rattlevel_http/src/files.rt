@@ -2,8 +2,204 @@
 
 //! The files below one folder, as responses.
 
-/// To be written.
-pub struct Files;
+mod media_type;
 
-/// To be written.
-pub enum FilesFault {}
+use std::fmt;
+use std::fs::{self, File};
+use std::io::{self, ErrorKind, Read};
+use std::lang::rust::native::{Eq, Hash, Ord, PartialEq, PartialOrd};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use beasync::Handle;
+use rattlebell__http_async::{Aborted, Status};
+use rattlebell__url::{percent_encode, EncodeSet};
+
+use crate::body::{Body, BodyWriter};
+use crate::error::{Error, Result};
+use crate::files::media_type::media_type_of;
+use crate::request_path::find_segment_fault;
+use crate::response::{append_known, typed_response, Response};
+
+/// How much of a file is in memory at once, for each response: 64 KiB.
+const PIECE_BYTES: u64 = 65_536;
+
+/// The files below one folder. A clone is cheap and sends the same, so it is a value for the state of a router:
+///
+/// ```
+/// async fn asset(State(files): State<Files>, Path(name): Path<String>) -> Result<Response> {
+///     files.send(&name).await
+/// }
+///
+/// routes.get("/assets/{name*}", asset);
+/// ```
+///
+/// A name can come from the client as it is. It names a file below the folder or nothing: whatever else it says is the
+/// same 404 as that of a missing file. So is a hidden file or folder, whose name starts with a `.`, as `.env` and
+/// `.git` do, and a link that leads out of the folder.
+///
+/// The folder belongs to the application. Whoever else can write there can change a name between its check and its
+/// open.
+///
+/// It sends whole files alone: it knows no ranges, no conditional requests, no compression, and no list of a folder.
+#[derive(Clone)]
+pub struct Files {
+    handle: Arc<Handle>,
+    /// Without a link or a dot segment in it.
+    folder: Arc<PathBuf>,
+    shows_hidden: bool,
+}
+
+/// Why a folder has no files to send.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum FilesFault {
+    /// The system does not find the folder, or does not let the process in.
+    Unreachable(ErrorKind),
+    /// It is no folder.
+    NoFolder,
+}
+
+impl fmt::Display for FilesFault {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            FilesFault::Unreachable(kind) => write!(f, "the folder of the files cannot be reached: {}", kind),
+            FilesFault::NoFolder => write!(f, "the folder of the files is no folder"),
+        }
+    }
+}
+
+impl Files {
+    /// The files below `folder`, read on the threads of the runtime of `handle` that may block.
+    ///
+    /// The folder is looked up once, here, so that a missing one is a fault of the start. A path that does not start
+    /// with `/` counts from the folder the process runs in.
+    #[unconfined]
+    pub fn below(handle: &Handle, folder: impl AsRef<Path>) -> Result<Files, FilesFault> {
+        let folder = fs::canonicalize(folder.as_ref()).map_err(|fault| FilesFault::Unreachable(fault.kind()))?;
+        let metadata = fs::metadata(&folder).map_err(|fault| FilesFault::Unreachable(fault.kind()))?;
+        if !metadata.is_dir() {
+            return Err(FilesFault::NoFolder);
+        }
+        Ok(Files { handle: Arc::new(handle.clone()), folder: Arc::new(folder), shows_hidden: false })
+    }
+
+    /// The same files, and the hidden ones too, such as those below `.well-known`.
+    pub fn showing_hidden(self) -> Files {
+        Files { shows_hidden: true, ..self }
+    }
+
+    /// The response of the file of the name, which is a path below the folder with a `/` between its parts, decoded, as
+    /// a parameter `{name*}` gives it.
+    ///
+    /// The ending of the name gives the content type, and `x-content-type-options` tells the browser to believe it. A
+    /// file somebody uploaded is sent by `download`, since a page or an SVG among them runs scripts in the name of the
+    /// site.
+    #[unconfined]
+    pub async fn send(&self, name: &str) -> Result<Response> {
+        let Some(path) = self.admit(name) else {
+            return Err(Error::of(Status::NOT_FOUND));
+        };
+        let folder = self.folder.clone();
+        let opened = self.handle.spawn_blocking(move || open_below(&folder, &path)).await?;
+        let Some((file, length)) = opened.map_err(|fault| refuse(fault.kind()))? else {
+            return Err(Error::of(Status::NOT_FOUND));
+        };
+        let handle = self.handle.clone();
+        let body = Body::sized(length, move |writer| send_pieces(handle, file, length, writer));
+        let mut response = typed_response(media_type_of(name), body);
+        append_known(response.headers_mut(), "x-content-type-options", b"nosniff");
+        Ok(response)
+    }
+
+    /// The same, as a file that the browser saves under `shown_name` and never shows.
+    ///
+    /// The shown name can come from a client, such as the one it gave an upload: what could end the header or name a
+    /// folder becomes a `_`.
+    #[unconfined]
+    pub async fn download(&self, name: &str, shown_name: &str) -> Result<Response> {
+        let mut response = self.send(name).await?;
+        append_known(response.headers_mut(), "content-disposition", write_disposition(shown_name).as_bytes());
+        Ok(response)
+    }
+
+    /// The name as a path that stays below any folder, or `None` for one that no file has.
+    fn admit(&self, name: &str) -> Option<PathBuf> {
+        let is_fine = name.split('/').all(|part| {
+            let is_hidden = part.starts_with('.');
+            !part.is_empty() && find_segment_fault(part).is_none() && (self.shows_hidden || !is_hidden)
+        });
+        is_fine.then(|| PathBuf::from(name))
+    }
+}
+
+/// The file at `name` below the folder with its length, or `None` where a link leads out of the folder, and where it is
+/// a folder, a pipe, or a device.
+#[unconfined]
+fn open_below(folder: &Path, name: &Path) -> io::Result<Option<(File, u64)>> {
+    let path = fs::canonicalize(folder.join(name))?;
+    // The kind is asked before the open, which for a pipe waits until somebody writes.
+    if !path.starts_with(folder) || !fs::metadata(&path)?.is_file() {
+        return Ok(None);
+    }
+    let file = File::open(&path)?;
+    let length = file.metadata()?.len();
+    Ok(Some((file, length)))
+}
+
+fn refuse(kind: ErrorKind) -> Error {
+    match kind {
+        ErrorKind::NotFound
+        | ErrorKind::NotADirectory
+        | ErrorKind::PermissionDenied
+        | ErrorKind::InvalidFilename => Error::of(Status::NOT_FOUND),
+        _ => Error::internal(&format!("a file cannot be opened: {}", kind)),
+    }
+}
+
+/// Writes the first `length` bytes of the file. One that has become shorter aborts the body.
+#[unconfined]
+async fn send_pieces(
+    handle: Arc<Handle>,
+    mut file: File,
+    length: u64,
+    mut writer: BodyWriter,
+) -> Result<(), Aborted> {
+    let mut left = length;
+    while left > 0 {
+        let reading = handle.spawn_blocking(move || read_piece(file, left.min(PIECE_BYTES)));
+        let Ok(Ok((read_file, piece))) = reading.await else {
+            return Err(Aborted);
+        };
+        if piece.is_empty() {
+            return Err(Aborted);
+        }
+        file = read_file;
+        left = left.saturating_sub(piece.len() as u64);
+        writer.write(piece).await?;
+    }
+    Ok(())
+}
+
+/// The next bytes of the file, as many as asked for where it has them, and the file again.
+#[unconfined]
+fn read_piece(mut file: File, count: u64) -> io::Result<(File, Vec<u8>)> {
+    let mut piece = Vec::new();
+    file.by_ref().take(count).read_to_end(&mut piece)?;
+    Ok((file, piece))
+}
+
+/// The header of a download in the two forms of RFC 6266: one that every client reads, and one for a name beyond ASCII.
+fn write_disposition(shown_name: &str) -> String {
+    let safe: String =
+        shown_name.chars().map(|character| if is_unsafe(character) { '_' } else { character }).collect();
+    let safe = if safe.is_empty() { "download".to_string() } else { safe };
+    // Some browsers decode a `%` in the first form.
+    let plain: String =
+        safe.chars().map(|character| if character.is_ascii() && character != '%' { character } else { '_' }).collect();
+    let encoded = percent_encode(safe.as_bytes(), EncodeSet::Unreserved);
+    format!("attachment; filename=\"{}\"; filename*=UTF-8''{}", plain, encoded)
+}
+
+fn is_unsafe(character: char) -> bool {
+    character.is_control() || matches!(character, '/' | '\\' | '"')
+}
