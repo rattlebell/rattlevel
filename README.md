@@ -32,7 +32,7 @@ What an application can do without is a package of its own, which it adds:
 | `rattlevel_mysql`, `rattlevel_sqlite`                         | the driver of one database each |
 | [`rattlevel_redis`](packages/rattlevel_redis/README.md)       | Redis and Valkey                |
 | [`rattlevel_mail`](packages/rattlevel_mail/README.md)         | mail                            |
-| `rattlevel_view`                                              | views, Vite, Inertia            |
+| [`rattlevel_view`](packages/rattlevel_view/README.md)         | views, Vite, Inertia            |
 | [`rattlevel_broadcast`](packages/rattlevel_broadcast/README.md) | broadcasts                    |
 
 bell has no features, so everything a package depends on is compiled and proven by everyone who installs it. That is why
@@ -43,7 +43,8 @@ added.
 
 - **The packages come one by one.** Of those that ["The packages"](#the-packages) lists, the ones with a link stand,
   though not yet with all that their row names: the README of each says what it holds today.
-  [`examples/hello`](examples/hello/src/main.rt) shows `rattlevel_http` and `rattlevel_app`.
+  [`examples/hello`](examples/hello/src/main.rt) is the smallest whole application of them, and
+  [`examples/notes`](examples/notes/src/main.rt) one with a frontend in React.
 - **No contracts and no proofs so far.** No function states a contract, so no theorem covers what it returns, also
   where `bell check`, the verified build of bell, accepts the package. Contracts and proofs come as later versions of
   each package, and the README of each package says what that means for a caller today.
