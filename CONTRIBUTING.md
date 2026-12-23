@@ -209,7 +209,8 @@ leaves a crate undecided, and so fails, at forms that `bell build` takes. `rattl
   `with_runtime`: "compiler bug: the proof generated for" it "doesn't check". Write out what the other one does.
 - **A `{:?}` of references inside of references in an `async` block**, such as a `&[(&str, &str)]`: "no proof can be
   generated yet for a call that needs a bound between lifetimes". Print a text.
-
+- **`include_str!` of a file that is no `.rt`**, such as a template beside the module: it "needs a UTF-8 file inside the
+  folder of the crate's root", also where it stands there. Write the text into the module, or read the file at the start.
 Where the verified build takes a part in no form, leave the part out and say so in the README of the package. No rule is
 loosened for it.
 
@@ -249,7 +250,8 @@ rest. Beside them, the verified build has to accept the package: see "The verifi
 - The section of that version in `CHANGELOG.md`, which comes with the pull request that adds the package, once its number
   is known, so that the package stands on `main` ready for its release tag.
 - An example is a private program in `examples/<name>/`, with its own manifest and lock and the toolchain of
-  `tests/rattlebell.json`. `scripts/check.sh` builds it, and the verified build checks it.
+  `tests/rattlebell.json`. `scripts/check.sh` builds it, and the verified build checks it. A frontend in it is built in
+  no check: its built files stay out of the repository, and the module comment of `main.rt` says how to build it.
 
   **Differs:** with the argument `test` it checks itself, and `scripts/check.sh` runs it so. An example here is a whole
   application, and how to test one is a part of what it shows.

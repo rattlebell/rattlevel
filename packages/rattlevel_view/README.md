@@ -1,0 +1,260 @@
+# @rattlebell/rattlevel_view
+
+The pages of the web framework rattlevel: templates rendered on the server, pages whose component runs in the browser
+through [Inertia][inertia], and the assets that Vite builds for both. It stands on [`rattlevel_http`][rattlevel_http]
+and [`rattlevel_app`][rattlevel_app], and its templates are those of [`template`][template], which escapes each value by
+its place.
+
+Built without proofs so far: its functions are partial, so a `#[total]` caller cannot call them yet. Under 0.x a minor
+version may break the API.
+
+## Example
+
+```rust
+use rattlebell__rattlevel_app::{Application, Services};
+use rattlebell__rattlevel_http::{Response, Result, Router, Routes};
+use rattlebell__rattlevel_view::{
+    view_names, HandleInertia, Head, Inertia, InertiaApp, Prop, View, Views, Vite,
+};
+
+view_names! {
+    pub views AppViews {
+        HomePage = "home";
+        AppRoot = "app";
+    }
+}
+
+async fn show_home(views: Views) -> View {
+    views.view(HomePage).with("teas", &vec!["Assam", "Darjeeling"]).head(Head::new().title("Tea"))
+}
+
+async fn show_teas(inertia: Inertia) -> Result<Response> {
+    let reviews = Prop::lazy(async { Ok(vec!["Strong.", "Too strong."]) });
+    inertia.page("Teas/Index").with("teas", &vec!["Assam"]).prop("reviews", reviews.deferred()).render().await
+}
+
+fn define_routes(routes: &mut Routes) {
+    routes.get("/", show_home);
+    routes.get("/teas", show_teas);
+}
+
+fn build_application() -> Result<Application> {
+    let vite = Vite::built("frontend/dist", "/build", &["src/main.tsx"])?;
+    let head = Head::new().title("Shop").title_template("{title} · Shop");
+    let views = Views::builder().folder("views").names::<AppViews>().head(head).vite(vite).read()?;
+    let inertia = InertiaApp::builder(&views, AppRoot).build()?;
+    let router = Router::new().global(HandleInertia::new(inertia.clone())).routes(define_routes);
+    Ok(Application::new(router).services(Services::new().value(views).value(inertia)))
+}
+```
+
+[`examples/notes`][notes] is a whole small application with a page of each kind, a frontend in React, and its test.
+
+## Views
+
+`Views` are the templates of an application, read and checked once at the start. The name of one is its path below the
+folder without `.html`, such as `products/list`, and `view_names!` makes each name a type, so a misspelled one does not
+compile, and one without a template is a fault of the start. All faults come at once, but for those within the
+templates, of which `template` tells the first.
+
+A template has layouts, components, and slots, which the README of [`template`][template] explains:
+
+```html
+{% extends "layout" %}
+{% block main %}
+  {% for tea in teas %}{% component "parts/card" title=tea %}<p>From the garden.</p>{% endcomponent %}{% endfor %}
+{% endblock %}
+```
+
+A value is anything with a `Serialize`, and three layers of them lie over each other, the upper one hiding the name in
+those below: that of the page (`View::with`), that of the middleware (`SharedData::value`), and that of the application
+(`ViewsBuilder::share`).
+
+**Everything is escaped by its place.** Only a `TrustedHtml`, given by `View::with_html`, is written as it is, and
+`TrustedHtml::from_trusted` is where the application vouches for it.
+
+The package gives some values itself, so no other can have their names:
+
+| Name      | In a template                                                                                       |
+| --------- | --------------------------------------------------------------------------------------------------- |
+| `head`    | the elements of the head of the page                                                                |
+| `vite`    | the elements of each entry of the frontend, `{{ vite["src/main.tsx"] }}`                            |
+| `nonce`   | the nonce of `ContentSecurityPolicy`, for a script of the template, or null                         |
+| `errors`  | the first text of each field that was wrong, `{{ errors.email ?? "" }}`                             |
+| `flash`   | what the last request left, `{{ flash.status ?? "" }}`                                              |
+| `inertia` | in the root view of Inertia, the page                                                               |
+
+- A handler takes `Views` as an argument, which knows its request. A job that writes a mail takes the same service as
+  `Service<Views>` and calls `View::render`: it gets the values of the application and nothing of a request.
+- `reloading(true)` reads the folder anew at each request, for the machine of a developer. A template that does not read
+  is then a 500 of the request.
+- A value that a template names and nobody gives is a 500 when the page is rendered, with the template, the line, and
+  the name in the log. `a ?? b` takes `b` in its place.
+
+## The head of a page
+
+A `Head` holds the title, the `meta` elements, the properties of Open Graph, the canonical address, and links. A
+template page and a page of Inertia take the same one:
+
+```rust
+let head = Head::new()
+    .title(&tea.name)
+    .description(&tea.summary)
+    .canonical(&urls.absolute(&path)?)
+    .open_graph("og:image", &tea.image_url)
+    .link(Link::new("alternate", &feed).media_type("application/atom+xml"));
+```
+
+Three layers lie over each other here too, those of `ViewsBuilder::head`, `SharedData::head`, and the page. For each
+name the upper one counts. A `title_template` goes around the titles above it, and `whole_title` around it. A page with
+any `og:` property gets `og:title` and `og:description` out of its title and description where it names none.
+
+## The assets of Vite
+
+`Vite::built` reads the manifest that `vite build` writes once `build.manifest` is `true`, and `Vite::dev_server` names
+the files of the running server of Vite in place of it:
+
+```rust
+let entries = ["src/main.tsx"];
+let vite = match &config.vite_address {
+    Some(address) => Vite::dev_server(address, &entries)?,
+    None => Vite::built("frontend/dist", "/build", &entries)?,
+};
+```
+
+- An entry is written with its styles, a `modulepreload` for each script it imports, and the script, each with its
+  `integrity`. A frontend that is not built, or an entry that the manifest lacks, is a fault of the start.
+- **The application serves the files itself**, by `Files` of `rattlevel_http` below the address it gave, or it gives the
+  address of a network that delivers them. The names below `assets/` hold a hash, so they can stay in a cache for good.
+- React needs `import "@vitejs/plugin-react/preamble"` as the first line of the entry, since no template writes the
+  script that Vite puts into a page of its own.
+- The server of Vite stands on another port, so its configuration names that of the application in `server.cors`.
+
+`ContentSecurityPolicy` sends a policy with a new nonce for each request, and each element of `Vite` names it:
+
+```rust
+let policy = "script-src 'nonce-{nonce}' 'strict-dynamic'; object-src 'none'; base-uri 'none'";
+let router = Router::new().global(ContentSecurityPolicy::new(policy)?);
+```
+
+`reporting_only` makes it one that refuses nothing, to try a policy before it counts. A handler that writes a script of
+its own takes the `Nonce` as an argument.
+
+## Inertia
+
+A page of Inertia is a component of the frontend with its props. The first visit of a browser gets the root view with
+the page as data, and each later one, which the client of Inertia makes, gets the page as JSON. It is version 3 of the
+[protocol][protocol], and the handler is the same for both. The root view is a template of the application:
+
+```html
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    {{ head }}
+    {{ vite["src/main.tsx"] }}
+  </head>
+  <body>{{ inertia }}</body>
+</html>
+```
+
+`HandleInertia` is a global middleware. It answers a client with older assets with a 409, on which it loads the whole
+page anew, and it turns each redirect into the form that the client can follow: a 303 after a `PUT`, `PATCH`, or
+`DELETE`, and a visit of the browser for another site or a target with a fragment. So a handler gives the `Redirect` of
+`rattlevel_http` as it always does. Where it is missing around a route with an `Inertia`, the application does not
+start.
+
+### Props
+
+`Prop::of` holds a value that is there, and `Prop::lazy` a future that loads one. **Only the props that a visit gets are
+loaded, all at the same time.** What else a prop is, it says by a function, and they go together:
+
+| Function                                     | The prop                                                            |
+| -------------------------------------------- | ------------------------------------------------------------------- |
+|                                              | comes on each full visit, and on a partial reload that asks for it  |
+| `always()`                                   | comes on every visit                                                |
+| `optional()`                                 | comes only when a partial reload asks for it                        |
+| `deferred()`, `deferred_in(group)`           | is asked for once the page stands, in one request for each group    |
+| `rescued()`                                  | is left out of a partial reload where it fails to load              |
+| `merged()`, `prepended()`, `deeply_merged()` | is joined with what the client has                                  |
+| `merged_at(path)`, `prepended_at(path)`      | the same for a list inside the prop, such as `data`                 |
+| `matched_on(path)`                           | names the member by which a merge knows an item again, such as `id` |
+| `once()`, `once_for(time)`, `once_as(key)`   | is kept by the client over its visits, and not loaded while it is   |
+| `refreshed()`                                | is sent once more although the client keeps one                     |
+
+A prop that every page needs comes from `InertiaAppBuilder::share`, or from a middleware by `SharedData::prop`. The
+component gets `errors` as a prop on every page, and the flash data beside the props. A prop that fails to load answers
+the request in place of the page. A partial reload alone goes without one that is `rescued`, and leaves a warning in the
+log.
+
+### Errors, history, and rendering on the server
+
+- `InertiaPage::render_into` writes a page into a response that is there, with its status and its error for the log. So
+  a middleware behind `HandleInertia` shows every error as a page of the frontend, which its doc has as an example.
+- `encrypting_history` has the browser encrypt what it keeps of a page for the way back, and `clearing_history` drop the
+  key: a login page that follows a logout says so. Both need `https`.
+- `InertiaAppBuilder::server_rendering` has the component of a first visit rendered by the process that Inertia ships,
+  such as `node dist/ssr/ssr.js`, through a `ServerRenderer`. That is a trait whose one function hands the page over and
+  gives the answer, since the registry has accepted no async HTTP client yet: the application writes the `POST`. A
+  process that fails, or is later than the deadline, leaves a warning in the log and a page that the browser renders.
+
+## A test of a page
+
+`PageObject` reads the page out of a reply of the `Client` of `rattlevel_http`, whether that is a document or JSON, and
+makes the requests that the client of Inertia makes from there:
+
+```rust
+let page = PageObject::read(&client.get("/teas").await?)?;
+assert_eq!(page.component(), "Teas/Index");
+assert_eq!(page.prop_as::<String>("teas.0")?, "Assam");
+assert!(page.prop("reviews").is_none(), "the reviews are deferred");
+
+let page = PageObject::read(&client.send(page.reload(&["reviews"]).build()?).await)?;
+assert_eq!(page.prop_as::<String>("reviews.0")?, "Strong.");
+```
+
+A test needs no built frontend: `Vite::dev_server` reads nothing.
+
+## What a package with sessions does for a page
+
+- It puts `FieldErrors` and `Flash` into the extensions of the request, and both kinds of pages show them. This package
+  reads them there and keeps nothing over a request itself.
+- Its middleware stands around `HandleInertia`, so that a redirect which that one turns still has the cookie.
+- It keeps the flash data for one more request where a response is a 409 with `x-inertia-location` or
+  `x-inertia-redirect`, since no page has shown them.
+
+## What an application has to know
+
+- **A panic ends the process**, with every request in it. `rattlevel_http` says what that means for a handler, and it
+  holds for the future of a prop too.
+- **Every prop reaches the browser**, whether the component shows it or not. Give it what the page shows, and no struct
+  of the database.
+- The version of the assets is a hash of the manifest, so each build that changed a file has the browsers load the page
+  anew at their next visit. With the server of Vite it is empty.
+- `Inertia` and `Nonce` ask at the start for the middleware around their route. One that stands around everything by
+  `Dispatcher::wrapped_in` the router does not see, so both have to be middleware of the router.
+- What this package reads is bounded: a folder of views by 16 levels, 10,000 templates, and a mebibyte each, a file of a
+  build by 64 MiB, and the names that a header of Inertia lists by 256, past which the request is a 400.
+- `PageObject` has no order, since the `Value` of the package `json` has none. The types that hold templates, closures,
+  or futures, such as `Views`, `View`, `Prop`, `SharedData`, `Inertia`, and `InertiaApp`, are no values, so they have
+  neither a comparison nor a `Debug`.
+
+## Not here
+
+- No props that a broadcast refreshes: they come with `rattlevel_broadcast`.
+- No infinite scroll of Inertia, no check of a form before it is sent, no mark for integers larger than JavaScript
+  holds, and no redirect that keeps the fragment.
+- No route for the built files, no address of a single asset, and no structured data in the head: a template writes
+  that as a `<script type="application/ld+json">`.
+- No client that asks the process of server rendering, until the registry has one.
+
+## License
+
+Apache License 2.0, see [LICENSE](LICENSE).
+
+[inertia]: https://inertiajs.com
+[protocol]: https://inertiajs.com/the-protocol
+[template]: https://rattlebell.com/packages/rattlebell__template
+[rattlevel_http]: https://rattlebell.com/packages/rattlebell__rattlevel_http
+[rattlevel_app]: https://rattlebell.com/packages/rattlebell__rattlevel_app
+[notes]: https://github.com/rattlebell/rattlevel/tree/main/examples/notes
