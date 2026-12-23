@@ -218,6 +218,17 @@ const cutGreedyTask = async (program, _port, abortSignal) =>
   await expectCut(program);
 };
 
+// Nobody sends a signal to a program whose start failed, so it ends although its task never gives its worker back.
+const endFailedStart = async (program) =>
+{
+  await expectFailure(program, 'on_start hook 2 failed at the start: the disk is full');
+
+  if (!program.output.includes('the task runs'))
+  {
+    throw new Error('it did not run its task');
+  }
+};
+
 // The port is bound after the start, and the hooks of the stop run all the same.
 const refuseTakenPort = async (program) =>
 {
@@ -283,6 +294,7 @@ const checkProcesses = async () =>
     { name: 'hello with a request under way', path: hello, programArguments: [], judge: cutRequestOfHello },
     { name: 'a blocked factory', path: tests, programArguments: ['blocked-factory'], judge: cutBlockedFactory },
     { name: 'a greedy task', path: tests, programArguments: ['greedy-task'], judge: cutGreedyTask },
+    { name: 'a failed start', path: tests, programArguments: ['failed-start'], judge: endFailedStart },
     { name: 'a taken port', path: tests, programArguments: ['taken-port'], judge: refuseTakenPort },
   ];
   const ports = await findFreePorts(cases.length);

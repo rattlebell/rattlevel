@@ -12,7 +12,7 @@ use std::time::Duration;
 
 use beasync::{block_on, Handle, Runtime};
 use rattlebell__http_async::Settings;
-use rattlebell__rattlevel_http::{BuildFault, Dispatcher, Error, Router};
+use rattlebell__rattlevel_http::{impl_fault, BuildFault, Dispatcher, Error, Router};
 use rattlebell__tracing::EndedSpan;
 
 use crate::log::{describe_error, Log, Logger};
@@ -206,33 +206,42 @@ impl Application {
     /// A second signal gives `RunError::Cut` at once, whatever the application does. What still runs then ends with the
     /// process, so this is the last call of its `main`.
     ///
+    /// Once the application has stopped, or did not start, `run` waits for the tasks it spawned to give their workers
+    /// back, for at most `Deadlines::stop`. So a task that never does holds up no program whose start failed.
+    ///
     /// `L` is a type that `sockets!` declared. The process must not have started a thread before. The application runs
     /// and is dropped on threads of its own, never on the one that calls this.
     #[unconfined]
     pub fn run<L: AppListener>(self, address: SocketAddr) -> Result<(), RunError> {
+        let patience = self.settings.deadlines.stop;
         let shutdown = Shutdown::subscribe().map_err(|error| RunError::Runtime(error.kind()))?;
-        let (ended, end) = mpsc::channel::<Result<(), RunError>>();
-        let cut = ended.clone();
+        let (progress, steps) = mpsc::channel::<Progress>();
+        let cut = progress.clone();
         let stop = shutdown
             .watch(move || {
-                let _ = cut.send(Err(RunError::Cut));
+                let _ = cut.send(Progress::Cut);
             })
             .map_err(|error| RunError::Runtime(error.kind()))?;
+        let runtime = Runtime::new().map_err(|error| RunError::Runtime(error.kind()))?;
         // Nobody joins it, since a factory, a hook, or the drop of the runtime can hold it for ever.
         thread::Builder::new()
             .spawn(move || {
-                let _ = ended.send(self.run_to_end::<L, _>(address, stop));
+                let outcome = block_on(self.serve_on::<L, _>(runtime.handle(), address, stop));
+                let _ = progress.send(Progress::Ended(outcome));
+                drop(runtime);
+                let _ = progress.send(Progress::Released);
             })
             .map_err(|error| RunError::Runtime(error.kind()))?;
-        // The thread of the application sends its end in any case.
-        end.recv().unwrap_or(Err(RunError::Runtime(io::ErrorKind::BrokenPipe)))
-    }
-
-    /// Runs the application on this thread, with a runtime of its own that is dropped at the end.
-    #[unconfined]
-    fn run_to_end<L: AppListener, P: Future>(self, address: SocketAddr, stop: P) -> Result<(), RunError> {
-        let runtime = Runtime::new().map_err(|error| RunError::Runtime(error.kind()))?;
-        block_on(self.serve_on::<L, P>(runtime.handle(), address, stop))
+        let outcome = match steps.recv() {
+            Ok(Progress::Ended(outcome)) => outcome,
+            Ok(Progress::Cut) => return Err(RunError::Cut),
+            // The thread of the application tells its outcome first, in any case.
+            Ok(Progress::Released) | Err(_) => return Err(RunError::Runtime(io::ErrorKind::BrokenPipe)),
+        };
+        match steps.recv_timeout(patience) {
+            Ok(Progress::Cut) => Err(RunError::Cut),
+            _ => outcome,
+        }
     }
 
     #[unconfined]
@@ -254,6 +263,16 @@ impl Application {
             }
         }
     }
+}
+
+/// What `Application::run` waits for.
+enum Progress {
+    /// The application stopped or did not start, and its runtime still stands.
+    Ended(Result<(), RunError>),
+    /// The runtime is dropped, and with it every task.
+    Released,
+    /// The second signal came.
+    Cut,
 }
 
 /// The hooks of an application whose single services are built.
@@ -377,15 +396,6 @@ impl fmt::Display for StartFault {
     }
 }
 
-/// It shows the same as its `Display`, so that what `main` gives reads well.
-impl fmt::Debug for StartFault {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}", self)
-    }
-}
-
-impl std::error::Error for StartFault {}
-
 /// The first hook of the stop that failed.
 #[derive(Clone)]
 pub struct StopFault {
@@ -410,15 +420,6 @@ impl fmt::Display for StopFault {
         write!(f, "{} failed at the stop: {}", self.step, describe_error(&self.error))
     }
 }
-
-/// It shows the same as its `Display`.
-impl fmt::Debug for StopFault {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}", self)
-    }
-}
-
-impl std::error::Error for StopFault {}
 
 /// Why an application did not run to an end in order.
 ///
@@ -447,8 +448,6 @@ pub enum RunError {
     Cut,
 }
 
-impl std::error::Error for RunError {}
-
 impl fmt::Display for RunError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -462,9 +461,4 @@ impl fmt::Display for RunError {
     }
 }
 
-/// It shows the same as its `Display`, so that what `main` gives reads well.
-impl fmt::Debug for RunError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}", self)
-    }
-}
+impl_fault!(StartFault, StopFault, RunError);
