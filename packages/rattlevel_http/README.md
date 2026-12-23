@@ -78,8 +78,9 @@ whole path, segment by segment, each decoded once:
   a match is one step per segment, however many routes there are.
 - **Every fault is told at the start.** `Router::build` gives all of them at once: a bad pattern, two routes that
   answer one request, a handler that asks for a state nobody gave, a name without a route.
-- `GET` answers `HEAD` too. A path with routes for other methods alone is a 405 with `allow`, and `OPTIONS` without a
-  route of its own a 204 with `allow`. `Routes::fallback` answers what no route of its group has.
+- `GET` answers `HEAD` too, unless a route for `HEAD` is as specific. A path with routes for other methods alone is a 405
+  with `allow`, and `OPTIONS` without a route of its own a 204 with `allow`. `Routes::fallback` answers what no route of
+  its group has.
 - A path with a broken escape, bytes that are no UTF-8, a control character, a backslash, or a dot segment is a 400 and
   reaches no route.
 - Names are types that `route_names!` declares, so a misspelled name does not compile, and a declared one without a
