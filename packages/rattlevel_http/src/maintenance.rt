@@ -1,0 +1,118 @@
+#![dialect(Rust)]
+
+//! A switch that closes the site for a while.
+
+use std::net::IpAddr;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
+
+use rattlebell__http_async::Status;
+
+use crate::error::Error;
+use crate::middleware::{Middleware, Next};
+use crate::network::Network;
+use crate::request::Request;
+use crate::request_path::{PathPrefix, PathPrefixFault, RequestPath};
+use crate::response::{append_known, IntoResponse, Response};
+
+/// A middleware that answers each request with a 503 while it is turned on. It is off at first.
+///
+/// All clones share the one switch, so the application gives one to `Router::global` and one to the state, by which a
+/// route of an operator turns it. That route has to lie below an excepted prefix, or nobody can turn it off again, and
+/// needs a middleware that lets the operator alone through:
+///
+/// ```
+/// async fn close(State(maintenance): State<Maintenance>) {
+///     maintenance.turn_on();
+/// }
+///
+/// async fn open(State(maintenance): State<Maintenance>) {
+///     maintenance.turn_off();
+/// }
+///
+/// let maintenance = Maintenance::new().except("/health")?.except("/operator")?.retry_after(Duration::from_secs(600));
+/// let router = Router::new().state(maintenance.clone()).global(maintenance).routes(|routes| {
+///     routes.group(|operator| {
+///         operator.prefix("/operator").middleware(require_operator);
+///         operator.post("/close", close);
+///         operator.post("/open", open);
+///     });
+/// });
+/// ```
+///
+/// It is a global middleware, and stands after `TrustedProxies` where it lets networks in. The switch is that of this
+/// process: another one that serves the site has its own, and a restart turns it off.
+#[derive(Clone, Default)]
+pub struct Maintenance {
+    is_on: Arc<AtomicBool>,
+    retry_after: Option<Duration>,
+    excepted_prefixes: Vec<PathPrefix>,
+    admitted_networks: Vec<Network>,
+}
+
+impl Maintenance {
+    /// A switch that is off and has no exception.
+    pub fn new() -> Maintenance {
+        Maintenance::default()
+    }
+
+    /// Tells the client in `retry-after` when to come back, in whole seconds.
+    pub fn retry_after(mut self, wait: Duration) -> Maintenance {
+        self.retry_after = Some(wait);
+        self
+    }
+
+    /// Lets every request through whose path is `prefix`, which is a `PathPrefix` such as `/health`, or lies below it.
+    /// A second call adds one more.
+    pub fn except(mut self, prefix: &str) -> Result<Maintenance, PathPrefixFault> {
+        self.excepted_prefixes.push(prefix.parse()?);
+        Ok(self)
+    }
+
+    /// Lets the clients of the networks through, such as those of the office. A second call adds to them.
+    pub fn letting_in(mut self, networks: Vec<Network>) -> Maintenance {
+        self.admitted_networks.extend(networks);
+        self
+    }
+
+    /// Closes the site for each request that comes from now on. One that a handler already has goes on.
+    pub fn turn_on(&self) {
+        self.is_on.store(true, Ordering::Release);
+    }
+
+    /// Opens the site again.
+    pub fn turn_off(&self) {
+        self.is_on.store(false, Ordering::Release);
+    }
+
+    /// Whether the site is closed.
+    pub fn is_on(&self) -> bool {
+        self.is_on.load(Ordering::Acquire)
+    }
+
+    /// Whether a request goes through although the site is closed.
+    fn admits(&self, path: &RequestPath, client: IpAddr) -> bool {
+        self.excepted_prefixes.iter().any(|prefix| path.starts_with(prefix))
+            || self.admitted_networks.iter().any(|network| network.contains(client))
+    }
+
+    fn refuse(&self) -> Response {
+        let error = Error::new(Status::SERVICE_UNAVAILABLE, "The site is down for maintenance.");
+        let mut response = error.into_response();
+        if let Some(wait) = self.retry_after {
+            append_known(response.headers_mut(), "retry-after", wait.as_secs().to_string().as_bytes());
+        }
+        response
+    }
+}
+
+impl Middleware for Maintenance {
+    #[unconfined]
+    async fn handle(&self, request: Request, next: Next) -> Response {
+        if self.is_on() && !self.admits(request.path(), request.client_ip()) {
+            return self.refuse();
+        }
+        next.run(request).await
+    }
+}

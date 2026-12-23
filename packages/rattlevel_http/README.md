@@ -76,8 +76,8 @@ whole path, segment by segment, each decoded once:
 - **The order of the routes never counts.** Where several patterns match, the more specific one answers, judged segment
   by segment from the left: a text, a list, a constraint, `{id}`, `{path*}`. All routes are compiled into one table, so
   a match is one step per segment, however many routes there are.
-- **Every fault is told at the start.** `Router::build` gives all of them at once: a bad pattern, two routes that
-  answer one request, a handler that asks for a state nobody gave, a name without a route.
+- **Every fault is told at the start.** `Router::build` gives all of them at once, as `Faults`: a bad pattern, two
+  routes that answer one request, a handler that asks for a state nobody gave, a name without a route.
 - The table has a bound of 65,536 states, and one past it is a fault of the build. Only patterns that cross each other
   come near it, such as 250 of the form `/a/{id}` beside 250 of the form `/{id}/b`.
 - `GET` answers `HEAD` too, unless a route for `HEAD` is as specific. A path with routes for other methods alone is a
@@ -107,8 +107,8 @@ order, and the first that fails answers the request:
 | `Result<T>` of any of them               | the failure itself, for the handler to answer       |               |
 
 A 400 is what does not read, a 422 what reads and does not fit its type, and a 415 a body of another content type.
-Whatever reads the body gives a 413 past its limit and a 408 for a client that is too slow. The limit is 2 MiB, and
-`Request::set_body_limit` in a middleware sets another.
+Whatever reads the body gives a 413 past its limit and a 408 for a client that is too slow. The limit is 2 MiB, and the
+middleware `BodyLimit` sets another.
 
 What no request of the route can give is a fault of the build: a state the router was not given, a second argument that
 reads the body, and a `Path<T>` that asks for a name the pattern lacks or for another count of parameters.
@@ -132,6 +132,8 @@ parameter of the path.
 A handler gives anything that is an `IntoResponse`: a text, `Html`, `Json`, `Redirect`, a `Status`, a `Body` that
 streams, `(Status, T)`, a `Response`, or a `Result` of one of them. `Redirect::to` takes a path of the own site and
 refuses every text that a browser would take for another; `Redirect::away` names another site on purpose.
+`Response::as_download` has the browser save what it gets under a name. A 1xx ends no request, so a response with one
+becomes a 500.
 
 ## Errors
 
@@ -151,6 +153,12 @@ let age: u8 = text.parse().map_err(|_| Error::new(Status::BAD_REQUEST, "The age 
   `Display` holds a personal value brings that value into the log.
 - `Err(Status::NOT_FOUND)?` is a 500, since a `Status` has a `Display` as any error has. Write `Error::of`.
 
+`Error` is that of a request. The faults of the start, such as a `PathPrefixFault` or the `BuildErrors` of a router, are
+each a `std::error::Error`, so a `main` that gives a `Result<(), Box<dyn Error>>` takes them by `?` and prints their
+texts. What takes a list of texts, such as `TrustedHosts::new` or `Cors::for_origins`, gives the faults of all its
+entries at once, as `Faults`. Two errors of other packages are none, `KeyTooShort` of `UrlSigner::new` and
+`MessageError` of `SecurityHeaders::with`: give their text, by `.map_err(|fault| fault.to_string())?`.
+
 ## Middleware
 
 A middleware is an async function from a `Request` and a `Next` to a response, or a struct with parameters that has the
@@ -163,6 +171,75 @@ they see every request, one for a path without a route too, and `request.route()
 `Dispatcher::wrapped_in` puts one more around everything, the rendering of errors among it. It sees what the client
 gets, and beside that the error with its detail and the `RouteMatch`, which is what a log of requests needs.
 
+### The middleware of this package
+
+None runs unless the application adds it. These are global, and this is their order, since the client and the host of a
+request are what the later ones go by:
+
+```rust
+let router = Router::new()
+    .global(AssignRequestId::new())
+    .global(TrustedProxies::new(vec!["10.0.0.0/8".parse()?]))
+    .global(SecurityHeaders::new().strict_transport(Duration::from_secs(31_536_000), true))
+    .global(TrustedHosts::new(&["example.com", "*.example.com"])?)
+    .global(Cors::for_origins(&["https://app.example.org"])?.below("/api")?)
+    .global(maintenance)
+    .routes(define_routes);
+```
+
+- **`AssignRequestId`** gives each request a `RequestId`: an argument of a handler, a value in the extensions of request
+  and response, and the header `x-request-id`.
+- **`TrustedProxies`** takes the address of the client from `x-forwarded-for` and the scheme from `x-forwarded-proto`
+  where the connection comes from a network the application names. Where anyone else sends such a header, it is removed.
+  It takes the host of the site from `x-forwarded-host` only after `reading_host()`, because many proxies hand that one
+  through as the client wrote it.
+- **`SecurityHeaders`** adds `x-content-type-options`, `x-frame-options`, `referrer-policy`, and
+  `cross-origin-opener-policy`, and over https `strict-transport-security` where the application asks for it. A header
+  the response has itself stays. It writes no `content-security-policy`, which only the application can know.
+- **`TrustedHosts`** answers a request for a host the application did not name with a 400. Without it, a link or a
+  cached page made of `request.host()` can lead to the site of an attacker.
+- **`Cors`** tells browsers which pages of other sites may read a response, and answers a preflight. It guards no route:
+  every other request reaches its handler whatever its origin.
+- **`Maintenance`** is a switch whose clones share it. While it is on, each request is a 503, but for the prefixes of
+  `except` and the networks of `letting_in`. It is the switch of one process, and off after a restart.
+
+The prefix that `Cors::below` and `Maintenance::except` take is a `PathPrefix`: it is written decoded, as a pattern is,
+and holds whole segments. It is no pattern itself, so one with a brace, such as `/users/{id}`, is a fault of the start,
+as are one that no path has, such as `/a%20b`, and an empty text.
+
+These stand on a route or a group as well as before all:
+
+- **`BodyLimit`** sets how large a body may be, in place of 2 MiB. The innermost one counts, larger or smaller.
+- **`RequireSignature`** answers a URL that no `UrlSigner` of the application signed, or whose time is over, with a 403.
+
+## URLs and files
+
+`Urls`, an argument of a handler, makes the path of a named route. The compiler checks the types of the parameters, and
+`path` their values against the pattern, so what it gives always matches that pattern. `UrlSigner` signs a path and its
+query until a time:
+
+```rust
+async fn invite(urls: Urls, State(signer): State<UrlSigner>) -> Result<String> {
+    let path = urls.path(InvitesShow, (7,))?;
+    let signed = signer.sign(&path, SystemTime::now() + Duration::from_secs(86_400))?;
+    Ok(urls.absolute(&signed)?)
+}
+```
+
+- `absolute` puts the text of `Router::site` before a path, and never the host of a request.
+- A signed URL is a bearer token: whoever has it can use it, any number of times until its end. The signature covers the
+  path and the query, not the host, the method, or the body.
+- A path is encoded for a URL and not for HTML, so a page escapes it as any other text.
+
+`Files::below` sends the files of one folder. The name can come from the client as it is: one that leads out of the
+folder, by `..` or by a link, is the same 404 as a missing one, and so is a hidden file.
+
+- `send` takes the name of one file, as a parameter `{name}` gives it, and `send_path` a path below the folder, as
+  `{path*}` does. A `/` in a name is a 404: a client can send one as `%2F` within a segment, and so could reach a
+  subfolder that the middleware of another route guards.
+- A file that somebody uploaded goes out by `files.send(&name).await?.as_download(&shown_name)`, so that the browser
+  saves it. A page or an SVG among such files would run its scripts in the name of the site.
+
 ## What an application has to know
 
 - **A panic ends the process**, with every other request in it. Nothing in Rattle catches one, so no function of this
@@ -171,20 +248,20 @@ gets, and beside that the error with its detail and the `RouteMatch`, which is w
 - A value of the state, of the extensions, or of `State<T>` is a plain struct without type parameters. The verified
   build of bell refuses a `Vec<String>` or an `Arc<Pool>` there, so wrap it in a struct. `State<T>` clones it for each
   request, so it holds what is shared behind an `Arc`.
-- `request.host()` is what the client wrote. `client_ip`, `scheme`, `host`, and `port` are those of the connection
-  until a middleware sets others.
+- `request.host()` is what the client wrote, unless `TrustedHosts` stands before. `client_ip`, `scheme`, `host`, and
+  `port` are those of the connection until `TrustedProxies` or another middleware sets others.
 - A body that streams and fails has no response any more, since its status is sent. The server cuts the connection.
 - The functions that write routes down are `#[unconfined]`, so a library that offers routes marks its own functions so.
   A program needs no mark.
 - `Error`, `Response`, `Request`, `RequestParts`, and `TypeMap` hold bodies, closures, or values of any type, so they
   derive no comparison, and all but `Error` no `Debug`. That of `Error` leaves its members and its extensions out.
-  `Cookies` has neither, since a cookie is often the key to a session.
+  `Cookies` has neither, since a cookie is often the key to a session. Nor have `UrlSigner` and `RequireSignature`,
+  which hold keys, and `Urls`, `Files`, and `Maintenance`, whose clones share one thing.
 
 ## Not here
 
-- Trusted proxies and hosts, CORS, security headers, URLs from names, signed URLs, and files from a folder are still to
-  come in this package.
-- Validation, sessions, authentication, and databases are packages of their own, still to come.
+- No protection against forged forms, and no login: `Cors` and `RequireSignature` take the place of neither. Validation,
+  sessions, authentication, and databases are packages of their own, still to come.
 - No deadline for a handler, no compression, no ranges or conditional requests, no routes by host, no HTTP/2, and no
   WebSockets.
 - No constraint by a regular expression or a function: a closed set is what lets the table find every collision before

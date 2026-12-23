@@ -1,0 +1,110 @@
+//! `BodyLimit`: which of several counts, and when a request is refused.
+
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
+
+use rattlebell__rattlevel_http::{BodyLimit, Bytes, Client, Error, Method, Request, RequestBody, Router, Status};
+
+use super::support::{client, get, post_length, send_built, trace_in, Trace, TOO_LARGE};
+use crate::lawful::holds_laws;
+
+pub fn run() {
+    innermost_counts();
+    announced_length();
+    lengths_that_do_not_read();
+    laws();
+}
+
+async fn count_bytes(Bytes(bytes): Bytes) -> String {
+    bytes.len().to_string()
+}
+
+/// The status of a request that announces a length and sends no body, so that only the announcement can refuse it.
+fn announce(client: &Client, target: &str, length: &str) -> u16 {
+    let request = Request::builder(Method::Post, target).header("content-length", length);
+    send_built(client, request).status().code()
+}
+
+/// A global limit of 10 bytes, a group with one of 5, and routes with a smaller and a larger one of their own.
+fn limited() -> Router {
+    Router::new().global(BodyLimit::new(10)).routes(|routes| {
+        routes.post("/global", count_bytes);
+        routes.post("/nothing", count_bytes).middleware(BodyLimit::new(0));
+        routes.group(|group| {
+            group.prefix("/group").middleware(BodyLimit::new(5));
+            group.post("/", count_bytes);
+            group.post("/smaller", count_bytes).middleware(BodyLimit::new(2));
+            group.post("/larger", count_bytes).middleware(BodyLimit::new(20));
+            group.fallback(count_bytes);
+        });
+    })
+}
+
+const LIMITS: [(&str, usize); 6] = [
+    ("/global", 10),
+    ("/nothing", 0),
+    ("/group", 5),
+    ("/group/smaller", 2),
+    ("/group/larger", 20),
+    ("/group/none", 5),
+];
+
+fn innermost_counts() {
+    let client = client(limited());
+    for (target, limit) in LIMITS {
+        assert_eq!(post_length(&client, target, limit), (200, limit.to_string()), "{}", target);
+        assert_eq!(post_length(&client, target, limit + 1), (413, TOO_LARGE.to_string()), "{}", target);
+        assert_eq!(announce(&client, target, &limit.to_string()), 200, "{}", target);
+        assert_eq!(announce(&client, target, &(limit + 1).to_string()), 413, "{}", target);
+    }
+}
+
+/// The body that comes is empty, so nothing but the announced length can refuse the request.
+fn announced_length() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let counted = calls.clone();
+    let router = Router::new().global(Trace("global")).routes(|routes| {
+        let count = move |_: RequestBody| {
+            counted.fetch_add(1, Ordering::SeqCst);
+            async { "answered" }
+        };
+        routes.post("/limited", count.clone()).middleware(BodyLimit::new(0)).middleware(Trace("inside"));
+        routes.post("/open", count);
+        routes.post("/unread", || async { "answered" }).middleware(BodyLimit::new(0));
+        routes.post("/whole", take_from_whole).middleware(BodyLimit::new(3));
+    });
+    let client = client(router);
+    assert_eq!(announce(&client, "/limited", "1"), 413);
+    assert_eq!(announce(&client, "/limited", &u64::MAX.to_string()), 413);
+    // The limit where nothing sets another.
+    assert_eq!(announce(&client, "/open", "2097153"), 413);
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+    assert_eq!(announce(&client, "/limited", "0"), 200);
+    assert_eq!(announce(&client, "/open", "2097152"), 200);
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    assert_eq!(announce(&client, "/unread", "9"), 200);
+    assert_eq!(announce(&client, "/whole", "3"), 200);
+    assert_eq!(announce(&client, "/whole", "4"), 413);
+
+    // The middleware around the handler sees the refusal, and a path without a route stays a 404.
+    let request = Request::builder(Method::Post, "/limited").header("content-length", "9");
+    assert_eq!(trace_in(send_built(&client, request).headers(), "x-out"), "inside global");
+    assert_eq!(get(&client, "/none").status(), Status::NOT_FOUND);
+}
+
+async fn take_from_whole(mut request: Request) -> Result<&'static str, Error> {
+    request.take_body()?;
+    Ok("answered")
+}
+
+/// The server refuses them before. Here they refuse nothing, and end nothing.
+fn lengths_that_do_not_read() {
+    let client = client(limited());
+    for length in ["", "-1", "1e9", "0x10", "99999999999999999999999", "7, 7", "\u{e4}"] {
+        assert_eq!(announce(&client, "/global", length), 200, "{:?}", length);
+    }
+}
+
+fn laws() {
+    assert!(holds_laws(&BodyLimit::new(1), &BodyLimit::new(1), &BodyLimit::new(2)));
+}
