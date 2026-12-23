@@ -12,8 +12,8 @@ name is `rattlebell__<folder>`. They build on the packages of
 
 ## State
 
-- **No package yet.** This is the ground they stand on: the checks, the verified build, and the release. The packages
-  come one by one, first the one that turns a request into a response, then the application around it.
+- **The packages come one by one.** The first is [`rattlevel_http`](packages/rattlevel_http/README.md), which turns a
+  request into a response. The next is the application around it, which serves it.
 - **No contracts and no proofs so far.** No function states a contract, so no theorem covers what it returns, also
   where `bell check`, the verified build of bell, accepts the package. Contracts and proofs come as later versions of
   each package, and the README of each package says what that means for a caller today.
