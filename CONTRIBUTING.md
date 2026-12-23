@@ -177,6 +177,11 @@ leaves a crate undecided, and so fails, at forms that `bell build` takes. `rattl
 - **A macro of a package that writes a function with IO, called in a library**: it can neither write the mark
   `#[unconfined]` nor take it from its caller. So `input!` works in a program, which needs no mark, and in no library.
   Say so in the doc of such a macro.
+- **A tuple of extractors whose `extract` does IO, judged in a function without a mark**, as
+  `<(Service<A>, Views)>::check(facts)` in a `check`: "the function around this uses" that `extract`, "which may do any
+  IO". Ask the extractors one by one, as `Inertia` of `rattlevel_view` does.
+- **`include_str!` of a file that is no `.rt`**, such as a template beside the module: it "needs a UTF-8 file inside the
+  folder of the crate's root", also where it stands there. Write the text into the module, or read the file at the start.
 
 Where the verified build takes a part in no form, leave the part out and say so in the README of the package. No rule is
 loosened for it.
@@ -217,8 +222,10 @@ rest. Beside them, the verified build has to accept the package: see "The verifi
 - The section of that version in `CHANGELOG.md`, which comes with the pull request that adds the package, once its number
   is known, so that the package stands on `main` ready for its release tag.
 - An example is a private program in `examples/<name>/`, with its own manifest and lock and the toolchain of
-  `tests/rattlebell.json`. `scripts/check.sh` builds it, and the verified build checks it. A second one needs a longer
-  limit of the job `verified-build` in `.github/workflows/ci.yml`.
+  `tests/rattlebell.json`. `scripts/check.sh` builds it, and the verified build checks it. Each further one needs a
+  longer limit of the job `verified-build` in `.github/workflows/ci.yml`, which has room for two. A frontend in it is
+  built in no check: its built files stay out of the repository, and the module comment of `main.rt` says how to build
+  it.
 
   **Differs:** with the argument `test` it checks itself, and `scripts/check.sh` runs it so. An example here is a whole
   application, and how to test one is a part of what it shows.
