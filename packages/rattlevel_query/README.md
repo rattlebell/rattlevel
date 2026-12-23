@@ -94,8 +94,7 @@ assert_eq!(raw.build(Dialect::Postgres).unwrap().text(), "votes * $1 > 10 and se
   and a `build` that gives a list.
 - `sql!` and `Raw`: see "Raw SQL".
 - `table!` and the trait `Table`, the derives `FromRow` and `DatabaseEnum`, the traits `ToValue`, `FromValue`, and
-  `IntoAssignments`: see "For a package of models".
-- `Statement`, `Parameters`, `Row`, `Columns`, `Value`: see "For a package that runs statements".
+  `IntoAssignments`, and `Statement`, `Parameters`, `Row`, `Columns`, and `Value`: see "For `rattlevel_database`".
 - `Date`, `Time`, `Decimal`, `Uuid`, and `Json<T>`, the values neither std nor `@rattlebell/datetime` and
   `@rattlebell/timezone` have.
 - `BuildError`, `PageError`, `RowError`, `ValueError`, `DecimalError`, and `UuidError`, each a `std::error::Error`.
@@ -252,9 +251,9 @@ It is not encrypted: whoever has it can read the values of the keys, so no key m
 is `PageError::InvalidToken`. One case is left to `build`: a forged number that SQLite alone cannot hold is
 `BuildError::UnfitValue` there, which answers a request as well.
 
-## For a package that runs statements
+## For `rattlevel_database`
 
-What `rattlevel_database` can rest on, and what it owes:
+What the package that runs the statements and holds the models can rest on, and what it owes:
 
 - `Statement` holds `dialect()`, `text()`, and `parameters()`; `into_parts()` gives the last two by value. The
   placeholders are `$1`, `$2`, .. on PostgreSQL and `?` elsewhere, and the values stand in their order.
@@ -274,11 +273,6 @@ What `rattlevel_database` can rest on, and what it owes:
   so that reading it as another type is an `Err`. SQLite has five types of values and no more: they are `Null`,
   `BigInt`, `Double`, `Text`, and `Bytes`, whatever type the column declares.
 - `Query::count()` and `exists()` answer one row with one column, `count` and `exists`.
-
-## For a package of models
-
-What `rattlevel_model` can rest on:
-
 - A macro of a model writes what `table!` writes: a function for each column, whose body is
   `Expr::column(["users", "email"])` and whose type is `Expr<<T as FromValue>::Base>`, so a field of `Option<String>`
   declares a column of `String`; and the trait `Table` with the name and the columns.

@@ -94,6 +94,7 @@ hold applies to it here. What a package takes from the registry is held, which r
 | `scripts/check-databases.sh`      | the statements of `rattlevel_query` on real databases, on a machine and in CI alike    |
 | `scripts/check-verified-build.sh` | the verified build of every package and every program, the same on a machine and in CI |
 | `scripts/check-modules.mjs`       | the check that refuses a circle of modules in a package, with its test                |
+| `scripts/check-package-links.mjs` | the check that "The packages" of this README links each package, with its test         |
 | `scripts/check-processes.mjs`     | the check of how a process with an application starts, and ends by a signal           |
 | `scripts/release`                 | the changelog and the title check of a pull request, with their tests                  |
 | `package.json`                    | pins the bell that builds, tests, and publishes, on every machine and in CI            |
@@ -160,8 +161,11 @@ A package publishes after the packages it depends on, since a publish refuses a 
 its range. Push one release tag at a time and wait for its run to end: of the runs that wait behind a running publish,
 GitHub keeps only the newest and cancels the others.
 
-The core packages share one version, so a release of one is a release of all of them, each by the steps above, and
-their tags go out in the order of their dependencies.
+The core packages and `rattlevel`, which depends on each of them, share one version, so a release takes all of them at
+once. One branch takes the first step for each, and raises the range by which each requires another, since `^0.1.0` does
+not take a `0.2.0`. It merges through one pull request, `release(rattlevel): <version>`, and each package gets its tag
+on that merge. A package among them that had no release yet has one section alone in its changelog: write the new version
+into the heading of that section before the script runs, so that its first release still says that the package was added.
 
 ## What the owner sets up
 
