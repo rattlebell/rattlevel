@@ -66,7 +66,8 @@ config! {
 ```
 
 - **Every fault comes at once, by its key and never with its value**, such as `APP_PORT: expected an integer, found a
-  text`. A program reads its configuration first, before it builds its router, and hands it on as an argument.
+  text`, in the `Faults` of `rattlevel_http`. A program reads its configuration first, before it builds its router, and
+  hands it on as an argument.
 - `Env::load` reads the variables of the process and below them those of the file `.env` in the folder the process runs
   in. The process wins. An empty variable counts as one that is not set.
 - In a `.env` file nothing is expanded: a `$` stands for itself. Its faulty lines come at once too, by their numbers,
@@ -138,6 +139,10 @@ tick or a hook, and a signal during the start counts once the start has ended.
 
 A second signal ends `run` at once with `RunError::Cut`, also where a factory, a hook, or a task holds its thread. The
 end of `main` then ends the process, with all that still runs.
+
+Once the application has stopped, or did not start, `run` waits for the tasks it spawned to give their workers back, for
+at most `deadlines.stop`. So a task that never does holds up no program whose start failed: it ends with its fault, and
+what supervises it can start it again.
 
 - The hooks form one list. One of `on_stop` runs if what stands before it in the list ran, also where the start fails
   later.
