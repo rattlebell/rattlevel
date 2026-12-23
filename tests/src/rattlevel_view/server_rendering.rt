@@ -1,0 +1,103 @@
+//! The component of a first visit rendered by a process beside the application, and a page that goes without.
+
+use std::time::Duration;
+
+use beasync::time::sleep;
+use beasync::Handle;
+use rattlebell__rattlevel_http::{Boxed, Error, Reply, Response, Result};
+use rattlebell__rattlevel_view::{Head, Inertia, InertiaApp, PageObject, ServerRenderer, Views};
+
+use super::support::{inertia_application, visit, AppRoot, ROOT};
+use crate::application::{client_of, get, with_runtime, Output};
+
+pub fn run() {
+    rendered();
+    heads();
+    without();
+}
+
+const BODY: &str = r#"{"head":[],"body":"<script data-page=\"app\" type=\"application/json\">PAGE</script><div data-server-rendered=\"true\" id=\"app\"><p>a</p></div>"}"#;
+
+/// Answers each page with the same text, in which `PAGE` stands for the page.
+#[derive(Clone)]
+struct Fixed {
+    answer: Result<&'static str, &'static str>,
+    /// For how long it takes.
+    delay: Duration,
+    handle: Handle,
+}
+
+impl ServerRenderer for Fixed {
+    fn render(&self, page: String) -> Boxed<Result<String>> {
+        let Fixed { answer, delay, handle } = self.clone();
+        Box::pin(async move {
+            sleep(&handle, delay).await;
+            let answer = answer.map_err(Error::internal)?;
+            Ok(answer.replace("PAGE", &page.replace('\\', "\\\\").replace('"', "\\\"")))
+        })
+    }
+}
+
+async fn show(inertia: Inertia) -> Result<Response> {
+    let head = Head::new().title("Tea").description("Green").canonical("/tea");
+    inertia.page("Page").with("name", &"a \"b\"").head(head).render().await
+}
+
+/// The replies to a browser and to the client of Inertia, and what was logged.
+fn replies_with(answer: Result<&'static str, &'static str>, delay: Duration) -> (Vec<Reply>, String) {
+    let output = Output::new();
+    let log = output.clone();
+    let replies = with_runtime(|handle: Handle| async move {
+        let views = Views::builder().texts(&[ROOT]).read().unwrap();
+        let renderer = Fixed { answer, delay, handle: handle.clone() };
+        let app = InertiaApp::builder(&views, AppRoot).version("7").server_rendering(renderer, Duration::from_millis(50));
+        let application = inertia_application(&log, (views, app.build().unwrap()), |routes| {
+            routes.get("/", show);
+        });
+        let started = application.start(&handle).await.unwrap();
+        let client = client_of(&started);
+        let first = client.send(get("/").build().unwrap()).await;
+        vec![first, client.send(visit("/").build().unwrap()).await]
+    });
+    (replies, output.text())
+}
+
+fn rendered() {
+    let (replies, log) = replies_with(Ok(BODY), Duration::ZERO);
+    let text = replies[0].text().unwrap();
+    assert!(text.ends_with("<div data-server-rendered=\"true\" id=\"app\"><p>a</p></div></body>"), "{}", text);
+    let page = PageObject::read(&replies[0]).unwrap();
+    assert_eq!(page.prop_as::<String>("name").unwrap(), "a \"b\"");
+    assert!(replies[1].text().unwrap().starts_with('{'));
+    assert!(!log.contains("WARN"), "{}", log);
+}
+
+/// What the component puts into the head takes the place of what the handler did.
+fn heads() {
+    let answer = r#"{"head":["<title data-inertia=\"\">Milk</title>","<meta data-inertia=\"meta:description\" content=\"White\">","<style>p{}</style>"],"body":"BODY"}"#;
+    let (replies, _) = replies_with(Ok(answer), Duration::ZERO);
+    let expected = [
+        "<head><link data-inertia=\"canonical\" rel=\"canonical\" href=\"/tea\">",
+        "<title data-inertia=\"\">Milk</title>",
+        "<meta data-inertia=\"meta:description\" content=\"White\">",
+        "<style>p{}</style></head><body>BODY</body>",
+    ];
+    assert_eq!(replies[0].text().unwrap(), expected.join("\n"));
+}
+
+/// The browser renders the component where the server does not.
+fn without() {
+    let slow = Duration::from_secs(20);
+    let cases = [
+        (Err("the process is away"), Duration::ZERO, "the process is away"),
+        (Ok("{\"head\":[\"the secret\"]}"), Duration::ZERO, "its answer does not read"),
+        (Ok(BODY), slow, "it took too long"),
+    ];
+    for (answer, delay, detail) in cases {
+        let (replies, log) = replies_with(answer, delay);
+        assert!(replies[0].text().unwrap().ends_with("</script><div id=\"app\"></div></body>"));
+        assert_eq!(PageObject::read(&replies[0]).unwrap().component(), "Page");
+        assert!(log.contains("a page is sent without its component rendered on the server"), "{}", log);
+        assert!(log.contains(detail) && !log.contains("the secret"), "{}", log);
+    }
+}
