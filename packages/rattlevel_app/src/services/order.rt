@@ -1,0 +1,218 @@
+#![dialect(Rust)]
+
+//! In which order the services are built, and every reason why they cannot be.
+
+use std::any::{type_name, Any, TypeId};
+use std::collections::HashMap;
+use std::fmt;
+use std::lang::rust::native::{Eq, Hash, Ord, PartialEq, PartialOrd};
+
+/// The type of a service, and its name for a fault.
+#[derive(Clone, Copy)]
+pub struct ServiceKey {
+    pub(crate) id: TypeId,
+    pub(crate) name: &'static str,
+}
+
+impl ServiceKey {
+    /// The key of the type `T`.
+    pub(crate) fn of<T: Any>() -> ServiceKey {
+        ServiceKey { id: TypeId::of::<T>(), name: type_name::<T>() }
+    }
+}
+
+/// How long a service lives.
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum Lifetime {
+    /// As long as the application.
+    Single,
+    /// As long as a request.
+    Scoped,
+}
+
+/// A service as the order sees it.
+pub(crate) struct Node {
+    pub key: ServiceKey,
+    pub lifetime: Lifetime,
+    pub needs: Vec<ServiceKey>,
+}
+
+/// Why the services of an application cannot be built. A service is named by its type.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum ServiceFault {
+    /// Something needs a service that nobody registered.
+    Missing {
+        /// The type of the service.
+        service: String,
+        /// The service, the hook, or the tick that needs it.
+        needed_by: String,
+    },
+    /// Services that need each other in a circle, so that none can be the first. The one registered first stands first.
+    Cycle {
+        /// The types of the services. Where the circle is the only one through them, each needs the next.
+        services: Vec<String>,
+    },
+    /// A single service, a hook, or a tick needs a service that exists in a request alone.
+    ScopedOutsideRequest {
+        /// The type of the service.
+        service: String,
+        /// The service, the hook, or the tick that needs it.
+        needed_by: String,
+    },
+    /// Two services have one type. The package registers `Log`, `Context`, and the `Handle` of `beasync` itself.
+    RegisteredTwice {
+        /// The type of the services.
+        service: String,
+    },
+}
+
+impl fmt::Display for ServiceFault {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            ServiceFault::Missing { service, needed_by } => {
+                write!(f, "{} needs the service {}, which nobody registered", needed_by, service)
+            }
+            ServiceFault::Cycle { services } => {
+                write!(f, "these services need each other in a circle: {}", services.join(", "))
+            }
+            ServiceFault::ScopedOutsideRequest { service, needed_by } => {
+                write!(f, "{} runs outside of a request and needs the scoped service {}", needed_by, service)
+            }
+            ServiceFault::RegisteredTwice { service } => write!(f, "the service {} is registered twice", service),
+        }
+    }
+}
+
+impl std::error::Error for ServiceFault {}
+
+/// The places of the services in an order in which each comes after those it needs, and every fault: first the types
+/// registered twice, then the needs of the services and those of the jobs, each in the order they were registered, then
+/// the circles. A job is what needs services outside of a request and is none itself, with its name. The order counts
+/// only where there is no fault.
+pub(crate) fn order(nodes: &[&Node], jobs: &[(&str, &[ServiceKey])]) -> (Vec<usize>, Vec<ServiceFault>) {
+    let mut faults = Vec::new();
+    let mut places: HashMap<TypeId, usize> = HashMap::new();
+    for (place, node) in nodes.iter().enumerate() {
+        if places.contains_key(&node.key.id) {
+            faults.push(ServiceFault::RegisteredTwice { service: node.key.name.to_string() });
+        } else {
+            places.insert(node.key.id, place);
+        }
+    }
+    let mut needs: Vec<Vec<usize>> = Vec::with_capacity(nodes.len());
+    for node in nodes {
+        let is_outside = node.lifetime == Lifetime::Single;
+        needs.push(find_needs(nodes, &places, node.key.name, &node.needs, is_outside, &mut faults));
+    }
+    // A job is needed by nobody, so what it needs changes no order.
+    for (name, needs) in jobs {
+        find_needs(nodes, &places, name, needs, true, &mut faults);
+    }
+    let order: Vec<usize> = walk(&needs, (0..nodes.len()).collect()).into_iter().flatten().collect();
+    faults.extend(find_circles(nodes, &needs, &order));
+    (order, faults)
+}
+
+/// The places of what `needed_by` needs, without those that are a fault.
+fn find_needs(
+    nodes: &[&Node],
+    places: &HashMap<TypeId, usize>,
+    needed_by: &str,
+    needs: &[ServiceKey],
+    is_outside: bool,
+    faults: &mut Vec<ServiceFault>,
+) -> Vec<usize> {
+    let mut found = Vec::new();
+    for need in needs {
+        let (service, needed_by) = (need.name.to_string(), needed_by.to_string());
+        let Some(place) = places.get(&need.id).copied() else {
+            faults.push(ServiceFault::Missing { service, needed_by });
+            continue;
+        };
+        if is_outside && nodes.get(place).is_some_and(|node| node.lifetime == Lifetime::Scoped) {
+            faults.push(ServiceFault::ScopedOutsideRequest { service, needed_by });
+            continue;
+        }
+        found.push(place);
+    }
+    found
+}
+
+/// The services that need each other, each group once. `order` is that in which a walk along the needs ended.
+///
+/// A walk against the needs that starts at the last of that order reaches, before any other start, exactly those that
+/// it reaches both ways (Kosaraju).
+fn find_circles(nodes: &[&Node],needs: &[Vec<usize>], order: &[usize]) -> Vec<ServiceFault> {
+    let mut users: Vec<Vec<usize>> = vec![Vec::new(); needs.len()];
+    for (user, needed) in needs.iter().enumerate() {
+        for place in needed {
+            if let Some(users) = users.get_mut(*place) {
+                users.push(user);
+            }
+        }
+    }
+    let mut groups: Vec<Vec<usize>> = walk(&users, order.iter().rev().copied().collect())
+        .into_iter()
+        .filter(|group| is_circle(group, needs))
+        .map(start_at_least)
+        .collect();
+    groups.sort();
+    let name_of = |place: &usize| nodes.get(*place).map(|node| node.key.name.to_string());
+    groups.iter().map(|group| ServiceFault::Cycle { services: group.iter().filter_map(name_of).collect() }).collect()
+}
+
+/// Whether the group is more than one service that needs no service of the group.
+fn is_circle(group: &[usize], needs: &[Vec<usize>]) -> bool {
+    match group {
+        [alone] => needs.get(*alone).is_some_and(|needs| needs.contains(alone)),
+        _ => group.len() > 1,
+    }
+}
+
+/// The same circle, told from its least place on.
+fn start_at_least(mut group: Vec<usize>) -> Vec<usize> {
+    let least = group.iter().enumerate().min_by_key(|member| *member.1).map_or(0, |member| member.0);
+    group.rotate_left(least);
+    group
+}
+
+/// Walks along the edges from each root in turn. It gives, for each root, the places nobody reached before, each after
+/// those it leads to. It keeps its own path, so that a long chain costs no stack.
+fn walk(edges: &[Vec<usize>], roots: Vec<usize>) -> Vec<Vec<usize>> {
+    let mut is_seen = vec![false; edges.len()];
+    let mut reached = Vec::new();
+    for root in roots {
+        let mut ended = Vec::new();
+        // Each place on the way, and which of its edges comes next.
+        let mut path: Vec<(usize, usize)> = Vec::new();
+        if mark(&mut is_seen, root) {
+            path.push((root, 0));
+        }
+        while let Some((place, next)) = path.last().copied() {
+            let Some(below) = edges.get(place).and_then(|edges| edges.get(next)).copied() else {
+                ended.push(place);
+                path.pop();
+                continue;
+            };
+            if let Some(step) = path.last_mut() {
+                step.1 += 1;
+            }
+            if mark(&mut is_seen, below) {
+                path.push((below, 0));
+            }
+        }
+        reached.push(ended);
+    }
+    reached
+}
+
+/// Marks the place, and says whether it was not before.
+fn mark(is_seen: &mut [bool], place: usize) -> bool {
+    match is_seen.get_mut(place) {
+        Some(is_seen) if !*is_seen => {
+            *is_seen = true;
+            true
+        }
+        _ => false,
+    }
+}

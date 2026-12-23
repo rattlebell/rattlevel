@@ -1,0 +1,434 @@
+//! `Services`: how they are built, how a handler takes them, and what is wrong with them before anything runs.
+
+use std::any::type_name;
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
+
+use beasync::Handle;
+use rattlebell__rattlevel_app::{Application, Context, Log, Service, ServiceFault, Services, StartFault};
+use rattlebell__rattlevel_http::{Error, Result, Status};
+
+use super::support::{application, client_of, refuse, start, with_runtime, Output, Steps};
+use crate::lawful::holds_laws;
+
+pub fn run() {
+    singles_in_order();
+    singles_once();
+    given_services();
+    scoped_once_per_request();
+    scoped_of_scoped();
+    scoped_that_fails();
+    eight_arguments();
+    every_fault_at_once();
+    circles();
+    given_twice();
+    laws();
+}
+
+#[derive(Clone)]
+struct Config {
+    name: Arc<str>,
+}
+
+#[derive(Clone)]
+struct Database {
+    name: Arc<str>,
+}
+
+#[derive(Clone)]
+struct Store {
+    name: Arc<str>,
+}
+
+fn config() -> Config {
+    Config { name: Arc::from("main") }
+}
+
+async fn connect(config: Config, steps: Steps) -> Result<Database> {
+    steps.add("database");
+    Ok(Database { name: Arc::from(format!("database of {}", config.name)) })
+}
+
+async fn open_store(database: Database, steps: Steps) -> Result<Store> {
+    steps.add("store");
+    Ok(Store { name: Arc::from(format!("store in {}", database.name)) })
+}
+
+async fn show_store(store: Service<Store>) -> String {
+    store.0.name.to_string()
+}
+
+fn singles_in_order() {
+    let (output, steps) = (Output::new(), Steps::new());
+    // Each stands before what it needs.
+    let services = Services::new().single(open_store).single(connect).value(config()).value(steps.clone());
+    let application = application(&output, |routes| {
+        routes.get("/", show_store);
+    });
+    with_runtime(|handle| async move {
+        let started = start(&handle, application.services(services)).await;
+        assert_eq!(steps.text(), "database store");
+        let reply = client_of(&started).get("/").await.unwrap();
+        assert_eq!(reply.text().unwrap(), "store in database of main");
+    });
+}
+
+fn singles_once() {
+    let (output, steps) = (Output::new(), Steps::new());
+    let services = Services::new().value(steps.clone()).value(config()).single(connect).single(open_store);
+    let application = application(&output, |routes| {
+        routes.get("/", show_store);
+    });
+    with_runtime(|handle| async move {
+        let started = start(&handle, application.services(services)).await;
+        for _ in 0..3 {
+            client_of(&started).get("/").await.unwrap();
+        }
+        assert_eq!(steps.text(), "database store");
+    });
+}
+
+#[derive(Clone)]
+struct Worker {
+    result: u32,
+}
+
+/// A single service has the runtime and the log of the application.
+async fn work(handle: Handle, log: Log) -> Result<Worker> {
+    log.info("works");
+    Ok(Worker { result: handle.spawn(async { 7 }).await? })
+}
+
+#[derive(Clone)]
+struct Trail {
+    text: Arc<str>,
+}
+
+/// A scoped one has those of the request.
+async fn follow(worker: Worker, context: Context, log: Log) -> Result<Trail> {
+    log.info("follows");
+    Ok(Trail { text: Arc::from(format!("{} {}", worker.result, context.span().trace_id())) })
+}
+
+async fn show_trail(trail: Service<Trail>, log: Service<Log>, context: Context) -> Result<String> {
+    log.0.info("shows");
+    let same = trail.0.text.ends_with(&context.span().trace_id().to_string());
+    Ok(format!("{} {}", trail.0.text.starts_with("7 "), same))
+}
+
+fn given_services() {
+    let output = Output::new();
+    let application = application(&output, |routes| {
+        routes.get("/", show_trail);
+    });
+    with_runtime(|handle| async move {
+        let services = Services::new().single(work).scoped(follow);
+        let started = start(&handle, application.services(services)).await;
+        let reply = client_of(&started).get("/").await.unwrap();
+        assert_eq!(reply.text().unwrap(), "true true");
+    });
+    let lines = output.lines();
+    assert_eq!(lines[0], "INFO  app: works");
+    assert!(lines[1].starts_with("INFO  app: follows trace_id="));
+    // The one line of the request has the same trace as those of its services.
+    let trace = lines[1].strip_prefix("INFO  app: follows ").unwrap();
+    assert_eq!(lines[2], format!("INFO  app: shows {}", trace));
+    assert!(lines[3].ends_with(trace));
+}
+
+/// Counts how often it was made.
+#[derive(Clone)]
+struct Counter {
+    made: Arc<AtomicU32>,
+}
+
+#[derive(Clone)]
+struct User {
+    number: u32,
+}
+
+#[derive(Clone)]
+struct Account {
+    user: User,
+}
+
+#[derive(Clone)]
+struct Cart {
+    user: User,
+    account: Account,
+}
+
+async fn find_user(counter: Counter) -> Result<User> {
+    Ok(User { number: counter.made.fetch_add(1, Ordering::SeqCst) })
+}
+
+async fn find_account(user: User) -> Result<Account> {
+    Ok(Account { user })
+}
+
+async fn find_cart(user: User, account: Account) -> Result<Cart> {
+    Ok(Cart { user, account })
+}
+
+async fn show_twice(first: Service<User>, second: Service<User>) -> String {
+    format!("{} {}", first.0.number, second.0.number)
+}
+
+fn scoped_once_per_request() {
+    let (output, made) = (Output::new(), Arc::new(AtomicU32::new(0)));
+    let services = Services::new().value(Counter { made: made.clone() }).scoped(find_user);
+    let application = application(&output, |routes| {
+        routes.get("/", show_twice);
+        routes.get("/none", || async { "none" });
+    });
+    with_runtime(|handle| async move {
+        let started = start(&handle, application.services(services)).await;
+        let client = client_of(&started);
+        assert_eq!(client.get("/").await.unwrap().text().unwrap(), "0 0");
+        assert_eq!(client.get("/none").await.unwrap().text().unwrap(), "none");
+        assert_eq!(client.get("/").await.unwrap().text().unwrap(), "1 1");
+        assert_eq!(made.load(Ordering::SeqCst), 2);
+    });
+}
+
+async fn show_cart(cart: Service<Cart>, account: Service<Account>) -> String {
+    format!("{} {} {}", cart.0.user.number, cart.0.account.user.number, account.0.user.number)
+}
+
+fn scoped_of_scoped() {
+    let (output, made) = (Output::new(), Arc::new(AtomicU32::new(5)));
+    // Two ways lead from the cart to the user, who is found once all the same.
+    let services =
+        Services::new().scoped(find_cart).scoped(find_account).scoped(find_user).value(Counter { made: made.clone() });
+    let application = application(&output, |routes| {
+        routes.get("/", show_cart);
+    });
+    with_runtime(|handle| async move {
+        let started = start(&handle, application.services(services)).await;
+        let reply = client_of(&started).get("/").await.unwrap();
+        assert_eq!(reply.text().unwrap(), "5 5 5");
+        assert_eq!(made.load(Ordering::SeqCst), 6);
+    });
+}
+
+async fn refuse_user() -> Result<User> {
+    Err(Error::of(Status::UNAUTHORIZED).with_detail("nobody is signed in"))
+}
+
+async fn show_guest(user: Result<Service<User>>) -> String {
+    match user {
+        Ok(user) => user.0.number.to_string(),
+        Err(error) => format!("guest {}", error.status().code()),
+    }
+}
+
+fn scoped_that_fails() {
+    let output = Output::new();
+    let application = application(&output, |routes| {
+        routes.get("/", show_cart);
+        routes.get("/guest", show_guest);
+    });
+    with_runtime(|handle| async move {
+        let services = Services::new().scoped(refuse_user).scoped(find_account).scoped(find_cart);
+        let started = start(&handle, application.services(services)).await;
+        let client = client_of(&started);
+        assert_eq!(client.get("/").await.unwrap().status(), Status::UNAUTHORIZED);
+        assert_eq!(client.get("/guest").await.unwrap().text().unwrap(), "guest 401");
+    });
+}
+
+macro_rules! numbered {
+    ($($name:ident = $number:literal),*) => {
+        $(#[derive(Clone)]
+        struct $name(u32);)*
+
+        fn numbers() -> Services {
+            Services::new()$(.value($name($number)))*
+        }
+    };
+}
+
+numbered!(N1 = 1, N2 = 2, N3 = 3, N4 = 4, N5 = 5, N6 = 6, N7 = 7, N8 = 8);
+
+#[derive(Clone)]
+struct Sum(u32);
+
+async fn add_eight(a: N1, b: N2, c: N3, d: N4, e: N5, f: N6, g: N7, h: N8) -> Result<Sum> {
+    Ok(Sum(a.0 + b.0 + c.0 + d.0 + e.0 + f.0 + g.0 + h.0))
+}
+
+async fn show_sum(Service(Sum(sum)): Service<Sum>) -> String {
+    sum.to_string()
+}
+
+fn eight_arguments() {
+    let output = Output::new();
+    let application = application(&output, |routes| {
+        routes.get("/", show_sum);
+    });
+    with_runtime(|handle| async move {
+        let started = start(&handle, application.services(numbers().single(add_eight))).await;
+        assert_eq!(client_of(&started).get("/").await.unwrap().text().unwrap(), "36");
+    });
+}
+
+async fn open_with(_user: User, _store: Store) -> Result<()> {
+    Ok(())
+}
+
+async fn beat_with(_context: Context) -> Result<()> {
+    Ok(())
+}
+
+async fn make_database(_user: User) -> Result<Database> {
+    Ok(Database { name: Arc::from("never") })
+}
+
+fn missing<T: std::any::Any>(needed_by: &str) -> ServiceFault {
+    ServiceFault::Missing { service: type_name::<T>().to_string(), needed_by: needed_by.to_string() }
+}
+
+fn outside<T: std::any::Any>(needed_by: &str) -> ServiceFault {
+    ServiceFault::ScopedOutsideRequest { service: type_name::<T>().to_string(), needed_by: needed_by.to_string() }
+}
+
+fn twice<T: std::any::Any>() -> ServiceFault {
+    ServiceFault::RegisteredTwice { service: type_name::<T>().to_string() }
+}
+
+/// The faults of the application, whose start has to be refused.
+fn faults_of(application: Application) -> (Vec<ServiceFault>, Vec<String>) {
+    with_runtime(|handle| async move {
+        match refuse(&handle, application).await {
+            StartFault::Refused { services, routes } => {
+                (services, routes.iter().map(|fault| fault.to_string()).collect())
+            }
+            fault => panic!("another fault: {}", fault),
+        }
+    })
+}
+
+fn faulty(output: &Output, steps: &Steps) -> Application {
+    let services = Services::new()
+        .value(steps.clone())
+        .single(make_database)
+        .scoped(find_user)
+        .value(config())
+        .value(config());
+    application(output, |routes| {
+        routes.get("/", show_store);
+        routes.get("/{broken", show_store);
+    })
+    .services(services)
+    .on_start(|steps: Steps| async move {
+        steps.add("never");
+        Ok(())
+    })
+    .on_stop(open_with)
+    .every("beat", Duration::from_millis(1), beat_with)
+}
+
+fn every_fault_at_once() {
+    let (output, steps) = (Output::new(), Steps::new());
+    let (services, routes) = faults_of(faulty(&output, &steps));
+    let expected = vec![
+        twice::<Config>(),
+        outside::<User>(type_name::<Database>()),
+        missing::<Counter>(type_name::<User>()),
+        outside::<User>("on_stop hook 1"),
+        missing::<Store>("on_stop hook 1"),
+        outside::<Context>("beat"),
+    ];
+    assert_eq!(services, expected);
+    assert_eq!(routes.len(), 2);
+    assert!(routes[0].contains(&format!("nobody registered the service {}", type_name::<Store>())));
+    assert!(routes[1].contains("/{broken"));
+    // The same faults in the same order each time, and nothing ran.
+    assert_eq!(faults_of(faulty(&output, &steps)).0, expected);
+    assert_eq!(steps.count(), 0);
+    assert_eq!(output.text(), "");
+
+    let shown = with_runtime(|handle| async move {
+        let fault = refuse(&handle, faulty(&Output::new(), &Steps::new())).await;
+        assert_eq!(format!("{:?}", fault), fault.to_string());
+        fault.to_string()
+    });
+    let lines: Vec<&str> = shown.lines().collect();
+    assert_eq!(lines.len(), 9);
+    assert_eq!(lines[0], "the application has faults:");
+    assert_eq!(lines[1], format!("- the service {} is registered twice", type_name::<Config>()));
+    assert_eq!(
+        lines[4],
+        format!("- on_stop hook 1 runs outside of a request and needs the scoped service {}", type_name::<User>()),
+    );
+    let store = type_name::<Store>();
+    assert_eq!(lines[5], format!("- on_stop hook 1 needs the service {}, which nobody registered", store));
+}
+
+#[derive(Clone)]
+struct Red;
+#[derive(Clone)]
+struct Green;
+#[derive(Clone)]
+struct Blue;
+#[derive(Clone)]
+struct Lonely;
+#[derive(Clone)]
+struct Outer;
+
+fn cycle(services: &[&str]) -> ServiceFault {
+    ServiceFault::Cycle { services: services.iter().map(|service| service.to_string()).collect() }
+}
+
+fn circles() {
+    let output = Output::new();
+    // Red needs green, green needs blue, and blue needs red. One needs itself, and one only leads there.
+    let services = Services::new()
+        .single(|_red: Red| async { Ok(Outer) })
+        .single(|_blue: Blue| async { Ok(Green) })
+        .single(|_red: Red| async { Ok(Blue) })
+        .single(|_green: Green| async { Ok(Red) })
+        .scoped(|_lonely: Lonely| async { Ok(Lonely) });
+    let (services, routes) = faults_of(application(&output, |_| {}).services(services));
+    let expected = vec![
+        cycle(&[type_name::<Green>(), type_name::<Blue>(), type_name::<Red>()]),
+        cycle(&[type_name::<Lonely>()]),
+    ];
+    assert_eq!(services, expected);
+    assert!(routes.is_empty());
+    assert_eq!(
+        services[0].to_string(),
+        format!(
+            "these services need each other in a circle: {}, {}, {}",
+            type_name::<Green>(),
+            type_name::<Blue>(),
+            type_name::<Red>(),
+        ),
+    );
+
+    // Two circles through one service are one group.
+    let services = Services::new()
+        .single(|_green: Green, _blue: Blue| async { Ok(Red) })
+        .single(|_red: Red| async { Ok(Green) })
+        .single(|_red: Red| async { Ok(Blue) });
+    let (services, _) = faults_of(application(&output, |_| {}).services(services));
+    let [ServiceFault::Cycle { services }] = services.as_slice() else {
+        panic!("not one circle: {:?}", services);
+    };
+    assert_eq!(services[0], type_name::<Red>());
+    assert_eq!(services.len(), 3);
+}
+
+fn given_twice() {
+    let output = Output::new();
+    let services = Services::new().value(output.logger().log()).scoped(|context: Context| async move { Ok(context) });
+    let (services, _) = faults_of(application(&output, |_| {}).services(services));
+    assert_eq!(services, vec![twice::<Log>(), twice::<Context>()]);
+}
+
+fn laws() {
+    assert!(holds_laws(&Service(1), &Service(1), &Service(2)));
+    let twice = |service: &str| ServiceFault::RegisteredTwice { service: service.to_string() };
+    assert!(holds_laws(&twice("a"), &twice("a"), &twice("b")));
+}

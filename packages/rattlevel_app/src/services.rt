@@ -1,0 +1,306 @@
+#![dialect(Rust)]
+
+//! What the handlers of an application need, how each is made, and how a handler takes it.
+
+mod factory;
+mod order;
+
+pub use factory::{Factory, Hook};
+pub use order::ServiceFault;
+
+use std::any::{type_name, Any, TypeId};
+use std::collections::HashMap;
+use std::lang::rust::native::{Eq, Hash, Ord, PartialEq, PartialOrd};
+use std::sync::{Arc, OnceLock};
+
+use beasync::Handle;
+use rattlebell__rattlevel_http::{Error, Extract, Request, Result, RouteFacts, TypeMap};
+
+use crate::boxed::Boxed;
+use crate::context::{missing_context, Context};
+use crate::log::Log;
+use crate::services::factory::Available;
+use crate::services::order::{order, Lifetime, Node, ServiceKey};
+
+/// The services of an application, each with the function that makes it.
+///
+/// ```
+/// Services::new()
+///     .value(Clock::new())
+///     .single(connect_database)
+///     .scoped(find_current_user)
+/// ```
+///
+/// A service is found by its type, so there is one of each, and the order of the calls does not count: a factory names
+/// what it needs by its arguments, see `Factory`. The package gives three itself: the `Handle` of `beasync`, `Log`,
+/// and, in a request alone, `Context`.
+///
+/// A service is a plain struct without type parameters, since the verified build refuses `Any` for a type that has
+/// them, and each use clones it. So it holds what is shared behind an `Arc`, such as a pool of connections.
+pub struct Services {
+    entries: Vec<Entry>,
+}
+
+/// A service without its type.
+struct Entry {
+    node: Node,
+    make: Box<dyn Fn(&Available<'_>) -> Result<Boxed<Result<Put>>> + Send + Sync>,
+    is_in: fn(&TypeMap) -> bool,
+}
+
+/// Puts the service that was made into a map, which its type alone can.
+type Put = Box<dyn FnOnce(&mut TypeMap) + Send>;
+
+impl Services {
+    /// No services.
+    pub fn new() -> Services {
+        Services { entries: Vec::new() }
+    }
+
+    /// A service that exists already.
+    #[unconfined]
+    pub fn value<T: Any + Clone + Send + Sync>(self, value: T) -> Services {
+        self.single(move || {
+            let value = value.clone();
+            async move { Ok(value) }
+        })
+    }
+
+    /// A service that is made once, before the first request, and shared by all. An `Err` of its factory ends the
+    /// start.
+    #[unconfined]
+    pub fn single<Args: 'static, F: Factory<Args>>(self, factory: F) -> Services {
+        self.add(Lifetime::Single, factory)
+    }
+
+    /// A service that is made once in each request that asks for it, at the first time it does. An `Err` of its factory
+    /// answers the request, unless the handler takes a `Result` of the service.
+    #[unconfined]
+    pub fn scoped<Args: 'static, F: Factory<Args>>(self, factory: F) -> Services {
+        self.add(Lifetime::Scoped, factory)
+    }
+
+    #[unconfined]
+    fn add<Args: 'static, F: Factory<Args>>(mut self, lifetime: Lifetime, factory: F) -> Services {
+        self.entries.push(Entry {
+            node: Node { key: ServiceKey::of::<F::Service>(), lifetime, needs: F::needs() },
+            make: Box::new(move |services: &Available<'_>| {
+                let building = factory.build(services)?;
+                Ok(Box::pin(async move {
+                    let service = building.await?;
+                    let put: Put = Box::new(move |services: &mut TypeMap| services.insert(service));
+                    Ok(put)
+                }))
+            }),
+            is_in: is_in::<F::Service>,
+        });
+        self
+    }
+
+    /// The services with those the package gives, for the state of the router, before any is built, and every fault of
+    /// them and of the needs of `jobs`.
+    #[unconfined]
+    pub(crate) fn plan(self, handle: &Handle, log: &Log, jobs: &[&Job]) -> (Container, Vec<ServiceFault>) {
+        let mut entries = Services::new().value(handle.clone()).value(log.clone()).scoped(refuse_context).entries;
+        entries.extend(self.entries);
+        let nodes: Vec<&Node> = entries.iter().map(|entry| &entry.node).collect();
+        let needs_of_jobs: Vec<(&str, &[ServiceKey])> =
+            jobs.iter().map(|job| (job.name.as_str(), job.needs.as_slice())).collect();
+        let (order, faults) = order(&nodes, &needs_of_jobs);
+        let places = nodes.iter().enumerate().map(|(place, node)| (node.key.id, place)).collect();
+        let shelf = Shelf { entries, places, order, singles: OnceLock::new() };
+        (Container { shelf: Arc::new(shelf) }, faults)
+    }
+}
+
+impl Default for Services {
+    fn default() -> Services {
+        Services::new()
+    }
+}
+
+fn is_in<T: Any + Send + Sync>(services: &TypeMap) -> bool {
+    services.get::<T>().is_some()
+}
+
+/// The factory of `Context`, which stands for it in the order alone, since each request brings its own.
+#[unconfined]
+async fn refuse_context() -> Result<Context> {
+    Err(missing_context())
+}
+
+/// The services of an application at work. It stands in the state of the router before the single ones are built, so
+/// that the faults of the routes and of the services come together.
+#[derive(Clone)]
+pub(crate) struct Container {
+    shelf: Arc<Shelf>,
+}
+
+struct Shelf {
+    entries: Vec<Entry>,
+    places: HashMap<TypeId, usize>,
+    /// The places of `entries`, each after those of what it needs.
+    order: Vec<usize>,
+    /// Empty until all of them are built.
+    singles: OnceLock<TypeMap>,
+}
+
+/// The scoped services that a request has so far, its context and its log among them.
+struct Scope {
+    services: TypeMap,
+}
+
+impl Container {
+    /// Builds the single services, or gives the type of the first that fails with its error.
+    #[unconfined]
+    pub(crate) async fn build_singles(&self) -> Result<(), (String, Error)> {
+        let no_scope = TypeMap::new();
+        let mut singles = TypeMap::new();
+        for place in self.shelf.order.clone() {
+            let Some(entry) = self.shelf.entries.get(place) else {
+                continue;
+            };
+            if entry.node.lifetime == Lifetime::Scoped {
+                continue;
+            }
+            let building = (entry.make)(&Available { scoped: &no_scope, singles: &singles });
+            let made = match building {
+                Ok(building) => building.await,
+                Err(error) => Err(error),
+            };
+            match made {
+                Ok(put) => put(&mut singles),
+                Err(error) => return Err((entry.node.key.name.to_string(), error)),
+            }
+        }
+        // Nobody else sets it.
+        let _ = self.shelf.singles.set(singles);
+        Ok(())
+    }
+
+    /// The service for the request, built if it is a scoped one that the request has not yet.
+    #[unconfined]
+    async fn find<T: Any + Clone + Send + Sync>(&self, request: &mut Request) -> Result<T> {
+        let Some(singles) = self.shelf.singles.get() else {
+            return Err(Error::internal("the services are not built yet"));
+        };
+        let mut scoped = open_scope(request);
+        let built = self.build_scoped(TypeId::of::<T>(), &mut scoped, singles).await;
+        let found = built.and_then(|_| Available { scoped: &scoped, singles }.take::<T>());
+        // Also after a fault, so that what was built before it is not built again.
+        request.extensions_mut().insert(Scope { services: scoped });
+        found
+    }
+
+    /// Builds the scoped service of the type, if it is one, after those it needs. It keeps its own list of what waits,
+    /// since an async function cannot call itself.
+    #[unconfined]
+    async fn build_scoped(&self, id: TypeId, scoped: &mut TypeMap, singles: &TypeMap) -> Result<()> {
+        let mut waiting = vec![id];
+        while let Some(id) = waiting.last().copied() {
+            let missing = match self.scoped_entry(&id).filter(|entry| !(entry.is_in)(scoped)) {
+                Some(entry) => entry,
+                None => {
+                    waiting.pop();
+                    continue;
+                }
+            };
+            let needs: Vec<TypeId> = missing
+                .node
+                .needs
+                .iter()
+                .map(|need| need.id)
+                .filter(|need| self.scoped_entry(need).is_some_and(|entry| !(entry.is_in)(scoped)))
+                .collect();
+            // `order` found no circle, so each one waits for others only.
+            if !needs.is_empty() {
+                waiting.extend(needs);
+                continue;
+            }
+            let building = (missing.make)(&Available { scoped, singles })?;
+            let put = building.await?;
+            put(scoped);
+            waiting.pop();
+        }
+        Ok(())
+    }
+
+    fn scoped_entry(&self, id: &TypeId) -> Option<&Entry> {
+        let entry = self.shelf.places.get(id).and_then(|place| self.shelf.entries.get(*place))?;
+        if entry.node.lifetime == Lifetime::Scoped { Some(entry) } else { None }
+    }
+}
+
+/// The scoped services the request has, or those it starts with.
+#[unconfined]
+fn open_scope(request: &Request) -> TypeMap {
+    if let Some(scope) = request.extensions().get::<Scope>() {
+        return scope.services.clone();
+    }
+    let mut services = TypeMap::new();
+    if let Some(context) = request.extensions().get::<Context>() {
+        services.insert(context.clone());
+    }
+    if let Some(log) = request.extensions().get::<Log>() {
+        services.insert(log.clone());
+    }
+    services
+}
+
+/// A clone of a service of the application, made by the function it was registered with in `Services`.
+///
+/// `T` is the type the function makes. A route whose handler asks for a type that nobody registered is a fault of the
+/// start. In a request, `Service<Log>` is the log of the request, as `Log` alone is.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Service<T>(pub T);
+
+impl<T: Any + Clone + Send + Sync> Extract for Service<T> {
+    fn check(facts: &mut RouteFacts<'_>) -> Result<(), String> {
+        match facts.state::<Container>() {
+            Some(container) if container.shelf.places.contains_key(&TypeId::of::<T>()) => Ok(()),
+            _ => Err(missing_service::<T>()),
+        }
+    }
+
+    #[unconfined]
+    async fn extract(request: &mut Request) -> Result<Service<T>> {
+        let Some(container) = request.state::<Container>().cloned() else {
+            return Err(Error::internal(&missing_service::<T>()));
+        };
+        Ok(Service(container.find::<T>(request).await?))
+    }
+}
+
+fn missing_service<T: Any>() -> String {
+    format!("nobody registered the service {}", type_name::<T>())
+}
+
+/// Work of the application that runs outside of any request: a hook or a tick.
+pub(crate) struct Job {
+    name: String,
+    needs: Vec<ServiceKey>,
+    work: Box<dyn Fn(&Available<'_>) -> Result<Boxed<Result<()>>> + Send + Sync>,
+}
+
+impl Job {
+    /// A job under the name that a fault and the log show.
+    #[unconfined]
+    pub(crate) fn new<Args: 'static, H: Hook<Args>>(name: String, hook: H) -> Job {
+        Job { name, needs: H::needs(), work: Box::new(move |services: &Available<'_>| hook.run(services)) }
+    }
+
+    pub(crate) fn name(&self) -> &str {
+        &self.name
+    }
+
+    /// Runs the job with the services, which have to be built.
+    #[unconfined]
+    pub(crate) async fn run(&self, container: &Container) -> Result<()> {
+        let Some(singles) = container.shelf.singles.get() else {
+            return Err(Error::internal("the services are not built yet"));
+        };
+        let no_scope = TypeMap::new();
+        let working = (self.work)(&Available { scoped: &no_scope, singles })?;
+        working.await
+    }
+}
