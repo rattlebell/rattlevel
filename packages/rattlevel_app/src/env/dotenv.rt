@@ -1,6 +1,6 @@
 #![dialect(Rust)]
 
-//! The format of a `.env` file: a text becomes its variables, or the first line that is none.
+//! The format of a `.env` file: a text becomes its variables, or the lines that are none.
 
 use std::collections::BTreeSet;
 use std::fmt;
@@ -39,66 +39,105 @@ impl fmt::Display for LineFault {
     }
 }
 
-/// The variables of a text in their order, or its first fault with the number of the line, counted from 1.
-pub(crate) fn parse(text: &str) -> Result<Vec<(String, String)>, (usize, LineFault)> {
+/// A line of a `.env` file that is no variable.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct FaultyLine {
+    number: usize,
+    fault: LineFault,
+}
+
+impl FaultyLine {
+    /// The number of the line, counted from 1. For a quote that never ends it is the line that opens it.
+    pub fn number(&self) -> usize {
+        self.number
+    }
+
+    /// What is wrong with it.
+    pub fn fault(&self) -> LineFault {
+        self.fault
+    }
+}
+
+impl fmt::Display for FaultyLine {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "line {} of the file of variables: {}", self.number, self.fault)
+    }
+}
+
+/// The variables of a text in their order, or all its faulty lines in theirs, at least one. A line with two faults
+/// stands there twice.
+pub(crate) fn parse(text: &str) -> Result<Vec<(String, String)>, Vec<FaultyLine>> {
     let mut lines = text.strip_prefix('\u{feff}').unwrap_or(text).split('\n').enumerate();
     let mut variables = Vec::new();
     let mut keys = BTreeSet::new();
+    let mut faults = Vec::new();
     while let Some((index, line)) = lines.next() {
         let line = line.trim_start_matches(is_blank);
         if line.is_empty() || line.starts_with('#') {
             continue;
         }
         let number = index.saturating_add(1);
-        let (key, value) = line.split_once('=').ok_or((number, LineFault::NoEquals))?;
+        let Some((key, value)) = line.split_once('=') else {
+            faults.push(FaultyLine { number, fault: LineFault::NoEquals });
+            continue;
+        };
         let key = without_export(key.trim_matches(is_blank));
         if !is_key(key) {
-            return Err((number, LineFault::BadKey));
+            faults.push(FaultyLine { number, fault: LineFault::BadKey });
+        } else if !keys.insert(key.to_string()) {
+            faults.push(FaultyLine { number, fault: LineFault::RepeatedKey });
         }
-        if !keys.insert(key.to_string()) {
-            return Err((number, LineFault::RepeatedKey));
-        }
+        // Also behind a bad key, since a quoted value takes lines that are no variables of their own.
         let start = value.trim_start_matches(is_blank);
         let value = if let Some(rest) = start.strip_prefix('"') {
-            read_quoted(rest, '"', number, &mut lines)?
+            read_quoted(rest, '"', number, &mut lines, &mut faults)
         } else if let Some(rest) = start.strip_prefix('\'') {
-            read_quoted(rest, '\'', number, &mut lines)?
+            read_quoted(rest, '\'', number, &mut lines, &mut faults)
         } else {
             without_comment(value).trim_matches(is_blank).to_string()
         };
         variables.push((key.to_string(), value));
     }
-    Ok(variables)
+    if faults.is_empty() { Ok(variables) } else { Err(faults) }
 }
 
 /// The value behind an opening quote on the line `opened`, up to the closing one, on this line or a later one. A line
-/// break in it is `\n`, also where the file ends its lines by `\r\n`.
+/// break in it is `\n`, also where the file ends its lines by `\r\n`. The value counts only where it adds no fault.
 fn read_quoted(
     first: &str,
     quote: char,
     opened: usize,
     lines: &mut Enumerate<Split<'_, char>>,
-) -> Result<String, (usize, LineFault)> {
+    faults: &mut Vec<FaultyLine>,
+) -> String {
+    let faults_before = faults.len();
     let mut value = String::new();
     let mut line = first;
     let mut number = opened;
     loop {
+        let unknown_escape = FaultyLine { number, fault: LineFault::UnknownEscape };
         let mut rest = line.strip_suffix('\r').unwrap_or(line).chars();
         while let Some(character) = rest.next() {
             if character == quote {
-                let behind = rest.as_str();
-                return match without_comment(behind).trim_matches(is_blank).is_empty() {
-                    true => Ok(value),
-                    false => Err((number, LineFault::TextBehindQuote)),
-                };
+                if !without_comment(rest.as_str()).trim_matches(is_blank).is_empty() {
+                    faults.push(FaultyLine { number, fault: LineFault::TextBehindQuote });
+                }
+                return value;
             }
-            if character == '\\' && quote == '"' {
-                value.push(rest.next().and_then(unescape).ok_or((number, LineFault::UnknownEscape))?);
-            } else {
+            if character != '\\' || quote != '"' {
                 value.push(character);
+            } else if let Some(meant) = rest.next().and_then(unescape) {
+                value.push(meant);
+            } else if faults.last() != Some(&unknown_escape) {
+                faults.push(unknown_escape);
             }
         }
-        let (index, next) = lines.next().ok_or((opened, LineFault::OpenQuote))?;
+        let Some((index, next)) = lines.next() else {
+            // The lines behind an open quote may be variables, so nothing was wrong with them.
+            faults.truncate(faults_before);
+            faults.push(FaultyLine { number: opened, fault: LineFault::OpenQuote });
+            return value;
+        };
         value.push('\n');
         line = next;
         number = index.saturating_add(1);

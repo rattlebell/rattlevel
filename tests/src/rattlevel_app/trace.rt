@@ -3,25 +3,26 @@
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::{Arc, Mutex};
 
-use rattlebell__rattlevel_app::{Application, Context, EndedSpan, Log};
+use rattlebell__rattlevel_app::rattlebell__tracing::{otlp_traces, SpanKind, Status as SpanStatus};
+use rattlebell__rattlevel_app::{Application, Attributes, Context, EndedSpan, Log};
 use rattlebell__rattlevel_http::{
-    AssignRequestId, Client, Error, Extract, Method, Next, Path, Request, RequestBuilder, Response, Result, Router,
-    Status,
+    AssignRequestId, Error, Extract, Method, Next, Path, Request, RequestBuilder, Response, Result, Router, Status,
 };
-use rattlebell__tracing::{SpanKind, Status as SpanStatus};
 
-use super::support::{application, client_of, start, with_runtime, Output};
+use super::support::{application, get, replies_of, Output};
 
 pub fn run() {
     line_of_a_success();
     nothing_of_the_client();
     unknown_methods();
     errors_of_the_server();
+    failure_without_an_error();
     without_a_route();
     request_ids();
     values_of_the_context();
     callers();
     broken_callers();
+    states_of_callers();
     spans();
 }
 
@@ -29,13 +30,7 @@ const CALLER: &str = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01";
 
 /// The lines of the application after it answered the requests, without their time, their duration, and their ids.
 fn lines_after(output: &Output, application: Application, requests: Vec<RequestBuilder>) -> Vec<String> {
-    with_runtime(|handle| async move {
-        let started = start(&handle, application).await;
-        let client = client_of(&started);
-        for request in requests {
-            client.send(request.build().unwrap()).await;
-        }
-    });
+    replies_of(application, requests);
     output.lines().iter().map(|line| blank(line)).collect()
 }
 
@@ -48,10 +43,6 @@ fn blank(line: &str) -> String {
     let end = after.find([' ', '}']).unwrap();
     assert!(after[..end].parse::<f64>().unwrap() >= 0.0);
     format!("{}duration_ms=_{}", before, &after[end..])
-}
-
-fn get(target: &str) -> RequestBuilder {
-    Request::builder(Method::Get, target)
 }
 
 fn line_of_a_success() {
@@ -138,6 +129,21 @@ fn errors_of_the_server() {
     );
 }
 
+/// A 5xx that a handler builds without an `Error` is a failure all the same, of which nobody said why.
+fn failure_without_an_error() {
+    let (output, spans) = (Output::new(), Arc::new(Mutex::new(Vec::<EndedSpan>::new())));
+    let taken = spans.clone();
+    let application = application(&output, |routes| {
+        routes.get("/", || async { Response::new(Status::SERVICE_UNAVAILABLE, "later") });
+    })
+    .on_span(move |span| taken.lock().unwrap().push(span));
+    assert_eq!(
+        lines_after(&output, application, vec![get("/")]),
+        ["ERROR http: request {http.request.method=GET http.route=/ http.response.status_code=503 duration_ms=_}"],
+    );
+    assert_eq!(*spans.lock().unwrap()[0].span().status(), SpanStatus::Error(String::new()));
+}
+
 fn without_a_route() {
     let output = Output::new();
     let application = application(&output, |_| {});
@@ -199,64 +205,74 @@ async fn show_span(context: Context) -> String {
     context.span().traceparent()
 }
 
-/// What `show_span` gives for a request with each of the headers.
-async fn ask(client: &Client, headers: &[&str]) -> String {
-    let mut request = get("/");
-    for value in headers {
-        request = request.header("traceparent", value);
-    }
-    let reply = client.send(request.build().unwrap()).await;
-    reply.text().unwrap().to_string()
+/// What `show_span` gives for each request, which has the header `traceparent` once for each of its values.
+fn spans_of(output: &Output, requests: &[&[&str]]) -> Vec<String> {
+    let application = application(output, |routes| {
+        routes.get("/", show_span);
+    });
+    let with_callers = |callers: &&[&str]| {
+        callers.iter().fold(get("/"), |request, caller| request.header("traceparent", caller))
+    };
+    let replies = replies_of(application, requests.iter().map(with_callers).collect());
+    replies.iter().map(|reply| reply.text().unwrap().to_string()).collect()
 }
 
 fn callers() {
     let output = Output::new();
-    let application = application(&output, |routes| {
-        routes.get("/", show_span);
-    });
-    with_runtime(|handle| async move {
-        let started = start(&handle, application).await;
-        let client = client_of(&started);
-        let first = ask(&client, &[CALLER]).await;
-        let second = ask(&client, &[CALLER]).await;
-        assert!(first.starts_with("00-4bf92f3577b34da6a3ce929d0e0e4736-") && first.ends_with("-01"));
-        // The request is a span of its own below that of the caller.
-        assert!(!first.contains("00f067aa0ba902b7"));
-        assert_ne!(first, second);
-        let unsampled = ask(&client, &["00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-00"]).await;
-        assert!(unsampled.ends_with("-00"));
-    });
+    let unsampled = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-00";
+    let spans = spans_of(&output, &[&[CALLER], &[CALLER], &[unsampled]]);
+    assert!(spans[0].starts_with("00-4bf92f3577b34da6a3ce929d0e0e4736-") && spans[0].ends_with("-01"));
+    // The request is a span of its own below that of the caller.
+    assert!(!spans[0].contains("00f067aa0ba902b7"));
+    assert_ne!(spans[0], spans[1]);
+    assert!(spans[2].ends_with("-00"));
     assert_eq!(output.lines().len(), 3);
     assert!(output.lines().iter().all(|line| line.contains("trace_id=4bf92f3577b34da6a3ce929d0e0e4736 ")));
 }
 
 fn broken_callers() {
-    let output = Output::new();
-    let application = application(&output, |routes| {
-        routes.get("/", show_span);
+    let broken: [&[&str]; 7] = [
+        &[],
+        &[""],
+        &["00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7"],
+        &["00-4BF92F3577B34DA6A3CE929D0E0E4736-00f067aa0ba902b7-01"],
+        &["00-00000000000000000000000000000000-00f067aa0ba902b7-01"],
+        &["ff-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"],
+        // One of the two is wrong, and nothing tells which.
+        &[CALLER, CALLER],
+    ];
+    let mut seen: Vec<String> = Vec::new();
+    for span in spans_of(&Output::new(), &broken) {
+        let trace = span.split('-').nth(1).unwrap().to_string();
+        assert!(trace.len() == 32 && !trace.eq_ignore_ascii_case("4bf92f3577b34da6a3ce929d0e0e4736"));
+        assert!(!seen.contains(&trace));
+        seen.push(trace);
+    }
+}
+
+async fn show_state(context: Context) -> String {
+    format!("{} {}", context.span().trace_id(), context.span().state())
+}
+
+/// The `tracestate` of a caller goes on with its trace, and one that is broken costs the trace nothing.
+fn states_of_callers() {
+    let application = application(&Output::new(), |routes| {
+        routes.get("/", show_state);
     });
-    with_runtime(|handle| async move {
-        let started = start(&handle, application).await;
-        let client = client_of(&started);
-        let broken: Vec<Vec<&str>> = vec![
-            vec![],
-            vec![""],
-            vec!["00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7"],
-            vec!["00-4BF92F3577B34DA6A3CE929D0E0E4736-00f067aa0ba902b7-01"],
-            vec!["00-00000000000000000000000000000000-00f067aa0ba902b7-01"],
-            vec!["ff-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"],
-            // One of the two is wrong, and nothing tells which.
-            vec![CALLER, CALLER],
-        ];
-        let mut seen: Vec<String> = Vec::new();
-        for headers in broken {
-            let span = ask(&client, &headers).await;
-            let trace = span.split('-').nth(1).unwrap().to_string();
-            assert!(trace.len() == 32 && !trace.eq_ignore_ascii_case("4bf92f3577b34da6a3ce929d0e0e4736"));
-            assert!(!seen.contains(&trace));
-            seen.push(trace);
-        }
-    });
+    let requests = vec![
+        get("/")
+            .header("traceparent", CALLER)
+            .header("tracestate", "congo=t61rcWkgMzE")
+            .header("tracestate", "rojo=00f067aa0ba902b7"),
+        get("/").header("traceparent", CALLER).header("tracestate", "congo"),
+        // Without a caller nobody has a state.
+        get("/").header("tracestate", "congo=t61rcWkgMzE"),
+    ];
+    let replies = replies_of(application, requests);
+    let shown: Vec<&str> = replies.iter().map(|reply| reply.text().unwrap()).collect();
+    assert_eq!(shown[0], "4bf92f3577b34da6a3ce929d0e0e4736 congo=t61rcWkgMzE,rojo=00f067aa0ba902b7");
+    assert_eq!(shown[1], "4bf92f3577b34da6a3ce929d0e0e4736 ");
+    assert!(shown[2].ends_with(' '));
 }
 
 fn spans() {
@@ -284,4 +300,7 @@ fn spans() {
     // The fault of a client is none of the server.
     assert_eq!(*missing.status(), SpanStatus::Unset);
     assert!(!spans[1].to_line().contains(PERSONAL));
+
+    // What an exporter needs is given on by the package.
+    assert!(otlp_traces(&Attributes::new(), &spans).contains("\"GET /fail\""));
 }
