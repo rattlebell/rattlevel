@@ -10,18 +10,39 @@ name is `rattlebell__<folder>`. They build on the packages of
 [`fundamentals`](https://github.com/rattlebell/fundamentals), which do no IO, and of
 [`io`](https://github.com/rattlebell/io), such as its HTTP server.
 
+## The packages
+
+An application installs one package, `rattlevel`, which gives on what the core packages hold under one prelude. Behind
+it stand six packages, released together under one version:
+
+| Core package                                            | What it holds                                                     |
+| ------------------------------------------------------- | ----------------------------------------------------------------- |
+| [`rattlevel_http`](packages/rattlevel_http/README.md)   | routing, middleware, validation, responses                        |
+| [`rattlevel_app`](packages/rattlevel_app/README.md)     | application, configuration, services, log, cache, events, console |
+| [`rattlevel_query`](packages/rattlevel_query/README.md) | statements and schema for each dialect                            |
+| `rattlevel_database`                                    | connections, transactions, migrations, models                     |
+| `rattlevel_auth`                                        | session, CSRF, authentication, authorization, hashing, encryption |
+| `rattlevel_queue`                                       | jobs, schedule, workflows                                         |
+
+What an application can do without is a package of its own, which it adds:
+
+| Package                                                     | What it adds                    |
+| ----------------------------------------------------------- | ------------------------------- |
+| `rattlevel_postgres`, `rattlevel_mysql`, `rattlevel_sqlite` | the driver of one database each |
+| `rattlevel_redis`                                           | Redis                           |
+| `rattlevel_mail`                                            | mail                            |
+| `rattlevel_view`                                            | views, Vite, Inertia            |
+| `rattlevel_broadcast`                                       | broadcasts                      |
+
+bell has no features, so everything a package depends on is compiled and proven by everyone who installs it. That is why
+a core package takes no driver and nothing that only some applications need. The cut is complete: no further package is
+added.
+
 ## State
 
-- **The packages come one by one.** Next come the validation of input and the package that runs statements on a
-  database. These stand so far:
-
-  | Package                                                 | What it does                                                     |
-  | ------------------------------------------------------- | ---------------------------------------------------------------- |
-  | [`rattlevel_http`](packages/rattlevel_http/README.md)   | turns a request into a response                                  |
-  | [`rattlevel_app`](packages/rattlevel_app/README.md)     | is the application around `rattlevel_http`, which serves it      |
-  | [`rattlevel_query`](packages/rattlevel_query/README.md) | builds SQL statements for PostgreSQL, MySQL, MariaDB, and SQLite |
-
-  [`examples/hello`](examples/hello/src/main.rt) shows the first two.
+- **The packages come one by one.** Of those that ["The packages"](#the-packages) lists, the ones with a link stand,
+  though not yet with all that their row names: the README of each says what it holds today.
+  [`examples/hello`](examples/hello/src/main.rt) shows `rattlevel_http` and `rattlevel_app`.
 - **No contracts and no proofs so far.** No function states a contract, so no theorem covers what it returns, also
   where `bell check`, the verified build of bell, accepts the package. Contracts and proofs come as later versions of
   each package, and the README of each package says what that means for a caller today.
@@ -122,7 +143,7 @@ CI on your pull request gives the verdict.
 1. On a branch from a freshly fetched `origin/main`, set the version of the release in
    `packages/<name>/rattlebell.json` and run `node scripts/write-changelog.mjs <name>`. It writes the section of that
    version into `packages/<name>/CHANGELOG.md` (see "The title of a pull request" in CONTRIBUTING.md). A new package
-   already holds both: its version `0.1.0`, and the section of it with the one line
+   already holds both: its first version, and the section of it with the one line
    `- add the package rattlebell__<name>`, which came with the pull request that added it. Run the script all the same
    before its first release: where another pull request of the package merged since, it prints the line to put in the
    place of that one.
@@ -138,6 +159,12 @@ CI on your pull request gives the verdict.
 A package publishes after the packages it depends on, since a publish refuses a dependency with no published version in
 its range. Push one release tag at a time and wait for its run to end: of the runs that wait behind a running publish,
 GitHub keeps only the newest and cancels the others.
+
+The core packages and `rattlevel`, which depends on each of them, share one version, so a release takes all of them at
+once. One branch takes the first step for each, and raises the range by which each requires another, since `^0.1.0` does
+not take a `0.2.0`. It merges through one pull request, `release(rattlevel): <version>`, and each package gets its tag
+on that merge. A package among them that had no release yet has one section alone in its changelog: write the new version
+into the heading of that section before the script runs, so that its first release still says that the package was added.
 
 ## What the owner sets up
 
