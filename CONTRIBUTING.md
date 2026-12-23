@@ -64,7 +64,9 @@ repository. Mend a fault of one there too.
    and not for a time, and where a deadline is the thing tested, it sets a short one.
 
    **Differs:** a package here has more parts than one of `rattlebell/io`, so its `run` calls one submodule per part,
-   `tests/src/<name>/<part>.rt`.
+   `tests/src/<name>/<part>.rt`. And what a package promises not to compile, such as a comparison of a column with a
+   value of a wrong type, stands in a program in `tests/refused/<name>/`, where the comment `//~ <text>` on a line says
+   which error the compiler gives there. `scripts/check-refused.mjs` holds each program to exactly these errors.
 
    **Differs:** `scripts/check-processes.mjs`, which `scripts/check.sh` runs on x86-64 Linux, starts programs as
    processes, sends them signals, and judges their end, since `std` can do neither of the first two. It starts the
@@ -155,6 +157,8 @@ leaves a crate undecided, and so fails, at forms that `bell build` takes. `rattl
   `S: Any, F: ServiceFunction<Args, Output = Result<S>>` in `rattlevel_app`.
 - **A program that spawns the future of a large generic `async fn`**, such as `Application::serve`: "no proof can be
   generated yet for sending this future". Await or `join` it, and say so in its doc.
+- **A pointer to a generic function**, such as `read::<T>` kept in a struct: "no proof can be generated yet for a
+  pointer to a function that needs `T` or its bounds to last". Bound the type by `T: 'static`.
 
 Where the verified build takes a part in no form, leave the part out and say so in the README of the package. No rule is
 loosened for it.

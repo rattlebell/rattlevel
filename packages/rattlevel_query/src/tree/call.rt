@@ -1,0 +1,273 @@
+#![dialect(Rust)]
+
+use std::lang::rust::native::{Eq, PartialEq};
+
+use crate::dialect::Dialect;
+use crate::error::BuildError;
+use crate::tree::order::Order;
+use crate::tree::{Level, Node};
+use crate::writer::Writer;
+
+/// A function of one value or several, for each row by itself.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum Function {
+    Lower,
+    Upper,
+    Trim,
+    /// The count of the characters of a text.
+    Length,
+    Absolute,
+    /// The first of the arguments that is not NULL.
+    Coalesce,
+    /// The texts of all arguments in a row, NULL where one is.
+    Concatenate,
+}
+
+impl Function {
+    pub(super) fn level(self) -> Level {
+        if matches!(self, Function::Concatenate) { Level::Operator } else { Level::Atom }
+    }
+
+    pub(super) fn write(self, arguments: &[Node], writer: &mut Writer) -> Result<(), BuildError> {
+        let name = match self {
+            Function::Lower => "lower",
+            Function::Upper => "upper",
+            Function::Trim => "trim",
+            Function::Length if writer.dialect() == Dialect::Sqlite => "length",
+            Function::Length => "char_length",
+            Function::Absolute => "abs",
+            Function::Coalesce => "coalesce",
+            Function::Concatenate if writer.dialect().is_mysql_like() => "concat",
+            Function::Concatenate => return write_concatenation(arguments, writer),
+        };
+        writer.push(name);
+        writer.push("(");
+        writer.push_list(arguments, ", ", |argument, writer| argument.write(writer))?;
+        writer.push(")");
+        Ok(())
+    }
+}
+
+/// `concat` of PostgreSQL and SQLite leaves NULL out, so both take `||`.
+fn write_concatenation(arguments: &[Node], writer: &mut Writer) -> Result<(), BuildError> {
+    writer.push_list(arguments, " || ", |argument, writer| {
+        writer.push("cast(");
+        argument.write(writer)?;
+        writer.push(" as text)");
+        Ok(())
+    })
+}
+
+/// A function over the rows of a group, or with `over` over those of a window.
+#[derive(Debug, Clone)]
+pub(crate) struct Aggregate {
+    pub(crate) function: AggregateFunction,
+    /// What is aggregated, or `None` for the rows themselves.
+    pub(crate) argument: Option<Node>,
+    pub(crate) is_distinct: bool,
+    /// The rows that count.
+    pub(crate) filter: Option<Node>,
+    pub(crate) over: Option<Over>,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum AggregateFunction {
+    Count,
+    Sum,
+    Average,
+    Min,
+    Max,
+}
+
+impl Aggregate {
+    /// The function over all rows of the group.
+    pub(crate) fn new(function: AggregateFunction, argument: Option<Node>) -> Aggregate {
+        Aggregate { function, argument, is_distinct: false, filter: None, over: None }
+    }
+
+    pub(super) fn write(&self, writer: &mut Writer) -> Result<(), BuildError> {
+        writer.push(match self.function {
+            AggregateFunction::Count => "count(",
+            AggregateFunction::Sum => "sum(",
+            AggregateFunction::Average => "avg(",
+            AggregateFunction::Min => "min(",
+            AggregateFunction::Max => "max(",
+        });
+        if self.is_distinct {
+            writer.push("distinct ");
+        }
+        // MySQL and MariaDB have no `filter`, and an aggregate leaves NULL out.
+        match &self.filter {
+            Some(filter) if writer.dialect().is_mysql_like() => {
+                writer.push("case when ");
+                filter.write(writer)?;
+                writer.push(" then ");
+                match &self.argument {
+                    Some(argument) => argument.write(writer)?,
+                    None => writer.push("1"),
+                }
+                writer.push(" end)");
+            }
+            filter => {
+                match &self.argument {
+                    Some(argument) => argument.write(writer)?,
+                    None => writer.push("*"),
+                }
+                writer.push(")");
+                if let Some(filter) = filter {
+                    writer.push(" filter (where ");
+                    filter.write(writer)?;
+                    writer.push(")");
+                }
+            }
+        }
+        match &self.over {
+            Some(over) => over.write(writer),
+            None => Ok(()),
+        }
+    }
+}
+
+/// A function that has a meaning over a window alone.
+#[derive(Debug, Clone)]
+pub(crate) struct WindowCall {
+    pub(crate) function: Ranking,
+    pub(crate) over: Over,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) enum Ranking {
+    RowNumber,
+    Rank,
+    DenseRank,
+    PercentRank,
+    CumulativeDistribution,
+    /// The number of the bucket, of so many.
+    Buckets(u32),
+    /// The value of the row so many before.
+    Lag(Node, u32),
+    /// The value of the row so many after.
+    Lead(Node, u32),
+    FirstValue(Node),
+    LastValue(Node),
+    /// The value of the row of that number in the frame, from 1.
+    NthValue(Node, u32),
+}
+
+impl Ranking {
+    /// Whether the function looks at the frame, and not at the whole partition.
+    fn takes_frame(&self) -> bool {
+        matches!(self, Ranking::FirstValue(_) | Ranking::LastValue(_) | Ranking::NthValue(..))
+    }
+}
+
+impl WindowCall {
+    pub(super) fn write(&self, writer: &mut Writer) -> Result<(), BuildError> {
+        if self.over.frame.is_some() && !self.function.takes_frame() {
+            return Err(BuildError::FrameWithoutEffect);
+        }
+        let (name, value, number) = match &self.function {
+            Ranking::RowNumber => ("row_number", None, None),
+            Ranking::Rank => ("rank", None, None),
+            Ranking::DenseRank => ("dense_rank", None, None),
+            Ranking::PercentRank => ("percent_rank", None, None),
+            Ranking::CumulativeDistribution => ("cume_dist", None, None),
+            Ranking::Buckets(count) => ("ntile", None, Some(*count)),
+            Ranking::Lag(value, distance) => ("lag", Some(value), Some(*distance)),
+            Ranking::Lead(value, distance) => ("lead", Some(value), Some(*distance)),
+            Ranking::FirstValue(value) => ("first_value", Some(value), None),
+            Ranking::LastValue(value) => ("last_value", Some(value), None),
+            Ranking::NthValue(value, number) => ("nth_value", Some(value), Some(*number)),
+        };
+        writer.push(name);
+        writer.push("(");
+        if let Some(value) = value {
+            value.write_alone(writer)?;
+        }
+        // MariaDB takes no parameter in a window, so its numbers are typed and stand in the text.
+        match number {
+            Some(number) if value.is_some() => writer.push(&format!(", {})", number)),
+            Some(number) => writer.push(&format!("{})", number)),
+            None => writer.push(")"),
+        }
+        self.over.write(writer)
+    }
+}
+
+/// The rows a window function sees for one row.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct Over {
+    pub(crate) partition: Vec<Node>,
+    pub(crate) orders: Vec<Order>,
+    pub(crate) frame: Option<Frame>,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Frame {
+    pub(crate) unit: FrameUnit,
+    pub(crate) start: FrameBound,
+    pub(crate) end: FrameBound,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum FrameUnit {
+    Rows,
+    Range,
+}
+
+/// An end of the frame of a window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FrameBound {
+    /// The first row of the partition.
+    PartitionStart,
+    /// So many before the present row: rows, or with a range the distance in value.
+    Preceding(u32),
+    /// The present row, with a range each row equal to it in the order.
+    CurrentRow,
+    /// So many after the present row: rows, or with a range the distance in value.
+    Following(u32),
+    /// The last row of the partition.
+    PartitionEnd,
+}
+
+impl Over {
+    fn write(&self, writer: &mut Writer) -> Result<(), BuildError> {
+        writer.push(" over (");
+        let mut separator = "";
+        if !self.partition.is_empty() {
+            writer.push("partition by ");
+            writer.push_list(&self.partition, ", ", |node, writer| node.write(writer))?;
+            separator = " ";
+        }
+        if !self.orders.is_empty() {
+            writer.push(separator);
+            writer.push("order by ");
+            writer.push_list(&self.orders, ", ", |order, writer| order.write(writer))?;
+            separator = " ";
+        }
+        if let Some(frame) = &self.frame {
+            writer.push(separator);
+            writer.push(match frame.unit {
+                FrameUnit::Rows => "rows between ",
+                FrameUnit::Range => "range between ",
+            });
+            writer.push(&frame.start.text());
+            writer.push(" and ");
+            writer.push(&frame.end.text());
+        }
+        writer.push(")");
+        Ok(())
+    }
+}
+
+impl FrameBound {
+    fn text(self) -> String {
+        match self {
+            FrameBound::PartitionStart => String::from("unbounded preceding"),
+            FrameBound::Preceding(distance) => format!("{} preceding", distance),
+            FrameBound::CurrentRow => String::from("current row"),
+            FrameBound::Following(distance) => format!("{} following", distance),
+            FrameBound::PartitionEnd => String::from("unbounded following"),
+        }
+    }
+}

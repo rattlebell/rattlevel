@@ -5,8 +5,9 @@
 # its one version, carries the root LICENSE and proofs/Lib.antt, starts each module but src/lib.rt with the dialect
 # line, holds no unsafe and no circle of modules, and passes the local rules of a publish; then each example pins
 # the toolchain of the test program, builds, and passes the check it runs on itself with the argument test, the test
-# program builds and runs, and on x86-64 Linux both start and end as processes of their own as
-# scripts/check-processes.mjs asks. Exit 0 is a pass. scripts/check-verified-build.sh is the other check.
+# program builds and runs, on x86-64 Linux both start and end as processes of their own as
+# scripts/check-processes.mjs asks, and each program in tests/refused is refused. Exit 0 is a pass.
+# scripts/check-verified-build.sh and scripts/check-databases.sh are the other checks.
 set -eu
 
 # Without the CDPATH of the caller, under which cd may find another folder and print it.
@@ -168,4 +169,7 @@ if runs_without_container; then
 else
   echo "check.sh: left out scripts/check-processes.mjs, which needs x86-64 Linux: CI runs it"
 fi
+
+step="hold the refused programs to their errors"
+node "$root/scripts/check-refused.mjs"
 echo "check.sh: every package passed"

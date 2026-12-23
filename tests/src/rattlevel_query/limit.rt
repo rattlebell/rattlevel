@@ -1,0 +1,73 @@
+//! The count of parameters a database takes, the split of an insert that has more, and the depth of a tree.
+
+use rattlebell__rattlevel_query::{
+    col, incoming, set, table, Assignments, BuildError, Dialect, Expr, Statement,
+};
+
+use crate::rattlevel_query::case::DIALECTS;
+
+pub fn run() {
+    parameters();
+    split_inserts();
+    depth();
+}
+
+fn parameters() {
+    let most = [(Dialect::Postgres, 65_535), (Dialect::MySql, 65_535), (Dialect::MariaDb, 65_535), (Dialect::Sqlite, 32_766)];
+    for (dialect, max) in most {
+        assert_eq!(dialect.max_parameters(), max);
+        let build = |count: usize| table("users").filter(col("id").is_in((0..count as i64).collect::<Vec<i64>>())).build(dialect);
+        assert_eq!(build(max).unwrap().parameters().len(), max);
+        assert_eq!(build(max + 1), Err(BuildError::TooManyParameters { found: max + 1, max }));
+    }
+}
+
+fn split_inserts() {
+    fn row(id: i64) -> Assignments {
+        set! { id: id, user_id: 1, title: "", body: "", likes: 0 }
+    }
+    let count_marks = |statement: &Statement| statement.text().matches("), (").count() + 1;
+
+    let rows: Vec<Assignments> = (0..20_000).map(row).collect();
+    for dialect in DIALECTS {
+        let insert = table("posts").insert(rows.clone());
+        assert!(matches!(insert.build(dialect), Err(BuildError::TooManyParameters { found: 100_000, .. })));
+        let per_statement = dialect.max_parameters() / 5;
+        let statements = insert.build_split(dialect).unwrap();
+        let counts: Vec<usize> = statements.iter().map(count_marks).collect();
+        let (last, full) = counts.split_last().unwrap();
+        assert!(full.iter().all(|count| *count == per_statement), "{:?} for {}", counts, dialect);
+        assert_eq!(full.len() * per_statement + last, 20_000);
+    }
+
+    // The values of the upsert stand in each statement, and count.
+    let insert = table("posts").insert(rows).on_conflict("id").set(set! { likes: incoming("likes") + 1 });
+    let statements = insert.build_split(Dialect::Postgres).unwrap();
+    let lengths: Vec<usize> = statements.iter().map(|statement| statement.parameters().len()).collect();
+    assert_eq!(lengths, [65_531, 34_471]);
+    assert!(statements.iter().all(|statement| statement.text().ends_with(" + $65531") || statement.text().ends_with(" + $34471")));
+
+    let few = table("posts").insert([row(1), row(2)]);
+    for dialect in DIALECTS {
+        assert_eq!(few.build_split(dialect), few.build(dialect).map(|statement| vec![statement]));
+        let none = table("posts").insert(Vec::<Assignments>::new());
+        assert_eq!(none.build_split(dialect), Err(BuildError::NothingToWrite));
+        let uneven = table("posts").insert([row(1), set! { id: 2 }]);
+        assert_eq!(uneven.build_split(dialect), uneven.build(dialect).map(|statement| vec![statement]));
+        let copied = table("posts").insert_from(["id"], table("users").select("id"));
+        assert_eq!(copied.build_split(dialect), copied.build(dialect).map(|statement| vec![statement]));
+    }
+}
+
+fn depth() {
+    let nested = |levels: usize| {
+        let sum = (0..levels).fold(col("votes"), |sum: Expr, _| sum + 1);
+        table("users").select(sum).build(Dialect::Postgres)
+    };
+    assert!(nested(200).is_ok());
+    assert_eq!(nested(300), Err(BuildError::TooDeep));
+
+    // A condition for each part of a request stands in one list, however many there are.
+    let conditions = (0..10_000).fold(col("id").eq(0), |found: Expr<bool>, id| found | col("id").eq(id));
+    assert_eq!(table("users").filter(conditions).build(Dialect::Postgres).unwrap().parameters().len(), 10_001);
+}

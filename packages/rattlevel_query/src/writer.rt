@@ -1,0 +1,138 @@
+#![dialect(Rust)]
+
+use std::lang::rust::LoosePartialEq;
+
+use crate::dialect::{Dialect, Feature};
+use crate::error::BuildError;
+use crate::literal::quote_text;
+use crate::name::{quote_name, quote_part, Name};
+use crate::value::{Parameters, Value};
+
+/// How deep expressions and queries nest at most, so that no statement overflows the stack.
+const MAX_DEPTH: usize = 256;
+
+/// A finished statement: its text, and beside it the values of its parameters.
+#[derive(Debug, Clone, LoosePartialEq)]
+pub struct Statement {
+    dialect: Dialect,
+    text: String,
+    parameters: Parameters,
+}
+
+impl Statement {
+    /// The database it is built for.
+    pub fn dialect(&self) -> Dialect {
+        self.dialect
+    }
+
+    /// The SQL, with `$1`, `$2`, .. on PostgreSQL and `?` elsewhere in place of each value.
+    pub fn text(&self) -> &str {
+        &self.text
+    }
+
+    /// The values, in the order of their places in the text.
+    pub fn parameters(&self) -> &Parameters {
+        &self.parameters
+    }
+
+    /// The text and the values.
+    pub fn into_parts(self) -> (String, Parameters) {
+        (self.text, self.parameters)
+    }
+}
+
+/// The statement under construction. A value enters it through `push_value` alone and a name through
+/// `push_name` or `push_part`; `push` is for the SQL of this package.
+pub(crate) struct Writer {
+    dialect: Dialect,
+    text: String,
+    parameters: Parameters,
+    depth: usize,
+}
+
+impl Writer {
+    pub(crate) fn new(dialect: Dialect) -> Writer {
+        Writer { dialect, text: String::new(), parameters: Parameters::new(dialect), depth: 0 }
+    }
+
+    pub(crate) fn dialect(&self) -> Dialect {
+        self.dialect
+    }
+
+    pub(crate) fn push(&mut self, sql: &str) {
+        self.text.push_str(sql);
+    }
+
+    pub(crate) fn push_name(&mut self, name: &Name) -> Result<(), BuildError> {
+        self.text.push_str(&quote_name(name, self.dialect)?);
+        Ok(())
+    }
+
+    /// Adds one part of a name, such as an alias.
+    pub(crate) fn push_part(&mut self, part: &str) -> Result<(), BuildError> {
+        self.text.push_str(&quote_part(part, self.dialect)?);
+        Ok(())
+    }
+
+    /// Adds a text the database has to see as a constant.
+    pub(crate) fn push_literal(&mut self, text: &str) -> Result<(), BuildError> {
+        self.text.push_str(&quote_text(text, self.dialect)?);
+        Ok(())
+    }
+
+    /// Binds `value` and adds the placeholder of its parameter.
+    pub(crate) fn push_value(&mut self, value: &Value) -> Result<(), BuildError> {
+        let dialect = self.dialect;
+        self.parameters.push(value).map_err(|fault| BuildError::UnfitValue { fault, dialect })?;
+        match dialect {
+            Dialect::Postgres => self.text.push_str(&format!("${}", self.parameters.len())),
+            Dialect::MySql | Dialect::MariaDb | Dialect::Sqlite => self.text.push('?'),
+        }
+        Ok(())
+    }
+
+    /// Adds each item by `write`, with `separator` between two.
+    pub(crate) fn push_list<T, F>(&mut self, items: &[T], separator: &str, write: F) -> Result<(), BuildError>
+    where
+        F: Fn(&T, &mut Writer) -> Result<(), BuildError>,
+    {
+        for (index, item) in items.iter().enumerate() {
+            if index > 0 {
+                self.push(separator);
+            }
+            write(item, self)?;
+        }
+        Ok(())
+    }
+
+    /// Runs `write` one level deeper.
+    pub(crate) fn nest<F>(&mut self, write: F) -> Result<(), BuildError>
+    where
+        F: FnOnce(&mut Writer) -> Result<(), BuildError>,
+    {
+        if self.depth >= MAX_DEPTH {
+            return Err(BuildError::TooDeep);
+        }
+        self.depth += 1;
+        let result = write(self);
+        self.depth -= 1;
+        result
+    }
+
+    /// An error where the database lacks `feature`.
+    pub(crate) fn require(&self, feature: Feature) -> Result<(), BuildError> {
+        if self.dialect.supports(feature) {
+            return Ok(());
+        }
+        Err(BuildError::Unsupported { feature, dialect: self.dialect })
+    }
+
+    pub(crate) fn finish(self) -> Result<Statement, BuildError> {
+        let found = self.parameters.len();
+        let max = self.dialect.max_parameters();
+        if found > max {
+            return Err(BuildError::TooManyParameters { found, max });
+        }
+        Ok(Statement { dialect: self.dialect, text: self.text, parameters: self.parameters })
+    }
+}

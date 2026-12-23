@@ -1,0 +1,541 @@
+//! Dates, JSON, full text, aggregates, and windows.
+
+use rattlebell__datetime::parse_rfc3339;
+use rattlebell__rattlevel_query::{
+    col, count_rows, cumulative_distribution, dense_rank, ntile, percent_rank, rank, row_number, search, select, table,
+    BuildError, Date, Dialect, Feature, FrameBound, JsonPart, Query, SearchLanguage, Time, Window,
+};
+
+use crate::rattlevel_query::case::Case;
+use crate::rattlevel_query::fixture::{Posts, Users};
+
+pub fn cases() -> Vec<Case> {
+    let mut cases = dates();
+    cases.extend(documents());
+    cases.extend(searches());
+    cases.extend(aggregates());
+    cases.extend(windows());
+    cases
+}
+
+fn dates() -> Vec<Case> {
+    vec![
+        Case::new("parts of an instant", |dialect| {
+            let at = Users::created_at;
+            let columns = (at().year(), at().month(), at().day(), at().hour(), at().minute(), at().second(), at().weekday());
+            table("users").select(columns).order_by("id").build(dialect)
+        })
+        .postgres(
+            "select cast(extract(year from \"users\".\"created_at\") as integer), \
+             cast(extract(month from \"users\".\"created_at\") as integer), \
+             cast(extract(day from \"users\".\"created_at\") as integer), \
+             cast(extract(hour from \"users\".\"created_at\") as integer), \
+             cast(extract(minute from \"users\".\"created_at\") as integer), \
+             cast(floor(extract(second from \"users\".\"created_at\")) as integer), \
+             cast(extract(isodow from \"users\".\"created_at\") as integer) from \"users\" order by \"id\" asc",
+        )
+        .mysql(
+            "select extract(year from `users`.`created_at`), extract(month from `users`.`created_at`), \
+             extract(day from `users`.`created_at`), extract(hour from `users`.`created_at`), \
+             extract(minute from `users`.`created_at`), extract(second from `users`.`created_at`), \
+             (weekday(`users`.`created_at`) + 1) from `users` order by `id` asc",
+        )
+        .sqlite(&{
+            let part = |format: &str| {
+                let text = "substr(`users`.`created_at`, 1, instr(`users`.`created_at` || '.', '.') - 1)";
+                format!("cast(strftime('{}', {}) as integer)", format, text)
+            };
+            let parts: Vec<String> = ["%Y", "%m", "%d", "%H", "%M", "%S"].iter().map(|format| part(format)).collect();
+            format!(
+                "select {}, (({} + 6) % 7 + 1) from `users` order by `id` asc",
+                parts.join(", "),
+                part("%w")
+            )
+        })
+        // The last instant of a year stays in it.
+        .rows("2026|1|5|8|0|0|1\n2026|2|28|23|59|59|6\n2026|12|31|23|59|59|4"),
+        Case::new("the date and the time of an instant", |dialect| {
+            let on_last_day = Users::created_at().date().eq(Date::new(2026, 12, 31).unwrap());
+            let at_eight = Users::created_at().time().eq(Time::new(8, 0, 0, 0).unwrap());
+            table("users").select("name").filter(on_last_day | at_eight).order_by("id").build(dialect)
+        })
+        .postgres(
+            "select \"name\" from \"users\" where cast(\"users\".\"created_at\" as date) = $1 \
+             or cast(\"users\".\"created_at\" as time) = $2 order by \"id\" asc ['2026-12-31', '08:00:00']",
+        )
+        .mysql(
+            "select `name` from `users` where cast(`users`.`created_at` as date) = ? \
+             or cast(`users`.`created_at` as time(6)) = ? order by `id` asc ['2026-12-31', '08:00:00']",
+        )
+        .sqlite(
+            "select `name` from `users` where substr(`users`.`created_at`, 1, 10) = ? \
+             or substr(`users`.`created_at` || '.000000', 12, 15) = ? order by `id` asc \
+             ['2026-12-31', '08:00:00.000000']",
+        )
+        .rows("Ada\nCyd"),
+        Case::new("an instant to the microsecond", |dialect| {
+            let last = parse_rfc3339("2026-02-28T23:59:59.999999999Z").unwrap();
+            let is_last = Users::created_at().eq(last) & Users::created_at().ge(last);
+            table("users").select("name").filter(is_last).build(dialect)
+        })
+        .postgres(
+            "select \"name\" from \"users\" where \"users\".\"created_at\" = $1 \
+             and \"users\".\"created_at\" >= $2 ['2026-02-28T23:59:59.999999Z', '2026-02-28T23:59:59.999999Z']",
+        )
+        .mysql(
+            "select `name` from `users` where `users`.`created_at` = ? and `users`.`created_at` >= ? \
+             ['2026-02-28T23:59:59.999999', '2026-02-28T23:59:59.999999']",
+        )
+        .sqlite(
+            "select `name` from `users` where `users`.`created_at` = ? and `users`.`created_at` >= ? \
+             ['2026-02-28 23:59:59.999999', '2026-02-28 23:59:59.999999']",
+        )
+        .rows("Bob"),
+        Case::new("a day and a time of day", |dialect| {
+            let born = Users::born().lt(Date::new(1990, 1, 1).unwrap()) & Users::born().year().eq(1985);
+            let wakes = Users::wakes().gt(Time::new(12, 0, 0, 0).unwrap()) & Users::wakes().second().eq(59);
+            table("users").select("name").filter(born | wakes).order_by("id").build(dialect)
+        })
+        .postgres(
+            "select \"name\" from \"users\" where \"users\".\"born\" < $1 \
+             and cast(extract(year from \"users\".\"born\") as integer) = $2 or \"users\".\"wakes at\" > $3 \
+             and cast(floor(extract(second from \"users\".\"wakes at\")) as integer) = $4 order by \"id\" asc \
+             ['1990-01-01', 1985, '12:00:00', 59]",
+        )
+        .mysql(
+            "select `name` from `users` where `users`.`born` < ? and extract(year from `users`.`born`) = ? \
+             or `users`.`wakes at` > ? and extract(second from `users`.`wakes at`) = ? order by `id` asc \
+             ['1990-01-01', 1985, '12:00:00', 59]",
+        )
+        .sqlite(
+            "select `name` from `users` where `users`.`born` < ? and cast(strftime('%Y', \
+             substr(`users`.`born`, 1, instr(`users`.`born` || '.', '.') - 1)) as integer) = ? \
+             or `users`.`wakes at` > ? and cast(strftime('%S', \
+             substr(`users`.`wakes at`, 1, instr(`users`.`wakes at` || '.', '.') - 1)) as integer) = ? \
+             order by `id` asc ['1990-01-01', 1985, '12:00:00.000000', 59]",
+        )
+        .rows("Ada\nCyd"),
+    ]
+}
+
+/// What the documents of the users have at a path.
+fn read(part: fn(JsonPart) -> Query) -> Query {
+    part(Users::meta().json()).order_by("id")
+}
+
+fn documents() -> Vec<Case> {
+    vec![
+        Case::new("JSON texts", |dialect| {
+            let query = |meta: JsonPart| {
+                let zip = meta.clone().at("address").at("zip").as_text();
+                let tag = meta.clone().at("tags").at(1).as_text();
+                table("users").select((meta.clone().at("city").as_text(), meta.at("age").as_text(), zip, tag))
+            };
+            read(query).build(dialect)
+        })
+        .postgres(&{
+            let meta = "\"users\".\"meta\"";
+            let text = |path: &str| {
+                let part = format!("({} -> {})", meta, path);
+                format!("case when jsonb_typeof({part}) = 'string' then {part} #>> '{{}}' end", part = part)
+            };
+            format!(
+                "select {}, {}, {}, {} from \"users\" order by \"id\" asc",
+                text("'city'"),
+                text("'age'"),
+                text("'address' -> 'zip'"),
+                text("'tags' -> 1")
+            )
+        })
+        .mysql(&{
+            let text = |path: &str| {
+                let part = format!("json_extract(`users`.`meta`, {})", path);
+                format!("case when json_type({part}) = 'STRING' then json_unquote({part}) end", part = part)
+            };
+            format!(
+                "select {}, {}, {}, {} from `users` order by `id` asc",
+                text("'$.\"city\"'"),
+                text("'$.\"age\"'"),
+                text("'$.\"address\".\"zip\"'"),
+                text("'$.\"tags\"[1]'")
+            )
+        })
+        .sqlite(&{
+            let text = |path: &str| {
+                format!(
+                    "case when json_type(`users`.`meta`, {path}) = 'text' \
+                     then json_extract(`users`.`meta`, {path}) end",
+                    path = path
+                )
+            };
+            format!(
+                "select {}, {}, {}, {} from `users` order by `id` asc",
+                text("'$.\"city\"'"),
+                text("'$.\"age\"'"),
+                text("'$.\"address\".\"zip\"'"),
+                text("'$.\"tags\"[1]'")
+            )
+        })
+        .rows("London|NULL|W1|code\nBerlin|old|NULL|NULL\nNULL|NULL|NULL|NULL"),
+        Case::new("JSON integers", |dialect| {
+            let query = |meta: JsonPart| {
+                let (age, ratio) = (meta.clone().at("age"), meta.clone().at("ratio"));
+                table("users").select((age.as_integer(), ratio.as_integer(), meta.at("big").as_integer()))
+            };
+            read(query).build(dialect)
+        })
+        .postgres(&{
+            let integer = |key: &str| {
+                let part = format!("(\"users\".\"meta\" -> '{}')", key);
+                format!(
+                    "case when jsonb_typeof({part}) = 'number' then case when {part} #>> '{{}}' ~ '^-?[0-9]+$' \
+                     and cast({part} as numeric) between -9223372036854775808 and 9223372036854775807 \
+                     then cast({part} as bigint) end end",
+                    part = part
+                )
+            };
+            format!(
+                "select {}, {}, {} from \"users\" order by \"id\" asc",
+                integer("age"),
+                integer("ratio"),
+                integer("big")
+            )
+        })
+        .mysql(&{
+            let integer = |key: &str| {
+                let part = format!("json_extract(`users`.`meta`, '$.\"{}\"')", key);
+                format!(
+                    "case when json_type({part}) = 'INTEGER' then case when cast({part} as decimal(65, 0)) \
+                     between -9223372036854775808 and 9223372036854775807 then cast({part} as signed) end end",
+                    part = part
+                )
+            };
+            format!(
+                "select {}, {}, {} from `users` order by `id` asc",
+                integer("age"),
+                integer("ratio"),
+                integer("big")
+            )
+        })
+        .sqlite(&{
+            let integer = |key: &str| {
+                format!(
+                    "case when json_type(`users`.`meta`, '$.\"{key}\"') = 'integer' \
+                     then case when typeof(json_extract(`users`.`meta`, '$.\"{key}\"')) = 'integer' \
+                     then json_extract(`users`.`meta`, '$.\"{key}\"') end end",
+                    key = key
+                )
+            };
+            format!(
+                "select {}, {}, {} from `users` order by `id` asc",
+                integer("age"),
+                integer("ratio"),
+                integer("big")
+            )
+        })
+        .rows("36|NULL|NULL\nNULL|NULL|NULL\nNULL|NULL|NULL"),
+        Case::new("JSON numbers, booleans, and lengths", |dialect| {
+            let query = |meta: JsonPart| {
+                let ratio = meta.clone().at("ratio").as_number().eq(1.5);
+                let columns = (meta.clone().at("admin").as_bool(), ratio, meta.clone().at("tags").length());
+                table("users").select(columns).filter(meta.at("city").is_present())
+            };
+            read(query).build(dialect)
+        })
+        .postgres(
+            "select case when jsonb_typeof((\"users\".\"meta\" -> 'admin')) = 'boolean' \
+             then cast((\"users\".\"meta\" -> 'admin') as boolean) end, \
+             case when jsonb_typeof((\"users\".\"meta\" -> 'ratio')) = 'number' \
+             then cast((\"users\".\"meta\" -> 'ratio') as numeric) end = $1, \
+             case when jsonb_typeof((\"users\".\"meta\" -> 'tags')) = 'array' \
+             then jsonb_array_length((\"users\".\"meta\" -> 'tags')) end from \"users\" \
+             where (\"users\".\"meta\" -> 'city') is not null order by \"id\" asc [1.5]",
+        )
+        .mysql(
+            "select case when json_type(json_extract(`users`.`meta`, '$.\"admin\"')) = 'BOOLEAN' \
+             then json_unquote(json_extract(`users`.`meta`, '$.\"admin\"')) = 'true' end, \
+             case when json_type(json_extract(`users`.`meta`, '$.\"ratio\"')) \
+             in ('INTEGER', 'UNSIGNED INTEGER', 'DOUBLE', 'DECIMAL') \
+             then cast(json_extract(`users`.`meta`, '$.\"ratio\"') as double) end = ?, \
+             case when json_type(json_extract(`users`.`meta`, '$.\"tags\"')) = 'ARRAY' \
+             then json_length(json_extract(`users`.`meta`, '$.\"tags\"')) end from `users` \
+             where json_extract(`users`.`meta`, '$.\"city\"') is not null order by `id` asc [1.5]",
+        )
+        .sqlite(
+            "select case when json_type(`users`.`meta`, '$.\"admin\"') in ('true', 'false') \
+             then json_extract(`users`.`meta`, '$.\"admin\"') end, \
+             case when json_type(`users`.`meta`, '$.\"ratio\"') in ('integer', 'real') \
+             then json_extract(`users`.`meta`, '$.\"ratio\"') end = ?, \
+             case when json_type(`users`.`meta`, '$.\"tags\"') = 'array' \
+             then json_array_length(`users`.`meta`, '$.\"tags\"') end from `users` \
+             where json_type(`users`.`meta`, '$.\"city\"') is not null order by `id` asc [1.5]",
+        )
+        .rows("true|true|3\nfalse|NULL|0"),
+        Case::new("JSON null is present", |dialect| {
+            let query = |meta: JsonPart| {
+                let is_there = meta.clone().at("none").is_present() & !meta.at("nothing").is_present();
+                table("users").select("name").filter(is_there)
+            };
+            read(query).build(dialect)
+        })
+        .postgres(
+            "select \"name\" from \"users\" where (\"users\".\"meta\" -> 'none') is not null \
+             and not ((\"users\".\"meta\" -> 'nothing') is not null) order by \"id\" asc",
+        )
+        .mysql(
+            "select `name` from `users` where json_extract(`users`.`meta`, '$.\"none\"') is not null \
+             and not (json_extract(`users`.`meta`, '$.\"nothing\"') is not null) order by `id` asc",
+        )
+        .sqlite(
+            "select `name` from `users` where json_type(`users`.`meta`, '$.\"none\"') is not null \
+             and not (json_type(`users`.`meta`, '$.\"nothing\"') is not null) order by `id` asc",
+        )
+        .rows("Ada"),
+        Case::new("JSON contains", |dialect| {
+            let query = |meta: JsonPart| {
+                let tags = || meta.clone().at("tags");
+                let holds = tags().contains("code") & tags().contains(7) & !tags().contains("7");
+                let is_single = meta.clone().at("city").contains("London") & !meta.clone().contains("London");
+                table("users").select("name").filter(holds & is_single & meta.clone().at("admin").contains(true))
+            };
+            read(query).build(dialect)
+        })
+        .postgres(
+            "select \"name\" from \"users\" where (\"users\".\"meta\" -> 'tags') @> cast($1 as jsonb) \
+             and (\"users\".\"meta\" -> 'tags') @> cast($2 as jsonb) \
+             and not ((\"users\".\"meta\" -> 'tags') @> cast($3 as jsonb)) \
+             and (\"users\".\"meta\" -> 'city') @> cast($4 as jsonb) \
+             and not ((\"users\".\"meta\") @> cast($5 as jsonb)) \
+             and (\"users\".\"meta\" -> 'admin') @> cast($6 as jsonb) order by \"id\" asc \
+             ['\"code\"', '7', '\"7\"', '\"London\"', '\"London\"', 'true']",
+        )
+        .mysql(
+            "select `name` from `users` where json_contains(json_extract(`users`.`meta`, '$.\"tags\"'), ?) \
+             and json_contains(json_extract(`users`.`meta`, '$.\"tags\"'), ?) \
+             and not (json_contains(json_extract(`users`.`meta`, '$.\"tags\"'), ?)) \
+             and json_contains(json_extract(`users`.`meta`, '$.\"city\"'), ?) \
+             and not (json_contains(json_extract(`users`.`meta`, '$'), ?)) \
+             and json_contains(json_extract(`users`.`meta`, '$.\"admin\"'), ?) order by `id` asc \
+             ['\"code\"', '7', '\"7\"', '\"London\"', '\"London\"', 'true']",
+        )
+        .sqlite(&{
+            let contains = |path: &str, test: &str| {
+                format!(
+                    "(json_type(`users`.`meta`, '{path}') <> 'object' and exists (select 1 from \
+                     json_each(`users`.`meta`, '{path}') as `item` where `item`.`type` {test}))",
+                    path = path,
+                    test = test
+                )
+            };
+            let text = "= 'text' and `item`.`atom` = ?";
+            format!(
+                "select `name` from `users` where {} and {} and not ({}) and {} and not ({}) and {} order by `id` asc \
+                 ['code', 7, '7', 'London', 'London']",
+                contains("$.\"tags\"", text),
+                contains("$.\"tags\"", "in ('integer', 'real') and `item`.`atom` = ?"),
+                contains("$.\"tags\"", text),
+                contains("$.\"city\"", text),
+                contains("$", text),
+                contains("$.\"admin\"", "= 'true'")
+            )
+        })
+        .rows("Ada"),
+        Case::new("JSON contains a document", |dialect| {
+            let query = |meta: JsonPart| table("users").select("name").filter(meta.at("tags").contains(vec!["math"]));
+            read(query).build(dialect)
+        })
+        .postgres(
+            "select \"name\" from \"users\" where (\"users\".\"meta\" -> 'tags') @> cast($1 as jsonb) \
+             order by \"id\" asc ['[\"math\"]']",
+        )
+        .mysql(
+            "select `name` from `users` where json_contains(json_extract(`users`.`meta`, '$.\"tags\"'), ?) \
+             order by `id` asc ['[\"math\"]']",
+        )
+        .lacking(Feature::JsonContainsDocument, &[Dialect::Sqlite])
+        .rows("Ada"),
+        Case::new("JSON documents that are equal", |dialect| {
+            let document = |text: &str| rattlebell__json::parse(text).unwrap();
+            let is_equal = Users::meta()
+                .coalesce(document("{\"b\": [1, 2], \"a\": null}"))
+                .eq(document("{ \"b\":[1,2], \"a\":null }"));
+            table("users").select("name").filter(is_equal).build(dialect)
+        })
+        .postgres(
+            "select \"name\" from \"users\" where cast(coalesce(\"users\".\"meta\", $1) as jsonb) \
+             = cast($2 as jsonb) ['{\"b\":[1,2],\"a\":null}', '{\"b\":[1,2],\"a\":null}']",
+        )
+        .mysql(
+            "select `name` from `users` where cast(coalesce(`users`.`meta`, ?) as json) = cast(? as json) \
+             ['{\"b\":[1,2],\"a\":null}', '{\"b\":[1,2],\"a\":null}']",
+        )
+        .mariadb(
+            "select `name` from `users` where json_normalize(coalesce(`users`.`meta`, ?)) = json_normalize(?) \
+             ['{\"b\":[1,2],\"a\":null}', '{\"b\":[1,2],\"a\":null}']",
+        )
+        .sqlite(
+            "select `name` from `users` where json(coalesce(`users`.`meta`, ?)) = json(?) \
+             ['{\"b\":[1,2],\"a\":null}', '{\"b\":[1,2],\"a\":null}']",
+        )
+        .rows("Cyd"),
+    ]
+}
+
+fn searches() -> Vec<Case> {
+    let words = "to_tsvector('simple', coalesce(\"posts\".\"title\", '') || ' ' || coalesce(\"posts\".\"body\", ''))";
+    let cases = [
+        Case::new("full text", |dialect| {
+            let found = search((Posts::title(), Posts::body()), "engine");
+            let query = table("posts").select("id").filter(found.clone().matches() & found.relevance().gt(0.0));
+            query.order_by("id").build(dialect)
+        })
+        .postgres(&format!(
+            "select \"id\" from \"posts\" where {words} @@ plainto_tsquery('simple', $1) \
+             and ts_rank({words}, plainto_tsquery('simple', $2)) > $3 order by \"id\" asc ['engine', 'engine', 0]",
+            words = words
+        ))
+        .mysql(
+            "select `id` from `posts` where match (`posts`.`title`, `posts`.`body`) \
+             against (? in natural language mode) and match (`posts`.`title`, `posts`.`body`) \
+             against (? in natural language mode) > ? order by `id` asc ['engine', 'engine', 0]",
+        )
+        .rows("1\n2"),
+        Case::new("full text with operators", |dialect| {
+            let terms = if dialect == Dialect::Postgres { "engine -guide" } else { "+engine -guide" };
+            let found = search(["title", "body"], terms).boolean();
+            table("posts").select("id").filter(found.matches()).order_by("id").build(dialect)
+        })
+        .postgres(
+            "select \"id\" from \"posts\" where to_tsvector('simple', coalesce(\"title\", '') || ' ' \
+             || coalesce(\"body\", '')) @@ websearch_to_tsquery('simple', $1) order by \"id\" asc \
+             ['engine -guide']",
+        )
+        .mysql(
+            "select `id` from `posts` where match (`title`, `body`) against (? in boolean mode) \
+             order by `id` asc ['+engine -guide']",
+        )
+        .rows("2"),
+        Case::new("full text of a phrase, in a language", |dialect| {
+            let found = search(["title", "body"], "guide \"to\" the @ engines");
+            let found = found.phrase().language(SearchLanguage::new("english")?);
+            table("posts").select("id").filter(found.matches()).order_by("id").build(dialect)
+        })
+        .postgres(
+            "select \"id\" from \"posts\" where to_tsvector('english', coalesce(\"title\", '') || ' ' \
+             || coalesce(\"body\", '')) @@ phraseto_tsquery('english', $1) order by \"id\" asc \
+             ['guide \"to\" the @ engines']",
+        )
+        .mysql(
+            "select `id` from `posts` where match (`title`, `body`) against (? in boolean mode) \
+             order by `id` asc ['\"guide  to  the @ engines\"']",
+        )
+        .rows("")
+        .rows_on(Dialect::Postgres, "1"),
+    ];
+    cases.into_iter().map(|case| case.lacking(Feature::FullTextSearch, &[Dialect::Sqlite])).collect()
+}
+
+fn aggregates() -> Vec<Case> {
+    vec![
+        Case::new("aggregates", |dialect| {
+            let votes = Users::votes;
+            let columns = (count_rows(), Users::email().count(), votes().count_distinct(), votes().sum(), votes().min());
+            table("users").select(columns).build(dialect)
+        })
+        .all(
+            "select count(*), count(`users`.`email`), count(distinct `users`.`votes`), sum(`users`.`votes`), \
+             min(`users`.`votes`) from `users`",
+        )
+        .rows("3|2|2|20|5"),
+        Case::new("aggregates of some rows", |dialect| {
+            let is_active = || Users::active().eq(true);
+            let sum = Users::votes().sum().filter_rows(is_active()).filter_rows(Users::id().gt(1));
+            let columns = (count_rows().filter_rows(is_active()), sum, Users::votes().max().filter_rows(Users::id().gt(9)));
+            table("users").select(columns).build(dialect)
+        })
+        .all(
+            "select count(*) filter (where `users`.`active` = ?), \
+             sum(`users`.`votes`) filter (where `users`.`active` = ? and `users`.`id` > ?), \
+             max(`users`.`votes`) filter (where `users`.`id` > ?) from `users` [1, 1, 1, 9]",
+        )
+        .mysql(
+            "select count(case when `users`.`active` = ? then 1 end), \
+             sum(case when `users`.`active` = ? and `users`.`id` > ? then `users`.`votes` end), \
+             max(case when `users`.`id` > ? then `users`.`votes` end) from `users` [1, 1, 1, 9]",
+        )
+        .rows("2|5|NULL"),
+        Case::new("average", |dialect| {
+            table("users").select(Users::votes().average().between(6.6, 6.7)).build(dialect)
+        })
+        .all("select avg(`users`.`votes`) between ? and ? from `users` [6.6, 6.7]")
+        .rows("true"),
+    ]
+}
+
+fn windows() -> Vec<Case> {
+    vec![
+        Case::new("ranks over a window", |dialect| {
+            let by_votes = || Window::new().order_by(col("votes").desc());
+            let by_id = Window::new().partition_by("votes").order_by("id");
+            let columns = (
+                "name",
+                row_number().over(by_id),
+                rank().over(by_votes()),
+                dense_rank().over(by_votes()),
+                percent_rank().over(by_votes()).gt(0.0),
+                cumulative_distribution().over(by_votes()).eq(1.0),
+                ntile(3).over(Window::new().order_by("id")),
+            );
+            table("users").select(columns).order_by("id").build(dialect)
+        })
+        .all(
+            "select `name`, row_number() over (partition by `votes` order by `id` asc), \
+             rank() over (order by `votes` desc), dense_rank() over (order by `votes` desc), \
+             percent_rank() over (order by `votes` desc) > ?, cume_dist() over (order by `votes` desc) = ?, \
+             ntile(3) over (order by `id` asc) from `users` order by `id` asc [0, 1]",
+        )
+        .rows("Ada|1|1|1|false|false|1\nBob|1|2|2|true|true|2\nCyd|2|2|2|true|true|3"),
+        Case::new("values and sums over a frame", |dialect| {
+            let by_id = || Window::new().order_by("id");
+            let around = by_id().rows(FrameBound::Preceding(1), FrameBound::Following(1));
+            let to_the_end = by_id().rows(FrameBound::CurrentRow, FrameBound::PartitionEnd);
+            let equals = Window::new().order_by("votes").range(FrameBound::PartitionStart, FrameBound::CurrentRow);
+            let columns = (
+                col("name").lag(1).over(by_id()),
+                col("name").lead(1).over(by_id()),
+                col("name").first_value().over(around.clone()),
+                col("name").last_value().over(to_the_end.clone()),
+                col("name").nth_value(2).over(to_the_end),
+                Users::votes().sum().over(around),
+                Users::votes().sum().over(equals),
+            );
+            table("users").select(columns).order_by("id").build(dialect)
+        })
+        .all(
+            "select lag(`name`, 1) over (order by `id` asc), lead(`name`, 1) over (order by `id` asc), \
+             first_value(`name`) over (order by `id` asc rows between 1 preceding and 1 following), \
+             last_value(`name`) over (order by `id` asc rows between current row and unbounded following), \
+             nth_value(`name`, 2) over (order by `id` asc rows between current row and unbounded following), \
+             sum(`users`.`votes`) over (order by `id` asc rows between 1 preceding and 1 following), \
+             sum(`users`.`votes`) over (order by `votes` asc range between unbounded preceding and current row) \
+             from `users` order by `id` asc",
+        )
+        .rows("NULL|Bob|Ada|Cyd|Bob|15|20\nAda|Cyd|Ada|Cyd|Cyd|20|10\nBob|NULL|Bob|Cyd|NULL|10|10"),
+        Case::new("a window of all rows, and a value alone in it", |dialect| {
+            let texts = (count_rows().over(Window::new()), rattlebell__rattlevel_query::value("x").first_value());
+            table("users").select(texts).filter(col("id").eq(1)).build(dialect)
+        })
+        .all("select count(*) over (), first_value(?) over () from `users` where `id` = ? ['x', 1]")
+        .postgres(
+            "select count(*) over (), first_value(cast($1 as text)) over () from \"users\" where \"id\" = $2 ['x', 1]",
+        )
+        .rows("1|x"),
+        Case::new("a frame on a function that looks at none", |dialect| {
+            let frame = Window::new().rows(FrameBound::PartitionStart, FrameBound::CurrentRow);
+            select(row_number().over(frame)).build(dialect)
+        })
+        .refused_by_all(BuildError::FrameWithoutEffect),
+        Case::new("a window on a column", |dialect| select(col("a").over(Window::new())).build(dialect))
+            .refused_by_all(BuildError::NotAWindowFunction),
+    ]
+}

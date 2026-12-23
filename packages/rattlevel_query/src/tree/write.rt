@@ -1,0 +1,277 @@
+#![dialect(Rust)]
+
+use crate::dialect::Dialect;
+use crate::error::BuildError;
+use crate::tree::raw;
+use crate::tree::select::Select;
+use crate::tree::{Arithmetic, Comparison, Level, Node};
+use crate::value::Value;
+use crate::writer::Writer;
+
+/// How the operands of one comparison are written.
+#[derive(Clone, Copy)]
+enum OperandForm {
+    /// As they are.
+    Plain,
+    /// One is a JSON document, so each is brought into one form, in which equal documents are equal.
+    Document,
+    /// All are values whose type PostgreSQL would infer, and none gives it a type to infer.
+    Typeless,
+}
+
+impl OperandForm {
+    fn of(operands: &[&Node]) -> OperandForm {
+        if operands.iter().any(|operand| matches!(operand, Node::Value(Value::Json(_)))) {
+            return OperandForm::Document;
+        }
+        if operands.iter().all(|operand| matches!(operand, Node::Value(Value::Text(_) | Value::Null))) {
+            return OperandForm::Typeless;
+        }
+        OperandForm::Plain
+    }
+}
+
+impl Node {
+    fn level(&self) -> Level {
+        match self {
+            // Raw SQL may hold any operator.
+            Node::Raw(_) | Node::Any(_) => Level::Any,
+            Node::All(_) => Level::All,
+            Node::Not(_) | Node::Distinct { .. } => Level::Not,
+            Node::Compare { .. }
+            | Node::IsNull(_)
+            | Node::Between { .. }
+            | Node::In { .. }
+            | Node::InQuery { .. }
+            | Node::Like { .. }
+            | Node::Matches(_) => Level::Comparison,
+            Node::Json(read) => read.level(),
+            Node::Arithmetic { .. } | Node::Negate(_) => Level::Operator,
+            Node::Call { function, .. } => function.level(),
+            _ => Level::Atom,
+        }
+    }
+
+    /// Writes the expression, in parentheses if it is looser than `minimum`.
+    pub(crate) fn write_at(&self, minimum: Level, writer: &mut Writer) -> Result<(), BuildError> {
+        if self.level() >= minimum {
+            return self.write(writer);
+        }
+        writer.push("(");
+        self.write(writer)?;
+        writer.push(")");
+        Ok(())
+    }
+
+    /// Writes the expression for a place of its own, such as an item of a list.
+    pub(crate) fn write(&self, writer: &mut Writer) -> Result<(), BuildError> {
+        writer.nest(|writer| self.write_nested(writer))
+    }
+
+    /// Writes the only operand of a construct from which PostgreSQL cannot infer a type.
+    pub(crate) fn write_alone(&self, writer: &mut Writer) -> Result<(), BuildError> {
+        write_operand(self, OperandForm::of(&[self]), writer)
+    }
+
+    fn write_nested(&self, writer: &mut Writer) -> Result<(), BuildError> {
+        match self {
+            Node::Column(name) => writer.push_name(name),
+            Node::Star(None) => {
+                writer.push("*");
+                Ok(())
+            }
+            Node::Star(Some(table)) => {
+                writer.push_name(table)?;
+                writer.push(".*");
+                Ok(())
+            }
+            Node::Value(value) => writer.push_value(value),
+            Node::Fault(error) => Err(error.clone()),
+            Node::Raw(parts) => raw::write_parts(parts, writer),
+            Node::Not(node) => write_not(node, writer),
+            Node::All(nodes) if nodes.is_empty() => {
+                writer.push("1 = 1");
+                Ok(())
+            }
+            Node::All(nodes) => writer.push_list(nodes, " and ", |node, writer| node.write_at(Level::Not, writer)),
+            Node::Any(nodes) if nodes.is_empty() => {
+                writer.push("1 = 0");
+                Ok(())
+            }
+            Node::Any(nodes) => writer.push_list(nodes, " or ", |node, writer| node.write_at(Level::All, writer)),
+            Node::Compare { operator, left, right } => {
+                write_pair(left, operator.text(), right, writer)
+            }
+            Node::Distinct { left, right } if writer.dialect().is_mysql_like() => {
+                writer.push("not (");
+                write_pair(left, "<=>", right, writer)?;
+                writer.push(")");
+                Ok(())
+            }
+            Node::Distinct { left, right } => write_pair(left, "is distinct from", right, writer),
+            Node::IsNull(node) => write_is_null(node, "is null", writer),
+            Node::Between { value, low, high } => {
+                let form = OperandForm::of(&[value, low, high]);
+                write_operand(value, form, writer)?;
+                writer.push(" between ");
+                write_operand(low, form, writer)?;
+                writer.push(" and ");
+                write_operand(high, form, writer)
+            }
+            Node::In { value, items } => write_in(value, "in", items, writer),
+            Node::InQuery { value, query } => write_in_query(value, "in", query, writer),
+            Node::Exists(query) => {
+                writer.push("exists ");
+                query.write_in_parentheses(writer)
+            }
+            Node::Query(query) => query.write_in_parentheses(writer),
+            Node::Like { text, pattern } => pattern.write(text, writer),
+            Node::Arithmetic { operator, left, right } => {
+                left.write_at(Level::Atom, writer)?;
+                writer.push(&format!(" {} ", operator.text(writer.dialect())));
+                right.write_at(Level::Atom, writer)
+            }
+            Node::Negate(node) => {
+                writer.push("-");
+                node.write_at(Level::Atom, writer)
+            }
+            Node::Call { function, arguments } => function.write(arguments, writer),
+            Node::Aggregate(aggregate) => aggregate.write(writer),
+            Node::Window(call) => call.write(writer),
+            Node::Case { branches, otherwise } => write_case(branches, otherwise.as_deref(), writer),
+            Node::DatePart { part, instant } => part.write(instant, writer),
+            Node::Json(read) => read.write(writer),
+            Node::Matches(search) => search.write_condition(writer),
+            Node::Relevance(search) => search.write_relevance(writer),
+            Node::Incoming(column) => write_incoming(column, writer),
+        }
+    }
+}
+
+impl Comparison {
+    fn text(self) -> &'static str {
+        match self {
+            Comparison::Equal => "=",
+            Comparison::NotEqual => "<>",
+            Comparison::Less => "<",
+            Comparison::LessOrEqual => "<=",
+            Comparison::Greater => ">",
+            Comparison::GreaterOrEqual => ">=",
+        }
+    }
+}
+
+impl Arithmetic {
+    fn text(self, dialect: Dialect) -> &'static str {
+        match self {
+            Arithmetic::Add => "+",
+            Arithmetic::Subtract => "-",
+            Arithmetic::Multiply => "*",
+            // `/` of two integers gives a decimal there, and an integer in the others.
+            Arithmetic::DivideWhole if dialect.is_mysql_like() => "div",
+            Arithmetic::Divide | Arithmetic::DivideWhole => "/",
+            Arithmetic::Remainder => "%",
+        }
+    }
+}
+
+/// Writes the opposite of `node`.
+fn write_not(node: &Node, writer: &mut Writer) -> Result<(), BuildError> {
+    match node {
+        Node::IsNull(node) => write_is_null(node, "is not null", writer),
+        Node::In { value, items } => write_in(value, "not in", items, writer),
+        Node::InQuery { value, query } => write_in_query(value, "not in", query, writer),
+        node => {
+            // The parentheses always stand, because a mode of MySQL lets `not` bind tighter than `=`.
+            writer.push("not (");
+            node.write(writer)?;
+            writer.push(")");
+            Ok(())
+        }
+    }
+}
+
+fn write_is_null(node: &Node, test: &str, writer: &mut Writer) -> Result<(), BuildError> {
+    node.write_alone(writer)?;
+    writer.push(&format!(" {}", test));
+    Ok(())
+}
+
+fn write_in(value: &Node, test: &str, items: &[Node], writer: &mut Writer) -> Result<(), BuildError> {
+    let operands: Vec<&Node> = std::iter::once(value).chain(items).collect();
+    let form = OperandForm::of(&operands);
+    write_operand(value, form, writer)?;
+    writer.push(&format!(" {} (", test));
+    writer.push_list(items, ", ", |item, writer| write_operand(item, form, writer))?;
+    writer.push(")");
+    Ok(())
+}
+
+fn write_in_query(value: &Node, test: &str, query: &Select, writer: &mut Writer) -> Result<(), BuildError> {
+    value.write_at(Level::Operator, writer)?;
+    writer.push(&format!(" {} ", test));
+    // MySQL and MariaDB refuse a limit in the query of an `in` itself.
+    if writer.dialect().is_mysql_like() && query.is_limited() {
+        writer.push("(select * from ");
+        query.write_in_parentheses(writer)?;
+        writer.push(" as ");
+        writer.push_part("limited")?;
+        writer.push(")");
+        return Ok(());
+    }
+    query.write_in_parentheses(writer)
+}
+
+fn write_pair(left: &Node, operator: &str, right: &Node, writer: &mut Writer) -> Result<(), BuildError> {
+    let form = OperandForm::of(&[left, right]);
+    write_operand(left, form, writer)?;
+    writer.push(&format!(" {} ", operator));
+    write_operand(right, form, writer)
+}
+
+fn write_operand(operand: &Node, form: OperandForm, writer: &mut Writer) -> Result<(), BuildError> {
+    let (before, after) = match (form, writer.dialect()) {
+        (OperandForm::Document, Dialect::Postgres) => ("cast(", " as jsonb)"),
+        (OperandForm::Document, Dialect::MySql) => ("cast(", " as json)"),
+        (OperandForm::Document, Dialect::MariaDb) => ("json_normalize(", ")"),
+        (OperandForm::Document, Dialect::Sqlite) => ("json(", ")"),
+        (OperandForm::Typeless, Dialect::Postgres) => ("cast(", " as text)"),
+        _ => return operand.write_at(Level::Operator, writer),
+    };
+    writer.push(before);
+    operand.write(writer)?;
+    writer.push(after);
+    Ok(())
+}
+
+fn write_case(
+    branches: &[(Node, Node)],
+    otherwise: Option<&Node>,
+    writer: &mut Writer,
+) -> Result<(), BuildError> {
+    writer.push("case");
+    for (condition, result) in branches {
+        writer.push(" when ");
+        condition.write(writer)?;
+        writer.push(" then ");
+        result.write(writer)?;
+    }
+    if let Some(result) = otherwise {
+        writer.push(" else ");
+        result.write(writer)?;
+    }
+    writer.push(" end");
+    Ok(())
+}
+
+fn write_incoming(column: &str, writer: &mut Writer) -> Result<(), BuildError> {
+    if writer.dialect() == Dialect::MariaDb {
+        writer.push("values(");
+        writer.push_part(column)?;
+        writer.push(")");
+        return Ok(());
+    }
+    // `new` is the name an insert of this package gives the row on MySQL.
+    writer.push(if writer.dialect() == Dialect::MySql { "`new`." } else { "excluded." });
+    writer.push_part(column)
+}

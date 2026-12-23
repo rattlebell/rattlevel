@@ -1,0 +1,135 @@
+#![dialect(Rust)]
+
+use std::lang::rust::native::{Eq, Hash, Ord, PartialEq, PartialOrd};
+
+use crate::expression::{all, any, Expr};
+use crate::name::Name;
+use crate::page::keyset::{Key, Keyset};
+use crate::page::token::{read_token, write_token, Heading};
+use crate::page::{cut_to_page, Page, PageError, Pages};
+use crate::query::Query;
+use crate::row::Row;
+use crate::tree::{Direction, Order};
+use crate::value::Value;
+
+/// The place of a page by a cursor whose rows are still to be read.
+#[derive(Debug, Clone)]
+pub struct AtCursor {
+    keys: Vec<(Key, Name)>,
+    /// Where the page lies from the row of the token, or `None` for the first page.
+    heading: Option<Heading>,
+}
+
+/// The tokens of the pages beside a page, each `None` where there is no page.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Cursors {
+    previous: Option<String>,
+    next: Option<String>,
+}
+
+impl Query {
+    /// The page of `per_page` items that `token` leads to, or the first one without a token, in the order of
+    /// `keyset`.
+    ///
+    /// However far the page lies, the database reads its rows alone, and a row that comes or goes in between
+    /// moves no other to another page. The query answers the columns of the keys, each under its own name.
+    pub fn cursor_paginate(
+        self,
+        keyset: &Keyset,
+        per_page: u32,
+        token: Option<&str>,
+    ) -> Result<Pages<AtCursor>, PageError> {
+        if per_page == 0 {
+            return Err(PageError::EmptyPage);
+        }
+        if self.is_limited() {
+            return Err(PageError::OwnLimit);
+        }
+        if self.is_ordered() {
+            return Err(PageError::OwnOrder);
+        }
+        let keys = keyset.named_keys()?;
+        let place = token.map(|token| read_token(&keys, token)).transpose()?;
+        let heading = place.as_ref().map(|(heading, _)| *heading);
+        // The rows before the token are read from the last to the first, so that the limit keeps the nearest.
+        let is_reversed = heading == Some(Heading::Previous);
+        let mut rows = self;
+        if let Some((_, values)) = &place {
+            rows = rows.filter(lies_behind(&keys, values, is_reversed));
+        }
+        let orders: Vec<Order> = keys.iter().map(|(key, _)| order_of(key, is_reversed)).collect();
+        let rows = rows.order_by(orders).limit(u64::from(per_page) + 1);
+        Ok(Pages { rows, per_page, place: AtCursor { keys, heading } })
+    }
+}
+
+impl Pages<AtCursor> {
+    /// The page of the rows that `rows` answered.
+    pub fn finish(self, mut rows: Vec<Row>) -> Result<Page<Row, Cursors>, PageError> {
+        let AtCursor { keys, heading } = self.place;
+        let is_cut = cut_to_page(&mut rows, self.per_page);
+        let is_reversed = heading == Some(Heading::Previous);
+        if is_reversed {
+            rows.reverse();
+        }
+        // The page the token came from lies on the other side.
+        let has_previous = if is_reversed { is_cut } else { heading.is_some() };
+        let has_next = is_reversed || is_cut;
+        let token = |row: Option<&Row>, heading: Heading| match row {
+            Some(row) => write_token(&keys, heading, &values_of(&keys, row)?).map(Some),
+            None => Ok(None),
+        };
+        let place = Cursors {
+            previous: token(rows.first().filter(|_| has_previous), Heading::Previous)?,
+            next: token(rows.last().filter(|_| has_next), Heading::Next)?,
+        };
+        Ok(Page { items: rows, per_page: self.per_page, has_more: place.next.is_some(), place })
+    }
+}
+
+impl<T> Page<T, Cursors> {
+    /// The token of the page before.
+    pub fn previous(&self) -> Option<&str> {
+        self.place.previous.as_deref()
+    }
+
+    /// The token of the page behind.
+    pub fn next(&self) -> Option<&str> {
+        self.place.next.as_deref()
+    }
+}
+
+/// Whether the key runs from its greatest value to its least, in a query of this direction.
+fn descends(key: &Key, is_reversed: bool) -> bool {
+    (key.direction == Direction::Descending) != is_reversed
+}
+
+fn order_of(key: &Key, is_reversed: bool) -> Order {
+    if descends(key, is_reversed) { key.column().desc() } else { key.column().asc() }
+}
+
+/// Whether a row comes behind the one with `values`: it is behind in a key, and equal in each key before.
+fn lies_behind(keys: &[(Key, Name)], values: &[Value], is_reversed: bool) -> Expr<bool> {
+    let mut options = Vec::new();
+    let mut equal_before: Vec<Expr<bool>> = Vec::new();
+    for ((key, _), value) in keys.iter().zip(values) {
+        let column = key.column();
+        let is_behind = if descends(key, is_reversed) { column.lt(value) } else { column.gt(value) };
+        options.push(all(equal_before.iter().cloned().chain([is_behind])));
+        equal_before.push(key.column().eq(value));
+    }
+    let is_behind = any(options);
+    match (keys, values) {
+        // An index finds the start of a page by the first key alone, and not by an `or`.
+        ([(first, _), _, ..], [value, ..]) => {
+            let column = first.column();
+            let bound = if descends(first, is_reversed) { column.le(value) } else { column.ge(value) };
+            bound & is_behind
+        }
+        _ => is_behind,
+    }
+}
+
+fn values_of(keys: &[(Key, Name)], row: &Row) -> Result<Vec<Value>, PageError> {
+    keys.iter().map(|(_, name)| row.value(name.last()).cloned().map_err(PageError::Row)).collect()
+}

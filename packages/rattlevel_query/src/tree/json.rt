@@ -1,0 +1,275 @@
+#![dialect(Rust)]
+
+use rattlebell__json as json;
+
+use crate::dialect::{Dialect, Feature};
+use crate::error::BuildError;
+use crate::literal::JsonPath;
+use crate::tree::{Level, Node};
+use crate::value::Value;
+use crate::writer::Writer;
+
+/// What is asked of the value at a path of a JSON document.
+#[derive(Debug, Clone)]
+pub(crate) struct JsonRead {
+    pub(crate) document: Node,
+    pub(crate) path: JsonPath,
+    pub(crate) question: JsonQuestion,
+}
+
+/// The question. The value of another type than the one asked for is NULL.
+#[derive(Debug, Clone)]
+pub(crate) enum JsonQuestion {
+    Text,
+    Integer,
+    Number,
+    Bool,
+    /// How many items the array has.
+    Length,
+    /// Whether the document has a value there, be it `null`.
+    IsPresent,
+    /// Whether the value is this one, or an array that has it.
+    Contains(Value),
+}
+
+impl JsonRead {
+    pub(super) fn level(&self) -> Level {
+        match self.question {
+            JsonQuestion::IsPresent | JsonQuestion::Contains(_) => Level::Comparison,
+            _ => Level::Atom,
+        }
+    }
+
+    pub(super) fn write(&self, writer: &mut Writer) -> Result<(), BuildError> {
+        match &self.question {
+            JsonQuestion::Text => self.write_text(writer),
+            JsonQuestion::Integer => self.write_integer(writer),
+            JsonQuestion::Number => self.write_number(writer),
+            JsonQuestion::Bool => self.write_bool(writer),
+            JsonQuestion::Length => self.write_length(writer),
+            JsonQuestion::IsPresent => {
+                match writer.dialect() {
+                    // `json_extract` of SQLite gives NULL for `null` too, and `json_type` its name.
+                    Dialect::Sqlite => self.write_call("json_type", writer)?,
+                    _ => self.write_part(writer)?,
+                }
+                writer.push(" is not null");
+                Ok(())
+            }
+            JsonQuestion::Contains(item) => self.write_contains(item, writer),
+        }
+    }
+
+    /// The value at the path as the JSON type of the database.
+    fn write_part(&self, writer: &mut Writer) -> Result<(), BuildError> {
+        if writer.dialect() != Dialect::Postgres {
+            return self.write_call("json_extract", writer);
+        }
+        writer.push("(");
+        self.document.write_at(Level::Atom, writer)?;
+        for step in self.path.quote_steps()? {
+            writer.push(" -> ");
+            writer.push(&step);
+        }
+        writer.push(")");
+        Ok(())
+    }
+
+    /// A function of the document and the path.
+    fn write_call(&self, function: &str, writer: &mut Writer) -> Result<(), BuildError> {
+        writer.push(function);
+        writer.push("(");
+        self.document.write(writer)?;
+        writer.push(", ");
+        writer.push(&self.path.quote_whole(writer.dialect())?);
+        writer.push(")");
+        Ok(())
+    }
+
+    /// The name of the type of the value, by the function the database has for it.
+    fn write_type(&self, writer: &mut Writer) -> Result<(), BuildError> {
+        match writer.dialect() {
+            Dialect::Postgres => writer.push("jsonb_typeof("),
+            Dialect::MySql | Dialect::MariaDb => writer.push("json_type("),
+            Dialect::Sqlite => return self.write_call("json_type", writer),
+        }
+        self.write_part(writer)?;
+        writer.push(")");
+        Ok(())
+    }
+
+    /// `case when <the type is this one> then <result> end`.
+    fn write_if_type<F>(&self, test: &str, write_result: F, writer: &mut Writer) -> Result<(), BuildError>
+    where
+        F: FnOnce(&mut Writer) -> Result<(), BuildError>,
+    {
+        writer.push("case when ");
+        self.write_type(writer)?;
+        writer.push(&format!(" {} then ", test));
+        write_result(writer)?;
+        writer.push(" end");
+        Ok(())
+    }
+
+    /// The part between `before` and `after`.
+    fn write_wrapped(&self, before: &str, after: &str, writer: &mut Writer) -> Result<(), BuildError> {
+        writer.push(before);
+        self.write_part(writer)?;
+        writer.push(after);
+        Ok(())
+    }
+
+    fn write_text(&self, writer: &mut Writer) -> Result<(), BuildError> {
+        match writer.dialect() {
+            Dialect::Postgres => {
+                self.write_if_type("= 'string'", |writer| self.write_wrapped("", " #>> '{}'", writer), writer)
+            }
+            Dialect::MySql | Dialect::MariaDb => {
+                self.write_if_type("= 'STRING'", |writer| self.write_wrapped("json_unquote(", ")", writer), writer)
+            }
+            Dialect::Sqlite => self.write_if_type("= 'text'", |writer| self.write_part(writer), writer),
+        }
+    }
+
+    /// An integer beyond 64 bits is NULL. The bounds stand in a `case` of their own, since only a number
+    /// can be cast to one.
+    fn write_integer(&self, writer: &mut Writer) -> Result<(), BuildError> {
+        const BOUNDS: &str = "between -9223372036854775808 and 9223372036854775807 then ";
+        match writer.dialect() {
+            Dialect::Postgres => self.write_if_type(
+                "= 'number'",
+                |writer| {
+                    // A number with a fraction or an exponent is no integer, as in the other databases.
+                    self.write_wrapped("case when ", " #>> '{}' ~ '^-?[0-9]+$' and ", writer)?;
+                    self.write_wrapped("cast(", " as numeric) ", writer)?;
+                    writer.push(BOUNDS);
+                    self.write_wrapped("cast(", " as bigint) end", writer)
+                },
+                writer,
+            ),
+            Dialect::MySql | Dialect::MariaDb => self.write_if_type(
+                "= 'INTEGER'",
+                |writer| {
+                    self.write_wrapped("case when cast(", " as decimal(65, 0)) ", writer)?;
+                    writer.push(BOUNDS);
+                    self.write_wrapped("cast(", " as signed) end", writer)
+                },
+                writer,
+            ),
+            // SQLite would answer the nearest float.
+            Dialect::Sqlite => self.write_if_type(
+                "= 'integer'",
+                |writer| {
+                    self.write_wrapped("case when typeof(", ") = 'integer' then ", writer)?;
+                    self.write_wrapped("", " end", writer)
+                },
+                writer,
+            ),
+        }
+    }
+
+    fn write_number(&self, writer: &mut Writer) -> Result<(), BuildError> {
+        match writer.dialect() {
+            Dialect::Postgres => self.write_if_type(
+                "= 'number'",
+                |writer| self.write_wrapped("cast(", " as numeric)", writer),
+                writer,
+            ),
+            Dialect::MySql | Dialect::MariaDb => self.write_if_type(
+                "in ('INTEGER', 'UNSIGNED INTEGER', 'DOUBLE', 'DECIMAL')",
+                |writer| self.write_wrapped("cast(", " as double)", writer),
+                writer,
+            ),
+            Dialect::Sqlite => {
+                self.write_if_type("in ('integer', 'real')", |writer| self.write_part(writer), writer)
+            }
+        }
+    }
+
+    fn write_bool(&self, writer: &mut Writer) -> Result<(), BuildError> {
+        match writer.dialect() {
+            Dialect::Postgres => self.write_if_type(
+                "= 'boolean'",
+                |writer| self.write_wrapped("cast(", " as boolean)", writer),
+                writer,
+            ),
+            Dialect::MySql | Dialect::MariaDb => self.write_if_type(
+                "= 'BOOLEAN'",
+                |writer| self.write_wrapped("json_unquote(", ") = 'true'", writer),
+                writer,
+            ),
+            Dialect::Sqlite => {
+                self.write_if_type("in ('true', 'false')", |writer| self.write_part(writer), writer)
+            }
+        }
+    }
+
+    fn write_length(&self, writer: &mut Writer) -> Result<(), BuildError> {
+        match writer.dialect() {
+            Dialect::Postgres => self.write_if_type(
+                "= 'array'",
+                |writer| self.write_wrapped("jsonb_array_length(", ")", writer),
+                writer,
+            ),
+            Dialect::MySql | Dialect::MariaDb => {
+                self.write_if_type("= 'ARRAY'", |writer| self.write_wrapped("json_length(", ")", writer), writer)
+            }
+            Dialect::Sqlite => self.write_if_type(
+                "= 'array'",
+                |writer| self.write_call("json_array_length", writer),
+                writer,
+            ),
+        }
+    }
+
+    fn write_contains(&self, item: &Value, writer: &mut Writer) -> Result<(), BuildError> {
+        match writer.dialect() {
+            Dialect::Postgres => {
+                self.write_wrapped("", " @> cast(", writer)?;
+                writer.push_value(item)?;
+                writer.push(" as jsonb)");
+                Ok(())
+            }
+            Dialect::MySql | Dialect::MariaDb => {
+                self.write_wrapped("json_contains(", ", ", writer)?;
+                writer.push_value(item)?;
+                writer.push(")");
+                Ok(())
+            }
+            Dialect::Sqlite => self.write_sqlite_contains(item, writer),
+        }
+    }
+
+    /// SQLite has no function for it, so `json_each` lists the items of an array, or a single value. It
+    /// would list the values of an object too, which do not count.
+    fn write_sqlite_contains(&self, item: &Value, writer: &mut Writer) -> Result<(), BuildError> {
+        let Value::Json(text) = item else {
+            return Err(BuildError::InvalidValue);
+        };
+        let (kinds, value) = match json::parse(text).map_err(|_| BuildError::InvalidValue)? {
+            json::Value::Null => ("= 'null'", None),
+            json::Value::Bool(true) => ("= 'true'", None),
+            json::Value::Bool(false) => ("= 'false'", None),
+            json::Value::String(text) => ("= 'text'", Some(Value::Text(text))),
+            json::Value::Number(number) => {
+                let float = || Value::Double(number.as_f64());
+                let number = number.as_i64().map(Value::BigInt).unwrap_or_else(float);
+                ("in ('integer', 'real')", Some(number))
+            }
+            json::Value::Array(_) | json::Value::Object(_) => {
+                return writer.require(Feature::JsonContainsDocument);
+            }
+        };
+        writer.push("(");
+        self.write_type(writer)?;
+        writer.push(" <> 'object' and exists (select 1 from ");
+        self.write_call("json_each", writer)?;
+        writer.push(&format!(" as `item` where `item`.`type` {}", kinds));
+        if let Some(value) = value {
+            writer.push(" and `item`.`atom` = ");
+            writer.push_value(&value)?;
+        }
+        writer.push("))");
+        Ok(())
+    }
+}

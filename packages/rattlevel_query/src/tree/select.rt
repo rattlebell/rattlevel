@@ -1,0 +1,396 @@
+#![dialect(Rust)]
+
+use std::lang::rust::native::{Eq, PartialEq};
+
+use crate::dialect::{Dialect, Feature};
+use crate::error::BuildError;
+use crate::name::Name;
+use crate::tree::order::Order;
+use crate::tree::raw::{self, RawPart};
+use crate::tree::{Level, Node};
+use crate::value::Value;
+use crate::writer::Writer;
+
+/// The name of a union as a table, where one is due and the application gave none.
+const COMPOUND_NAME: &str = "combined";
+/// The name of one side of a union that has to stand as a table of its own.
+const SIDE_NAME: &str = "side";
+
+/// A query as plain data.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct Select {
+    pub(crate) common_tables: Vec<CommonTable>,
+    pub(crate) distinct: Distinct,
+    /// What the query answers, or none for every column.
+    pub(crate) columns: Vec<Selected>,
+    pub(crate) source: Source,
+    pub(crate) joins: Vec<Join>,
+    pub(crate) filters: Vec<Node>,
+    pub(crate) groups: Vec<Node>,
+    pub(crate) group_filters: Vec<Node>,
+    pub(crate) orders: Vec<Order>,
+    pub(crate) limit: Option<u64>,
+    pub(crate) offset: Option<u64>,
+    pub(crate) lock: Option<RowLock>,
+}
+
+/// A query with a name, before the statement that reads it.
+#[derive(Debug, Clone)]
+pub(crate) struct CommonTable {
+    pub(crate) name: String,
+    pub(crate) query: Select,
+    pub(crate) is_recursive: bool,
+}
+
+#[derive(Debug, Clone, Default)]
+pub(crate) enum Distinct {
+    #[default]
+    None,
+    Rows,
+    /// The first row of each group of equal values.
+    On(Vec<Node>),
+}
+
+/// An expression a query answers, with its name in the row. `Expr::alias` makes it.
+#[derive(Debug, Clone)]
+pub struct Selected {
+    pub(crate) node: Node,
+    pub(crate) alias: Option<String>,
+}
+
+/// What a query reads from: a table, a query with a name, or raw SQL.
+#[derive(Debug, Clone, Default)]
+pub struct Source {
+    pub(crate) origin: Origin,
+    pub(crate) alias: Option<String>,
+    /// What a query of this source alone answers in place of every column, or none for that.
+    pub(crate) columns: Vec<Selected>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub(crate) enum Origin {
+    #[default]
+    None,
+    Table(Name),
+    Raw(Vec<RawPart>),
+    Query { query: Box<Select>, is_lateral: bool },
+    /// A query with others joined to it by set operators, from left to right.
+    Compound { first: Box<Select>, rest: Vec<(SetOperator, Select)> },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SetOperator {
+    Union,
+    UnionAll,
+    Intersect,
+    Except,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct Join {
+    pub(crate) kind: JoinKind,
+    pub(crate) source: Source,
+    /// None for a cross join.
+    pub(crate) condition: Option<Node>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum JoinKind {
+    Inner,
+    Left,
+    Right,
+    Full,
+    Cross,
+}
+
+/// A lock on the rows a query reads, until the end of its transaction.
+#[derive(Debug, Clone, Copy)]
+pub struct RowLock {
+    pub(crate) strength: LockStrength,
+    pub(crate) wait: LockWait,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum LockStrength {
+    Update,
+    Share,
+}
+
+/// What happens at a row another transaction holds.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum LockWait {
+    Wait,
+    SkipLocked,
+    NoWait,
+}
+
+impl Select {
+    /// Whether the query is a union and nothing more than its order and its limit.
+    pub(crate) fn is_plain_compound(&self) -> bool {
+        let has_more = !self.columns.is_empty()
+            || !self.joins.is_empty()
+            || !self.filters.is_empty()
+            || !self.groups.is_empty()
+            || !self.group_filters.is_empty()
+            || !matches!(self.distinct, Distinct::None)
+            || self.lock.is_some();
+        matches!(self.source.origin, Origin::Compound { .. }) && !has_more
+    }
+
+    /// Whether the query is a union by `operator` alone, so that one more query by it joins the others.
+    pub(crate) fn can_continue(&self, operator: SetOperator) -> bool {
+        let has_end = !self.orders.is_empty() || self.is_limited() || !self.common_tables.is_empty();
+        match &self.source.origin {
+            Origin::Compound { rest, .. } if self.is_plain_compound() && !has_end => {
+                rest.iter().all(|(own, _)| *own == operator)
+            }
+            _ => false,
+        }
+    }
+
+    pub(crate) fn is_limited(&self) -> bool {
+        self.limit.is_some() || self.offset.is_some()
+    }
+
+    /// Whether the query can stand beside a set operator as it is.
+    fn is_side(&self) -> bool {
+        self.common_tables.is_empty()
+            && self.orders.is_empty()
+            && !self.is_limited()
+            && self.lock.is_none()
+            && !self.is_plain_compound()
+    }
+
+    pub(crate) fn write_in_parentheses(&self, writer: &mut Writer) -> Result<(), BuildError> {
+        writer.push("(");
+        self.write(writer)?;
+        writer.push(")");
+        Ok(())
+    }
+
+    pub(crate) fn write(&self, writer: &mut Writer) -> Result<(), BuildError> {
+        writer.nest(|writer| self.write_nested(writer))
+    }
+
+    fn write_nested(&self, writer: &mut Writer) -> Result<(), BuildError> {
+        write_common_tables(&self.common_tables, writer)?;
+        match &self.source.origin {
+            Origin::Compound { first, rest } if self.is_plain_compound() => write_compound(first, rest, writer)?,
+            _ => self.write_body(writer)?,
+        }
+        write_orders(&self.orders, writer)?;
+        write_limit(self.limit, self.offset, writer)?;
+        match &self.lock {
+            Some(lock) => lock.write(writer),
+            None => Ok(()),
+        }
+    }
+
+    /// The query from `select` to `having`.
+    fn write_body(&self, writer: &mut Writer) -> Result<(), BuildError> {
+        writer.push("select ");
+        match &self.distinct {
+            Distinct::None => {}
+            Distinct::Rows => writer.push("distinct "),
+            Distinct::On(nodes) => {
+                writer.require(Feature::DistinctOn)?;
+                writer.push("distinct on (");
+                writer.push_list(nodes, ", ", |node, writer| node.write(writer))?;
+                writer.push(") ");
+            }
+        }
+        match (self.columns.as_slice(), self.source.columns.as_slice()) {
+            ([], []) => writer.push("*"),
+            ([], columns) | (columns, _) => write_selected(columns, writer)?,
+        }
+        match self.source.origin {
+            // MySQL and MariaDB take a condition only behind a table, and this one has one row.
+            Origin::None if writer.dialect().is_mysql_like() && !self.filters.is_empty() => {
+                writer.push(" from dual");
+            }
+            Origin::None => {}
+            _ => {
+                writer.push(" from ");
+                self.source.write(writer)?;
+            }
+        }
+        for join in &self.joins {
+            join.write(writer)?;
+        }
+        write_filters(" where ", &self.filters, writer)?;
+        if !self.groups.is_empty() {
+            writer.push(" group by ");
+            writer.push_list(&self.groups, ", ", |node, writer| node.write(writer))?;
+        }
+        write_filters(" having ", &self.group_filters, writer)
+    }
+}
+
+impl Source {
+    pub(crate) fn write(&self, writer: &mut Writer) -> Result<(), BuildError> {
+        let mut alias = self.alias.as_deref();
+        match &self.origin {
+            Origin::None => {}
+            Origin::Table(name) => writer.push_name(name)?,
+            Origin::Raw(parts) => raw::write_parts(parts, writer)?,
+            Origin::Query { query, is_lateral } => {
+                if *is_lateral {
+                    writer.require(Feature::LateralJoin)?;
+                    writer.push("lateral ");
+                }
+                query.write_in_parentheses(writer)?;
+            }
+            Origin::Compound { first, rest } => {
+                writer.push("(");
+                write_compound(first, rest, writer)?;
+                writer.push(")");
+                alias = alias.or(Some(COMPOUND_NAME));
+            }
+        }
+        if let Some(alias) = alias {
+            writer.push(" as ");
+            writer.push_part(alias)?;
+        }
+        Ok(())
+    }
+}
+
+impl Join {
+    pub(crate) fn write(&self, writer: &mut Writer) -> Result<(), BuildError> {
+        writer.push(match self.kind {
+            JoinKind::Inner => " inner join ",
+            JoinKind::Left => " left join ",
+            JoinKind::Right => " right join ",
+            JoinKind::Full => " full join ",
+            JoinKind::Cross => " cross join ",
+        });
+        if self.kind == JoinKind::Full {
+            writer.require(Feature::FullJoin)?;
+        }
+        self.source.write(writer)?;
+        if let Some(condition) = &self.condition {
+            writer.push(" on ");
+            condition.write(writer)?;
+        }
+        Ok(())
+    }
+}
+
+impl RowLock {
+    fn write(&self, writer: &mut Writer) -> Result<(), BuildError> {
+        writer.require(Feature::RowLock)?;
+        writer.push(match self.strength {
+            LockStrength::Update => " for update",
+            LockStrength::Share if writer.dialect() == Dialect::MariaDb => " lock in share mode",
+            LockStrength::Share => " for share",
+        });
+        writer.push(match self.wait {
+            LockWait::Wait => "",
+            LockWait::SkipLocked => " skip locked",
+            LockWait::NoWait => " nowait",
+        });
+        Ok(())
+    }
+}
+
+/// The queries of a union without parentheses around it, as the body of a recursive query needs it.
+fn write_compound(
+    first: &Select,
+    rest: &[(SetOperator, Select)],
+    writer: &mut Writer,
+) -> Result<(), BuildError> {
+    write_side(first, writer)?;
+    for (operator, query) in rest {
+        writer.push(match operator {
+            SetOperator::Union => " union ",
+            SetOperator::UnionAll => " union all ",
+            SetOperator::Intersect => " intersect ",
+            SetOperator::Except => " except ",
+        });
+        write_side(query, writer)?;
+    }
+    Ok(())
+}
+
+/// One query of a union. SQLite takes no parentheses there, so one with an order, a limit, or a union of
+/// its own is read as a table.
+fn write_side(query: &Select, writer: &mut Writer) -> Result<(), BuildError> {
+    if query.is_side() {
+        return query.write(writer);
+    }
+    writer.push("select * from ");
+    query.write_in_parentheses(writer)?;
+    writer.push(" as ");
+    writer.push_part(SIDE_NAME)
+}
+
+pub(crate) fn write_common_tables(tables: &[CommonTable], writer: &mut Writer) -> Result<(), BuildError> {
+    if tables.is_empty() {
+        return Ok(());
+    }
+    let is_recursive = tables.iter().any(|table| table.is_recursive);
+    writer.push(if is_recursive { "with recursive " } else { "with " });
+    writer.push_list(tables, ", ", |table, writer| {
+        writer.push_part(&table.name)?;
+        writer.push(" as ");
+        table.query.write_in_parentheses(writer)
+    })?;
+    writer.push(" ");
+    Ok(())
+}
+
+pub(crate) fn write_selected(columns: &[Selected], writer: &mut Writer) -> Result<(), BuildError> {
+    writer.push_list(columns, ", ", |selected, writer| {
+        selected.node.write(writer)?;
+        if let Some(alias) = &selected.alias {
+            writer.push(" as ");
+            writer.push_part(alias)?;
+        }
+        Ok(())
+    })
+}
+
+/// Writes `keyword` and the conditions, which all have to hold, or nothing where there is none.
+pub(crate) fn write_filters(keyword: &str, filters: &[Node], writer: &mut Writer) -> Result<(), BuildError> {
+    if filters.is_empty() {
+        return Ok(());
+    }
+    writer.push(keyword);
+    // One alone needs no parentheses, whatever it is.
+    let minimum = if filters.len() == 1 { Level::Any } else { Level::Not };
+    writer.push_list(filters, " and ", |filter, writer| filter.write_at(minimum, writer))
+}
+
+pub(crate) fn write_orders(orders: &[Order], writer: &mut Writer) -> Result<(), BuildError> {
+    if orders.is_empty() {
+        return Ok(());
+    }
+    writer.push(" order by ");
+    writer.push_list(orders, ", ", |order, writer| order.write(writer))
+}
+
+pub(crate) fn write_limit(
+    limit: Option<u64>,
+    offset: Option<u64>,
+    writer: &mut Writer,
+) -> Result<(), BuildError> {
+    // No table has more rows than an `i64` counts, so a greater number means the same.
+    let count = |rows: u64| Value::BigInt(i64::try_from(rows).unwrap_or(i64::MAX));
+    match (limit, writer.dialect()) {
+        (Some(limit), _) => {
+            writer.push(" limit ");
+            writer.push_value(&count(limit))?;
+        }
+        // An offset stands behind a limit alone there, so the greatest one, as their documents say.
+        (None, Dialect::MySql | Dialect::MariaDb) if offset.is_some() => {
+            writer.push(" limit 18446744073709551615");
+        }
+        (None, Dialect::Sqlite) if offset.is_some() => writer.push(" limit -1"),
+        (None, _) => {}
+    }
+    if let Some(offset) = offset {
+        writer.push(" offset ");
+        writer.push_value(&count(offset))?;
+    }
+    Ok(())
+}

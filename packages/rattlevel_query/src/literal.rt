@@ -1,0 +1,134 @@
+#![dialect(Rust)]
+
+use std::lang::rust::native::{Eq, Hash, Ord, PartialEq, PartialOrd};
+
+use rattlebell__hex as hex;
+use rattlebell__serialize::json;
+
+use crate::dialect::Dialect;
+use crate::error::{BuildError, ValueFault};
+
+/// `text` as a literal that means the same in every quoting mode of the server.
+///
+/// MySQL and MariaDB read a backslash as an escape or as itself, as their mode says, so a text with one is
+/// written in hexadecimal digits there.
+pub(crate) fn quote_text(text: &str, dialect: Dialect) -> Result<String, BuildError> {
+    let holds_zero_byte = text.contains('\0');
+    if holds_zero_byte && !dialect.is_mysql_like() {
+        return Err(BuildError::UnfitValue { fault: ValueFault::ZeroByte, dialect });
+    }
+    let quoted = format!("'{}'", text.replace('\'', "''"));
+    let holds_backslash = text.contains('\\');
+    Ok(match dialect {
+        Dialect::Postgres if holds_backslash => format!("E{}", quoted.replace('\\', "\\\\")),
+        Dialect::MySql | Dialect::MariaDb if holds_backslash || holds_zero_byte => {
+            format!("_utf8mb4 x'{}'", hex::encode(text.as_bytes()))
+        }
+        _ => quoted,
+    })
+}
+
+/// One step into a JSON document.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum JsonStep {
+    /// The value of a key of an object.
+    Key(String),
+    /// The item of an array, from 0.
+    Index(u32),
+}
+
+impl From<&str> for JsonStep {
+    fn from(key: &str) -> JsonStep {
+        JsonStep::Key(String::from(key))
+    }
+}
+
+impl From<String> for JsonStep {
+    fn from(key: String) -> JsonStep {
+        JsonStep::Key(key)
+    }
+}
+
+impl From<u32> for JsonStep {
+    fn from(index: u32) -> JsonStep {
+        JsonStep::Index(index)
+    }
+}
+
+/// The steps from a JSON document to a value in it.
+///
+/// It stands in the text of the statement, quoted as a name is, because a database finds an index over the
+/// value only by the path itself.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct JsonPath {
+    steps: Vec<JsonStep>,
+}
+
+impl JsonPath {
+    pub(crate) fn push(&mut self, step: JsonStep) {
+        self.steps.push(step);
+    }
+
+    /// The literal of each step, as the operator `->` of PostgreSQL takes it.
+    pub(crate) fn quote_steps(&self) -> Result<Vec<String>, BuildError> {
+        let dialect = Dialect::Postgres;
+        let quote = |step: &JsonStep| match step {
+            JsonStep::Key(key) if key.contains('\0') => Err(BuildError::UnfitJsonKey { dialect }),
+            JsonStep::Key(key) => quote_text(key, dialect),
+            JsonStep::Index(index) => Ok(index.to_string()),
+        };
+        self.steps.iter().map(quote).collect()
+    }
+
+    /// The literal of the whole path, such as `'$."address"[0]'`, as the other databases take it.
+    pub(crate) fn quote_whole(&self, dialect: Dialect) -> Result<String, BuildError> {
+        let mut path = String::from("$");
+        for step in &self.steps {
+            match step {
+                JsonStep::Key(key) => {
+                    let is_lost = match dialect {
+                        // It ends a key at its first quote, even at an escaped one.
+                        Dialect::Sqlite => key.contains('"'),
+                        // It finds no such key, even a quoted one.
+                        Dialect::MariaDb => key.starts_with('-'),
+                        Dialect::Postgres | Dialect::MySql => false,
+                    };
+                    if is_lost || key.contains('\0') {
+                        return Err(BuildError::UnfitJsonKey { dialect });
+                    }
+                    let key = json::to_string(key).map_err(|_| BuildError::UnfitJsonKey { dialect })?;
+                    path.push_str(&format!(".{}", key));
+                }
+                JsonStep::Index(index) => path.push_str(&format!("[{}]", index)),
+            }
+        }
+        quote_text(&path, dialect)
+    }
+}
+
+/// The language of a full text search on PostgreSQL: the name of a text search configuration.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct SearchLanguage {
+    name: String,
+}
+
+impl SearchLanguage {
+    /// The language `name`, such as `english`: ASCII letters, digits, and `_`.
+    pub fn new(name: &str) -> Result<SearchLanguage, BuildError> {
+        let is_plain = name.chars().all(|mark| mark.is_ascii_alphanumeric() || mark == '_');
+        if name.is_empty() || !is_plain {
+            return Err(BuildError::InvalidLanguage);
+        }
+        Ok(SearchLanguage { name: String::from(name) })
+    }
+
+    /// The language that takes each word as it stands.
+    pub fn simple() -> SearchLanguage {
+        SearchLanguage { name: String::from("simple") }
+    }
+
+    /// The name.
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+}

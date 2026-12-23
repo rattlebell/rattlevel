@@ -1,0 +1,255 @@
+//! The three kinds of pages, and the tokens of cursors.
+
+use rattlebell__datetime::parse_rfc3339;
+use rattlebell__rattlevel_query::{
+    col, table, Columns, Cursors, Date, Decimal, Dialect, Expr, FromValue, Keyset, Page, PageError, Query, Row,
+    RowError, Statement, ToValue, Uuid, Value,
+};
+
+use crate::rattlevel_query::case::{Case, DIALECTS};
+use crate::rattlevel_query::fixture::Posts;
+
+pub fn run() {
+    numbered_pages();
+    refused_pages();
+    walk_by_cursor();
+    keys_of_each_type();
+    refused_keys();
+    hostile_tokens();
+}
+
+pub fn cases() -> Vec<Case> {
+    vec![
+        Case::new("a page by its number", |dialect| {
+            let query = table("posts").select(["id", "title"]).order_by("id");
+            query.paginate(2, 2).unwrap().rows().build(dialect)
+        })
+        .all("select `id`, `title` from `posts` order by `id` asc limit ? offset ? [2, 2]")
+        .rows("3|Notes"),
+        Case::new("the count of a page", |dialect| {
+            let query = table("posts").select(["id", "title"]).order_by("id");
+            query.paginate(2, 2).unwrap().count().build(dialect)
+        })
+        .all("select count(*) as `count` from `posts`")
+        .rows("3"),
+        Case::new("a page without a count reads one row more", |dialect| {
+            table("posts").select("id").order_by("id").simple_paginate(1, 2).unwrap().rows().build(dialect)
+        })
+        .all("select `id` from `posts` order by `id` asc limit ? offset ? [3, 0]")
+        .rows("1\n2\n3"),
+        Case::new("the first page by a cursor", |dialect| most_liked(None).build(dialect))
+            .all(
+                "select `id`, `likes` from `posts` order by `posts`.`likes` desc, `posts`.`id` asc limit ? [3]",
+            )
+            .rows("2|7\n1|3\n3|0"),
+        Case::new("the page behind a cursor", |dialect| {
+            let first = most_liked_page(None, [(2, 7), (1, 3), (3, 0)]);
+            most_liked(first.next()).build(dialect)
+        })
+        .all(
+            "select `id`, `likes` from `posts` where `posts`.`likes` <= ? and (`posts`.`likes` < ? \
+             or `posts`.`likes` = ? and `posts`.`id` > ?) order by `posts`.`likes` desc, `posts`.`id` asc limit ? \
+             [3, 3, 3, 1, 3]",
+        )
+        .rows("3|0"),
+        // The rows come from the last to the first, which `finish` turns around.
+        Case::new("the page before a cursor", |dialect| {
+            let first = most_liked_page(None, [(2, 7), (1, 3), (3, 0)]);
+            let second = most_liked_page(first.next(), [(3, 0)]);
+            most_liked(second.previous()).build(dialect)
+        })
+        .all(
+            "select `id`, `likes` from `posts` where `posts`.`likes` >= ? and (`posts`.`likes` > ? \
+             or `posts`.`likes` = ? and `posts`.`id` < ?) order by `posts`.`likes` asc, `posts`.`id` desc limit ? \
+             [0, 0, 0, 3, 3]",
+        )
+        .rows("1|3\n2|7"),
+        Case::new("a cursor over one key", |dialect| {
+            let keyset = Keyset::new().ascending(Posts::id());
+            let first = table("posts").cursor_paginate(&keyset, 1, None).unwrap();
+            let token = first.finish(vec![post(1, 3), post(2, 7)]).unwrap();
+            let query = table("posts").select("id").filter(col("id").lt(3) | col("likes").gt(5));
+            query.cursor_paginate(&keyset, 1, token.next()).unwrap().rows().build(dialect)
+        })
+        .all(
+            "select `id` from `posts` where (`id` < ? or `likes` > ?) and `posts`.`id` > ? \
+             order by `posts`.`id` asc limit ? [3, 5, 1, 2]",
+        )
+        .rows("2"),
+    ]
+}
+
+fn by_likes() -> Keyset {
+    Keyset::new().descending(Posts::likes()).ascending(Posts::id())
+}
+
+/// The query of the two most liked posts of a page.
+fn most_liked(token: Option<&str>) -> Query {
+    let query = table("posts").select(["id", "likes"]);
+    query.cursor_paginate(&by_likes(), 2, token).unwrap().rows().clone()
+}
+
+/// The page of the posts that `most_liked` answered, each with its id and its likes.
+fn most_liked_page<const N: usize>(token: Option<&str>, posts: [(i64, i32); N]) -> Page<Row, Cursors> {
+    let pages = table("posts").cursor_paginate(&by_likes(), 2, token).unwrap();
+    pages.finish(posts.map(|(id, likes)| post(id, likes)).into_iter().collect()).unwrap()
+}
+
+fn post(id: i64, likes: i32) -> Row {
+    row(vec![("id", Value::BigInt(id)), ("likes", Value::Int(likes))])
+}
+
+fn row(cells: Vec<(&str, Value)>) -> Row {
+    let (names, values): (Vec<String>, Vec<Value>) =
+        cells.into_iter().map(|(name, value)| (String::from(name), value)).unzip();
+    Row::new(Columns::new(names), values).unwrap()
+}
+
+fn numbered_pages() {
+    let page = table("posts").paginate(2, 2).unwrap().finish(vec!["c", "d"], 5);
+    assert_eq!((page.page(), page.per_page(), page.total(), page.last_page(), page.has_more()), (2, 2, 5, 3, true));
+    assert_eq!(page.clone().map(str::len).items(), [1, 1]);
+    assert_eq!(page.into_items(), ["c", "d"]);
+    let last = table("posts").paginate(3, 2).unwrap().finish(vec!["e"], 5);
+    assert!(!last.has_more());
+    let beyond = table("posts").paginate(9, 2).unwrap().finish(Vec::<&str>::new(), 5);
+    assert_eq!((beyond.last_page(), beyond.has_more()), (3, false));
+    let empty = table("posts").paginate(1, 2).unwrap().finish(Vec::<&str>::new(), 0);
+    assert_eq!((empty.last_page(), empty.has_more()), (1, false));
+
+    let page = table("posts").simple_paginate(1, 2).unwrap().finish(vec!["a", "b", "c"]);
+    assert_eq!((page.page(), page.items(), page.has_more()), (1, ["a", "b"].as_slice(), true));
+    let last = table("posts").simple_paginate(2, 2).unwrap().finish(vec!["c", "d"]);
+    assert!(!last.has_more());
+
+    let read = table("posts").simple_paginate(1, 2).unwrap().finish(vec![post(1, 3)]).read::<(i64, i32)>();
+    assert_eq!(read.unwrap().items(), [(1, 3)]);
+    let error = table("posts").simple_paginate(1, 2).unwrap().finish(vec![post(1, 3)]).read::<(i64,)>();
+    assert_eq!(error.unwrap_err(), RowError::WrongCount { expected: 1, found: 2 });
+}
+
+fn refused_pages() {
+    let error = |query: Query, page: u64, per_page: u32| {
+        let counted = query.clone().paginate(page, per_page).unwrap_err();
+        assert_eq!(query.simple_paginate(page, per_page).unwrap_err(), counted);
+        counted
+    };
+    assert_eq!(error(table("posts"), 0, 10), PageError::PageZero);
+    assert_eq!(error(table("posts"), 1, 0), PageError::EmptyPage);
+    assert_eq!(error(table("posts").limit(5), 1, 10), PageError::OwnLimit);
+    assert_eq!(error(table("posts").offset(5), 1, 10), PageError::OwnLimit);
+    assert_eq!(error(table("posts"), u64::MAX, 10), PageError::PageTooFar);
+    assert_eq!(error(table("posts"), (1 << 62) + 2, 2), PageError::PageTooFar);
+    assert!(table("posts").paginate(1 << 62, 2).is_ok());
+
+    let by_cursor = |query: Query, keyset: Keyset, per_page| query.cursor_paginate(&keyset, per_page, None).unwrap_err();
+    assert_eq!(by_cursor(table("posts"), by_likes(), 0), PageError::EmptyPage);
+    assert_eq!(by_cursor(table("posts").limit(5), by_likes(), 2), PageError::OwnLimit);
+    assert_eq!(by_cursor(table("posts").order_by("id"), by_likes(), 2), PageError::OwnOrder);
+    assert_eq!(by_cursor(table("posts"), Keyset::new(), 2), PageError::InvalidKeyset);
+    assert_eq!(by_cursor(table("posts"), Keyset::new().ascending(Posts::id() + 1), 2), PageError::InvalidKeyset);
+}
+
+fn walk_by_cursor() {
+    let ids = |page: &Page<Row, Cursors>| page.items().iter().map(|row| row.get("id").unwrap()).collect::<Vec<i64>>();
+
+    let first = most_liked_page(None, [(5, 9), (2, 7), (1, 3)]);
+    assert_eq!((ids(&first), first.previous(), first.has_more()), (vec![5, 2], None, true));
+    let second = most_liked_page(first.next(), [(1, 3), (4, 3), (3, 0)]);
+    assert_eq!((ids(&second), second.previous().is_some(), second.has_more()), (vec![1, 4], true, true));
+    let last = most_liked_page(second.next(), [(3, 0)]);
+    assert_eq!((ids(&last), last.previous().is_some(), last.next()), (vec![3], true, None));
+
+    // Back again, where the database answers the rows from the last to the first.
+    let second_again = most_liked_page(last.previous(), [(4, 3), (1, 3), (2, 7)]);
+    assert_eq!(ids(&second_again), ids(&second));
+    assert_eq!((second_again.previous(), second_again.next()), (second.previous(), second.next()));
+    let first_again = most_liked_page(second_again.previous(), [(2, 7), (5, 9)]);
+    assert_eq!((ids(&first_again), first_again.previous(), first_again.next()), (ids(&first), None, first.next()));
+
+    let empty = most_liked_page(None, []);
+    assert_eq!((empty.previous(), empty.next(), empty.has_more()), (None, None, false));
+}
+
+/// The parameters of the page behind `key`, once by its token and once as a plain comparison.
+fn keys_of_each_type() {
+    fn check<T: FromValue + ToValue + 'static>(key: T) {
+        let column = || Expr::<T>::column("key");
+        let keyset = Keyset::new().ascending(column());
+        let pages = || table("rows").cursor_paginate(&keyset, 1, None).unwrap();
+        let rows = || vec![row(vec![("key", key.to_value().unwrap())]), row(vec![("key", Value::Null)])];
+        let token = pages().finish(rows()).unwrap();
+        for dialect in DIALECTS {
+            let next = table("rows").cursor_paginate(&keyset, 1, token.next()).unwrap().rows().build(dialect);
+            let same = col("key").gt(key.to_value().unwrap());
+            let same = table("rows").filter(same).order_by("key").limit(2).build(dialect);
+            assert_eq!(next, same);
+        }
+    }
+
+    check(true);
+    check(-5i8);
+    check(i64::MIN);
+    check(7u64);
+    check(0.1f64);
+    check(-1e300f64);
+    check(0.1f32);
+    check(Decimal::parse("12.5").unwrap());
+    check(Decimal::parse("-7").unwrap());
+    check(String::from("it's \"\\ \u{1f980}\n"));
+    check(Uuid::from_bytes([7; 16]));
+    check(Date::new(2026, 2, 28).unwrap());
+    check(parse_rfc3339("2026-02-28T23:59:59.999999Z").unwrap());
+}
+
+fn refused_keys() {
+    let finish = |key: Value| {
+        let keyset = Keyset::new().ascending(Expr::<Value>::column("key"));
+        let rows = vec![row(vec![("key", key.clone())]), row(vec![("key", key)])];
+        table("rows").cursor_paginate(&keyset, 1, None).unwrap().finish(rows).unwrap_err()
+    };
+    let unfit = PageError::UnfitKey { column: String::from("key") };
+    for key in [Value::Null, Value::Bytes(vec![1]), Value::UnsignedBigInt(u64::MAX), Value::Double(f64::INFINITY)] {
+        assert_eq!(finish(key), unfit);
+    }
+    assert_eq!(finish(Value::Text("a".repeat(5_000))), PageError::TokenTooLong);
+
+    let pages = table("posts").cursor_paginate(&by_likes(), 1, None).unwrap();
+    let rows = vec![row(vec![("id", Value::BigInt(1))]), row(vec![("id", Value::BigInt(2))])];
+    let missing = RowError::MissingColumn { column: String::from("likes") };
+    assert_eq!(pages.finish(rows).unwrap_err(), PageError::Row(missing));
+}
+
+fn hostile_tokens() {
+    let read = |keyset: Keyset, token: &str| {
+        table("posts").cursor_paginate(&keyset, 2, Some(token)).map(|pages| pages.rows().build(Dialect::Sqlite))
+    };
+    let first = most_liked_page(None, [(2, 7), (1, 3), (3, 0)]);
+    let token = first.next().unwrap();
+    assert!(read(by_likes(), token).is_ok());
+
+    let invalid = |keyset: Keyset, token: &str| {
+        assert_eq!(read(keyset, token).unwrap_err(), PageError::InvalidToken, "{:?}", token);
+    };
+    let half = &token[..token.len() / 2];
+    for forged in ["", "x", "bnVsbA", "W10", "' or 1 = 1 -- ", half, &format!("{}=", token), &"A".repeat(5_000)] {
+        invalid(by_likes(), forged);
+    }
+    // A token of other keys, or of another order of them.
+    invalid(Keyset::new().ascending(Posts::likes()).ascending(Posts::id()), token);
+    invalid(Keyset::new().ascending(Posts::id()).descending(Posts::likes()), token);
+    invalid(Keyset::new().descending(Posts::likes()), token);
+    invalid(Keyset::new().descending(Expr::<i32>::column("likes")).ascending(Posts::id()), token);
+
+    // A value of another type than the key, as whoever forges a token would put it there.
+    let text_keys = Keyset::new().ascending(Expr::<String>::column("id"));
+    let number_keys = Keyset::new().ascending(Expr::<i64>::column("id"));
+    let rows = vec![row(vec![("id", Value::Text(String::from("1 or 1 = 1")))]), post(2, 0)];
+    let forged = table("posts").cursor_paginate(&text_keys, 1, None).unwrap().finish(rows).unwrap();
+    invalid(number_keys, forged.next().unwrap());
+
+    // Where the type is a text, the value is a parameter as every other.
+    let statement: Statement = read(text_keys, forged.next().unwrap()).unwrap().unwrap();
+    assert_eq!(statement.text(), "select * from `posts` where `id` > ? order by `id` asc limit ?");
+    assert_eq!(statement.parameters().len(), 2);
+}

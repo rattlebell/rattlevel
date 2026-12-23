@@ -1,0 +1,325 @@
+#![dialect(Rust)]
+
+use crate::dialect::{Dialect, Feature};
+use crate::error::BuildError;
+use crate::expression::{Expr, ExprList, SelectList};
+use crate::query::assignment::{incoming, refuse_double, write_assignments, Assignment, IntoAssignments};
+use crate::query::change::{target_alone, write_returning};
+use crate::query::Query;
+use crate::tree::{Node, Select, Selected};
+use crate::writer::{Statement, Writer};
+
+/// The name of the new row in an upsert on MySQL, which `Node::Incoming` reads.
+const NEW_ROW: &str = "new";
+
+/// New rows of a table. `Query::insert` and `Query::insert_from` make it.
+#[derive(Debug, Clone)]
+pub struct Insert {
+    select: Select,
+    rows: Rows,
+    conflict: Option<ConflictRule>,
+    returning: Vec<Selected>,
+}
+
+#[derive(Debug, Clone)]
+enum Rows {
+    Values(Vec<Vec<Assignment>>),
+    Query { columns: Vec<Expr>, query: Select },
+}
+
+/// What happens to a row that has a unique key a row of the table has already.
+#[derive(Debug, Clone)]
+struct ConflictRule {
+    /// The columns of the key, or `None` for every key.
+    target: Option<Vec<Expr>>,
+    /// Whether a database that cannot name a key may take every one.
+    takes_any_key: bool,
+    action: ConflictAction,
+}
+
+#[derive(Debug, Clone)]
+enum ConflictAction {
+    Ignore,
+    Update(Vec<Assignment>),
+}
+
+/// An insert whose answer to a conflict is still open. `Insert::on_conflict` makes it.
+#[derive(Debug, Clone)]
+pub struct Conflict {
+    insert: Insert,
+    target: Vec<Expr>,
+    takes_any_key: bool,
+}
+
+impl Query {
+    /// Adds a row for each of `rows`, which all have to give the same columns a value.
+    pub fn insert<R: IntoAssignments>(self, rows: impl IntoIterator<Item = R>) -> Insert {
+        let rows = rows.into_iter().map(IntoAssignments::into_assignments).collect();
+        Insert { select: self.select, rows: Rows::Values(rows), conflict: None, returning: Vec::new() }
+    }
+
+    /// Adds the rows `query` answers, its first column for the first of `columns`.
+    pub fn insert_from(self, columns: impl ExprList, query: Query) -> Insert {
+        let rows = Rows::Query { columns: columns.into_exprs(), query: query.select };
+        Insert { select: self.select, rows, conflict: None, returning: Vec::new() }
+    }
+}
+
+impl Insert {
+    /// Leaves out each row that has a unique key of the table already, and no row for another reason.
+    pub fn or_ignore(mut self) -> Insert {
+        let action = ConflictAction::Ignore;
+        self.conflict = Some(ConflictRule { target: None, takes_any_key: true, action });
+        self
+    }
+
+    /// Goes on with what happens to a row whose `columns`, a unique key of the table, a row has already.
+    pub fn on_conflict(self, columns: impl ExprList) -> Conflict {
+        Conflict { insert: self, target: columns.into_exprs(), takes_any_key: false }
+    }
+
+    /// Answers `columns` of the new rows. MySQL has it not.
+    pub fn returning(mut self, columns: impl SelectList) -> Insert {
+        self.returning.extend(columns.into_all_selected());
+        self
+    }
+
+    /// The statement for the database. More values than it takes are a `BuildError::TooManyParameters`, for
+    /// which there is `build_split`.
+    pub fn build(&self, dialect: Dialect) -> Result<Statement, BuildError> {
+        match &self.rows {
+            Rows::Values(rows) => self.build_rows(rows, dialect),
+            Rows::Query { columns, query } => self.build_query(columns, query, dialect),
+        }
+    }
+
+    /// The statements for the database, as few as its limit of parameters allows, with the rows in their
+    /// order. Only a transaction around them makes them one insert.
+    pub fn build_split(&self, dialect: Dialect) -> Result<Vec<Statement>, BuildError> {
+        let Rows::Values(rows) = &self.rows else {
+            return Ok(vec![self.build(dialect)?]);
+        };
+        let sizes = rows.iter().map(|row| count_parameters(row, dialect)).collect::<Result<Vec<usize>, _>>()?;
+        // What the statement binds beside its rows.
+        let fixed = match (rows.split_first(), sizes.first()) {
+            (Some((first, _)), Some(size)) => {
+                let one = self.build_rows(std::slice::from_ref(first), dialect)?;
+                one.parameters().len().saturating_sub(*size)
+            }
+            _ => return Err(BuildError::NothingToWrite),
+        };
+        let mut statements = Vec::new();
+        let mut rest = rows.as_slice();
+        let mut sizes = sizes.as_slice();
+        while !rest.is_empty() {
+            let mut total = fixed;
+            let fits = |size: &&usize| {
+                total = total.saturating_add(**size);
+                total <= dialect.max_parameters()
+            };
+            // One row that is too large by itself fails in the build with its count.
+            let count = sizes.iter().take_while(fits).count().max(1);
+            let (chunk, rows_left) = rest.split_at_checked(count).unwrap_or((rest, &[]));
+            statements.push(self.build_rows(chunk, dialect)?);
+            rest = rows_left;
+            sizes = sizes.get(count..).unwrap_or(&[]);
+        }
+        Ok(statements)
+    }
+
+    fn build_rows(&self, rows: &[Vec<Assignment>], dialect: Dialect) -> Result<Statement, BuildError> {
+        let columns = match rows.first() {
+            Some(first) if !first.is_empty() => column_names(first)?,
+            _ => return Err(BuildError::NothingToWrite),
+        };
+        let mut writer = Writer::new(dialect);
+        self.write_start(&columns, &mut writer)?;
+        writer.push(" values ");
+        writer.push_list(rows, ", ", |row, writer| write_row(row, &columns, writer))?;
+        if dialect == Dialect::MySql && self.conflict.is_some() {
+            writer.push(" as ");
+            writer.push_part(NEW_ROW)?;
+        }
+        self.write_end(&columns, writer)
+    }
+
+    fn build_query(
+        &self,
+        columns: &[Expr],
+        query: &Select,
+        dialect: Dialect,
+    ) -> Result<Statement, BuildError> {
+        let column_name = |column: &Expr| column.clone().into_column().map(|name| String::from(name.last()));
+        let columns = columns.iter().map(column_name).collect::<Result<Vec<String>, _>>()?;
+        if columns.is_empty() {
+            return Err(BuildError::NothingToWrite);
+        }
+        let mut writer = Writer::new(dialect);
+        self.write_start(&columns, &mut writer)?;
+        writer.push(" ");
+        match (dialect, &self.conflict) {
+            // The update of the upsert reads the new row by a name, which a query alone does not give.
+            (Dialect::MySql, Some(_)) => {
+                writer.push("select * from ");
+                query.write_in_parentheses(&mut writer)?;
+                writer.push(" as ");
+                writer.push_part(NEW_ROW)?;
+                writer.push(" ");
+                write_columns(&columns, &mut writer)?;
+            }
+            // Without a condition SQLite reads the `on` of the conflict as that of a join.
+            (Dialect::Sqlite, Some(_)) => {
+                writer.push("select * from ");
+                query.write_in_parentheses(&mut writer)?;
+                writer.push(" where true");
+            }
+            _ => query.write(&mut writer)?,
+        }
+        self.write_end(&columns, writer)
+    }
+
+    /// Writes the table and its columns.
+    fn write_start(&self, columns: &[String], writer: &mut Writer) -> Result<(), BuildError> {
+        let table = target_alone(&self.select, "insert")?;
+        writer.push("insert into ");
+        writer.push_name(table)?;
+        writer.push(" ");
+        write_columns(columns, writer)
+    }
+
+    /// Writes what stands behind the rows.
+    fn write_end(&self, columns: &[String], mut writer: Writer) -> Result<Statement, BuildError> {
+        if let Some(conflict) = &self.conflict {
+            if conflict.target.as_ref().is_some_and(Vec::is_empty) {
+                return Err(BuildError::EmptyList);
+            }
+            if writer.dialect().is_mysql_like() {
+                self.write_duplicate_key(conflict, columns, &mut writer)?;
+            } else {
+                conflict.write(&mut writer)?;
+            }
+        }
+        write_returning(&self.returning, None, Feature::InsertReturning, &mut writer)?;
+        writer.finish()
+    }
+
+    /// Writes the conflict as MySQL and MariaDB have it, for whichever key it is.
+    fn write_duplicate_key(
+        &self,
+        conflict: &ConflictRule,
+        columns: &[String],
+        writer: &mut Writer,
+    ) -> Result<(), BuildError> {
+        if !conflict.takes_any_key {
+            writer.require(Feature::ConflictTarget)?;
+        }
+        writer.push(" on duplicate key update ");
+        match (&conflict.action, columns.first()) {
+            (ConflictAction::Update(assignments), _) => write_assignments(assignments, None, writer),
+            // `insert ignore` would let wrong values pass too, so a column gets the value it has.
+            (ConflictAction::Ignore, Some(column)) => {
+                let column = target_alone(&self.select, "insert")?.with_column(column);
+                writer.push_name(&column)?;
+                writer.push(" = ");
+                writer.push_name(&column)
+            }
+            (ConflictAction::Ignore, None) => Err(BuildError::NothingToWrite),
+        }
+    }
+}
+
+impl Conflict {
+    /// Lets MySQL and MariaDB, which cannot name a key, answer a conflict of any unique key this way. Without
+    /// it the statement is an `Err` there.
+    pub fn or_any_unique(mut self) -> Conflict {
+        self.takes_any_key = true;
+        self
+    }
+
+    /// Leaves out the new row.
+    pub fn ignore(self) -> Insert {
+        self.answer(ConflictAction::Ignore)
+    }
+
+    /// Gives `columns` of the present row the values of the new one.
+    pub fn update(self, columns: impl ExprList) -> Insert {
+        let assign = |column: Expr| Assignment::new(column.clone(), incoming(column).into_node());
+        let assignments = columns.into_exprs().into_iter().map(assign).collect();
+        self.answer(ConflictAction::Update(assignments))
+    }
+
+    /// Gives columns of the present row their values, in which `incoming` is one of the new row. A column of the
+    /// present row stands there with its table, as in `users.votes`.
+    pub fn set(self, assignments: impl IntoAssignments) -> Insert {
+        self.answer(ConflictAction::Update(assignments.into_assignments()))
+    }
+
+    fn answer(self, action: ConflictAction) -> Insert {
+        let rule = ConflictRule { target: Some(self.target), takes_any_key: self.takes_any_key, action };
+        Insert { conflict: Some(rule), ..self.insert }
+    }
+}
+
+impl ConflictRule {
+    /// Writes the conflict as PostgreSQL and SQLite have it.
+    fn write(&self, writer: &mut Writer) -> Result<(), BuildError> {
+        writer.push(" on conflict");
+        if let Some(target) = &self.target {
+            writer.push(" (");
+            writer.push_list(target, ", ", |column, writer| {
+                writer.push_part(column.clone().into_column()?.last())
+            })?;
+            writer.push(")");
+        }
+        match &self.action {
+            ConflictAction::Ignore => {
+                writer.push(" do nothing");
+                Ok(())
+            }
+            ConflictAction::Update(assignments) => {
+                writer.push(" do update set ");
+                write_assignments(assignments, None, writer)
+            }
+        }
+    }
+}
+
+fn column_names(row: &[Assignment]) -> Result<Vec<String>, BuildError> {
+    row.iter().map(Assignment::column_name).collect()
+}
+
+fn write_columns(columns: &[String], writer: &mut Writer) -> Result<(), BuildError> {
+    writer.push("(");
+    writer.push_list(columns, ", ", |column, writer| writer.push_part(column))?;
+    writer.push(")");
+    Ok(())
+}
+
+/// Writes the values of `row` in the order of `columns`, which have to be exactly its own.
+fn write_row(row: &[Assignment], columns: &[String], writer: &mut Writer) -> Result<(), BuildError> {
+    refuse_double(row)?;
+    let names = column_names(row)?;
+    if let Some(column) = names.iter().find(|name| !columns.contains(name)) {
+        return Err(BuildError::UnevenRows { column: column.clone() });
+    }
+    writer.push("(");
+    writer.push_list(columns, ", ", |column, writer| {
+        let position = names.iter().position(|name| name == column);
+        match position.and_then(|index| row.get(index)) {
+            Some(assignment) => assignment.value().write(writer),
+            None => Err(BuildError::UnevenRows { column: column.clone() }),
+        }
+    })?;
+    writer.push(")");
+    Ok(())
+}
+
+/// How many parameters the values of `row` bind.
+fn count_parameters(row: &[Assignment], dialect: Dialect) -> Result<usize, BuildError> {
+    let mut writer = Writer::new(dialect);
+    for assignment in row {
+        let value: &Node = assignment.value();
+        value.write(&mut writer)?;
+    }
+    writer.finish().map(|statement| statement.parameters().len())
+}
