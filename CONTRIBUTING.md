@@ -144,6 +144,11 @@ leaves a crate undecided, and so fails, at forms that `bell build` takes. `rattl
   `Any` for a type that its `TypeId` doesn't determine in the logic". Wrap it in a struct of its own without parameters.
 - **A function with a bound of its own on an associated type**, such as `where L::Socket: Named` beside `L: Listener`:
   a name that ends in `by_lifetimes` "isn't bound". Put the function you need into the trait of `L`.
+- **A bound that sets an associated type with a bound of its own**, such as `F: Factory<Args, Service = ()>` where
+  `Service: Any`: "proofs support an `Any` bound only on a type parameter with no `DynDrop` bound, or an associated
+  type". Give the other use a trait of its own, as `Hook` in `rattlevel_app` is.
+- **A program that spawns the future of a large generic `async fn`**, such as `Application::serve`: "no proof can be
+  generated yet for sending this future". Await or `join` it, and say so in its doc.
 
 Where the verified build takes a part in no form, leave the part out and say so in the README of the package. No rule is
 loosened for it.
@@ -183,3 +188,6 @@ rest. Beside them, the verified build has to accept the package: see "The verifi
 - An example is a private program in `examples/<name>/`, with its own manifest and lock and the toolchain of
   `tests/rattlebell.json`. `scripts/check.sh` builds it, and the verified build checks it. A second one needs a longer
   limit of the job `verified-build` in `.github/workflows/ci.yml`.
+
+  **Differs:** with the argument `test` it checks itself, and `scripts/check.sh` runs it so. An example here is a whole
+  application, and how to test one is a part of what it shows.
