@@ -1,0 +1,221 @@
+#![dialect(Rust)]
+
+//! What a page of Inertia gives its component by name: a value, or what loads one, and when it is sent.
+
+use std::future::Future;
+use std::time::Duration;
+
+use rattlebell__json::Value as JsonValue;
+use rattlebell__rattlevel_http::{to_json_value, Boxed, Error, Result};
+use rattlebell__serialize::Serialize;
+
+/// The group of the deferred props that name none, as the client knows it.
+const DEFAULT_GROUP: &str = "default";
+
+/// A prop of a page of Inertia. As it is, it is sent on each full visit, and on a partial reload that asks for it.
+///
+/// ```
+/// inertia
+///     .page("Users/Show")
+///     .prop("user", Prop::of(&user))
+///     .prop("posts", Prop::lazy(load_posts(users, id)).deferred())
+///     .prop("feed", Prop::lazy(load_feed(id)).merged().matched_on("id"))
+/// ```
+///
+/// Each function beside `of` and `lazy` adds one trait to it, and they go together as an application needs them.
+pub struct Prop {
+    pub(crate) source: Source,
+    pub(crate) delivery: Delivery,
+    pub(crate) merges: Vec<Merge>,
+    /// The paths below the prop by which the client knows an item again.
+    pub(crate) matches: Vec<String>,
+    pub(crate) once: Option<Once>,
+    pub(crate) is_rescued: bool,
+}
+
+/// Where the value of a prop comes from.
+pub(crate) enum Source {
+    Ready(Result<JsonValue>),
+    Loading(Boxed<Result<JsonValue>>),
+}
+
+impl Source {
+    /// The value once it is there.
+    pub fn load(self) -> Boxed<Result<JsonValue>> {
+        match self {
+            Source::Ready(value) => Box::pin(async move { value }),
+            Source::Loading(loading) => loading,
+        }
+    }
+}
+
+/// When a prop is sent.
+pub(crate) enum Delivery {
+    /// On a full visit, and where a partial reload asks for it.
+    Regular,
+    /// On every visit.
+    Always,
+    /// Only where a partial reload asks for it.
+    Optional,
+    /// Like `Optional`, and the client asks for it by itself once the page stands, with the others of its group.
+    Deferred { group: String },
+}
+
+/// How the client joins the value with the one it has.
+#[derive(Clone, Copy)]
+pub(crate) enum Join {
+    /// Behind the items it has.
+    Append,
+    /// Before them.
+    Prepend,
+    /// Member by member, at each depth.
+    Deep,
+}
+
+pub(crate) struct Merge {
+    pub join: Join,
+    /// The path below the prop, or `None` for the prop itself.
+    pub path: Option<String>,
+}
+
+/// That the client keeps the prop over its visits.
+#[derive(Default)]
+pub(crate) struct Once {
+    /// The name under which it keeps it, or `None` for that of the prop.
+    pub key: Option<String>,
+    /// For how long, or `None` for as long as it runs.
+    pub lifetime: Option<Duration>,
+    /// Whether the prop is sent although the client has one.
+    pub is_refreshed: bool,
+}
+
+impl Prop {
+    /// A prop of a value that is there. One without a form in JSON is an internal error of the page that sends it.
+    pub fn of<T: Serialize>(value: &T) -> Prop {
+        Prop::from_source(Source::Ready(to_json(value)))
+    }
+
+    /// A prop whose value a future loads. A future does nothing until it is awaited, so one of a prop that is not sent
+    /// costs nothing. Those that are sent run at the same time.
+    ///
+    /// An `Err` answers the request in place of the page, unless the prop is `rescued`.
+    pub fn lazy<T, F>(loading: F) -> Prop
+    where
+        T: Serialize + Send + 'static,
+        F: Future<Output = Result<T>> + Send + 'static,
+    {
+        Prop::from_source(Source::Loading(Box::pin(async move { to_json(&loading.await?) })))
+    }
+
+    /// A prop of a value in JSON.
+    pub(crate) fn of_json(value: JsonValue) -> Prop {
+        Prop::from_source(Source::Ready(Ok(value)))
+    }
+
+    fn from_source(source: Source) -> Prop {
+        Prop {
+            source,
+            delivery: Delivery::Regular,
+            merges: Vec::new(),
+            matches: Vec::new(),
+            once: None,
+            is_rescued: false,
+        }
+    }
+
+    /// The same, sent on every visit, also on a partial reload that does not ask for it.
+    pub fn always(self) -> Prop {
+        Prop { delivery: Delivery::Always, ..self }
+    }
+
+    /// The same, sent only where a partial reload asks for it by its name.
+    pub fn optional(self) -> Prop {
+        Prop { delivery: Delivery::Optional, ..self }
+    }
+
+    /// The same, for which the client asks by itself once the page stands, so that a slow part does not hold it up.
+    pub fn deferred(self) -> Prop {
+        self.deferred_in(DEFAULT_GROUP)
+    }
+
+    /// The same as `deferred`, in one request with the others of the group and beside those of another.
+    pub fn deferred_in(self, group: &str) -> Prop {
+        Prop { delivery: Delivery::Deferred { group: group.to_string() }, ..self }
+    }
+
+    /// The same, left out of a partial reload where its value fails to load, in place of an error for the whole
+    /// request. The log gets a warning, and the client learns the name, so that the component `Deferred` can show what
+    /// it has for that.
+    pub fn rescued(self) -> Prop {
+        Prop { is_rescued: true, ..self }
+    }
+
+    /// The same, a list whose items the client puts behind those it has on a partial reload, or an object whose members
+    /// it puts over them.
+    pub fn merged(self) -> Prop {
+        self.joined(Join::Append, None)
+    }
+
+    /// The same, a list whose items the client puts before those it has.
+    pub fn prepended(self) -> Prop {
+        self.joined(Join::Prepend, None)
+    }
+
+    /// The same, which the client joins with what it has at each depth.
+    pub fn deeply_merged(self) -> Prop {
+        self.joined(Join::Deep, None)
+    }
+
+    /// The same, where the client puts the items of the list at the path below the prop, such as `data`, behind those
+    /// it has, and takes the rest as it is.
+    pub fn merged_at(self, path: &str) -> Prop {
+        self.joined(Join::Append, Some(path))
+    }
+
+    /// The same as `merged_at`, with the items before those the client has.
+    pub fn prepended_at(self, path: &str) -> Prop {
+        self.joined(Join::Prepend, Some(path))
+    }
+
+    /// The same, where an item the client has already takes the place of the old one in a merge: `path` leads from the
+    /// prop to the member that tells them apart, such as `id`, or `data.id` beside `merged_at("data")`.
+    pub fn matched_on(mut self, path: &str) -> Prop {
+        self.matches.push(path.to_string());
+        self
+    }
+
+    /// The same, sent once: the client keeps it over its visits, and says so, and then the prop is left out and not
+    /// loaded.
+    pub fn once(self) -> Prop {
+        self.kept(|_| {})
+    }
+
+    /// The same as `once`, for the time, after which the client asks for a new one.
+    pub fn once_for(self, lifetime: Duration) -> Prop {
+        self.kept(|once| once.lifetime = Some(lifetime))
+    }
+
+    /// The same as `once`, under a name of its own, by which pages that call the prop by different names share it.
+    pub fn once_as(self, key: &str) -> Prop {
+        self.kept(|once| once.key = Some(key.to_string()))
+    }
+
+    /// The same as `once`, and sent now although the client has one, such as after a change of what it shows.
+    pub fn refreshed(self) -> Prop {
+        self.kept(|once| once.is_refreshed = true)
+    }
+
+    fn joined(mut self, join: Join, path: Option<&str>) -> Prop {
+        self.merges.push(Merge { join, path: path.map(|path| path.to_string()) });
+        self
+    }
+
+    fn kept(mut self, change: impl FnOnce(&mut Once)) -> Prop {
+        change(self.once.get_or_insert_with(Once::default));
+        self
+    }
+}
+
+fn to_json<T: Serialize>(value: &T) -> Result<JsonValue> {
+    to_json_value(value).map_err(|fault| Error::internal(&fault))
+}
