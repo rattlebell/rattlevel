@@ -1,3 +1,102 @@
-#![dialect(Rust)]
+//! `Maintenance`: its switch, and who comes through while the site is closed.
 
-pub fn run() {}
+use std::time::Duration;
+
+use rattlebell__rattlevel_http::{Client, Maintenance, Method, Network, Request, Router, State, Status};
+
+use super::support::{client, get, read, send, send_built};
+
+pub fn run() {
+    switch();
+    answer_while_closed();
+    excepted_paths();
+    admitted_networks();
+    turned_by_a_route();
+}
+
+fn site(maintenance: &Maintenance) -> Client {
+    client(Router::new().global(maintenance.clone()).routes(|routes| {
+        routes.fallback(|| async { "open" });
+    }))
+}
+
+fn is_closed(client: &Client, target: &str) -> bool {
+    get(client, target).status() == Status::SERVICE_UNAVAILABLE
+}
+
+fn switch() {
+    let maintenance = Maintenance::new();
+    let client = site(&maintenance);
+    assert!(!maintenance.is_on() && !is_closed(&client, "/"));
+    maintenance.turn_on();
+    maintenance.turn_on();
+    assert!(maintenance.is_on() && is_closed(&client, "/"));
+    maintenance.clone().turn_off();
+    assert!(!maintenance.is_on() && !is_closed(&client, "/"));
+    // Another switch is another one.
+    Maintenance::default().turn_on();
+    assert!(!maintenance.is_on());
+}
+
+fn answer_while_closed() {
+    let maintenance = Maintenance::new();
+    maintenance.turn_on();
+    let reply = get(&site(&maintenance), "/any");
+    assert_eq!(reply.text().unwrap(), "{\"message\":\"The site is down for maintenance.\"}");
+    assert_eq!(reply.header("retry-after"), None);
+
+    // The builder keeps the switch, and so what it stands on.
+    let client = site(&maintenance.retry_after(Duration::from_secs(600)));
+    assert_eq!(get(&client, "/any").header("retry-after"), Some("600"));
+    assert_eq!(send(&client, Method::Post, "/any").status(), Status::SERVICE_UNAVAILABLE);
+    assert!(is_closed(&client, "/a/%2e%2e"));
+}
+
+fn excepted_paths() {
+    let maintenance = Maintenance::new().except("/health").except("/operator/switch");
+    maintenance.turn_on();
+    let client = site(&maintenance);
+    for open in ["/health", "/health/", "/health/deep?a=b", "/%68ealth", "/operator/switch"] {
+        assert_eq!(read(&client, open), (200, "open".to_string()), "{}", open);
+    }
+    for closed in ["/", "/healthy", "/Health", "/operator", "/x/health", "//health", "/health%2Fdeep", "/health/../x"] {
+        assert!(is_closed(&client, closed), "{}", closed);
+    }
+}
+
+fn admitted_networks() {
+    let networks = |texts: &[&str]| -> Vec<Network> { texts.iter().map(|text| text.parse().unwrap()).collect() };
+    let maintenance =
+        Maintenance::new().letting_in(networks(&["192.0.2.0/24"])).letting_in(networks(&["2001:db8::1"]));
+    maintenance.turn_on();
+    let client = site(&maintenance);
+    let status_from = |peer: &str| {
+        // What a stranger claims in a header counts for nothing.
+        let request = Request::builder(Method::Get, "/").header("x-forwarded-for", "192.0.2.7");
+        send_built(&client, request.peer(peer.parse().unwrap())).status().code()
+    };
+    assert_eq!(status_from("192.0.2.7:4711"), 200);
+    assert_eq!(status_from("[::ffff:192.0.2.7]:4711"), 200);
+    assert_eq!(status_from("[2001:db8::1]:4711"), 200);
+    assert_eq!(status_from("192.0.3.7:4711"), 503);
+    assert_eq!(status_from("[2001:db8::2]:4711"), 503);
+}
+
+fn turned_by_a_route() {
+    async fn close(State(maintenance): State<Maintenance>) {
+        maintenance.turn_on();
+    }
+    async fn open(State(maintenance): State<Maintenance>) {
+        maintenance.turn_off();
+    }
+    let maintenance = Maintenance::new().except("/operator");
+    let client = client(Router::new().state(maintenance.clone()).global(maintenance).routes(|routes| {
+        routes.get("/", || async { "open" });
+        routes.post("/operator/close", close);
+        routes.post("/operator/open", open);
+    }));
+    assert_eq!(send(&client, Method::Post, "/operator/close").status(), Status::NO_CONTENT);
+    assert!(is_closed(&client, "/"));
+    assert_eq!(send(&client, Method::Post, "/operator/open").status(), Status::NO_CONTENT);
+    assert_eq!(read(&client, "/"), (200, "open".to_string()));
+}
