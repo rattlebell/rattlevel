@@ -1,9 +1,166 @@
 #![dialect(Rust)]
 
-//! The hosts an application answers for.
+//! The hosts an application answers for, and what a text has to be to name one.
 
-/// To be written.
-pub struct TrustedHosts;
+use std::fmt;
+use std::lang::rust::native::{Eq, Hash, Ord, PartialEq, PartialOrd};
+use std::net::Ipv6Addr;
 
-/// To be written.
-pub enum HostFault {}
+use rattlebell__http_async::Status;
+
+use crate::error::Error;
+use crate::middleware::{Middleware, Next};
+use crate::request::{Request, Scheme};
+use crate::response::{IntoResponse, Response};
+
+/// Lets only requests through that name a host of the application. Any other, and one that names none, is a 400.
+///
+/// ```
+/// let hosts = TrustedHosts::new(&["example.com", "*.example.com"])?;
+/// ```
+///
+/// A client writes the host of its request as it likes. An application that makes a link or a redirect of
+/// `request.host()` sends whoever follows it to the site of an attacker, such as with the link of a mail that resets a
+/// password, and a cache that keeps such a page gives it to everybody. Behind this middleware the host is one of those
+/// the application named. The port is still what the client wrote.
+///
+/// It is a global middleware, and it stands after `TrustedProxies`, which can put another host in the place of the one
+/// of the connection.
+///
+/// The host has to be written as the application wrote it, in any case of ASCII: `example.com.` with its trailing dot
+/// is another text, and so it is refused. A health check that asks by an address needs that address among the hosts.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct TrustedHosts {
+    patterns: Vec<HostPattern>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+enum HostPattern {
+    /// The host itself.
+    Exact(String),
+    /// Each host that ends in the text, which starts with a dot.
+    Below(String),
+}
+
+/// Why a list of hosts is refused. Each fault of a pattern holds that pattern.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum HostFault {
+    /// The list is empty, so every request would be refused.
+    NoHosts,
+    /// It is `*` alone, which trusts every host. Leave the middleware out for that.
+    AnyHost,
+    /// It is no name and no address of a host, or it has a scheme, a port, a path, or a `*` that is not the whole first
+    /// label. A name beyond ASCII is written in its `xn--` form, an address of IPv6 in brackets.
+    NoHostName(String),
+}
+
+impl fmt::Display for HostFault {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            HostFault::NoHosts => write!(f, "the list of trusted hosts is empty"),
+            HostFault::AnyHost => write!(f, "the trusted host `*` would trust every host"),
+            HostFault::NoHostName(pattern) => {
+                write!(f, "the trusted host `{}` is neither a host alone nor `*.` before one", pattern)
+            }
+        }
+    }
+}
+
+impl TrustedHosts {
+    /// Trusts the hosts of the list: `example.com` is that host alone, and `*.example.com` each host below it at any
+    /// depth, and not `example.com` itself.
+    pub fn new(hosts: &[&str]) -> Result<TrustedHosts, HostFault> {
+        if hosts.is_empty() {
+            return Err(HostFault::NoHosts);
+        }
+        let mut patterns = Vec::new();
+        for host in hosts {
+            patterns.push(parse_pattern(host)?);
+        }
+        Ok(TrustedHosts { patterns })
+    }
+
+    /// Whether `host`, in lower case, is one of the application.
+    fn admits(&self, host: &str) -> bool {
+        self.patterns.iter().any(|pattern| match pattern {
+            HostPattern::Exact(name) => host == name.as_str(),
+            // What stands before the suffix is of the client, so it has to be labels and no other text a URI allows.
+            HostPattern::Below(suffix) => host.strip_suffix(suffix.as_str()).is_some_and(is_labels),
+        })
+    }
+}
+
+impl Middleware for TrustedHosts {
+    #[unconfined]
+    async fn handle(&self, request: Request, next: Next) -> Response {
+        if !request.host().is_some_and(|host| self.admits(host)) {
+            let error = Error::new(Status::BAD_REQUEST, "The host of the request is not known here.");
+            return error.with_detail("the request names no trusted host").into_response();
+        }
+        next.run(request).await
+    }
+}
+
+fn parse_pattern(text: &str) -> Result<HostPattern, HostFault> {
+    if text == "*" {
+        return Err(HostFault::AnyHost);
+    }
+    let lower = text.to_ascii_lowercase();
+    if let Some(parent) = lower.strip_prefix("*.") {
+        if is_labels(parent) {
+            return Ok(HostPattern::Below([".", parent].concat()));
+        }
+    } else if is_labels(&lower) || is_bracketed_address(&lower) {
+        return Ok(HostPattern::Exact(lower));
+    }
+    Err(HostFault::NoHostName(text.to_string()))
+}
+
+/// The scheme of the name, in any case.
+pub(crate) fn parse_scheme(text: &str) -> Option<Scheme> {
+    [Scheme::Http, Scheme::Https].into_iter().find(|scheme| text.eq_ignore_ascii_case(scheme.as_str()))
+}
+
+/// A host in lower case and its port, if it names one, from a text that holds nothing else: a name, an address of IPv4,
+/// or one of IPv6 in brackets. `None` for any other text, one with a scheme, a user, or a path among them.
+pub(crate) fn parse_host_and_port(text: &str) -> Option<(String, Option<u16>)> {
+    // The colons of an address in brackets are none of a port.
+    let host_end = if text.starts_with('[') {
+        text.find(']')?.checked_add(1)?
+    } else {
+        text.find(':').unwrap_or(text.len())
+    };
+    let (host, rest) = text.split_at_checked(host_end)?;
+    let host = host.to_ascii_lowercase();
+    // The dot at the end of a full name of DNS.
+    let name = host.strip_suffix('.').unwrap_or(&host);
+    if !is_labels(name) && !is_bracketed_address(&host) {
+        return None;
+    }
+    let port = match rest.strip_prefix(':') {
+        Some(digits) => Some(parse_port(digits)?),
+        None if rest.is_empty() => None,
+        None => return None,
+    };
+    Some((host, port))
+}
+
+/// A port in digits alone, since `parse` takes a sign too.
+pub(crate) fn parse_port(text: &str) -> Option<u16> {
+    if !text.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    text.parse().ok()
+}
+
+/// Whether the text is one or more labels with a dot between two, each of letters, digits, `-`, and `_`.
+fn is_labels(text: &str) -> bool {
+    text.split('.').all(|label| {
+        !label.is_empty() && label.bytes().all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+    })
+}
+
+fn is_bracketed_address(text: &str) -> bool {
+    let inside = text.strip_prefix('[').and_then(|rest| rest.strip_suffix(']'));
+    inside.is_some_and(|address| address.parse::<Ipv6Addr>().is_ok())
+}
