@@ -1,0 +1,395 @@
+#![dialect(Rust)]
+
+use std::fmt;
+use std::marker::PhantomData;
+
+use rattlebell__datetime::DateTime;
+use rattlebell__json as json;
+use rattlebell__timezone::LocalDateTime;
+
+use crate::dialect::{Dialect, Feature};
+use crate::error::{BuildError, ValueFault};
+use crate::expression::{Dynamic, Expr, Operand};
+use crate::name::Name;
+use crate::raw::Raw;
+use crate::schema::kind::{ColumnKind, GeometryKind};
+use crate::tree::{Node, Tree};
+use crate::value::{DatabaseEnum, Date, Decimal, Time, Uuid, Value};
+use crate::writer::Writer;
+
+/// A column of a table, whose values have the type `T`. It holds no NULL unless `nullable` lets it.
+pub struct Column<T = Dynamic> {
+    definition: ColumnDefinition,
+    kind: PhantomData<T>,
+}
+
+/// What a column is made of.
+#[derive(Debug, Clone)]
+pub(super) struct ColumnDefinition {
+    pub(super) name: String,
+    kind: ColumnKind,
+    is_unsigned: bool,
+    is_nullable: bool,
+    default: Option<Default>,
+    generated: Option<Generated>,
+    collation: Option<String>,
+    pub(super) comment: Option<String>,
+    position: Option<Position>,
+}
+
+#[derive(Debug, Clone)]
+enum Default {
+    Expression(Tree),
+    CurrentInstant,
+}
+
+#[derive(Debug, Clone)]
+struct Generated {
+    expression: Tree,
+    is_stored: bool,
+}
+
+#[derive(Debug, Clone)]
+enum Position {
+    First,
+    After(String),
+}
+
+/// Declares the function of each type of a column.
+macro_rules! column_types {
+    ($($(#[doc = $doc:literal])* $function:ident: $type:ty = $kind:ident;)*) => {
+        $($(#[doc = $doc])*
+        pub fn $function(name: impl Into<String>) -> Column<$type> {
+            Column::new(name, ColumnKind::$kind)
+        })*
+    };
+}
+
+column_types! {
+    /// An integer of 16 bits.
+    small_integer: i16 = SmallInteger;
+    /// An integer of 32 bits.
+    integer: i32 = Integer;
+    /// An integer of 64 bits, such as one that points to an `id`.
+    big_integer: i64 = BigInteger;
+    /// A float of 32 bits. SQLite holds 64.
+    real: f32 = Real;
+    /// A float of 64 bits.
+    double: f64 = Double;
+    /// `true` or `false`.
+    boolean: bool = Boolean;
+    /// A text of any length.
+    text: String = Text;
+    /// Bytes.
+    binary: Vec<u8> = Binary;
+    /// A UUID.
+    uuid: Uuid = Uuid;
+    /// A JSON document.
+    json: json::Value = Json;
+    /// A day of the calendar.
+    date: Date = Date;
+    /// A time of day, with microseconds.
+    time: Time = Time;
+    /// A date and a time with no zone, with microseconds.
+    local_date_time: LocalDateTime = LocalDateTime;
+    /// An instant, with microseconds. MySQL and MariaDB hold its date and time in UTC.
+    timestamp: DateTime = Timestamp;
+}
+
+/// A text of `length` characters at most. SQLite does not hold a text to it.
+pub fn string(name: impl Into<String>, length: u32) -> Column<String> {
+    Column::new(name, ColumnKind::String(length))
+}
+
+/// A text of exactly `length` characters. SQLite does not hold a text to it.
+pub fn fixed_string(name: impl Into<String>, length: u32) -> Column<String> {
+    Column::new(name, ColumnKind::FixedString(length))
+}
+
+/// An exact decimal of `digits` digits, `fraction_digits` of them behind the point. SQLite holds a float.
+pub fn decimal(name: impl Into<String>, digits: u32, fraction_digits: u32) -> Column<Decimal> {
+    Column::new(name, ColumnKind::Decimal { digits, fraction_digits })
+}
+
+/// A variant of `T` as its text: an `enum` of MySQL and MariaDB, and a text with a check elsewhere.
+pub fn enumeration<T: DatabaseEnum>(name: impl Into<String>) -> Column<T> {
+    Column::new(name, ColumnKind::Enumeration(T::texts()))
+}
+
+/// A shape in the spatial reference system of the number `reference_system`, such as 4326 for degrees on the
+/// earth. PostgreSQL needs its extension PostGIS for it, and SQLite has none.
+pub fn geometry(name: impl Into<String>, kind: GeometryKind, reference_system: u32) -> Column {
+    Column::new(name, ColumnKind::Geometry { kind, reference_system })
+}
+
+/// A column of the type `sql`, such as `sql!("inet")`, for one that has no function here.
+pub fn custom(name: impl Into<String>, sql: Raw) -> Column {
+    Column::new(name, ColumnKind::Custom(sql.into_parts()))
+}
+
+impl<T> Column<T> {
+    fn new(name: impl Into<String>, kind: ColumnKind) -> Column<T> {
+        Column::of(ColumnDefinition {
+            name: name.into(),
+            kind,
+            is_unsigned: false,
+            is_nullable: false,
+            default: None,
+            generated: None,
+            collation: None,
+            comment: None,
+            position: None,
+        })
+    }
+
+    fn of(definition: ColumnDefinition) -> Column<T> {
+        Column { definition, kind: PhantomData }
+    }
+
+    pub(super) fn into_definition(self) -> ColumnDefinition {
+        self.definition
+    }
+
+    /// Lets the column hold NULL.
+    pub fn nullable(mut self) -> Column<T> {
+        self.definition.is_nullable = true;
+        self
+    }
+
+    /// The value of a row that is inserted without one: a value, or raw SQL such as `sql!("gen_random_uuid()")`.
+    pub fn default(mut self, value: impl Operand<T>) -> Column<T> {
+        self.definition.default = Some(Default::Expression(value.into_expr().into_tree()));
+        self
+    }
+
+    /// Lets the database compute the column from others of the row as it writes the row. Whether it is NULL
+    /// follows from `expression`.
+    pub fn generated_stored(self, expression: impl Operand<T>) -> Column<T> {
+        self.generated(expression, true)
+    }
+
+    /// Lets the database compute the column from others of the row as it reads the row. PostgreSQL has none
+    /// before version 18.
+    pub fn generated_virtual(self, expression: impl Operand<T>) -> Column<T> {
+        self.generated(expression, false)
+    }
+
+    fn generated(mut self, expression: impl Operand<T>, is_stored: bool) -> Column<T> {
+        let expression = expression.into_expr().into_tree();
+        self.definition.generated = Some(Generated { expression, is_stored });
+        self
+    }
+
+    /// What the column is for, in the schema of the database.
+    pub fn comment(mut self, comment: impl Into<String>) -> Column<T> {
+        self.definition.comment = Some(comment.into());
+        self
+    }
+
+    /// Puts the column of a change before all others.
+    pub fn first(mut self) -> Column<T> {
+        self.definition.position = Some(Position::First);
+        self
+    }
+
+    /// Puts the column of a change behind `column`.
+    pub fn after(mut self, column: impl Into<String>) -> Column<T> {
+        self.definition.position = Some(Position::After(column.into()));
+        self
+    }
+}
+
+impl Column<String> {
+    /// The rules by which the database compares and orders the texts, such as `utf8mb4_bin` or `nocase`.
+    pub fn collation(mut self, name: impl Into<String>) -> Column<String> {
+        self.definition.collation = Some(name.into());
+        self
+    }
+}
+
+impl Column<DateTime> {
+    /// Gives a row that is inserted without a value the instant of its insert. SQLite takes the whole second.
+    pub fn default_now(mut self) -> Column<DateTime> {
+        self.definition.default = Some(Default::CurrentInstant);
+        self
+    }
+}
+
+/// `unsigned` for each type of an integer.
+macro_rules! unsigned_columns {
+    ($($integer:ty),*) => {
+        $(impl Column<$integer> {
+            /// Lets the column hold no negative number, and twice as many others.
+            pub fn unsigned(mut self) -> Column<$integer> {
+                self.definition.is_unsigned = true;
+                self
+            }
+        })*
+    };
+}
+
+unsigned_columns!(i16, i32, i64);
+
+impl<T> Clone for Column<T> {
+    fn clone(&self) -> Column<T> {
+        Column::of(self.definition.clone())
+    }
+}
+
+impl<T> fmt::Debug for Column<T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "Column({:?})", self.definition)
+    }
+}
+
+impl ColumnDefinition {
+    /// Writes the column as a part of `table`.
+    pub(super) fn write(&self, table: &Name, writer: &mut Writer) -> Result<(), BuildError> {
+        writer.push_part(&self.name)?;
+        writer.push(" ");
+        self.write_type(writer)?;
+        self.write_generated(writer)?;
+        if !self.is_nullable && self.generated.is_none() {
+            writer.push(" not null");
+        }
+        self.write_default(writer)?;
+        if !writer.dialect().is_mysql_like() {
+            if let Some((name, check)) = self.text_check(table) {
+                writer.push(" ");
+                write_check(&name, &check, writer)?;
+            }
+        }
+        self.write_comment(writer)
+    }
+
+    /// Writes the type with what belongs to it.
+    pub(super) fn write_type(&self, writer: &mut Writer) -> Result<(), BuildError> {
+        self.kind.write(writer)?;
+        if self.is_unsigned {
+            writer.require(Feature::UnsignedInteger)?;
+            writer.push(" unsigned");
+        }
+        if let Some(collation) = &self.collation {
+            writer.push(" collate ");
+            writer.push_part(collation)?;
+        }
+        Ok(())
+    }
+
+    fn write_generated(&self, writer: &mut Writer) -> Result<(), BuildError> {
+        let Some(generated) = &self.generated else {
+            return Ok(());
+        };
+        if self.default.is_some() {
+            return Err(BuildError::MisplacedClause { clause: "default", statement: "generated always as" });
+        }
+        if !generated.is_stored {
+            writer.require(Feature::VirtualColumn)?;
+        }
+        let end = if generated.is_stored { ") stored" } else { ") virtual" };
+        writer.push_enclosed(" generated always as (", end, |writer| generated.expression.write(writer))
+    }
+
+    pub(super) fn write_default(&self, writer: &mut Writer) -> Result<(), BuildError> {
+        let is_mysql_like = writer.dialect().is_mysql_like();
+        match &self.default {
+            None => Ok(()),
+            Some(Default::CurrentInstant) => {
+                writer.push(" default current_timestamp");
+                writer.push(if is_mysql_like { "(6)" } else { "" });
+                Ok(())
+            }
+            Some(Default::Expression(tree)) => match tree.root() {
+                Node::Value(value) if !(is_mysql_like && self.kind.needs_expression_as_default()) => {
+                    writer.push(" default ");
+                    writer.push_constant(value)
+                }
+                _ => writer.push_enclosed(" default (", ")", |writer| tree.write(writer)),
+            },
+        }
+    }
+
+    /// The comment as a part of the definition. PostgreSQL takes it as a statement of its own.
+    fn write_comment(&self, writer: &mut Writer) -> Result<(), BuildError> {
+        let Some(comment) = &self.comment else {
+            return Ok(());
+        };
+        writer.require(Feature::ColumnComment)?;
+        let dialect = writer.dialect();
+        if dialect == Dialect::Postgres {
+            return Ok(());
+        }
+        if comment.contains('\\') {
+            return Err(BuildError::UnfitValue { fault: ValueFault::BackslashInComment, dialect });
+        }
+        writer.push(" comment ");
+        writer.push_literal(comment)
+    }
+
+    /// Writes the place of the column in a change of its table.
+    pub(super) fn write_position(&self, writer: &mut Writer) -> Result<(), BuildError> {
+        let Some(position) = &self.position else {
+            return Ok(());
+        };
+        writer.require(Feature::ColumnPosition)?;
+        match position {
+            Position::First => {
+                writer.push(" first");
+                Ok(())
+            }
+            Position::After(column) => {
+                writer.push(" after ");
+                writer.push_part(column)
+            }
+        }
+    }
+
+    pub(super) fn has_position(&self) -> bool {
+        self.position.is_some()
+    }
+
+    pub(super) fn is_nullable(&self) -> bool {
+        self.is_nullable
+    }
+
+    pub(super) fn is_generated(&self) -> bool {
+        self.generated.is_some()
+    }
+
+    /// Whether SQLite adds the column to a table that has rows.
+    pub(super) fn can_join_rows(&self) -> bool {
+        let is_constant = match &self.default {
+            None => None,
+            Some(Default::Expression(tree)) => match tree.root() {
+                Node::Value(Value::Null) => None,
+                root => Some(matches!(root, Node::Value(_))),
+            },
+            Some(Default::CurrentInstant) => Some(false),
+        };
+        match &self.generated {
+            Some(generated) => !generated.is_stored,
+            None => is_constant.unwrap_or(self.is_nullable),
+        }
+    }
+
+    /// The check of a column that holds one of several texts, with its name, where the database has no type for it.
+    pub(super) fn text_check(&self, table: &Name) -> Option<(String, Tree)> {
+        let ColumnKind::Enumeration(texts) = &self.kind else {
+            return None;
+        };
+        let column: Expr<String> = Expr::column([self.name.as_str()]);
+        Some((text_check_name(table, &self.name), column.is_in(texts.to_vec()).into_tree()))
+    }
+}
+
+/// The name of the check of a column that holds one of several texts.
+pub(super) fn text_check_name(table: &Name, column: &str) -> String {
+    format!("{}_{}_enum", table.last(), column)
+}
+
+/// Writes the check of the name `name`.
+pub(super) fn write_check(name: &str, condition: &Tree, writer: &mut Writer) -> Result<(), BuildError> {
+    writer.push("constraint ");
+    writer.push_part(name)?;
+    writer.push_enclosed(" check (", ")", |writer| condition.write(writer))
+}
