@@ -1,0 +1,190 @@
+//! What the tests of the package share: a browser that keeps its cookies, and a store that a test looks into.
+
+use std::collections::BTreeMap;
+use std::future::Future;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+
+use beasync::{block_on, Handle, Runtime};
+use rattlebell__rattlevel_app::Application;
+use rattlebell__rattlevel_auth::{MemoryRecords, Owner, Record, RecordId, RecordKind, RecordStore, Timestamp};
+use rattlebell__rattlevel_http::{Client, Error, Method, Reply, Request, RequestBuilder, Result};
+
+use crate::support::client_of;
+
+/// The site of a test at work.
+pub struct Site {
+    pub handle: Handle,
+    client: Client,
+}
+
+/// Starts the application, whose start has to succeed, and runs the test on it.
+///
+/// It does not stand on `with_runtime`, since the verified build cannot prove a generic closure inside of another.
+pub fn on_site<F: Future, T: FnOnce(Site) -> F>(application: Application, test: T) -> F::Output {
+    let runtime = Runtime::new().unwrap();
+    let handle = runtime.handle().clone();
+    let started = block_on(application.start(&handle)).unwrap();
+    block_on(test(Site { handle, client: client_of(&started) }))
+}
+
+impl Site {
+    /// A browser without a cookie.
+    pub fn browser(&self) -> Browser {
+        Browser { client: self.client.clone(), cookies: Mutex::new(BTreeMap::new()) }
+    }
+}
+
+/// A visitor, who sends back the cookies that the site set.
+pub struct Browser {
+    client: Client,
+    cookies: Mutex<BTreeMap<String, String>>,
+}
+
+impl Browser {
+    /// The reply to the request, whose cookies the browser keeps.
+    pub async fn send(&self, request: RequestBuilder) -> Reply {
+        let cookies: Vec<String> =
+            self.cookies.lock().unwrap().iter().map(|(name, value)| format!("{}={}", name, value)).collect();
+        let request = if cookies.is_empty() { request } else { request.header("cookie", cookies.join("; ")) };
+        let reply = self.client.send(request.build().unwrap()).await;
+        let mut cookies = self.cookies.lock().unwrap();
+        for change in changes_of(&reply) {
+            let (name, value) = change.split(';').next().unwrap().split_once('=').unwrap();
+            if change.contains("Expires=Thu, 01 Jan 1970") {
+                cookies.remove(name);
+            } else {
+                cookies.insert(name.to_string(), value.to_string());
+            }
+        }
+        reply
+    }
+
+    /// The reply to a `GET`.
+    pub async fn get(&self, target: &str) -> Reply {
+        self.send(Request::builder(Method::Get, target)).await
+    }
+
+    /// The text of the page, which has to be there. That of a handler without a value is empty.
+    pub async fn read(&self, target: &str) -> String {
+        let reply = self.get(target).await;
+        assert!(is_success(&reply), "{} at {}: {}", reply.status().code(), target, reply.text().unwrap());
+        reply.text().unwrap().to_string()
+    }
+
+    /// The value of the cookie.
+    pub fn cookie(&self, name: &str) -> Option<String> {
+        self.cookies.lock().unwrap().get(name).cloned()
+    }
+
+    /// Sets the cookie by hand, as whoever stole it would.
+    pub fn set_cookie(&self, name: &str, value: &str) {
+        self.cookies.lock().unwrap().insert(name.to_string(), value.to_string());
+    }
+
+    /// Another browser with a copy of the cookies.
+    pub fn copy(&self) -> Browser {
+        Browser { client: self.client.clone(), cookies: Mutex::new(self.cookies.lock().unwrap().clone()) }
+    }
+}
+
+/// Whether the handler answered without an error.
+pub fn is_success(reply: &Reply) -> bool {
+    matches!(reply.status().code(), 200 | 204)
+}
+
+/// The values of `set-cookie` in the reply.
+pub fn changes_of(reply: &Reply) -> Vec<String> {
+    let changes = reply.headers().all("set-cookie");
+    changes.iter().map(|change| String::from_utf8(change.to_vec()).unwrap()).collect()
+}
+
+/// A store in memory that a test looks into and breaks. A clone is the same store.
+#[derive(Clone)]
+pub struct Spy {
+    records: Arc<MemoryRecords>,
+    /// Every record as it was written, in the order of the writes.
+    saved: Arc<Mutex<Vec<Record>>>,
+    is_broken: Arc<AtomicBool>,
+    /// How many more writes another one seems to come before.
+    conflicts: Arc<AtomicUsize>,
+}
+
+impl Spy {
+    pub fn new() -> Spy {
+        Spy {
+            records: Arc::new(MemoryRecords::new()),
+            saved: Arc::new(Mutex::new(Vec::new())),
+            is_broken: Arc::new(AtomicBool::new(false)),
+            conflicts: Arc::new(AtomicUsize::new(0)),
+        }
+    }
+
+    /// How often a record was written.
+    pub fn count(&self) -> usize {
+        self.saved.lock().unwrap().len()
+    }
+
+    /// The record that was written last.
+    pub fn last(&self) -> Record {
+        self.saved.lock().unwrap().last().unwrap().clone()
+    }
+
+    /// Whether the record of that id still stands.
+    pub async fn holds(&self, id: RecordId) -> bool {
+        self.records.find(id).await.unwrap().is_some()
+    }
+
+    /// Lets every call from now on fail.
+    pub fn break_down(&self) {
+        self.is_broken.store(true, Ordering::SeqCst);
+    }
+
+    /// Lets the next `count` writes that replace a record find another one before them.
+    pub fn conflict(&self, count: usize) {
+        self.conflicts.store(count, Ordering::SeqCst);
+    }
+
+    fn judge(&self) -> Result<()> {
+        if self.is_broken.load(Ordering::SeqCst) {
+            return Err(Error::internal("the store is down"));
+        }
+        Ok(())
+    }
+}
+
+impl RecordStore for Spy {
+    async fn find(&self, id: RecordId) -> Result<Option<Record>> {
+        self.judge()?;
+        self.records.find(id).await
+    }
+
+    async fn save(&self, record: Record) -> Result<bool> {
+        self.judge()?;
+        let left = self.conflicts.load(Ordering::SeqCst);
+        if left > 0 && record.version() > 1 {
+            self.conflicts.store(left - 1, Ordering::SeqCst);
+            return Ok(false);
+        }
+        let is_saved = self.records.save(record.clone()).await?;
+        if is_saved {
+            self.saved.lock().unwrap().push(record);
+        }
+        Ok(is_saved)
+    }
+
+    async fn remove(&self, id: RecordId, version: u64) -> Result<bool> {
+        self.judge()?;
+        self.records.remove(id, version).await
+    }
+
+    async fn list(&self, kind: RecordKind, owner: Owner) -> Result<Vec<Record>> {
+        self.judge()?;
+        self.records.list(kind, owner).await
+    }
+
+    async fn remove_ended(&self, now: Timestamp) -> Result<u64> {
+        self.judge()?;
+        self.records.remove_ended(now).await
+    }
+}

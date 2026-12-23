@@ -170,8 +170,9 @@ leaves a crate undecided, and so fails, at forms that `bell build` takes. `rattl
   generated yet for sending this future". Await or `join` it, and say so in its doc.
 - **A function without `#[unconfined]` that drops a value whose `Drop` does IO**, also one it takes by value and passes
   on: `bell build` does not notice it. Mark each function such a value ends in.
-- **A pointer to a generic function**, such as `read::<T>` kept in a struct: "no proof can be generated yet for a
-  pointer to a function that needs `T` or its bounds to last". Bound the type by `T: 'static`.
+- **A pointer to a generic function**, such as `read::<T>` kept in a struct, and a closure over the bounds of `T` in an
+  `Arc`: "no proof can be generated yet for a pointer to a function that needs `T` or its bounds to last", or "for
+  passing on a bound that may be kept for longer than its type is known to live". Bound the type by `T: 'static`.
 - **A function that makes a trait object of what does IO** and has no mark itself, be it a type with an
   `#[unconfined]` method or a closure that calls one, such as a `Box<dyn FnOnce(&mut Request)>` that asks a database:
   "the function around this uses" it, "which may do any IO". Making the object counts as its IO, though nothing is
@@ -179,6 +180,13 @@ leaves a crate undecided, and so fails, at forms that `bell build` takes. `rattl
 - **A macro of a package that writes a function with IO, called in a library**: it can neither write the mark
   `#[unconfined]` nor take it from its caller. So `input!` works in a program, which needs no mark, and in no library.
   Say so in the doc of such a macro.
+- **`Arguments::check` in a `Middleware::check` where one of the extractors does IO**, such as
+  `<(Service<Store>, Log)>::check(facts)`: "the function around this uses" its `extract`, "which may do any IO". Mark
+  the `check` of the middleware `#[unconfined]`, or ask the extractor itself, as `<Service<Store>>::check(facts)`.
+- **A generic function that hands another one a closure around its own**, such as a helper of tests over
+  `with_runtime`: "compiler bug: the proof generated for" it "doesn't check". Write out what the other one does.
+- **A `{:?}` of references inside of references in an `async` block**, such as a `&[(&str, &str)]`: "no proof can be
+  generated yet for a call that needs a bound between lifetimes". Print a text.
 
 Where the verified build takes a part in no form, leave the part out and say so in the README of the package. No rule is
 loosened for it.

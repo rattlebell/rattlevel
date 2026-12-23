@@ -1,0 +1,145 @@
+//! `CookiePolicy` and `ProtectedCookie`: what a browser is told, and which cookies are read.
+
+use std::time::Duration;
+
+use beasync::block_on;
+use beasync::time::sleep;
+use rattlebell__rattlevel_auth::{AppKeys, CookiePolicy, ProtectedCookie, SetCookieError};
+use rattlebell__rattlevel_http::{Cookies, Extract};
+
+use super::encryption::new_keys;
+use crate::lawful::holds_laws;
+use crate::support::{get, with_runtime};
+
+pub fn run() {
+    policies();
+    names_that_no_browser_takes();
+    both_protections();
+    changed_cookies();
+    older_keys();
+    too_long();
+    ends();
+    let domain = CookiePolicy::for_domain;
+    assert!(holds_laws(&CookiePolicy::new(), &CookiePolicy::default(), &domain("a.example")));
+    assert!(holds_laws(&domain("a.example"), &domain("a.example"), &domain("b.example")));
+    assert!(holds_laws(&domain("a.example"), &domain("a.example"), &CookiePolicy::for_plain_http()));
+}
+
+fn encrypted(name: &str) -> ProtectedCookie<String> {
+    ProtectedCookie::encrypted(name, Duration::from_secs(60), CookiePolicy::new()).unwrap()
+}
+
+fn signed(name: &str) -> ProtectedCookie<String> {
+    ProtectedCookie::signed(name, Duration::from_secs(60), CookiePolicy::new()).unwrap()
+}
+
+/// The cookies of a request with the header.
+fn cookies(header: &str) -> Cookies {
+    block_on(async { Cookies::extract(&mut get("/").header("cookie", header).build().unwrap()).await.unwrap() })
+}
+
+/// What the cookie reads where the browser sends it by the name with the value.
+fn read(cookie: &ProtectedCookie<String>, keys: &AppKeys, name: &str, value: &str) -> Option<String> {
+    cookie.read(keys, &cookies(&format!("{}={}", name, value))).unwrap()
+}
+
+fn policies() {
+    let keys = new_keys();
+    for (policy, name, attributes) in [
+        (CookiePolicy::new(), "__Host-seen", "Max-Age=60; Path=/; Secure; HttpOnly; SameSite=Lax"),
+        (
+            CookiePolicy::for_domain("example.com"),
+            "__Secure-seen",
+            "Max-Age=60; Domain=example.com; Path=/; Secure; HttpOnly; SameSite=Lax",
+        ),
+        (CookiePolicy::for_plain_http(), "seen", "Max-Age=60; Path=/; HttpOnly; SameSite=Lax"),
+    ] {
+        let cookie = <ProtectedCookie<String>>::signed("seen", Duration::from_secs(60), policy).unwrap();
+        let set = cookie.write(&keys, &"it".to_string()).unwrap();
+        assert_eq!(set.to_string(), format!("{}={}; {}", name, set.value(), attributes));
+        assert_eq!(read(&cookie, &keys, name, set.value()).as_deref(), Some("it"));
+        // The removal names the same cookie.
+        let removal = cookie.removal().unwrap().to_string();
+        let kept = attributes.replace("Max-Age=60", "Expires=Thu, 01 Jan 1970 00:00:00 GMT");
+        assert_eq!(removal, format!("{}=; {}", name, kept));
+    }
+}
+
+fn names_that_no_browser_takes() {
+    let fault = |name: &str, policy: CookiePolicy| {
+        <ProtectedCookie<String>>::encrypted(name, Duration::from_secs(60), policy).err().unwrap()
+    };
+    assert!(matches!(fault("a b", CookiePolicy::new()), SetCookieError::InvalidName { .. }));
+    assert!(matches!(fault("", CookiePolicy::for_plain_http()), SetCookieError::EmptyName));
+    assert!(matches!(fault("a", CookiePolicy::for_domain(".")), SetCookieError::InvalidDomain { .. }));
+}
+
+fn both_protections() {
+    let keys = new_keys();
+    let value = "a \"\u{20ac}\"; b".to_string();
+    for cookie in [encrypted("seen"), signed("seen")] {
+        let set = cookie.write(&keys, &value).unwrap();
+        assert_eq!(read(&cookie, &keys, "__Host-seen", set.value()), Some(value.clone()));
+        assert_eq!(cookie.read(&keys, &cookies("other=1")).unwrap(), None);
+        // Without its prefix it is another cookie, which any host of the domain could have set.
+        assert_eq!(read(&cookie, &keys, "seen", set.value()), None);
+    }
+    // One kind does not read as the other.
+    let (closed, open) = (encrypted("seen"), signed("seen"));
+    let text = closed.write(&keys, &value).unwrap().value().to_string();
+    assert_eq!(read(&open, &keys, "__Host-seen", &text), None);
+    let text = open.write(&keys, &value).unwrap().value().to_string();
+    assert_eq!(read(&closed, &keys, "__Host-seen", &text), None);
+    // Another type than the one that was written is none.
+    let number = <ProtectedCookie<u32>>::signed("seen", Duration::from_secs(60), CookiePolicy::new()).unwrap();
+    assert_eq!(number.read(&keys, &cookies(&format!("__Host-seen={}", text))).unwrap(), None);
+}
+
+fn changed_cookies() {
+    let keys = new_keys();
+    for (cookie, other) in [(encrypted("a"), encrypted("b")), (signed("a"), signed("b"))] {
+        let text = cookie.write(&keys, &"it".to_string()).unwrap().value().to_string();
+        // The value of one cookie under the name of another.
+        assert_eq!(read(&other, &keys, "__Host-b", &text), None);
+        assert_eq!(read(&cookie, &new_keys(), "__Host-a", &text), None);
+        for index in 0..text.len() {
+            let mut changed = text.clone().into_bytes();
+            changed[index] = if changed[index] == b'A' { b'B' } else { b'A' };
+            let changed = String::from_utf8(changed).unwrap();
+            assert_eq!(read(&cookie, &keys, "__Host-a", &changed), None, "byte {}", index);
+        }
+        assert_eq!(read(&cookie, &keys, "__Host-a", ""), None);
+        assert_eq!(read(&cookie, &keys, "__Host-a", &text[..text.len() / 2]), None);
+    }
+}
+
+fn older_keys() {
+    let (older, newer) = (rattlebell__rattlevel_auth::AppKey::generate().unwrap(), new_keys());
+    for cookie in [encrypted("a"), signed("a")] {
+        let text = cookie.write(&AppKeys::new(older.clone()), &"it".to_string()).unwrap().value().to_string();
+        assert_eq!(read(&cookie, &newer, "__Host-a", &text), None);
+        let both = newer.clone().with_retired(older.clone());
+        assert_eq!(read(&cookie, &both, "__Host-a", &text).as_deref(), Some("it"));
+    }
+}
+
+fn too_long() {
+    let keys = new_keys();
+    for cookie in [encrypted("a"), signed("a")] {
+        assert!(cookie.write(&keys, &"a".repeat(4096)).is_err());
+        let text = cookie.write(&keys, &"a".repeat(2800)).unwrap().value().to_string();
+        assert_eq!(read(&cookie, &keys, "__Host-a", &text).unwrap().len(), 2800);
+    }
+}
+
+/// A browser that sends the cookie longer than it was told finds it over all the same.
+fn ends() {
+    let keys = new_keys();
+    let short = <ProtectedCookie<u32>>::signed("a", Duration::from_millis(20), CookiePolicy::new()).unwrap();
+    let set = short.write(&keys, &7).unwrap();
+    assert!(set.to_string().contains("; Max-Age=1;"));
+    with_runtime(|handle| async move { sleep(&handle, Duration::from_millis(40)).await });
+    assert_eq!(short.read(&keys, &cookies(&format!("__Host-a={}", set.value()))).unwrap(), None);
+    let none = <ProtectedCookie<u32>>::signed("a", Duration::ZERO, CookiePolicy::new()).unwrap();
+    assert!(none.write(&keys, &7).is_err());
+}
