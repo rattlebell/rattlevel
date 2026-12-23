@@ -12,10 +12,11 @@ use crate::error::{BuildError, ValueFault};
 use crate::expression::{Dynamic, Expr, Operand};
 use crate::name::Name;
 use crate::raw::Raw;
+use crate::schema::key::derive_name;
 use crate::schema::kind::{ColumnKind, GeometryKind};
 use crate::tree::{Node, Tree};
 use crate::value::{DatabaseEnum, Date, Decimal, Time, Uuid, Value};
-use crate::writer::Writer;
+use crate::writer::{Statement, Writer};
 
 /// A column of a table, whose values have the type `T`. It holds no NULL unless `nullable` lets it.
 pub struct Column<T = Dynamic> {
@@ -33,7 +34,7 @@ pub(super) struct ColumnDefinition {
     default: Option<Default>,
     generated: Option<Generated>,
     collation: Option<String>,
-    pub(super) comment: Option<String>,
+    comment: Option<String>,
     position: Option<Position>,
 }
 
@@ -319,11 +320,34 @@ impl ColumnDefinition {
         if dialect == Dialect::Postgres {
             return Ok(());
         }
-        if comment.contains('\\') {
-            return Err(BuildError::UnfitValue { fault: ValueFault::BackslashInComment, dialect });
+        // Neither takes hexadecimal digits here, the only literal that holds these marks in each of their modes.
+        for (mark, fault) in [('\\', ValueFault::BackslashInComment), ('\0', ValueFault::ZeroByte)] {
+            if comment.contains(mark) {
+                return Err(BuildError::UnfitValue { fault, dialect });
+            }
         }
         writer.push(" comment ");
         writer.push_literal(comment)
+    }
+
+    pub(super) fn has_comment(&self) -> bool {
+        self.comment.is_some()
+    }
+
+    /// The statement that gives the column of PostgreSQL its comment, or takes one from it.
+    pub(super) fn build_postgres_comment(&self, table: &Name) -> Result<Statement, BuildError> {
+        Statement::build(Dialect::Postgres, |writer| {
+            writer.push("comment on column ");
+            writer.push_name(&table.with_column(&self.name))?;
+            writer.push(" is ");
+            match &self.comment {
+                Some(comment) => writer.push_literal(comment),
+                None => {
+                    writer.push("null");
+                    Ok(())
+                }
+            }
+        })
     }
 
     /// Writes the place of the column in a change of its table.
@@ -344,12 +368,20 @@ impl ColumnDefinition {
         }
     }
 
-    pub(super) fn has_position(&self) -> bool {
-        self.position.is_some()
+    /// The clause that puts the column at a place, if it has one.
+    pub(super) fn position_clause(&self) -> Option<&'static str> {
+        self.position.as_ref().map(|position| match position {
+            Position::First => "first",
+            Position::After(_) => "after",
+        })
     }
 
     pub(super) fn is_nullable(&self) -> bool {
         self.is_nullable
+    }
+
+    pub(super) fn has_default(&self) -> bool {
+        self.default.is_some()
     }
 
     pub(super) fn is_generated(&self) -> bool {
@@ -358,17 +390,16 @@ impl ColumnDefinition {
 
     /// Whether SQLite adds the column to a table that has rows.
     pub(super) fn can_join_rows(&self) -> bool {
-        let is_constant = match &self.default {
-            None => None,
+        if let Some(generated) = &self.generated {
+            return !generated.is_stored;
+        }
+        match &self.default {
+            None => self.is_nullable,
+            Some(Default::CurrentInstant) => false,
             Some(Default::Expression(tree)) => match tree.root() {
-                Node::Value(Value::Null) => None,
-                root => Some(matches!(root, Node::Value(_))),
+                Node::Value(Value::Null) => self.is_nullable,
+                root => matches!(root, Node::Value(_)),
             },
-            Some(Default::CurrentInstant) => Some(false),
-        };
-        match &self.generated {
-            Some(generated) => !generated.is_stored,
-            None => is_constant.unwrap_or(self.is_nullable),
         }
     }
 
@@ -384,7 +415,7 @@ impl ColumnDefinition {
 
 /// The name of the check of a column that holds one of several texts.
 pub(super) fn text_check_name(table: &Name, column: &str) -> String {
-    format!("{}_{}_enum", table.last(), column)
+    derive_name(table, &[column], "enum")
 }
 
 /// Writes the check of the name `name`.

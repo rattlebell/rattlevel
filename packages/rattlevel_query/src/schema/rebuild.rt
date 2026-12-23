@@ -1,0 +1,340 @@
+#![dialect(Rust)]
+
+use crate::dialect::Dialect;
+use crate::error::BuildError;
+use crate::name::Name;
+use crate::schema::column::{text_check_name, ColumnDefinition};
+use crate::schema::part::{alter_table, Part, PartKind};
+use crate::schema::plan::{set_pragma, Plan};
+use crate::schema::present::{Dependent, PresentColumn, PresentConstraint, PresentTable};
+use crate::schema::step::Step;
+use crate::value::Value;
+use crate::writer::{Statement, Writer};
+
+/// The plan that makes `steps` on `table` of SQLite, which is now as `present` says.
+///
+/// A step SQLite makes in place runs so. The others gather until such a step or the end, and then the table is
+/// built anew beside the old one, as the documents of SQLite tell it: create, copy, drop, rename.
+pub(super) fn rebuild_table(table: &Name, steps: &[Step], present: &PresentTable) -> Result<Plan, BuildError> {
+    if !present.name.eq_ignore_ascii_case(table.last()) {
+        return Err(BuildError::NeedsPresentTable);
+    }
+    let columns = present.columns.iter().map(|column| TableColumn {
+        name: column.name.clone(),
+        source: ColumnSource::Present(column.clone()),
+        is_built: true,
+    });
+    let mut rebuild = Rebuild {
+        table,
+        name: &present.name,
+        columns: columns.collect(),
+        constraints: present.constraints.iter().map(TableConstraint::Present).collect(),
+        options: &present.options,
+        dependents: present.dependents.iter().collect(),
+        new_indexes: Vec::new(),
+        is_built: true,
+        is_renamed: false,
+        statements: Vec::new(),
+    };
+    for step in steps {
+        rebuild.take(step)?;
+    }
+    rebuild.build()?;
+    for index in &rebuild.new_indexes {
+        rebuild.statements.extend(index.build(table, Dialect::Sqlite)?);
+    }
+    Plan::rebuilding_on_sqlite(table, rebuild.statements)
+}
+
+/// The table on its way through the steps, and the statements that bring the database there.
+struct Rebuild<'a> {
+    table: &'a Name,
+    /// The name of the table as the database writes it.
+    name: &'a str,
+    columns: Vec<TableColumn<'a>>,
+    constraints: Vec<TableConstraint<'a>>,
+    options: &'a str,
+    dependents: Vec<&'a Dependent>,
+    new_indexes: Vec<&'a Part>,
+    /// Whether `statements` bring the database to the columns and constraints here.
+    is_built: bool,
+    /// Whether a column has a new name, which the present definitions do not know.
+    is_renamed: bool,
+    statements: Vec<Statement>,
+}
+
+struct TableColumn<'a> {
+    name: String,
+    source: ColumnSource<'a>,
+    /// Whether the table in the database has a column of the name, whose values the new one gets.
+    is_built: bool,
+}
+
+enum ColumnSource<'a> {
+    Present(PresentColumn),
+    Id(&'a Part),
+    Defined(&'a ColumnDefinition),
+}
+
+enum TableConstraint<'a> {
+    Present(&'a PresentConstraint),
+    New(&'a Part),
+}
+
+impl<'a> Rebuild<'a> {
+    fn take(&mut self, step: &'a Step) -> Result<(), BuildError> {
+        if self.is_renamed && step.needs_rebuild() {
+            return Err(BuildError::MisplacedClause { clause: "rename column", statement: "alter table" });
+        }
+        match step {
+            Step::Add(part) => self.add(part, step),
+            Step::Change(column) => self.change_column(column),
+            Step::DropConstraint(name) => self.drop_constraint(name),
+            Step::DropPrimaryKey => self.drop_primary_key(),
+            Step::DropColumn(name) => {
+                // SQLite looks itself whether something still names the column.
+                self.build()?;
+                self.columns.retain(|column| !column.name.eq_ignore_ascii_case(name));
+                self.build_in_place(step)
+            }
+            Step::RenameColumn { .. } => {
+                self.build()?;
+                self.is_renamed = true;
+                self.build_in_place(step)
+            }
+            Step::DropIndex(name) => {
+                self.dependents.retain(|dependent| !dependent.name.eq_ignore_ascii_case(name));
+                self.build_in_place(step)
+            }
+        }
+    }
+
+    fn build_in_place(&mut self, step: &Step) -> Result<(), BuildError> {
+        self.statements.extend(step.build(self.table, Dialect::Sqlite)?);
+        Ok(())
+    }
+
+    fn add(&mut self, part: &'a Part, step: &Step) -> Result<(), BuildError> {
+        let (name, source) = match part.kind() {
+            PartKind::Index(_) => {
+                self.new_indexes.push(part);
+                return Ok(());
+            }
+            PartKind::PrimaryKey(_) | PartKind::ForeignKey(_) | PartKind::Check { .. } => {
+                self.constraints.push(TableConstraint::New(part));
+                self.is_built = false;
+                return Ok(());
+            }
+            PartKind::Id(name) => (name, ColumnSource::Id(part)),
+            PartKind::Column(column) => (&column.name, ColumnSource::Defined(column)),
+        };
+        let is_in_place = self.is_built && !step.needs_rebuild();
+        self.columns.push(TableColumn { name: name.clone(), source, is_built: is_in_place });
+        if is_in_place {
+            return self.build_in_place(step);
+        }
+        self.is_built = false;
+        Ok(())
+    }
+
+    fn change_column(&mut self, definition: &'a ColumnDefinition) -> Result<(), BuildError> {
+        let own_check = text_check_name(self.table, &definition.name);
+        let column = self.columns.iter_mut().find(|column| column.name.eq_ignore_ascii_case(&definition.name));
+        let Some(column) = column else {
+            return Err(BuildError::NotInPresentTable { name: definition.name.clone() });
+        };
+        let has_constraint = match &column.source {
+            ColumnSource::Present(present) => {
+                present.without_check(&own_check).as_ref().unwrap_or(present).has_constraint()
+            }
+            ColumnSource::Id(_) => true,
+            ColumnSource::Defined(_) => false,
+        };
+        if has_constraint {
+            return Err(BuildError::InlineConstraint { column: definition.name.clone() });
+        }
+        column.source = ColumnSource::Defined(definition);
+        self.is_built = false;
+        Ok(())
+    }
+
+    fn drop_constraint(&mut self, name: &str) -> Result<(), BuildError> {
+        let is_wanted = |present: &PresentConstraint| {
+            present.name.as_ref().is_some_and(|present| present.eq_ignore_ascii_case(name))
+        };
+        if self.remove_constraint(is_wanted) {
+            return Ok(());
+        }
+        for column in &mut self.columns {
+            if let ColumnSource::Present(present) = &column.source {
+                if let Some(changed) = present.without_check(name) {
+                    column.source = ColumnSource::Present(changed);
+                    self.is_built = false;
+                    return Ok(());
+                }
+            }
+        }
+        Err(BuildError::NotInPresentTable { name: String::from(name) })
+    }
+
+    fn drop_primary_key(&mut self) -> Result<(), BuildError> {
+        if self.remove_constraint(|present| present.is_primary_key) {
+            return Ok(());
+        }
+        let is_inline = |column: &&TableColumn| {
+            matches!(&column.source, ColumnSource::Present(present) if present.is_primary_key())
+        };
+        Err(match self.columns.iter().find(is_inline) {
+            Some(column) => BuildError::InlineConstraint { column: column.name.clone() },
+            None => BuildError::NotInPresentTable { name: String::from("primary key") },
+        })
+    }
+
+    /// Removes the present constraint for which `is_wanted` holds, and says whether there is one.
+    fn remove_constraint<F: Fn(&PresentConstraint) -> bool>(&mut self, is_wanted: F) -> bool {
+        let position = self.constraints.iter().position(|constraint| match constraint {
+            TableConstraint::Present(present) => is_wanted(present),
+            TableConstraint::New(_) => false,
+        });
+        let Some(position) = position else {
+            return false;
+        };
+        self.constraints.remove(position);
+        self.is_built = false;
+        true
+    }
+
+    /// Adds the statements that build the table anew, if a step needs it.
+    fn build(&mut self) -> Result<(), BuildError> {
+        if self.is_built {
+            return Ok(());
+        }
+        let rebuilt = self.table.beside(&format!("{}_rebuilt", self.table.last()));
+        let create = self.build_create(&rebuilt)?;
+        let copy = self.build_copy(&rebuilt)?;
+        self.statements.extend([create, copy]);
+        if self.columns.iter().any(TableColumn::keeps_numbers) {
+            self.statements.extend(self.build_numbers(&rebuilt)?);
+        }
+        let dialect = Dialect::Sqlite;
+        let drop = Statement::build(dialect, |writer| {
+            writer.push("drop table ");
+            writer.push_name(self.table)
+        })?;
+        let rename = alter_table(&rebuilt, dialect, |writer| {
+            writer.push("rename to ");
+            writer.push_part(self.name)
+        })?;
+        // Without it the rename looks for the dropped table in each view and fails.
+        let (on, off) = (set_pragma("legacy_alter_table", true)?, set_pragma("legacy_alter_table", false)?);
+        self.statements.extend([drop, on, rename, off]);
+        for dependent in &self.dependents {
+            self.statements.push(Statement::build(dialect, |writer| {
+                writer.push(dependent.kind);
+                writer.push_name(&self.table.beside(&dependent.name))?;
+                writer.push(&dependent.definition);
+                Ok(())
+            })?);
+        }
+        for column in &mut self.columns {
+            column.is_built = true;
+        }
+        self.is_built = true;
+        Ok(())
+    }
+
+    fn build_create(&self, rebuilt: &Name) -> Result<Statement, BuildError> {
+        Statement::define(Dialect::Sqlite, self.table, |writer| {
+            writer.push("create table ");
+            writer.push_name(rebuilt)?;
+            writer.push_enclosed(" (", ")", |writer| {
+                writer.push_list(&self.columns, ", ", |column, writer| column.write(self.table, writer))?;
+                for constraint in &self.constraints {
+                    writer.push(", ");
+                    match constraint {
+                        TableConstraint::Present(present) => writer.push(&present.definition),
+                        TableConstraint::New(part) => part.write(self.table, writer)?,
+                    }
+                }
+                Ok(())
+            })?;
+            writer.push(self.options);
+            Ok(())
+        })
+    }
+
+    fn build_copy(&self, rebuilt: &Name) -> Result<Statement, BuildError> {
+        let copied: Vec<&TableColumn> =
+            self.columns.iter().filter(|column| column.is_built && !column.is_generated()).collect();
+        if copied.is_empty() {
+            // The rows would be lost.
+            return Err(BuildError::NothingToWrite);
+        }
+        Statement::build(Dialect::Sqlite, |writer| {
+            writer.push("insert into ");
+            writer.push_name(rebuilt)?;
+            writer.push_enclosed(" (", ") select ", |writer| {
+                writer.push_list(&copied, ", ", |column, writer| writer.push_part(&column.name))
+            })?;
+            writer.push_list(&copied, ", ", |column, writer| writer.push_part(&column.name))?;
+            writer.push(" from ");
+            writer.push_name(self.table)
+        })
+    }
+
+    /// The statements that let the new table go on with the numbers of the old one, not with those of its rows.
+    fn build_numbers(&self, rebuilt: &Name) -> Result<[Statement; 2], BuildError> {
+        let sequences = self.table.sqlite_sequences();
+        let rebuilt_name = Value::Text(String::from(rebuilt.last()));
+        let delete = Statement::build(Dialect::Sqlite, |writer| {
+            writer.push("delete from ");
+            writer.push_name(&sequences)?;
+            writer.push(" where name = ");
+            writer.push_value(&rebuilt_name)
+        })?;
+        let insert = Statement::build(Dialect::Sqlite, |writer| {
+            writer.push("insert into ");
+            writer.push_name(&sequences)?;
+            writer.push(" (name, seq) select ");
+            writer.push_value(&rebuilt_name)?;
+            writer.push(", seq from ");
+            writer.push_name(&sequences)?;
+            writer.push(" where name = ");
+            writer.push_value(&Value::Text(String::from(self.name)))
+        })?;
+        Ok([delete, insert])
+    }
+}
+
+impl TableColumn<'_> {
+    fn is_generated(&self) -> bool {
+        match &self.source {
+            ColumnSource::Present(present) => present.is_generated(),
+            ColumnSource::Id(_) => false,
+            ColumnSource::Defined(definition) => definition.is_generated(),
+        }
+    }
+
+    /// Whether the database gave numbers out for the column.
+    fn keeps_numbers(&self) -> bool {
+        match &self.source {
+            ColumnSource::Present(present) => present.is_numbered(),
+            ColumnSource::Id(_) => self.is_built,
+            ColumnSource::Defined(_) => false,
+        }
+    }
+
+    fn write(&self, table: &Name, writer: &mut Writer) -> Result<(), BuildError> {
+        match &self.source {
+            ColumnSource::Present(present) => {
+                writer.push(&present.definition);
+                Ok(())
+            }
+            ColumnSource::Id(part) => part.write(table, writer),
+            ColumnSource::Defined(definition) => {
+                definition.write(table, writer)?;
+                definition.write_position(writer)
+            }
+        }
+    }
+}
