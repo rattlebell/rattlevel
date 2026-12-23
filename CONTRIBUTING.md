@@ -22,7 +22,8 @@ does not compile, write text that a database reads, and have so many modules tha
 
    A function that does IO, or calls one that does, is marked `#[unconfined]`, and no other is. The plain root keeps the
    rest of the crate confined, so the compiler itself holds a module without the mark to no IO. Every function of
-   `beasync` counts as IO, a clone of a `Handle` too.
+   `beasync` counts as IO, a clone of a `Handle` too. The compiler takes the mark from a macro in the crate of that macro
+   alone, so a macro that another package calls writes no function that does IO.
 2. **What needs no IO stands in modules of its own.** A match, a limit, or the decision of a middleware takes values and
    gives values, and touches no socket, no clock, and no kernel. The part that does IO reads, asks them, and writes.
 
