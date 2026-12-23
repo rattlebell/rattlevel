@@ -153,10 +153,11 @@ let age: u8 = text.parse().map_err(|_| Error::new(Status::BAD_REQUEST, "The age 
   `Display` holds a personal value brings that value into the log.
 - `Err(Status::NOT_FOUND)?` is a 500, since a `Status` has a `Display` as any error has. Write `Error::of`.
 
-`Error` is that of a request. The faults of the start, such as `HostFault` or the `BuildErrors` of a router, are each a
-`std::error::Error`, so a `main` that gives a `Result<(), Box<dyn Error>>` takes them by `?` and prints their texts. Two
-errors of other packages are none, `KeyTooShort` of `UrlSigner::new` and `MessageError` of `SecurityHeaders::with`: give
-their text, by `.map_err(|fault| fault.to_string())?`.
+`Error` is that of a request. The faults of the start, such as a `PathPrefixFault` or the `BuildErrors` of a router, are
+each a `std::error::Error`, so a `main` that gives a `Result<(), Box<dyn Error>>` takes them by `?` and prints their
+texts. What takes a list of texts, such as `TrustedHosts::new` or `Cors::for_origins`, gives the faults of all its
+entries at once, as `Faults`. Two errors of other packages are none, `KeyTooShort` of `UrlSigner::new` and
+`MessageError` of `SecurityHeaders::with`: give their text, by `.map_err(|fault| fault.to_string())?`.
 
 ## Middleware
 
@@ -203,7 +204,8 @@ let router = Router::new()
   `except` and the networks of `letting_in`. It is the switch of one process, and off after a restart.
 
 The prefix that `Cors::below` and `Maintenance::except` take is a `PathPrefix`: it is written decoded, as a pattern is,
-and holds whole segments. One that no path has, such as `/a%20b`, and an empty text are faults of the start.
+and holds whole segments. It is no pattern itself, so one with a brace, such as `/users/{id}`, is a fault of the start,
+as are one that no path has, such as `/a%20b`, and an empty text.
 
 These stand on a route or a group as well as before all:
 
