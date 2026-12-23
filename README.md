@@ -40,7 +40,8 @@ added.
 
 ## State
 
-- **The packages come one by one.** Of those that ["The packages"](#the-packages) lists, the ones with a link stand.
+- **The packages come one by one.** Of those that ["The packages"](#the-packages) lists, the ones with a link stand,
+  though not yet with all that their row names: the README of each says what it holds today.
   [`examples/hello`](examples/hello/src/main.rt) shows `rattlevel_http` and `rattlevel_app`.
 - **No contracts and no proofs so far.** No function states a contract, so no theorem covers what it returns, also
   where `bell check`, the verified build of bell, accepts the package. Contracts and proofs come as later versions of
@@ -158,6 +159,9 @@ CI on your pull request gives the verdict.
 A package publishes after the packages it depends on, since a publish refuses a dependency with no published version in
 its range. Push one release tag at a time and wait for its run to end: of the runs that wait behind a running publish,
 GitHub keeps only the newest and cancels the others.
+
+The core packages share one version, so a release of one is a release of all of them, each by the steps above, and
+their tags go out in the order of their dependencies.
 
 ## What the owner sets up
 
