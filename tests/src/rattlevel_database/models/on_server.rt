@@ -8,8 +8,8 @@ use rattlebell__rattlevel_database::{
 };
 use rattlebell__rattlevel_http::{Result as HttpResult, Status};
 use rattlebell__rattlevel_query::schema::{
-    big_integer, create, enumeration, fixed_string, foreign_key, id, integer, json, primary_key, string, text,
-    timestamp, unique, uuid, Change,
+    alter, big_integer, create, enumeration, fixed_string, foreign_key, id, integer, json, primary_key, small_integer,
+    string, text, timestamp, unique, uuid, Change,
 };
 use rattlebell__rattlevel_query::{sql, Assignment, Dialect, Json};
 
@@ -24,7 +24,7 @@ use crate::rattlevel_database::support::asked;
 
 mod related;
 
-/// How often the server is asked whether a statement waits there, a hundredth of a second apart.
+/// How often the server is asked whether a statement waits there. Each question has a short pause of its own.
 const ATTEMPTS: u32 = 2_000;
 
 /// Makes the tables of the models.
@@ -87,8 +87,17 @@ pub async fn fill(database: Database) {
     for table in tables {
         database.run_all(table.build(database.dialect()).unwrap().statements()).await.unwrap();
     }
-    let index = "create unique index posts_headline_unique on posts (headline) where deleted_at is null";
-    database.run(&raw(index)).await.unwrap();
+    // A deleted post leaves its title to another one, in the way that the README names for the server.
+    if matches!(database.dialect(), Dialect::MySql | Dialect::MariaDb) {
+        let is_there = sql!("case when deleted_at is null then 1 end");
+        let index = alter("posts")
+            .add(small_integer("is_there").nullable().generated_stored(is_there))
+            .add(unique(["headline", "is_there"]));
+        database.run_all(index.build(database.dialect()).unwrap().statements()).await.unwrap();
+    } else {
+        let index = "create unique index posts_headline_unique on posts (headline) where deleted_at is null";
+        database.run(&raw(index)).await.unwrap();
+    }
 }
 
 /// Runs the tests. One that needs no second connection writes in a transaction that is rolled back.
@@ -206,6 +215,10 @@ async fn commit_once_awaited(database: &Database, transaction: Transaction) {
     let question = match database.dialect() {
         Dialect::Postgres => raw("select count(*) > 0 from pg_stat_activity, pg_sleep(0.01) \
             where datname = current_database() and wait_event_type = 'Lock'"),
+        // The server looks anew only where nobody has read `innodb_trx` for 100 ms.
+        Dialect::MySql | Dialect::MariaDb => raw("select exists (select 1 \
+            from (select sleep(0.15) as slept limit 1) as pause where exists (select 1 \
+            from information_schema.innodb_trx where trx_state = 'LOCK WAIT' and slept = 0))"),
         other => panic!("nobody wrote down how {:?} tells of a statement that waits", other),
     };
     let mut attempts = 0;
@@ -244,9 +257,11 @@ async fn created_at_once(database: &Database) {
     tag.delete(database).await.unwrap();
 }
 
+/// At read committed, which is not the default of MySQL.
 async fn created_at_once_within_a_transaction(database: &Database) {
     let (tag, other) = tag_of_another(database).await;
-    let work = database.begin().await.unwrap();
+    let options = TransactionOptions::new().isolation(IsolationLevel::ReadCommitted);
+    let work = database.begin_with(options).await.unwrap();
     let late = Tag::first_or_create(&work, Tag::name().set("rattle"), []);
     let (late, ()) = join(late, commit_once_awaited(database, other)).await;
     assert_eq!(late.unwrap(), FoundOrCreated::Found(tag));
@@ -286,12 +301,19 @@ async fn more_rows_than_a_statement_takes(database: &Database) {
     work.roll_back().await.unwrap();
 }
 
+/// What an upsert counts for a row that was there and that it changed.
+fn count_of_a_changed_row(dialect: Dialect) -> u64 {
+    if matches!(dialect, Dialect::MySql | Dialect::MariaDb) { 2 } else { 1 }
+}
+
 async fn upserts(database: &Database) {
     let work = database.begin().await.unwrap();
     let ada = User::create(&work, User::name().set("Ada")).await.unwrap();
     let row = |(name, country): (&str, &str)| [User::name().set(name), User::country().set(country)];
     let rows = [("Ada", "FR"), ("Ben", "IT")].map(row);
-    assert_eq!(User::upsert(&work, rows, User::name(), User::country()).await.unwrap(), 2);
+    // One is changed, and one is added.
+    let changed = count_of_a_changed_row(database.dialect());
+    assert_eq!(User::upsert(&work, rows, User::name(), User::country()).await.unwrap(), changed + 1);
     let french = User { country: Some("FR".to_string()), ..ada };
     assert_eq!(User::find(&work, french.id).await.unwrap(), Some(french));
     assert_eq!(User::query().count(&work).await.unwrap(), 2);
@@ -299,7 +321,7 @@ async fn upserts(database: &Database) {
     let post = new_post(&work, "One").await;
     post.clone().delete(&work).await.unwrap();
     let row = [Post::id().set(post.id), Post::user_id().set(2), Post::title().set("Two")];
-    assert_eq!(Post::upsert(&work, [row], Post::id(), Post::title()).await.unwrap(), 1);
+    assert_eq!(Post::upsert(&work, [row], Post::id(), Post::title()).await.unwrap(), changed);
     // It keeps what the call does not name, and stays deleted.
     let stored = post.fresh(&work).await.unwrap();
     assert_eq!((stored.title.as_str(), stored.user_id, stored.created_at), ("Two", 1, post.created_at));
