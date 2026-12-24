@@ -105,6 +105,7 @@ order, and the first that fails answers the request:
 | `Multipart`                              | the parts of a form with files, one after the other | 400, 415      |
 | `Cookies`, `Headers`                     | what the client sent                                |               |
 | `State<T>`                               | a clone of a value the router was given             |               |
+| `FieldErrors`, `Flash`                   | what the last request of the client left            |               |
 | `RequestParts`, `RequestBody`, `Request` | the head, the body as it comes, both                |               |
 | `Result<T>` of any of them               | the failure itself, for the handler to answer       |               |
 
@@ -124,6 +125,12 @@ The JSON of a 422 names the field and what is wrong with it, and never its value
   "errors": { "items[0].price": ["This must be a number."] }
 }
 ```
+
+That member is a `FieldErrors`: each field by its path, with the texts of what is wrong. A page that shows its form
+again takes one as an argument, and beside it a `Flash`, the values that one request leaves for the next, such as
+`Saved.` after a redirect. Both come out of the extensions of the request and are empty where no middleware put any. The
+middleware of a session is what keeps them between two requests; this package only says how they look, so that a session
+and a page need not know each other.
 
 The texts of a path, a query, and a form become numbers, bools, lists, and `Option`s as the module `fields` says, which
 is public for any other source of texts.
@@ -280,7 +287,8 @@ holds a value that the client sent.
   had filled in, in a form or in a query. A file is not among it, and neither is what was sent as a list or a struct and
   a `Deserialize` reads as a whole, since a part of it can be a secret that its type alone knows of. A single text is,
   so `Secret` stands around the whole type of such a field, as in `Secret<Parsed<Tokens>>`. The middleware of a session
-  takes both from there, keeps them for the next request, and answers with a redirect to the form.
+  takes both from there, the faults as the `FieldErrors` of `InputErrors::texts` and the old input into a `Flash`, keeps
+  them for the next request, and answers with a redirect to the form.
 - A handler that finds a fault itself answers in the same form by `InputErrors::new(vec![fault]).into_error()`.
 
 ### For other packages
@@ -465,9 +473,9 @@ folder, by `..` or by a link, is the same 404 as a missing one, and so is a hidd
   `Cookies` has neither, since a cookie is often the key to a session. Nor have `UrlSigner` and `RequireSignature`,
   which hold keys, and `Urls`, `Files`, and `Maintenance`, whose clones share one thing. `Messages` holds a closure, and
   `Field`, `Reading`, `Members`, and `Slot` live for one request alone, so they have neither too. `Anyone` and `Today`
-  say one thing and have nothing to compare.
-- The `Debug` of `InputFault`, `InputErrors`, and `Upload` leaves out what the client sent: a path, whose keys a client
-  can choose, the old input, and the name and the content of a file.
+  say one thing and have nothing to compare. A `Flash` has no order, since the `Value` of the package `json` has none.
+- The `Debug` of `InputFault`, `InputErrors`, `FieldErrors`, `Flash`, and `Upload` leaves out what the client sent: a
+  path, whose keys a client can choose, the old input, and the name and the content of a file.
 
 ## Not here
 

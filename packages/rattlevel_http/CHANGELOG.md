@@ -13,3 +13,4 @@ What changed for a user of `rattlebell__rattlevel_http` in each release, the new
 - validate typed input (#18)
 - tell what is wrong with a list of names as one fault (#25)
 - tell whether a body is a form, and take a signer for urls (#15)
+- add the errors of fields and the flash data of a request (#37)
