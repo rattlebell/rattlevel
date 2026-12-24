@@ -1,15 +1,86 @@
-//! `TransactionEffect`: what the text of a statement tells of a transaction, in the words of every dialect.
+//! What the text of a statement tells, in the words of every dialect: its first word by `split_verb`, what it does to a
+//! transaction by `TransactionEffect`, and what is open behind several of them by `TransactionWatch`.
 
-use rattlebell__rattlevel_database::driver::TransactionEffect;
+use beasync::block_on;
+use rattlebell__rattlevel_database::driver::{
+    split_verb, Answer, Driver, TransactionEffect, TransactionState, TransactionWatch,
+};
+use rattlebell__rattlevel_database::FakeDriver;
+use rattlebell__rattlevel_query::Dialect;
 
+use crate::database_tests::raw;
 use crate::lawful::holds_laws;
 
 pub fn run() {
+    verbs();
+    texts_without_a_verb();
+    long_texts();
     steps();
     other_statements();
     unclear_ones();
-    let chained = TransactionEffect::Commit { is_chained: true };
-    assert!(holds_laws(&TransactionEffect::Begin, &TransactionEffect::Begin, &chained));
+    changes_of_the_schema();
+    states_behind_success();
+    states_without_an_answer();
+    states_by_the_driver();
+    laws();
+}
+
+fn verbs() {
+    let cases = [
+        ("select 1", "select", " 1"),
+        (" \n\tSELECT(1)", "select", "(1)"),
+        ("((select 1) union select 2)", "select", " 1) union select 2)"),
+        ("commit", "commit", ""),
+        ("/* a */ select 1", "select", " 1"),
+        ("/**//* a\n* b **/(/* c */Insert into a", "insert", " into a"),
+        ("-- a\n-- b\r\nselect 1", "select", " 1"),
+        ("--\nselect 1", "select", " 1"),
+        ("# it's /* a\nselect 1", "select", " 1"),
+        ("-- /* a\nselect 1", "select", " 1"),
+        ("create/* a */table", "create", "/* a */table"),
+    ];
+    for (text, verb, rest) in cases {
+        assert_eq!(split_verb(text), (verb.to_string(), rest), "{}", text);
+    }
+}
+
+/// Nothing here tells on every server what runs.
+fn texts_without_a_verb() {
+    let texts = [
+        "",
+        " ( ",
+        "; select 1",
+        "1",
+        "-- select 1",
+        "# select 1",
+        "/* select 1",
+        "/*/ select 1",
+        // MySQL takes these for two signs of minus.
+        "--a\nselect 1",
+        // What stands in these runs.
+        "/*! commit */ select 1",
+        "/*!80000 commit */ select 1",
+        "/*M! commit */ select 1",
+        // Only PostgreSQL waits for the second end.
+        "/* /* */ commit /* */ */ select 1",
+        "/* a/*/ commit /* */ */ select 1",
+        // Only PostgreSQL ends the line there.
+        "-- a\rcommit\nselect 1",
+    ];
+    for text in texts {
+        assert_eq!(split_verb(text).0, "", "{}", text);
+    }
+}
+
+/// The work grows with the text alone, whatever it holds.
+fn long_texts() {
+    for part in ["/**/", "#\n", "-- \n", "(", " "] {
+        let text = [&part.repeat(1_000_000 / part.len()), "select 1"].concat();
+        assert_eq!(split_verb(&text), ("select".to_string(), " 1"), "{}", part);
+    }
+    for part in ["/*", "--", "/*/"] {
+        assert_eq!(split_verb(&part.repeat(1_000_000 / part.len())).0, "", "{}", part);
+    }
 }
 
 fn steps() {
@@ -80,4 +151,121 @@ fn unclear_ones() {
     for text in texts {
         assert_eq!(TransactionEffect::of(text), Some(TransactionEffect::Unclear), "{}", text);
     }
+}
+
+/// The driver of a test finds them behind a comment and any blank too, as MySQL does.
+fn changes_of_the_schema() {
+    let cases = [
+        ("/* a */ create table a (id int)", true),
+        ("-- a\ndrop table a", true),
+        ("create\n  table a (id int)", true),
+        ("create  temporary table a (id int)", false),
+        ("/* a */ drop /* b */ temporary table a", false),
+        ("/* create table a (id int) */ select 1", false),
+        ("created", false),
+    ];
+    block_on(async {
+        let dialect = Dialect::MySql;
+        for (text, ends_it) in cases {
+            let driver = FakeDriver::new(dialect);
+            driver.reply(Ok(Answer::new(Vec::new(), 0)));
+            let mut connection = driver.connect().await.unwrap();
+            for text in ["start transaction", text] {
+                connection.run(&[raw(text).build(dialect).unwrap()]).await.unwrap();
+            }
+            assert_eq!(connection.is_transaction_gone().await, Ok(ends_it), "{}", text);
+        }
+    });
+}
+
+/// A watch in the state.
+fn watch_in(state: TransactionState) -> TransactionWatch {
+    let mut watch = TransactionWatch::default();
+    match state {
+        TransactionState::None => {}
+        TransactionState::Open => watch.settle(true),
+        TransactionState::Unsure => watch.lose_sight(),
+    }
+    assert_eq!(watch.state(), state);
+    watch
+}
+
+const STATES: [TransactionState; 3] = [TransactionState::None, TransactionState::Open, TransactionState::Unsure];
+
+/// Where all of the texts ran, the last effect decides, whatever was open before.
+fn states_behind_success() {
+    use TransactionState::{Open, Unsure};
+    let cases: [(&[&str], TransactionState); 14] = [
+        (&["begin"], Open),
+        (&["begin", "insert into a values (1)"], Open),
+        (&["begin", "insert into a values (1)", "commit"], TransactionState::None),
+        (&["commit"], TransactionState::None),
+        (&["rollback"], TransactionState::None),
+        (&["commit", "begin"], Open),
+        (&["commit and chain"], Open),
+        (&["rollback and chain"], Open),
+        (&["release savepoint a"], Open),
+        (&["rollback to savepoint a"], Open),
+        (&["/* a */ commit"], Unsure),
+        (&["begin", "xa end 'a'"], Unsure),
+        (&["commit", "savepoint a"], TransactionState::None),
+        (&["/* a */ commit", "savepoint a"], Unsure),
+    ];
+    for before in STATES {
+        for (texts, due) in cases {
+            let mut watch = watch_in(before);
+            watch.begin(texts.iter().copied());
+            // Until the answer comes, it could be either.
+            assert_eq!(watch.state(), Unsure, "{:?}", texts);
+            watch.succeed(texts.iter().copied());
+            assert_eq!(watch.state(), due, "{:?} {:?}", before, texts);
+        }
+        for texts in [["select 1", "savepoint a"], ["create table a (id int)", "savepoint a"]] {
+            let mut watch = watch_in(before);
+            watch.begin(texts.into_iter());
+            assert_eq!(watch.state(), before, "{:?}", texts);
+            watch.succeed(texts.into_iter());
+            assert_eq!(watch.state(), before, "{:?}", texts);
+        }
+    }
+}
+
+/// A call that was cut or that failed.
+fn states_without_an_answer() {
+    for before in STATES {
+        for texts in [["begin", "select 1"], ["select 1", "rollback"], ["savepoint a", "release savepoint a"]] {
+            let mut watch = watch_in(before);
+            watch.begin(texts.into_iter());
+            assert_eq!(watch.state(), TransactionState::Unsure, "{:?}", texts);
+        }
+    }
+}
+
+fn states_by_the_driver() {
+    let mut watch = watch_in(TransactionState::None);
+    watch.doubt();
+    assert_eq!(watch.state(), TransactionState::None);
+    watch.settle(true);
+    watch.doubt();
+    assert_eq!(watch.state(), TransactionState::Unsure);
+    watch.doubt();
+    assert_eq!(watch.state(), TransactionState::Unsure);
+    watch.settle(false);
+    assert_eq!(watch.state(), TransactionState::None);
+
+    // MySQL ends the transaction at the change of the schema, and takes the savepoint all the same.
+    let texts = ["create table a (id int)", "savepoint a"];
+    let mut watch = watch_in(TransactionState::Open);
+    watch.begin(texts.into_iter());
+    watch.doubt();
+    watch.succeed(texts.into_iter());
+    assert_eq!(watch.state(), TransactionState::Unsure);
+}
+
+fn laws() {
+    let chained = TransactionEffect::Commit { is_chained: true };
+    assert!(holds_laws(&TransactionEffect::Begin, &TransactionEffect::Begin, &chained));
+    let [none, open, _] = STATES;
+    assert!(holds_laws(&none, &none, &open));
+    assert!(holds_laws(&watch_in(none), &watch_in(none), &watch_in(open)));
 }
