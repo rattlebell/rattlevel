@@ -111,6 +111,10 @@ where two values meet that belong to no column. A comparison with a column follo
 another one works as it is. A value that the character set of the column does not hold is an error there, such as an
 emoji beside a `latin1`.
 
+The mode refuses a query by `1055` that asks for a column which its groups do not decide. MySQL and PostgreSQL know that
+the primary key decides the whole row. MariaDB does not, so name each such column beside the key there:
+`group_by(("id", "votes"))`.
+
 **What a use of the connection leaves behind is gone with it**: what it set, its locks, its temporary tables, and its
 prepared statements. So a statement by itself is prepared each time, and one that repeats in a transaction or on the
 connection of `hold` once. Such a held connection sees no change of a column's character set on MySQL, whose kept
