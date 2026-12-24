@@ -1,0 +1,298 @@
+//! Factories: the rows they make in memory, the rows they write with what is related, and the values of a `Fake`.
+
+use rattlebell__rattlevel_database::{Database, Factory, Fake, Model};
+use rattlebell__rattlevel_http::{Error, Status};
+use rattlebell__rattlevel_query::{Dialect, PostgresParameter};
+
+use crate::database_tests::{changed, DIALECTS};
+use crate::lawful::holds_laws;
+use crate::rattlevel_database::models::fixture::{
+    at, bound, post, post_id, rows, tag, user, Comment, Post, PostTag, Tag, User,
+};
+use crate::rattlevel_database::support::{cell, failed, on_bench, statements, Bench};
+use crate::support::Steps;
+
+pub fn run() {
+    rows_in_memory();
+    changes_in_their_order();
+    a_row_of_each_dialect();
+    a_key_of_the_program();
+    children();
+    children_of_children();
+    a_parent_that_is_there();
+    a_parent_for_all_rows();
+    a_parent_that_is_given();
+    attached_rows();
+    work_behind_each_row();
+    all_or_none();
+    values_of_a_seed();
+    names_and_texts();
+    numbers_and_choices();
+    times_and_keys();
+}
+
+pub fn users() -> Factory<User> {
+    Factory::new(|fake| User { id: 0, name: fake.name(), country: None })
+}
+
+pub fn posts() -> Factory<Post> {
+    Factory::new(|fake| Post { id: fake.uuid(), title: fake.words(4), votes: fake.number(0..=20), ..post(1) })
+}
+
+pub fn comments() -> Factory<Comment> {
+    Factory::new(|fake| Comment { id: 0, post_id: post_id(0), parent_id: None, text: fake.sentence(), votes: 0 })
+}
+
+pub fn tags() -> Factory<Tag> {
+    Factory::new(|fake| Tag { id: fake.ulid(), name: fake.word() })
+}
+
+/// The tables that got an insert, in their order.
+fn tables(bench: &Bench) -> Vec<String> {
+    let texts = bench.fake.texts();
+    let inserted = texts.iter().filter_map(|text| text.strip_prefix("insert into \""));
+    inserted.map(|text| text.split('"').next().unwrap().to_string()).collect()
+}
+
+fn rows_in_memory() {
+    let mut fake = Fake::from_seed(7);
+    let one = users().make(&mut fake);
+    assert_eq!((one.id, one.country.as_deref()), (0, None));
+    let many = posts().make_many(&mut fake, 3);
+    assert_eq!(many.len(), 3);
+    assert!(many[0].id != many[1].id && many[1].id != many[2].id);
+    assert!(posts().make_many(&mut fake, 0).is_empty());
+    // The same seed makes the same rows, and what is related is left alone.
+    let with_related = users().children(User::posts(), 2, posts());
+    assert_eq!(with_related.make(&mut Fake::from_seed(7)), one);
+}
+
+fn changes_in_their_order() {
+    let factory = users()
+        .state(|user| user.name = "User".to_string())
+        .sequence(|user, place| user.name.push_str(&format!(" {}", place)))
+        .state(|user| user.name.push('!'));
+    let names = |rows: Vec<User>| rows.into_iter().map(|user| user.name).collect::<Vec<String>>();
+    let mut fake = Fake::from_seed(1);
+    assert_eq!(names(factory.make_many(&mut fake, 2)), ["User 0!", "User 1!"]);
+    // The places count anew in each call, and a clone that goes on changes nothing in the first one.
+    let louder = factory.clone().state(|user| user.name.push('!'));
+    assert_eq!(names(louder.make_many(&mut fake, 1)), ["User 0!!"]);
+    assert_eq!(factory.make(&mut fake).name, "User 0!");
+}
+
+/// The server makes the key, so the insert leaves out the one that the factory names, also one of a `state`.
+fn a_row_of_each_dialect() {
+    for dialect in DIALECTS {
+        on_bench(dialect, |bench| async move {
+            if dialect == Dialect::MySql {
+                bench.fake.reply(changed(1).map(|answer| answer.with_inserted_key(3)));
+            }
+            bench.fake.reply(rows(&[user(3)]));
+            let factory = users().state(|user| user.id = 9);
+            let written = factory.create(&bench.database(), &mut Fake::from_seed(1)).await.unwrap();
+            assert_eq!(written, user(3));
+            let texts = bench.fake.texts();
+            let insert = texts.iter().find(|text| text.starts_with("insert into")).unwrap();
+            assert!(insert.contains("name") && insert.contains("country"), "{}", insert);
+            assert!(!insert.split(" values ").next().unwrap().contains("id"), "{}", insert);
+            assert_eq!(texts.last().unwrap(), "commit");
+        });
+    }
+}
+
+fn a_key_of_the_program() {
+    on_bench(Dialect::Postgres, |bench| async move {
+        bench.fake.reply(rows(&[post(1)]));
+        let factory = posts().state(|post| post.id = post_id(8));
+        factory.create(&bench.database(), &mut Fake::from_seed(1)).await.unwrap();
+        assert!(bound(&bench, 1).contains(&PostgresParameter::Uuid(post_id(8))));
+    });
+}
+
+fn children() {
+    on_bench(Dialect::Postgres, |bench| async move {
+        bench.fake.reply(rows(&[user(3)]));
+        bench.fake.reply(rows(&[post(1)]));
+        bench.fake.reply(rows(&[post(2)]));
+        // The key of the parent wins over the one that the factory of the children names.
+        let factory = users().children(User::posts(), 2, posts().state(|post| post.user_id = 5));
+        let written = factory.create(&bench.database(), &mut Fake::from_seed(1)).await.unwrap();
+        assert_eq!(written, user(3));
+        assert_eq!(tables(&bench), ["users", "posts", "posts"]);
+        for place in [2, 3] {
+            let values = bound(&bench, place);
+            assert!(values.contains(&PostgresParameter::Int8(3)) && !values.contains(&PostgresParameter::Int8(5)));
+        }
+        // One transaction holds them all.
+        assert_eq!(statements(&bench.fake).len(), 6);
+    });
+}
+
+fn children_of_children() {
+    on_bench(Dialect::Postgres, |bench| async move {
+        for _ in 0..2 {
+            bench.fake.reply(rows(&[user(3)]));
+            bench.fake.reply(rows(&[post(1)]));
+            bench.fake.reply(rows(&[crate::rattlevel_database::models::fixture::comment(1, 1)]));
+        }
+        let factory = users().children(User::posts(), 1, posts().children(Post::comments(), 1, comments()));
+        let written = factory.create_many(&bench.database(), &mut Fake::from_seed(1), 2).await.unwrap();
+        assert_eq!(written, [user(3), user(3)]);
+        assert_eq!(tables(&bench), ["users", "posts", "comments", "users", "posts", "comments"]);
+        assert!(bound(&bench, 3).contains(&PostgresParameter::Uuid(post_id(1))));
+    });
+}
+
+fn a_parent_that_is_there() {
+    on_bench(Dialect::Postgres, |bench| async move {
+        bench.fake.reply(rows(&[post(1)]));
+        bench.fake.reply(rows(&[post(2)]));
+        let factory = posts().parent(Post::author(), user(4));
+        let written = factory.create_many(&bench.database(), &mut Fake::from_seed(1), 2).await.unwrap();
+        assert_eq!(written, [post(1), post(2)]);
+        assert_eq!(tables(&bench), ["posts", "posts"]);
+        assert!([1, 2].iter().all(|place| bound(&bench, *place).contains(&PostgresParameter::Int8(4))));
+    });
+}
+
+fn a_parent_for_all_rows() {
+    on_bench(Dialect::Postgres, |bench| async move {
+        bench.fake.reply(rows(&[user(4)]));
+        bench.fake.reply(rows(&[post(1)]));
+        bench.fake.reply(rows(&[post(2)]));
+        let factory = posts().parent(Post::author(), users());
+        factory.create_many(&bench.database(), &mut Fake::from_seed(1), 2).await.unwrap();
+        assert_eq!(tables(&bench), ["users", "posts", "posts"]);
+        assert!([2, 3].iter().all(|place| bound(&bench, *place).contains(&PostgresParameter::Int8(4))));
+    });
+}
+
+/// The rows are the children of another factory by the same column, so their own parent is written for nobody.
+fn a_parent_that_is_given() {
+    on_bench(Dialect::Postgres, |bench| async move {
+        bench.fake.reply(rows(&[user(3)]));
+        bench.fake.reply(rows(&[post(1)]));
+        let with_author = posts().parent(Post::author(), users());
+        let factory = users().children(User::posts(), 1, with_author);
+        factory.create(&bench.database(), &mut Fake::from_seed(1)).await.unwrap();
+        assert_eq!(tables(&bench), ["users", "posts"]);
+    });
+}
+
+fn attached_rows() {
+    on_bench(Dialect::Postgres, |bench| async move {
+        bench.fake.reply(rows(&[post(1)]));
+        bench.fake.reply(rows(&[tag(1)]));
+        bench.fake.reply(rows(&[tag(2)]));
+        bench.fake.reply(cell("id", rattlebell__rattlevel_query::Value::Uuid(post_id(1))));
+        bench.fake.reply(rows::<PostTag>(&[]));
+        bench.fake.reply(changed(2));
+        let factory = posts().attached(Post::tags(), 2, tags());
+        assert_eq!(factory.create(&bench.database(), &mut Fake::from_seed(1)).await.unwrap(), post(1));
+        assert_eq!(tables(&bench), ["posts", "tags", "tags", "post_tag"]);
+    });
+}
+
+/// The work gets the row as it is stored and the transaction, at its place among what stands behind the row.
+fn work_behind_each_row() {
+    on_bench(Dialect::Postgres, |bench| async move {
+        for number in 1..=2 {
+            bench.fake.reply(rows(&[user(number)]));
+            bench.fake.reply(changed(1));
+            bench.fake.reply(rows(&[post(1)]));
+        }
+        let steps = Steps::new();
+        let heard = steps.clone();
+        let factory = users()
+            .after_create(move |database: Database, user: User| {
+                let steps = heard.clone();
+                async move {
+                    steps.add(&user.name);
+                    User::query().filter(User::id().eq(user.id)).delete(&database).await?;
+                    Ok(())
+                }
+            })
+            .children(User::posts(), 1, posts());
+        factory.create_many(&bench.database(), &mut Fake::from_seed(1), 2).await.unwrap();
+        assert_eq!(steps.take(), ["User 1", "User 2"]);
+        let texts = bench.fake.texts();
+        let words: Vec<&str> = texts.iter().map(|text| text.split(' ').next().unwrap()).collect();
+        let due = ["begin", "insert", "delete", "insert", "insert", "delete", "insert", "select", "commit"];
+        assert_eq!(words, due);
+    });
+}
+
+fn all_or_none() {
+    on_bench(Dialect::Postgres, |bench| async move {
+        bench.fake.reply(rows(&[user(3)]));
+        bench.fake.reply(failed(rattlebell__rattlevel_database::FailureKind::ForeignKeyViolation));
+        let factory = users().children(User::posts(), 1, posts());
+        assert!(factory.create(&bench.database(), &mut Fake::from_seed(1)).await.is_err());
+        assert_eq!(bench.fake.texts().last().unwrap(), "rollback");
+        // The error of the work is that of the call.
+        bench.fake.reply(rows(&[user(3)]));
+        let refused = users().after_create(|_: Database, _: User| async { Err(Error::of(Status::CONFLICT)) });
+        let error = refused.create_many(&bench.database(), &mut Fake::from_seed(1), 2).await.err().unwrap();
+        assert_eq!(error.status(), Status::CONFLICT);
+        assert_eq!(bench.fake.texts().last().unwrap(), "rollback");
+    });
+}
+
+fn values_of_a_seed() {
+    let draw = |seed| {
+        let mut fake = Fake::from_seed(seed);
+        (fake.name(), fake.email(), fake.paragraph(), fake.uuid(), fake.time())
+    };
+    assert_eq!(draw(7), draw(7));
+    assert_ne!(draw(7), draw(8));
+    assert!(holds_laws(&Fake::from_seed(1), &Fake::from_seed(1), &{
+        let mut later = Fake::from_seed(1);
+        later.count();
+        later
+    }));
+}
+
+fn names_and_texts() {
+    let mut fake = Fake::from_seed(3);
+    for number in 1..=200 {
+        assert_eq!(fake.name().split(' ').count(), 2);
+        assert!(!fake.first_name().is_empty() && !fake.last_name().is_empty());
+        let email = fake.email();
+        assert!(email.ends_with(&format!(".{}@example.com", number)), "{}", email);
+        assert_eq!(email, email.to_lowercase());
+        assert_eq!(fake.words(3).split(' ').count(), 3);
+        let sentence = fake.sentence();
+        assert!(sentence.starts_with(|letter: char| letter.is_ascii_uppercase()) && sentence.ends_with('.'));
+        assert!((6..=12).contains(&sentence.split(' ').count()), "{}", sentence);
+        assert!((3..=6).contains(&fake.paragraph().matches('.').count()));
+    }
+    assert_eq!(fake.words(0), "");
+    assert_eq!(fake.count(), 201);
+}
+
+fn numbers_and_choices() {
+    let mut fake = Fake::from_seed(4);
+    let drawn: Vec<i64> = (0..200).map(|_| fake.number(-1..=1)).collect();
+    // Both ends come, and nothing beyond them.
+    assert!([-1, 0, 1].iter().all(|number| drawn.contains(number)));
+    assert!(drawn.iter().all(|number| (-1..=1).contains(number)));
+    assert_eq!((fake.number(5..=5), fake.number(5..=1)), (5, 5));
+    let far: Vec<i64> = (0..50).map(|_| fake.number(i64::MIN..=i64::MAX)).collect();
+    assert!(far.iter().any(|number| *number < 0) && far.iter().any(|number| *number > 0));
+    let chosen: Vec<&str> = (0..100).map(|_| fake.choice("a", ["b", "c"])).collect();
+    assert!(["a", "b", "c"].iter().all(|value| chosen.contains(value)));
+    assert_eq!(fake.choice("a", []), "a");
+}
+
+fn times_and_keys() {
+    let mut fake = Fake::from_seed(5);
+    for _ in 0..100 {
+        let time = fake.time();
+        assert!(time < at(0) && time.nanosecond() == 0);
+        let text = fake.uuid().to_string();
+        assert_eq!(&text[14..15], "4");
+        assert!(["8", "9", "a", "b"].contains(&&text[19..20]), "{}", text);
+        assert_eq!(fake.ulid().to_string().len(), 26);
+    }
+}
