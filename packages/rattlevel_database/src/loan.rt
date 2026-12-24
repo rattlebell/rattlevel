@@ -6,7 +6,7 @@
 //! keeps the connection until it is reset, and the pool lends it to nobody before.
 
 use std::future::Future;
-use std::ops::{Deref, DerefMut};
+use std::ops::DerefMut;
 use std::time::Duration;
 
 use beasync::time::timeout;
@@ -15,15 +15,15 @@ use rattlebell__rattlevel_app::Stopwatch;
 use rattlebell__rattlevel_query::Statement;
 
 use crate::caller::Caller;
-use crate::driver::{Answer, Connection, DriverError, FailureKind};
+use crate::driver::{Answer, Connection, DriverError, DriverFuture, FailureKind};
 use crate::error::DatabaseError;
 use crate::event::count_rows;
 use crate::step::TransactionStep;
 
-/// How long a call whose caller is gone may go on before it is cancelled.
+/// How long a call whose caller is gone, or the rest of its answer, may go on before it is cancelled.
 const GRACE_MILLIS: u64 = 100;
 
-/// How long the way back may take. A connection that takes longer is closed.
+/// How long a `Recovery` may take with all that belongs to it. A connection that takes longer is closed.
 const WAY_BACK_SECS: u64 = 5;
 
 /// A connection as its pool keeps it.
@@ -80,10 +80,32 @@ impl Loan {
         Ok(&mut *DerefMut::deref_mut(&mut **lent).connection)
     }
 
-    /// Whether the server ended the open transaction by itself.
+    /// Whether the server ended the open transaction by itself. Without an answer within the deadline the loan stays
+    /// cut, since nobody knows what is open.
     #[unconfined]
-    pub(crate) fn is_transaction_gone(&self) -> bool {
-        self.lent.as_ref().is_some_and(|lent| Deref::deref(&**lent).connection.is_transaction_gone())
+    pub(crate) async fn is_transaction_gone(&mut self, deadline: Option<Duration>) -> Result<bool, DriverError> {
+        let handle = self.handle.clone();
+        self.begin_call();
+        let Ok(connection) = self.connection() else {
+            return Err(DriverError::new(FailureKind::ConnectionLost));
+        };
+        let is_gone = within(&handle, deadline, connection.is_transaction_gone()).await.unwrap_or_else(Err)?;
+        self.end_call();
+        Ok(is_gone)
+    }
+
+    /// Ends what a reader left of an answer, and leaves the transaction as it is. Where that fails or takes too long,
+    /// the loan stays cut.
+    #[unconfined]
+    pub(crate) async fn end_left_answer(&mut self) {
+        let handle = self.handle.clone();
+        self.begin_call();
+        let Ok(connection) = self.connection() else {
+            return;
+        };
+        if within_way_back(&handle, end_left(&handle, connection, Recovery::Check)).await.is_ok() {
+            self.end_call();
+        }
     }
 
     /// Runs the statements within the deadline of the caller, and tells of it. An `Ok` has an answer for each.
@@ -156,22 +178,54 @@ impl Drop for Loan {
 #[unconfined]
 async fn give_back(handle: Handle, mut lent: Lent, is_cut: bool) {
     let kept = DerefMut::deref_mut(&mut *lent);
-    let way_back = reset(&handle, &mut *kept.connection, is_cut);
-    let outcome = timeout(&handle, Duration::from_secs(WAY_BACK_SECS), way_back).await;
-    kept.is_clean = matches!(outcome, Ok(Ok(())));
+    let connection = &mut *kept.connection;
+    let outcome = if is_cut {
+        within_way_back(&handle, end_left(&handle, connection, Recovery::Reset)).await
+    } else {
+        within_way_back(&handle, connection.reset()).await
+    };
+    kept.is_clean = outcome.is_ok();
     kept.idle = Stopwatch::start();
 }
 
-#[unconfined]
-async fn reset(handle: &Handle, connection: &mut dyn Connection, is_cut: bool) -> Result<(), DriverError> {
-    if is_cut {
-        // Most calls that were cut end by themselves a moment later, which spares the server the cancel.
-        if let Some(outcome) = within_grace(handle, connection.reset()).await {
-            return outcome;
-        }
-        if let Some(canceller) = connection.canceller() {
-            canceller.cancel().await?;
+/// The call that makes a connection ready for the next one, whatever the last one left. Both first take the rest of its
+/// answer.
+#[derive(Clone, Copy)]
+enum Recovery {
+    /// For another caller, who finds it as new.
+    Reset,
+    /// For the same session, whose transaction goes on.
+    Check,
+}
+
+impl Recovery {
+    #[unconfined]
+    fn run(self, connection: &mut dyn Connection) -> DriverFuture<'_, ()> {
+        match self {
+            Recovery::Reset => connection.reset(),
+            Recovery::Check => connection.check(),
         }
     }
-    connection.reset().await
+}
+
+/// Ends what a caller who is gone left on the connection, by a cancel where it does not end within the grace.
+#[unconfined]
+async fn end_left(handle: &Handle, connection: &mut dyn Connection, recovery: Recovery) -> Result<(), DriverError> {
+    // Most calls that were cut end by themselves a moment later, which spares the server the cancel.
+    if let Some(outcome) = within_grace(handle, recovery.run(connection)).await {
+        return outcome;
+    }
+    if let Some(canceller) = connection.canceller() {
+        canceller.cancel().await?;
+    }
+    recovery.run(connection).await
+}
+
+/// The outcome of a recovery, or the error of one that took too long.
+#[unconfined]
+async fn within_way_back<F: Future<Output = Result<(), DriverError>>>(
+    handle: &Handle,
+    recovery: F,
+) -> Result<(), DriverError> {
+    within(handle, Some(Duration::from_secs(WAY_BACK_SECS)), recovery).await.unwrap_or_else(Err)
 }
