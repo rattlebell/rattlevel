@@ -29,7 +29,8 @@ What an application can do without is a package of its own, which it adds:
 | Package                                                       | What it adds                    |
 | ------------------------------------------------------------- | ------------------------------- |
 | [`rattlevel_postgres`](packages/rattlevel_postgres/README.md) | the driver of PostgreSQL        |
-| `rattlevel_mysql`, `rattlevel_sqlite`                         | the driver of one database each |
+| [`rattlevel_mysql`](packages/rattlevel_mysql/README.md)       | the driver of MySQL and MariaDB |
+| `rattlevel_sqlite`                                            | the driver of SQLite            |
 | [`rattlevel_redis`](packages/rattlevel_redis/README.md)       | Redis and Valkey                |
 | [`rattlevel_mail`](packages/rattlevel_mail/README.md)         | mail                            |
 | `rattlevel_view`                                              | views, Vite, Inertia            |
