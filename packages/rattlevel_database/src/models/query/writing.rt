@@ -1,3 +1,108 @@
 #![dialect(Rust)]
 
 //! What a query of a model writes into the rows it finds.
+
+use rattlebell__rattlevel_http::Result as HttpResult;
+use rattlebell__rattlevel_query::{Assignment, Expr, IntoAssignments, Numeric, Operand, Query, ToValue};
+
+use crate::database::Database;
+use crate::models::moment::Moment;
+use crate::models::query::ModelQuery;
+use crate::models::soft_delete::SoftDelete;
+use crate::models::table_row::TableRow;
+use crate::models::written::touch;
+
+impl<M: TableRow> ModelQuery<M> {
+    /// Gives columns of every row their values, and gives how many rows there were:
+    /// `Post::query().filter(Post::votes().lt(0)).update(&database, Post::state().set(State::Draft)).await?`.
+    ///
+    /// The time of the last change goes with them, unless the changes name it. Changes without a column, as a request
+    /// for a change of some columns can bring them, ask nothing and give 0.
+    ///
+    /// This and the other calls that write by a query are one statement each. None of them reads a row, so none fires
+    /// an event of a model. A query without a condition writes every row that the scopes leave.
+    ///
+    /// No part of a query is dropped in silence: one that has no place in the statement is an internal error, and
+    /// nothing is written. That holds for groups, `distinct`, an offset, and a lock on every database, and for an order
+    /// and a limit on PostgreSQL and SQLite, and beside a join on MySQL and MariaDB. PostgreSQL and SQLite take no
+    /// outer join here, and SQLite no join in a delete. Where a join has no place, a condition with another query has:
+    /// `Post::user_id().is_in_query(..)`.
+    #[unconfined]
+    pub async fn update(&self, database: &Database, changes: impl IntoAssignments) -> HttpResult<u64> {
+        let query = self.to_query(database)?;
+        let changes = changes.into_assignments();
+        if changes.is_empty() {
+            return Ok(0);
+        }
+        write_changes::<M>(database, query, changes, &Moment::read()?).await
+    }
+
+    /// Adds `amount` to a number of every row. The database counts, so two calls at once lose nothing. NULL stays NULL.
+    #[unconfined]
+    pub async fn increment<T: Numeric + ToValue>(
+        &self,
+        database: &Database,
+        column: Expr<T>,
+        amount: impl Operand<T>,
+    ) -> HttpResult<u64> {
+        self.update(database, column.clone().set(column + amount)).await
+    }
+
+    /// Takes `amount` from a number of every row, as `increment` adds it.
+    #[unconfined]
+    pub async fn decrement<T: Numeric + ToValue>(
+        &self,
+        database: &Database,
+        column: Expr<T>,
+        amount: impl Operand<T>,
+    ) -> HttpResult<u64> {
+        self.update(database, column.clone().set(column - amount)).await
+    }
+
+    /// Deletes every row. One of a model with `SoftDelete` stays in the table with the time of its deletion, and a row
+    /// that `with_deleted` finds deleted already gets the new time.
+    #[unconfined]
+    pub async fn delete(&self, database: &Database) -> HttpResult<u64> {
+        let query = self.to_query(database)?;
+        let Some(deleted) = M::stamps().deleted else {
+            return Ok(database.run(&query.delete()).await?);
+        };
+        let moment = Moment::read()?;
+        write_changes::<M>(database, query, vec![deleted.set(moment.time())], &moment).await
+    }
+}
+
+impl<M: SoftDelete> ModelQuery<M> {
+    /// Brings back the deleted rows among those that the conditions of the query name. It needs no `only_deleted`.
+    #[unconfined]
+    pub async fn restore(&self, database: &Database) -> HttpResult<u64> {
+        let query = self.clone().only_deleted().to_query(database)?;
+        write_changes::<M>(database, query, vec![M::deleted_column().set(None)], &Moment::read()?).await
+    }
+
+    /// Removes every row from the table. The query finds the rows as every other one does, so those that are deleted
+    /// already only by `with_deleted` or `only_deleted`. This empties the bin of what has lain there for a month:
+    ///
+    /// ```
+    /// Post::query()
+    ///     .only_deleted()
+    ///     .filter(Post::deleted_at().lt(a_month_ago))
+    ///     .delete_for_good(&database)
+    ///     .await?;
+    /// ```
+    #[unconfined]
+    pub async fn delete_for_good(&self, database: &Database) -> HttpResult<u64> {
+        Ok(database.run(&self.to_query(database)?.delete()).await?)
+    }
+}
+
+/// Writes the changes and the time of the change into the rows of the query.
+#[unconfined]
+async fn write_changes<M: TableRow>(
+    database: &Database,
+    query: Query,
+    changes: Vec<Assignment>,
+    moment: &Moment,
+) -> HttpResult<u64> {
+    Ok(database.run(&query.update(touch::<M>(changes, moment))).await?)
+}
