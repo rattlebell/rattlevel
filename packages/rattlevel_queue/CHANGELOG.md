@@ -8,3 +8,4 @@ What changed for a user of `rattlebell__rattlevel_queue` in each release, the ne
 
 - add the package rattlebell__rattlevel_queue (#60)
 - call functions and dispatch jobs at set times, by a schedule (#61)
+- wait no shorter than the pause of the job where a service names a shorter one, and show no payload in a `Debug` (#65)

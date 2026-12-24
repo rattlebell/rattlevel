@@ -210,14 +210,15 @@ number of them share a store.
 | gave `Outcome::Again(pause)` | comes again after the pause, and the attempt counts, but no error |
 | gave `Outcome::NotNow(pause)` | comes again after the pause, as if there had been no attempt |
 | gave an `Err` | comes again after the pause of its options, and counts as an error |
-| gave an `Err` with a `Retry` | the same after the pause that it names, or fails at once by `Retry::Never` |
+| gave an `Err` with a `Retry` | the same, no sooner than after the pause that it names, or fails at once by `Retry::Never` |
 | was not done within the deadline | was dropped at its `await`, which counts as an error |
 | ended with its process | comes again once the lease is over, and the attempt counts |
 | was cut by the stop of the worker | comes again at once, as if there had been no attempt |
 
 It fails once no further attempt may begin: after so many attempts, after so many errors, or behind the window. The
 first attempt always begins, however late. `Retry` is that of `rattlevel_app`, so an error of a mail or of an HTTP
-client says by itself whether another try makes sense.
+client says by itself whether another try makes sense. The pause that a service names is the least one: a short one that
+it names each time would else use up all attempts within seconds.
 
 A job that failed with the text of a limit alone, such as `it had 3 attempts and may have 3`, never told an error. Most
 likely its worker died within it each time, or no worker had a place for it before its window was over.
@@ -256,8 +257,8 @@ The log gets one line for each attempt, under the target `queue`: the name of th
 attempt, its queue, how long it took, and the error where it had one. It is `Info` where the attempt went well, `Warn`
 where the job comes again after an error, and `Error` where it failed.
 
-**No error, no line, and no list of failed jobs shows a payload**, since it can be personal. The error is what
-`Error::log_text` gives, 4000 bytes at most. So a handler puts nothing personal into an error either.
+**No error, no line, no list of failed jobs, and no `Debug` shows a payload**, since it can be personal. The error is
+what `Error::log_text` gives, 4000 bytes at most. So a handler puts nothing personal into an error either.
 
 **What stands in a store is hostile**, since somebody else may write there. A payload is bounded in its size, by
 `QueueSettings::max_payload`, and its nesting, 64 deep, before a job is made of it. A row that does not read is a failed
@@ -388,7 +389,8 @@ Jobs::new().on(send_invoice).join(rattlevel_mail::jobs())
 
 `Queue`, `QueueSettings`, `Jobs`, `JobHandler`, `Queued`, `Worker`, `Dispatch`, `Schedule`, `Entry`, `Scheduler`, the
 stores, and `TestClock` hold closures, connections, an error, or what a test changes, so they are no values and have
-neither a comparison nor a `Debug`. The `Debug` of `NewJob` and `ClaimedJob` shows the payload, so neither belongs into a log.
+neither a comparison nor a `Debug`. That of `NewJob` and `ClaimedJob` leaves the payload out, so a test that has to show
+one prints the field.
 
 ## The tables
 
