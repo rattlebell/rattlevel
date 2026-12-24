@@ -7,7 +7,7 @@ use std::time::Duration;
 use beasync::{join, Handle};
 use rattlebell__datetime::DateTime;
 use rattlebell__rattlevel_app::{Log, Retry, Services, StoreFuture};
-use rattlebell__rattlevel_http::{Error, Result};
+use rattlebell__rattlevel_http::{BoxedIn, Error, Result};
 use rattlebell__rattlevel_queue::{
     JobId, Jobs, KeptRun, KeptSignal, KeptStep, MemoryRuns, NewRun, OpenTurn, Queue, Run, RunEnd, RunId, RunState,
     Runs, StepOptions, TestClock, Turn, UndoReason, WorkerSettings, Workflow, WorkflowStore, Workflows,
@@ -16,7 +16,7 @@ use rattlebell__serialize::{Deserialize, Serialize};
 
 use crate::rattlevel_queue::support::start;
 use crate::rattlevel_queue::workplace::{Moody, Place, Stage};
-use crate::support::{service_of, wait_for_ever};
+use crate::support::{service_of, until, wait_for_ever};
 
 /// A workflow that does what its acts say, each a word, a name, and a number, such as `sleep night 3600`. Its output is
 /// what its steps gave, with a blank between them.
@@ -43,7 +43,7 @@ async fn undo(stage: Stage, name: String, failures: usize) -> Result<()> {
     act(stage, format!("undo-{}", name), failures).await.map(|_| ())
 }
 
-pub async fn perform(
+pub async fn play_script(
     script: Script,
     run: Run,
     stage: Stage,
@@ -56,7 +56,10 @@ pub async fn perform(
         let words: Vec<&str> = line.split(' ').collect();
         let (name, count) = (words[1], words.get(2).map_or(0, |count| count.parse::<u64>().unwrap()));
         let (seconds, plain) = (Duration::from_secs(count), || act(stage.clone(), name.to_string(), 0));
-        let gone = |retry| Err::<String, Error>(Error::internal("the shop is gone").with_extension(retry));
+        let gone = |retry| {
+            stage.steps.add(name);
+            Err::<String, Error>(Error::internal("the shop is gone").with_extension(retry))
+        };
         match words[0] {
             "out" => stage.steps.add(&format!("out-{}", name)),
             "do" => told.push(run.step(name, plain).await?),
@@ -87,21 +90,32 @@ pub async fn perform(
                 };
                 run.step(name, move_clock).await?;
             }
+            // Outside of a step, so in each turn. In the second one the time passes, and the signal comes.
+            "slip" => {
+                stage.steps.add("slip");
+                if stage.steps.count() == 2 {
+                    clock.move_by(seconds);
+                    runs.signal(run.id(), name, &String::from("slipped")).await?;
+                }
+            }
             "cancel" => {
                 let (held, own) = (stage.clone(), name.to_string());
                 let options = StepOptions::new().undo(move || undo(held, own, 0));
                 run.step_with(name, options, || async { runs.cancel(run.id()).await }).await?;
             }
             "steal" => {
-                let (own, version) = (Script::NAME.to_string(), Script::VERSION);
-                let thief = NewRun { id: run.id(), name: own, version, started_at: clock.now() };
-                run.step(name, || async { store.memory.open_turn(&thief).await.map(|open| open.turn.number) }).await?;
+                run.step(name, || async { store.memory.open_turn(run.id()).await.map(|open| open.is_some()) }).await?;
             }
             "big" => {
-                run.step(name, || async { Ok("a".repeat(1 << 20)) }).await?;
+                run.step(name, || async { plain().await.map(|_| "a".repeat(1 << 20)) }).await?;
             }
             "sleep" => run.sleep(name, seconds).await?,
             "until" => run.sleep_until(name, after(count)).await?,
+            "past" => {
+                let time = after(count);
+                let past = DateTime::from_unix(time.unix_seconds(), time.nanosecond() + 500).unwrap();
+                run.sleep_until(name, past).await?;
+            }
             "signal" => told.push(run.signal::<String>(name).await?),
             "number" => told.push(run.signal::<u64>(name).await?.to_string()),
             "within" => {
@@ -129,11 +143,20 @@ pub fn after(seconds: u64) -> DateTime {
     clock.now()
 }
 
-/// A `MemoryRuns` that refuses the next call of a method where a test says so. A step is refused behind its work.
+/// A call that a `Wavering` can refuse.
+#[derive(Clone, Copy, PartialEq)]
+pub enum Call {
+    Begin,
+    KeepStep,
+    Undo,
+    End,
+}
+
+/// A `MemoryRuns` that refuses the next call of a kind where a test says so. A step is refused behind its work.
 #[derive(Clone)]
 pub struct Wavering {
     pub memory: MemoryRuns,
-    refused: Arc<Mutex<Vec<&'static str>>>,
+    refused: Arc<Mutex<Vec<Call>>>,
 }
 
 impl Wavering {
@@ -141,13 +164,13 @@ impl Wavering {
         Wavering { memory: MemoryRuns::new(), refused: Arc::new(Mutex::new(Vec::new())) }
     }
 
-    pub fn refuse(&self, method: &'static str) {
-        self.refused.lock().unwrap().push(method);
+    pub fn refuse(&self, call: Call) {
+        self.refused.lock().unwrap().push(call);
     }
 
-    fn check(&self, method: &str) -> Result<()> {
+    fn check(&self, call: Call) -> Result<()> {
         let mut refused = self.refused.lock().unwrap();
-        match refused.iter().position(|name| *name == method) {
+        match refused.iter().position(|other| *other == call) {
             Some(index) => {
                 refused.remove(index);
                 Err(Error::internal("the store of the runs is away"))
@@ -160,18 +183,18 @@ impl Wavering {
 impl WorkflowStore for Wavering {
     fn begin<'a>(&'a self, run: &'a NewRun) -> StoreFuture<'a, ()> {
         Box::pin(async move {
-            self.check("begin")?;
+            self.check(Call::Begin)?;
             self.memory.begin(run).await
         })
     }
 
-    fn open_turn<'a>(&'a self, run: &'a NewRun) -> StoreFuture<'a, OpenTurn> {
-        self.memory.open_turn(run)
+    fn open_turn(&self, id: JobId) -> StoreFuture<'_, Option<OpenTurn>> {
+        self.memory.open_turn(id)
     }
 
     fn keep_step<'a>(&'a self, turn: Turn, step: &'a KeptStep) -> StoreFuture<'a, bool> {
         Box::pin(async move {
-            self.check("keep_step")?;
+            self.check(Call::KeepStep)?;
             self.memory.keep_step(turn, step).await
         })
     }
@@ -181,12 +204,15 @@ impl WorkflowStore for Wavering {
     }
 
     fn undo<'a>(&'a self, id: JobId, reason: &'a UndoReason) -> StoreFuture<'a, Option<Turn>> {
-        self.memory.undo(id, reason)
+        Box::pin(async move {
+            self.check(Call::Undo)?;
+            self.memory.undo(id, reason).await
+        })
     }
 
     fn end<'a>(&'a self, turn: Turn, end: &'a RunEnd, now: DateTime) -> StoreFuture<'a, bool> {
         Box::pin(async move {
-            self.check("end")?;
+            self.check(Call::End)?;
             self.memory.end(turn, end, now).await
         })
     }
@@ -205,7 +231,7 @@ impl WorkflowStore for Wavering {
 }
 
 pub fn workflows() -> Workflows {
-    Workflows::new().on(perform)
+    Workflows::new().on(play_script)
 }
 
 pub async fn open_runs(store: Wavering, queue: Queue, log: Log) -> Result<Runs> {
@@ -264,20 +290,38 @@ impl Hall {
         self.work().await
     }
 
+    /// Works until the one run that has begun is over, and awaits the future while its first step stands at the gate.
+    pub async fn work_through_gate(&self, meanwhile: BoxedIn<'_, ()>) {
+        let (place, working) = (&self.place, self.place.work());
+        until(&place.handle, "the step at the gate", || place.steps.count() == 1).await;
+        meanwhile.await;
+        place.gate.open(1);
+        until(&place.handle, "the end of the run", || !place.lines_with("the job is done").is_empty()).await;
+        place.stop(working).await;
+    }
+
     pub async fn state(&self, id: RunId) -> RunState {
         self.runs.find(id).await.unwrap().unwrap()
     }
 
+    /// How the run ended.
+    pub async fn end(&self, id: RunId) -> RunEnd {
+        match self.state(id).await {
+            RunState::Ended { end, .. } => end,
+            other => panic!("the run has not ended: {:?}", other),
+        }
+    }
+
     /// The error of a run that failed, with `ID` for its id.
     pub async fn error(&self, id: RunId) -> String {
-        match self.state(id).await {
-            RunState::Failed(error) => error.replace(&id.to_string(), "ID"),
+        match self.end(id).await {
+            RunEnd::Failed(error) => error.replace(&id.to_string(), "ID"),
             other => panic!("the run has not failed: {:?}", other),
         }
     }
 }
 
-/// The state of a run whose steps gave this.
-pub fn done(output: &str) -> RunState {
-    RunState::Done(format!("{:?}", output))
+/// The end of a run whose steps gave this.
+pub fn done(output: &str) -> RunEnd {
+    RunEnd::Done(format!("{:?}", output))
 }

@@ -13,6 +13,7 @@ use beasync::Handle;
 use rattlebell__datetime::DateTime;
 use rattlebell__rattlevel_app::Backoff;
 use rattlebell__rattlevel_http::{Boxed, Error, Result};
+use rattlebell__rattlevel_query::cut_instant;
 use rattlebell__serialize::{Deserialize, Serialize};
 
 use crate::clock::later;
@@ -21,7 +22,7 @@ use crate::tries::Tries;
 use crate::verdict::Attempted;
 use crate::workflow::keeper::{Keeper, Word};
 use crate::workflow::limits::{check_step_count, check_step_name};
-use crate::workflow::replay::{meet_wait, meet_work, MetWait, MetWork, UNDO_PREFIX};
+use crate::workflow::replay::{meet_wait, meet_work, Awaited, MetWait, MetWork, UNDO_PREFIX};
 use crate::workflow::runs::RunId;
 use crate::workflow::store::{KeptSignal, KeptStep, OpenTurn};
 
@@ -232,6 +233,7 @@ impl Run {
                 }
             }
             MetWork::Pause(pause) => return self.leave(Word::GoOn(pause)).await,
+            MetWork::Failed(error) => return self.leave(Word::of_failed_step(name, &error)).await,
             MetWork::Stop => return self.leave(Word::Stopped).await,
             MetWork::Changed => return Err(self.refuse(name, "was a wait when it was met first")),
         };
@@ -246,7 +248,7 @@ impl Run {
     #[unconfined]
     pub async fn sleep(&self, name: &str, duration: Duration) -> Result<()> {
         let now = self.now().await;
-        self.wait(name, Some(later(now, duration)), false).await?;
+        self.wait(name, Some(later(now, duration)), Awaited::Time).await?;
         Ok(())
     }
 
@@ -254,7 +256,8 @@ impl Run {
     /// counts, whatever a later one says.
     #[unconfined]
     pub async fn sleep_until(&self, name: &str, time: DateTime) -> Result<()> {
-        self.wait(name, Some(time), false).await?;
+        // The clock of a queue shows whole microseconds, so it would never come to a time between two of them.
+        self.wait(name, Some(cut_instant(time)), Awaited::Time).await?;
         Ok(())
     }
 
@@ -268,8 +271,11 @@ impl Run {
         }
     }
 
-    /// The same for so long at most, and `None` once that time is over. The answer is kept, so a signal that comes later
-    /// changes nothing.
+    /// The same for so long at most, and `None` where the signal is not there once that time is over. The answer is
+    /// kept, so a signal that comes later changes nothing.
+    ///
+    /// A `None` takes another turn, also for `Duration::ZERO`, so that no signal is missed that came while an earlier
+    /// step ran.
     #[unconfined]
     pub async fn signal_within<T: Deserialize + Send + 'static>(
         &self,
@@ -287,7 +293,8 @@ impl Run {
         until: Option<DateTime>,
     ) -> Result<Option<T>> {
         let value = self.book().signals.remove(name);
-        if !self.wait(name, until, value.is_some()).await? {
+        let awaited = Awaited::Signal { is_there: value.is_some(), began_at: self.shared.keeper.began_at };
+        if !self.wait(name, until, awaited).await? {
             return Ok(None);
         }
         let value = value.ok_or_else(|| self.refuse(name, "was a signal that is not there any more"))?;
@@ -297,11 +304,11 @@ impl Run {
 
     /// Ends the turn unless the wait is over, and tells whether it got its signal.
     #[unconfined]
-    async fn wait(&self, name: &str, until: Option<DateTime>, is_signalled: bool) -> Result<bool> {
+    async fn wait(&self, name: &str, until: Option<DateTime>, awaited: Awaited) -> Result<bool> {
         let (_under_way, kept) = self.begin(name, false)?;
         let now = self.now().await;
         let keeper = &self.shared.keeper;
-        let word = match meet_wait(kept.as_ref(), self.shared.is_undone, until, is_signalled, now) {
+        let word = match meet_wait(kept.as_ref(), self.shared.is_undone, until, awaited, now) {
             MetWait::Over { is_signalled } => return Ok(is_signalled),
             MetWait::Ends { is_signalled } => match keeper.end_wait(name, is_signalled, now).await {
                 Ok(()) => return Ok(is_signalled),
@@ -335,6 +342,7 @@ impl Run {
             MetWork::Take(_) => return Ok(()),
             MetWork::Try(counts) => counts,
             MetWork::Pause(pause) => return Err(Word::GoOn(pause)),
+            MetWork::Failed(error) => return Err(Word::of_failed_step(&name, &error)),
             MetWork::Stop | MetWork::Changed => return Err(Word::Failed(format!("the step {:?} was a wait", name))),
         };
         // It takes no step itself.
