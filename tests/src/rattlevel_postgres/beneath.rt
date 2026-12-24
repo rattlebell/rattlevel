@@ -1,24 +1,78 @@
-//! What only PostgreSQL can, through the connection of the client beneath.
+//! The connection of the client beneath the driver of PostgreSQL: its answers to what every server is asked, and what
+//! it alone can.
 
 use std::time::Duration;
 
+use rattlebell__rattlevel_database::RawConnection;
 use rattlebell__rattlevel_postgres::rattlebell__postgres_async::{self as client, Channel, Heard};
 use rattlebell__rattlevel_postgres::{connection_of, PostgresConfig};
 
+use crate::database_tests::beneath::{OnRaw, ServerBeneath};
 use crate::database_tests::bench::{on_bench, on_one_connection, run as run_text, Bench};
 use crate::database_tests::server::TestServer;
 use crate::rattlevel_postgres::server::Connecting;
 use crate::rattlevel_postgres::support::login;
 use crate::support::soon;
 
+/// The key of the lock that the tests of every server take. `take_lock` writes it out.
+const LOCK: i64 = 42;
+
+pub fn beneath() -> ServerBeneath {
+    ServerBeneath {
+        run_script,
+        take_lock,
+        try_lock,
+        await_lock,
+        is_lock_free: "not exists (select from pg_locks where locktype = 'advisory')",
+        set_deadline,
+        is_too_late,
+        hangs_up: false,
+        nap: "select 'fine' from pg_sleep(0.3)",
+    }
+}
+
+fn run_script<'a>(raw: &'a mut RawConnection, script: &'a str) -> OnRaw<'a, ()> {
+    Box::pin(async move { connection_of(raw).unwrap().run_script(script).await.unwrap() })
+}
+
+/// By a statement, since the client gives up a lock of its own as soon as that is dropped.
+fn take_lock(raw: &mut RawConnection) -> OnRaw<'_, bool> {
+    Box::pin(async move {
+        let taking = "select 1 where pg_try_advisory_lock(42)";
+        connection_of(raw).unwrap().execute(taking, &[]).await.unwrap() == 1
+    })
+}
+
+fn try_lock(raw: &mut RawConnection) -> OnRaw<'_, bool> {
+    Box::pin(async move {
+        let lock = connection_of(raw).unwrap().try_advisory_lock(LOCK).await.unwrap();
+        lock.is_some()
+    })
+}
+
+fn await_lock(raw: &mut RawConnection) -> OnRaw<'_, ()> {
+    Box::pin(async move {
+        let lock = connection_of(raw).unwrap().advisory_lock(LOCK).await.unwrap();
+        lock.release().await.unwrap();
+    })
+}
+
+fn set_deadline(raw: &mut RawConnection, most: Duration) {
+    connection_of(raw).unwrap().set_call_deadline(most);
+}
+
+fn is_too_late<'a>(raw: &'a mut RawConnection, statement: &'a str) -> OnRaw<'a, bool> {
+    Box::pin(async move {
+        let outcome = connection_of(raw).unwrap().execute(statement, &[]).await;
+        matches!(outcome, Err(client::Error::TimedOut))
+    })
+}
+
 pub fn run(server: &TestServer) {
     on_one_connection(server, |bench| async move {
         copies(&bench).await;
-        open_transaction(&bench).await;
-        own_deadline(&bench).await;
         within_a_transaction(&bench).await;
     });
-    on_bench(server, |bench| async move { advisory_locks(&bench).await });
     listens(server);
 }
 
@@ -51,31 +105,6 @@ async fn copies(bench: &Bench) {
     assert_eq!(bench.number_of(&bench.database()).await, process);
 }
 
-/// A transaction that a program leaves open there is over with its use.
-async fn open_transaction(bench: &Bench) {
-    let mut raw = bench.database().raw().await.unwrap();
-    connection_of(&mut raw).unwrap().run_script("begin; delete from lines").await.unwrap();
-    raw.finish().await.unwrap();
-    assert_eq!(bench.ask("select count(*)::text from lines").await, "2");
-}
-
-/// The deadline that a program gives the connection there is gone with its use.
-async fn own_deadline(bench: &Bench) {
-    let process = bench.number_of(&bench.database()).await;
-    let mut raw = bench.database().raw().await.unwrap();
-    connection_of(&mut raw).unwrap().set_call_deadline(Duration::from_millis(20));
-    raw.finish().await.unwrap();
-    assert_eq!(bench.ask("select 'fine' from pg_sleep(0.1)").await, "fine");
-    assert_eq!(bench.number_of(&bench.database()).await, process);
-
-    let mut raw = bench.database().raw().await.unwrap();
-    let connection = connection_of(&mut raw).unwrap();
-    connection.set_call_deadline(Duration::from_millis(20));
-    assert!(matches!(connection.execute("select pg_sleep(600)", &[]).await, Err(client::Error::TimedOut)));
-    drop(raw);
-    assert_eq!(bench.ask("select 'fine'").await, "fine");
-}
-
 /// What runs there in a transaction belongs to it.
 async fn within_a_transaction(bench: &Bench) {
     let transaction = bench.database().begin().await.unwrap();
@@ -87,21 +116,6 @@ async fn within_a_transaction(bench: &Bench) {
     run_text(&transaction, "insert into lines values (4, 'four')").await;
     transaction.roll_back().await.unwrap();
     assert_eq!(bench.ask("select count(*)::text from lines").await, "2");
-}
-
-/// One connection has the lock and another one does not get it, until the use of the first one is over.
-async fn advisory_locks(bench: &Bench) {
-    let mut holder = bench.database().raw().await.unwrap();
-    let mut other = bench.database().raw().await.unwrap();
-    let lock = connection_of(&mut holder).unwrap().try_advisory_lock(42).await.unwrap();
-    assert!(lock.is_some());
-    assert!(connection_of(&mut other).unwrap().try_advisory_lock(42).await.unwrap().is_none());
-    drop(lock);
-    holder.finish().await.unwrap();
-    let lock = connection_of(&mut other).unwrap().advisory_lock(42).await.unwrap();
-    lock.release().await.unwrap();
-    other.finish().await.unwrap();
-    bench.until("the end of each lock", "not exists (select from pg_locks where locktype = 'advisory')").await;
 }
 
 /// The configuration of the application serves the client by itself too.
