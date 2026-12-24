@@ -130,8 +130,12 @@ These have no counterpart in `rattlebell/io`, whose packages stand alone. Here o
 
 ## The verified build
 
-CI holds every package, the test program, and each example to `bell check`, the verified build of bell. "Checking it on
-your machine" in the README says how to run it.
+CI holds every package, the tests of each package, and each example to `bell check`, the verified build of bell.
+"Checking it on your machine" in the README says how to run it.
+
+It takes the test program a package at a time, since the proofs of one crate are held in memory all at once. So what the
+tests of several packages share stands in a module of `tests/src/` that has not the name of a package, and such a module
+uses none that has.
 
 A library that is accepted can still leave each program that uses it without a verdict, since the build follows a
 program into every function it can reach. So a new form counts as accepted only once a program that calls it is.
@@ -229,8 +233,7 @@ rest. Beside them, the verified build has to accept the package: see "The verifi
 - The section of that version in `CHANGELOG.md`, which comes with the pull request that adds the package, once its number
   is known, so that the package stands on `main` ready for its release tag.
 - An example is a private program in `examples/<name>/`, with its own manifest and lock and the toolchain of
-  `tests/rattlebell.json`. `scripts/check.sh` builds it, and the verified build checks it. A second one needs a longer
-  limit of the job `verified-build` in `.github/workflows/ci.yml`.
+  `tests/rattlebell.json`. `scripts/check.sh` builds it, and the verified build checks it.
 
   **Differs:** with the argument `test` it checks itself, and `scripts/check.sh` runs it so. An example here is a whole
   application, and how to test one is a part of what it shows.
