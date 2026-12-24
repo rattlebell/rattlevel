@@ -8,14 +8,13 @@ mod memory;
 pub use memory::MemoryRecords;
 
 use std::fmt;
-use std::future::Future;
 use std::lang::rust::native::{Eq, Hash, Ord, PartialEq, PartialOrd};
 use std::str::FromStr;
 use std::sync::Arc;
 
 use rattlebell__hex as hex;
-use rattlebell__rattlevel_app::Log;
-use rattlebell__rattlevel_http::{impl_display, impl_fault, Boxed, Result};
+use rattlebell__rattlevel_app::{Log, StoreFuture};
+use rattlebell__rattlevel_http::{impl_display, impl_fault, Result};
 use rattlebell__serialize::{self as serialize, Deserialize, Serialize, Sink, Source};
 use rattlebell__sha2::{Digest, Sha256};
 
@@ -91,6 +90,15 @@ impl FromStr for RecordKind {
         }
         Ok(RecordKind { name: text.to_string() })
     }
+}
+
+/// Why the name that an application chose cannot stand behind the prefix as the kind of a record.
+pub(crate) fn check_kind_name(prefix: &str, name: &str) -> Result<(), String> {
+    if !name.is_empty() && [prefix, name].concat().parse::<RecordKind>().is_ok() {
+        return Ok(());
+    }
+    let most = MAX_KIND_LEN.saturating_sub(prefix.len());
+    Err(format!("{:?} is no name of 1 to {} lower-case letters, digits, and underscores", name, most))
 }
 
 /// Whose record it is: the name of the users an application has, and the id of one of them, such as `users:7`.
@@ -173,7 +181,7 @@ pub enum RecordFault {
 
 impl_display!(RecordFault {
     Id => "the id of a record is not 64 hexadecimal digits";
-    Kind => "the kind of a record is not 1 to 32 lower-case letters, digits, and underscores";
+    Kind => "the kind of a record is not 1 to {} lower-case letters, digits, and underscores", MAX_KIND_LEN;
     Owner => "the owner of a record is not a name and an id with a colon between them";
 });
 
@@ -258,24 +266,24 @@ impl fmt::Debug for Record {
 pub trait RecordStore: Send + Sync + 'static {
     /// The record of the id.
     #[unconfined]
-    fn find(&self, id: RecordId) -> impl Future<Output = Result<Option<Record>>> + Send;
+    fn find(&self, id: RecordId) -> StoreFuture<'_, Option<Record>>;
 
     /// Writes the record: a new one where its version is 1 and none has its id, and one in place of the version before
     /// it otherwise. `false` says that nothing was written, since another write came first.
     #[unconfined]
-    fn save(&self, record: Record) -> impl Future<Output = Result<bool>> + Send;
+    fn save(&self, record: Record) -> StoreFuture<'_, bool>;
 
     /// Removes the record of the id in this version alone. `false` says that there is none.
     #[unconfined]
-    fn remove(&self, id: RecordId, version: u64) -> impl Future<Output = Result<bool>> + Send;
+    fn remove(&self, id: RecordId, version: u64) -> StoreFuture<'_, bool>;
 
     /// Every record of the kind that belongs to the owner, in any order.
     #[unconfined]
-    fn list(&self, kind: RecordKind, owner: Owner) -> impl Future<Output = Result<Vec<Record>>> + Send;
+    fn list<'a>(&'a self, kind: &'a RecordKind, owner: &'a Owner) -> StoreFuture<'a, Vec<Record>>;
 
     /// Removes the records whose end is not after `now`, and gives how many they were.
     #[unconfined]
-    fn remove_ended(&self, now: UnixMillis) -> impl Future<Output = Result<u64>> + Send;
+    fn remove_ended(&self, now: UnixMillis) -> StoreFuture<'_, u64>;
 }
 
 /// The service that holds the store of an application, whatever its type is.
@@ -287,14 +295,14 @@ pub trait RecordStore: Send + Sync + 'static {
 /// A clone is cheap and names the same store.
 #[derive(Clone)]
 pub struct Records {
-    store: Arc<dyn AnyStore>,
+    store: Arc<dyn RecordStore>,
 }
 
 impl Records {
     /// The records of the store.
     #[unconfined]
     pub fn new<S: RecordStore>(store: S) -> Records {
-        Records { store: Arc::new(Shared(Arc::new(store))) }
+        Records { store: Arc::new(store) }
     }
 
     /// Records in the memory of this process, see `MemoryRecords`. They are gone once it ends.
@@ -314,57 +322,4 @@ pub async fn remove_ended_records(records: Records, log: Log) -> Result<()> {
     let count = records.store.remove_ended(now()?).await?;
     log.with("count", count).debug("removed ended records");
     Ok(())
-}
-
-/// A `RecordStore` without its type.
-trait AnyStore: Send + Sync {
-    #[unconfined]
-    fn find(&self, id: RecordId) -> Boxed<Result<Option<Record>>>;
-
-    #[unconfined]
-    fn save(&self, record: Record) -> Boxed<Result<bool>>;
-
-    #[unconfined]
-    fn remove(&self, id: RecordId, version: u64) -> Boxed<Result<bool>>;
-
-    #[unconfined]
-    fn list(&self, kind: RecordKind, owner: Owner) -> Boxed<Result<Vec<Record>>>;
-
-    #[unconfined]
-    fn remove_ended(&self, now: UnixMillis) -> Boxed<Result<u64>>;
-}
-
-/// A store that each of its futures holds, since a boxed one borrows nothing.
-struct Shared<S>(Arc<S>);
-
-impl<S: RecordStore> AnyStore for Shared<S> {
-    #[unconfined]
-    fn find(&self, id: RecordId) -> Boxed<Result<Option<Record>>> {
-        let store = self.0.clone();
-        Box::pin(async move { store.find(id).await })
-    }
-
-    #[unconfined]
-    fn save(&self, record: Record) -> Boxed<Result<bool>> {
-        let store = self.0.clone();
-        Box::pin(async move { store.save(record).await })
-    }
-
-    #[unconfined]
-    fn remove(&self, id: RecordId, version: u64) -> Boxed<Result<bool>> {
-        let store = self.0.clone();
-        Box::pin(async move { store.remove(id, version).await })
-    }
-
-    #[unconfined]
-    fn list(&self, kind: RecordKind, owner: Owner) -> Boxed<Result<Vec<Record>>> {
-        let store = self.0.clone();
-        Box::pin(async move { store.list(kind, owner).await })
-    }
-
-    #[unconfined]
-    fn remove_ended(&self, now: UnixMillis) -> Boxed<Result<u64>> {
-        let store = self.0.clone();
-        Box::pin(async move { store.remove_ended(now).await })
-    }
 }

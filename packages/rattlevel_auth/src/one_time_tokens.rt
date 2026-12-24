@@ -2,15 +2,24 @@
 
 //! Tokens that are good once, for a link in a mail: for a new password, and for whatever else an application checks.
 
+use std::lang::rust::native::{Eq, Hash, Ord, PartialEq, PartialOrd};
+use std::marker::PhantomData;
 use std::time::Duration;
 
 use rattlebell__rattlevel_app::Service;
 use rattlebell__rattlevel_http::{Extract, Request, Result, RouteFacts};
+use rattlebell__serialize::{Deserialize, Error, Serialize, Sink, Source};
 
-use crate::once_ledger::{Good, OnceLedger};
+use crate::clock::now;
 use crate::passwords::Passwords;
-use crate::records::Records;
-use crate::users::{replace_stamp, Account, Users};
+use crate::reasons::tell_all;
+use crate::records::ledger::{Held, Ledger};
+use crate::records::{check_kind_name, Records};
+use crate::secret::SecretBytes;
+use crate::users::{check_users, id_among, owner_of, replace_stamp, Account, Users};
+
+/// What stands before the name of a purpose in the kind of its records.
+const KIND_PREFIX: &str = "once_";
 
 /// How long a token for a new password is good.
 const RESET_SECONDS: u64 = 60 * 60;
@@ -18,16 +27,17 @@ const RESET_SECONDS: u64 = 60 * 60;
 /// The name of the tokens for a new password.
 const RESET_NAME: &str = "password_reset";
 
-/// What a token is for, and what of the user it rests on.
+/// What a token is for, what of the user it rests on, and what it carries.
 ///
 /// ```
-/// /// Shows that a mail address belongs to its customer.
-/// struct AddressCheck;
+/// /// Gives a customer another mail address, once a link in a mail to it was opened.
+/// struct AddressChange;
 ///
-/// impl OneTimePurpose for AddressCheck {
+/// impl OneTimePurpose for AddressChange {
 ///     type Users = Customers;
+///     type Carried = String;
 ///
-///     const NAME: &'static str = "address_check";
+///     const NAME: &'static str = "address_change";
 ///
 ///     fn state(customer: &Customer) -> String {
 ///         customer.mail.clone()
@@ -38,6 +48,10 @@ pub trait OneTimePurpose: Send + Sync + 'static {
     /// The kind of users who get such a token.
     type Users: Users;
 
+    /// What a token keeps for whoever redeems it, such as the new address that it proves, or `Nothing`. The store has
+    /// it as it is.
+    type Carried: Serialize + Deserialize + Send + Sync;
+
     /// The name, one of its own in the application, at most 27 lower-case letters, digits, and underscores. The name
     /// `password_reset` belongs to `PasswordResets`.
     const NAME: &'static str;
@@ -47,19 +61,40 @@ pub trait OneTimePurpose: Send + Sync + 'static {
     fn state(user: &<Self::Users as Users>::User) -> String;
 }
 
+/// What a token carries that says all by its purpose and its user.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Nothing;
+
+/// Writes a null.
+impl Serialize for Nothing {
+    fn serialize<K: Sink>(&self, sink: &mut K) -> Result<(), Error> {
+        sink.write_null()
+    }
+}
+
+/// Reads a null.
+impl Deserialize for Nothing {
+    fn deserialize<S: Source>(source: S) -> Result<Nothing, Error> {
+        if source.is_null() {
+            return Ok(Nothing);
+        }
+        Err(Error::custom("something stands where nothing is due"))
+    }
+}
+
 /// One of the users of a purpose.
 type UserOf<P> = <<P as OneTimePurpose>::Users as Users>::User;
 
 /// The tokens for one purpose, each of them good once.
 ///
 /// ```
-/// async fn send_check(SignedIn(customer): SignedIn<Customer>, checks: OneTimeTokens<AddressCheck>) -> … {
-///     let token = checks.issue(&customer, Duration::from_secs(86_400)).await?;
-///     // A mail to `customer.mail` with a link that holds the token.
+/// async fn ask_change(SignedIn(customer): SignedIn<Customer>, changes: OneTimeTokens<AddressChange>, …) -> … {
+///     let token = changes.issue(&customer, form.mail.clone(), Duration::from_secs(86_400)).await?;
+///     // A mail to `form.mail` with a link that holds the token.
 /// }
 ///
-/// async fn check_address(Path(token): Path<String>, checks: OneTimeTokens<AddressCheck>) -> … {
-///     let Some(customer) = checks.redeem(&token).await? else {
+/// async fn change_address(Path(token): Path<String>, changes: OneTimeTokens<AddressChange>) -> … {
+///     let Some((customer, mail)) = changes.redeem(&token).await? else {
 ///         // The link is not good, or not any more.
 ///     };
 /// }
@@ -67,48 +102,103 @@ type UserOf<P> = <<P as OneTimePurpose>::Users as Users>::User;
 ///
 /// It is an extractor over the services `Records` and the users of the purpose.
 pub struct OneTimeTokens<P: OneTimePurpose> {
-    tokens: OnceLedger<P::Users>,
+    users: P::Users,
+    ledger: Ledger<Issued<P::Carried>>,
+}
+
+/// What a record holds of a token, beside its secret and its owner.
+#[derive(Serialize, Deserialize)]
+struct Issued<C> {
+    /// The one of the user when the token was made, sealed by the token.
+    state: String,
+    carried: C,
 }
 
 impl<P: OneTimePurpose> OneTimeTokens<P> {
     /// A new token for the user, 43 characters of base64url. The ones from before stay good beside it.
     #[unconfined]
-    pub async fn issue(&self, user: &UserOf<P>, lifetime: Duration) -> Result<String> {
-        self.tokens.issue(user, lifetime).await
+    pub async fn issue(&self, user: &UserOf<P>, carried: P::Carried, lifetime: Duration) -> Result<String> {
+        let (secret, ends_at) = (SecretBytes::draw()?, now()?.after(lifetime));
+        let issued = Issued { state: secret.seal(&P::state(user)), carried };
+        self.ledger.insert(&secret, Some(owner_of(user)?), issued, ends_at).await?;
+        Ok(secret.to_text())
     }
 
-    /// The user of the token, which stays good, such as for the page with the form that will redeem it. `None` says
-    /// that it is none, was redeemed, is over, or rests on what is other by now, and not which of these.
+    /// The user of the token and what it carries. It stays good, such as for the page with the form that will redeem
+    /// it. `None` says that it is none, was redeemed, is over, or rests on what is other by now, and not which of
+    /// these.
     #[unconfined]
-    pub async fn find(&self, token: &str) -> Result<Option<UserOf<P>>> {
-        Ok(self.tokens.open(token).await?.map(|good| good.user))
+    pub async fn find(&self, token: &str) -> Result<Option<(UserOf<P>, P::Carried)>> {
+        Ok(self.open(token).await?.map(|(held, user)| (user, held.into_data().carried)))
     }
 
-    /// The user of the token, which is worth nothing from now on. `None` says what that of `find` does. Of two who
-    /// come with one token at once, one gets the user.
+    /// The same, and the token is worth nothing from now on. Of two who come with one token at once, one gets the user.
     #[unconfined]
-    pub async fn redeem(&self, token: &str) -> Result<Option<UserOf<P>>> {
-        let Some(Good { held, user }) = self.tokens.open(token).await? else {
+    pub async fn redeem(&self, token: &str) -> Result<Option<(UserOf<P>, P::Carried)>> {
+        let Some((held, user)) = self.open(token).await? else {
             return Ok(None);
         };
-        Ok(if held.remove().await? { Some(user) } else { None })
+        Ok(if held.remove().await? { Some((user, held.into_data().carried)) } else { None })
     }
+
+    /// The record of the token and its user, where it is good.
+    #[unconfined]
+    async fn open(&self, token: &str) -> Result<Option<(Held<Issued<P::Carried>>, UserOf<P>)>> {
+        let Some(secret) = SecretBytes::parse(token) else {
+            return Ok(None);
+        };
+        let Some(held) = self.ledger.find(&secret, now()?).await? else {
+            return Ok(None);
+        };
+        let Some(id) = id_among::<UserOf<P>>(held.owner()) else {
+            return Ok(None);
+        };
+        let user = self.users.find(&id).await?.filter(|user| secret.seal(&P::state(user)) == held.data().state);
+        Ok(user.map(|user| (held, user)))
+    }
+
+    fn new(users: P::Users, records: Records) -> Result<OneTimeTokens<P>> {
+        Ok(OneTimeTokens { users, ledger: Ledger::new(records, [KIND_PREFIX, P::NAME].concat().parse()?) })
+    }
+}
+
+/// Why no route has the tokens of the purpose, whoever its name belongs to.
+fn check_purpose<P: OneTimePurpose>(facts: &mut RouteFacts<'_>) -> Result<(), String> {
+    tell_all([
+        check_users::<P::Users>(facts),
+        <Service<Records>>::check(facts),
+        check_kind_name(KIND_PREFIX, P::NAME),
+    ])
 }
 
 impl<P: OneTimePurpose> Extract for OneTimeTokens<P> {
     fn check(facts: &mut RouteFacts<'_>) -> Result<(), String> {
-        <OnceLedger<P::Users>>::check(P::NAME, facts)?;
-        if P::NAME == RESET_NAME {
-            return Err(format!("the name {:?} belongs to `PasswordResets`", P::NAME));
-        }
-        Ok(())
+        let named = match P::NAME {
+            RESET_NAME => Err(format!("the name {:?} belongs to `PasswordResets`", RESET_NAME)),
+            _ => Ok(()),
+        };
+        tell_all([check_purpose::<P>(facts), named])
     }
 
     #[unconfined]
     async fn extract(request: &mut Request) -> Result<OneTimeTokens<P>> {
         let Service(users) = <Service<P::Users>>::extract(request).await?;
         let Service(records) = <Service<Records>>::extract(request).await?;
-        Ok(OneTimeTokens { tokens: OnceLedger::new(users, records, P::NAME, P::state)? })
+        OneTimeTokens::new(users, records)
+    }
+}
+
+/// The purpose of a token for a new password. It rests on the stamp, so each one ends with the first that is used.
+struct PasswordReset<U>(PhantomData<fn() -> U>);
+
+impl<U: Users> OneTimePurpose for PasswordReset<U> {
+    type Users = U;
+    type Carried = Nothing;
+
+    const NAME: &'static str = RESET_NAME;
+
+    fn state(user: &U::User) -> String {
+        user.credentials().stamp().as_str().to_string()
     }
 }
 
@@ -134,7 +224,7 @@ impl<P: OneTimePurpose> Extract for OneTimeTokens<P> {
 /// the first that is used, and with any other change of the password. It is an extractor over the services `U`,
 /// `Records`, and `Passwords`.
 pub struct PasswordResets<U: Users> {
-    tokens: OnceLedger<U>,
+    tokens: OneTimeTokens<PasswordReset<U>>,
     passwords: Passwords,
 }
 
@@ -142,28 +232,27 @@ impl<U: Users> PasswordResets<U> {
     /// A new token for the user.
     #[unconfined]
     pub async fn issue(&self, user: &U::User) -> Result<String> {
-        self.tokens.issue(user, Duration::from_secs(RESET_SECONDS)).await
+        self.tokens.issue(user, Nothing, Duration::from_secs(RESET_SECONDS)).await
     }
 
     /// The user of the token, which stays good, for the page that asks for the new password. `None` says that it is
     /// not good, or not any more.
     #[unconfined]
     pub async fn find(&self, token: &str) -> Result<Option<U::User>> {
-        Ok(self.tokens.open(token).await?.map(|good| good.user))
+        Ok(self.tokens.find(token).await?.map(|(user, Nothing)| user))
     }
 
     /// Gives the user of the token the password, and the user as it is then, or `None` where the token is not good.
-    /// Every browser of the user is signed out. A password that is refused leaves the token good.
+    /// Every browser of the user is signed out. The token stays good until the password is written, so also where that
+    /// is refused or fails.
     #[unconfined]
     pub async fn reset(&self, token: &str, password: &str) -> Result<Option<U::User>> {
-        let Some(Good { held, user }) = self.tokens.open(token).await? else {
+        let Some(user) = self.find(token).await? else {
             return Ok(None);
         };
         let password_hash = self.passwords.hash(password).await?;
-        if !held.remove().await? {
-            return Ok(None);
-        }
         let (id, credentials) = (user.id(), user.credentials());
+        // The new stamp ends the token, and of two at once it lets one through.
         match replace_stamp(&self.tokens.users, &id, credentials.stamp(), Some(password_hash)).await? {
             Some(_) => self.tokens.users.find(&id).await,
             None => Ok(None),
@@ -174,8 +263,7 @@ impl<U: Users> PasswordResets<U> {
 impl<U: Users> Extract for PasswordResets<U> {
     #[unconfined]
     fn check(facts: &mut RouteFacts<'_>) -> Result<(), String> {
-        <OnceLedger<U>>::check(RESET_NAME, facts)?;
-        <Service<Passwords>>::check(facts)
+        tell_all([check_purpose::<PasswordReset<U>>(facts), <Service<Passwords>>::check(facts)])
     }
 
     #[unconfined]
@@ -183,10 +271,6 @@ impl<U: Users> Extract for PasswordResets<U> {
         let Service(users) = <Service<U>>::extract(request).await?;
         let Service(records) = <Service<Records>>::extract(request).await?;
         let Service(passwords) = <Service<Passwords>>::extract(request).await?;
-        Ok(PasswordResets { tokens: OnceLedger::new(users, records, RESET_NAME, stamp_of::<U>)?, passwords })
+        Ok(PasswordResets { tokens: OneTimeTokens::new(users, records)?, passwords })
     }
-}
-
-fn stamp_of<U: Users>(user: &U::User) -> String {
-    user.credentials().stamp().as_str().to_string()
 }

@@ -2,21 +2,24 @@
 
 //! The cookie by which a browser stays signed in after its session has ended.
 //!
-//! It holds the secret of a series, which stays, and a token, which changes at each use. Two holders of one cookie
-//! cannot both use it: the second one comes with a token that was changed already, which shows the theft.
+//! It holds the secret of a series, which stays, and a token, which changes as the cookie is used. Two holders of one
+//! cookie cannot both go on with it: the second one comes with a token that was changed already, which shows the theft.
+
+mod series;
 
 use std::time::Duration;
 
-use rattlebell__cookie::SetCookie;
 use rattlebell__rattlevel_http::{Cookies, Result};
-use rattlebell__serialize::{Deserialize, Serialize};
 
 use crate::busy::{busy, MAX_TRIES};
 use crate::clock::UnixMillis;
 use crate::cookies::CookiePolicy;
 use crate::records::ledger::{Held, Ledger};
 use crate::records::{Owner, Records};
+use crate::remember::series::{Judged, Series};
 use crate::secret::SecretBytes;
+use crate::session::draft::SignIn;
+use crate::session::Session;
 use crate::users::{Account, Stamp};
 
 /// The kind of the records of the series.
@@ -25,30 +28,19 @@ const KIND: &str = "remember";
 /// How long a browser is remembered after its last use of the cookie.
 const LIFETIME_SECONDS: u64 = 30 * 24 * 60 * 60;
 
-/// How long the token from before a change is good, for the other requests that a browser sent at the same time.
-const GRACE_SECONDS: u64 = 60;
-
-/// The remembered browsers of one kind of users.
+/// By what the browser of one request is remembered, for one kind of users.
 pub(crate) struct Remembering {
     ledger: Ledger<Series>,
     /// The name of the cookie, without the prefix that its policy sets before it.
     cookie: String,
     policy: CookiePolicy,
+    /// The one beside which the cookie is set.
+    session: Session,
+    /// The cookie as the request brought it.
+    brought: Option<String>,
 }
 
-/// What a record holds of a series, beside its secret and its owner.
-#[derive(Clone, Serialize, Deserialize)]
-struct Series {
-    /// The digest of the token that is good now.
-    token: String,
-    /// The one under which that token follows the one before it, so that only whoever has the latter finds it again.
-    salt: SecretBytes,
-    changed_at: UnixMillis,
-    /// The one of the user when the series began.
-    stamp: Stamp,
-}
-
-/// The series that the cookie of a request names.
+/// The series that a cookie names.
 pub(crate) struct Remembered {
     held: Held<Series>,
     secret: SecretBytes,
@@ -57,68 +49,55 @@ pub(crate) struct Remembered {
 
 /// What came of the use of a cookie.
 pub(crate) enum Turn {
-    /// It was good, and this one takes its place.
-    Next(SetCookie),
+    /// It was good, and the browser gets the one that is good from now on.
+    Good,
     /// Its token was changed before, by somebody else.
     Stolen,
     /// The series ended in the meantime.
     Gone,
 }
 
-/// What a token is to its series.
-enum Judged {
-    Current,
-    /// It was the one until a moment ago, and this one follows it.
-    JustChanged(SecretBytes),
-    Stolen,
-}
-
 impl Remembering {
-    /// Those of the users of the type `A`, whose cookies go by the policy.
-    pub(crate) fn of<A: Account>(records: Records, policy: CookiePolicy) -> Result<Remembering> {
-        let cookie = ["remember_", A::NAME].concat();
-        Ok(Remembering { ledger: Ledger::new(records, KIND.parse()?), cookie, policy })
+    /// That of a browser that sent the cookies, for the users of the type `A`.
+    #[unconfined]
+    pub(crate) fn of<A: Account>(records: Records, session: &Session, cookies: &Cookies) -> Result<Remembering> {
+        let (cookie, policy) = (["remember_", A::NAME].concat(), session.cookie_policy()?);
+        let brought = cookies.get(&policy.full_name(&cookie)).map(|text| text.to_string());
+        let ledger = Ledger::new(records, KIND.parse()?);
+        Ok(Remembering { ledger, cookie, policy, session: session.clone(), brought })
     }
 
-    /// Begins a series for the owner, and gives its cookie.
+    /// Begins a series for whoever is signed in.
     #[unconfined]
-    pub(crate) async fn begin(&self, owner: Owner, stamp: Stamp, now: UnixMillis) -> Result<SetCookie> {
+    pub(crate) async fn begin(&self, sign_in: SignIn, now: UnixMillis) -> Result<()> {
         let (secret, token) = (SecretBytes::draw()?, SecretBytes::draw()?);
-        let series = Series { token: token.digest(), salt: SecretBytes::draw()?, changed_at: now, stamp };
-        self.ledger.insert(&secret, Some(owner), series, end_after(now)).await?;
-        self.write(&secret, &token)
+        let series = Series::begin(&token, sign_in.stamp);
+        self.ledger.insert(&secret, Some(sign_in.owner), series, end_after(now)).await?;
+        self.give(&secret, &token)
     }
 
-    /// The series that the request names, where it still stands.
+    /// The series of the browser, where it still stands.
     #[unconfined]
-    pub(crate) async fn find(&self, cookies: &Cookies, now: UnixMillis) -> Result<Option<Remembered>> {
-        let text = cookies.get(&self.policy.full_name(&self.cookie));
-        let secrets = text.and_then(|text| {
-            let (secret, token) = text.split_once('.')?;
-            Some((SecretBytes::parse(secret)?, SecretBytes::parse(token)?))
-        });
-        let Some((secret, token)) = secrets else {
-            return Ok(None);
-        };
-        let held = self.ledger.find(&secret, now).await?;
-        Ok(held.map(|held| Remembered { held, secret, token }))
+    pub(crate) async fn find(&self, now: UnixMillis) -> Result<Option<Remembered>> {
+        match self.current()? {
+            Some(text) => self.open(&text, now).await,
+            None => Ok(None),
+        }
     }
 
-    /// Changes the token of the series, for the browser that came with it.
+    /// Lets the browser that came with the series use its cookie.
     #[unconfined]
     pub(crate) async fn take_turn(&self, remembered: Remembered, now: UnixMillis) -> Result<Turn> {
         let Remembered { mut held, secret, token } = remembered;
         for _ in 0..MAX_TRIES {
-            match judge(held.data(), &token, now) {
-                Judged::JustChanged(next) => return Ok(Turn::Next(self.write(&secret, &next)?)),
+            match held.data().judge(&token, now) {
+                Judged::Recent(good) => return self.give(&secret, &good).map(|()| Turn::Good),
                 Judged::Stolen => return Ok(Turn::Stolen),
-                Judged::Current => {}
+                Judged::Due => {}
             }
-            let salt = SecretBytes::draw()?;
-            let next = token.follow(&salt);
-            let series = Series { token: next.digest(), salt, changed_at: now, stamp: held.data().stamp.clone() };
+            let (series, next) = held.data().change(&token, SecretBytes::draw()?, now);
             if held.replace(series, end_after(now)).await? {
-                return Ok(Turn::Next(self.write(&secret, &next)?));
+                return self.give(&secret, &next).map(|()| Turn::Good);
             }
             match held.find_again(now).await? {
                 Some(newer) => held = newer,
@@ -128,17 +107,45 @@ impl Remembering {
         Err(busy("other requests changed a remember token each time this one tried"))
     }
 
-    /// The change that takes the cookie away, where the request brought one.
-    pub(crate) fn removal(&self, cookies: &Cookies) -> Result<Option<SetCookie>> {
-        if cookies.get(&self.policy.full_name(&self.cookie)).is_none() {
+    /// Ends the series of the browser, and gives whose it was where this request is the one that ended it. The cookie
+    /// goes first, so that it goes also where the store fails.
+    #[unconfined]
+    pub(crate) async fn forget(&self, now: UnixMillis) -> Result<Option<Owner>> {
+        let Some(text) = self.current()? else {
             return Ok(None);
-        }
-        Ok(Some(self.policy.remove(&self.cookie)?))
+        };
+        self.session.set_cookie(self.policy.remove(&self.cookie)?)?;
+        let Some(remembered) = self.open(&text, now).await? else {
+            return Ok(None);
+        };
+        let owner = remembered.owner().cloned();
+        Ok(if remembered.remove(now).await? { owner } else { None })
     }
 
-    fn write(&self, secret: &SecretBytes, token: &SecretBytes) -> Result<SetCookie> {
+    /// The cookie that the browser has once the response is there: the one that this request set, or else the one that
+    /// it brought.
+    #[unconfined]
+    fn current(&self) -> Result<Option<String>> {
+        let set = self.session.cookie_set(&self.policy.full_name(&self.cookie))?;
+        Ok(set.or(self.brought.clone()).filter(|text| !text.is_empty()))
+    }
+
+    #[unconfined]
+    async fn open(&self, text: &str, now: UnixMillis) -> Result<Option<Remembered>> {
+        let secrets = text.split_once('.').and_then(|(secret, token)| {
+            Some((SecretBytes::parse(secret)?, SecretBytes::parse(token)?))
+        });
+        let Some((secret, token)) = secrets else {
+            return Ok(None);
+        };
+        let held = self.ledger.find(&secret, now).await?;
+        Ok(held.map(|held| Remembered { held, secret, token }))
+    }
+
+    #[unconfined]
+    fn give(&self, secret: &SecretBytes, token: &SecretBytes) -> Result<()> {
         let text = [secret.to_text(), token.to_text()].join(".");
-        Ok(self.policy.set(&self.cookie, &text, LIFETIME_SECONDS)?)
+        Ok(self.session.set_cookie(self.policy.set(&self.cookie, &text, LIFETIME_SECONDS)?)?)
     }
 }
 
@@ -150,25 +157,14 @@ impl Remembered {
 
     /// The stamp that the user has as long as the series is good.
     pub(crate) fn stamp(&self) -> &Stamp {
-        &self.held.data().stamp
+        self.held.data().stamp()
     }
 
-    /// Ends the series.
+    /// Ends the series. `false` says that it had ended already.
     #[unconfined]
-    pub(crate) async fn remove(self, now: UnixMillis) -> Result<()> {
+    pub(crate) async fn remove(self, now: UnixMillis) -> Result<bool> {
         self.held.remove_newest(now).await
     }
-}
-
-fn judge(series: &Series, token: &SecretBytes, now: UnixMillis) -> Judged {
-    if token.digest() == series.token {
-        return Judged::Current;
-    }
-    let next = token.follow(&series.salt);
-    if next.digest() == series.token && now < series.changed_at.after(Duration::from_secs(GRACE_SECONDS)) {
-        return Judged::JustChanged(next);
-    }
-    Judged::Stolen
 }
 
 fn end_after(now: UnixMillis) -> UnixMillis {

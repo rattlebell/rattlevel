@@ -1,175 +1,61 @@
 #![dialect(Rust)]
 
-//! The limit on the tries of a sign in, by name and by address.
+//! How often somebody guesses a password, by the account and by the address.
 
-use std::collections::{BTreeMap, BTreeSet};
-use std::sync::{Arc, Mutex};
+use std::net::IpAddr;
 use std::time::Duration;
 
-use rattlebell__rattlevel_http::{Error, Network, Result};
+use rattlebell__hex as hex;
+use rattlebell__rattlevel_app::{Limit, RateLimiter};
+use rattlebell__rattlevel_http::Result;
+use rattlebell__sha2::{Digest, Sha256};
 
-use crate::clock::UnixMillis;
 use crate::failure::SignInFailure;
-use crate::secret::SecretBytes;
 
-/// How many names and addresses are remembered at once.
-const MAX_KEYS: usize = 100_000;
+const MINUTE_SECONDS: u64 = 60;
 
-/// So many tries at once, and one more each time the interval is over.
-#[derive(Clone, Copy)]
-struct Rate {
-    count: u64,
-    interval_millis: u64,
+const HOUR_SECONDS: u64 = 60 * 60;
+
+/// For one account from one client, in a minute.
+const MAX_FROM_CLIENT: u32 = 5;
+
+/// From one client in a minute, whatever the accounts are.
+const MAX_OF_CLIENT: u32 = 60;
+
+/// For one account in an hour, wherever the tries come from.
+const MAX_OF_ACCOUNT: u32 = 100;
+
+/// A try at the password of an account, which was counted before anybody looks at it.
+pub(crate) struct Try {
+    /// The limits that the right password ends. That of the client is none of them, since a client with an account of
+    /// its own would empty it between two guesses at that of somebody else.
+    of_account: [Limit; 2],
 }
 
-/// 5 a minute for a name from one address.
-const NAME_FROM_ADDRESS: Rate = Rate { count: 5, interval_millis: 12_000 };
-
-/// 30 a minute from one address, whatever the names are.
-const ADDRESS: Rate = Rate { count: 30, interval_millis: 2_000 };
-
-/// 100 an hour for a name, wherever the tries come from.
-const NAME: Rate = Rate { count: 100, interval_millis: 36_000 };
-
-/// The service that bounds how often somebody guesses a password.
-///
-/// ```
-/// let services = Services::new().single(SignInLimits::start);
-/// ```
-///
-/// There are 5 tries a minute for a name from one address, 30 a minute from an address, and 100 an hour for a name from
-/// everywhere. An address of IPv6 counts by its first 64 bits, and names that differ in the case of their letters alone
-/// count as one. A try with the right password does not count.
-///
-/// The tries stand in the memory of this process, as hashes under a random key, and at most 100000 names and addresses
-/// at once. So each process of an application counts for itself.
-#[derive(Clone)]
-pub struct SignInLimits {
-    tries: Arc<Mutex<Tries>>,
-    /// What the names and the addresses are hashed under.
-    key: SecretBytes,
-}
-
-/// A try that was counted.
-pub(crate) struct Counted {
-    keys: [(Key, Rate); 3],
-}
-
-type Key = [u8; 32];
-
-impl SignInLimits {
-    /// The service without a try so far, for `Services::single`.
+impl Try {
+    /// Counts a try of the client at the account, or refuses it where there were too many.
+    ///
+    /// The account is whatever text names it, and may be one that a client sent. The store learns its hash alone, since
+    /// it may be a mail address.
     #[unconfined]
-    pub async fn start() -> Result<SignInLimits> {
-        Ok(SignInLimits { tries: Arc::new(Mutex::new(Tries::new(MAX_KEYS))), key: SecretBytes::draw()? })
+    pub(crate) async fn count(limiter: &RateLimiter, account: &str, client: IpAddr) -> Result<Try, SignInFailure> {
+        let account = hex::encode(&<Sha256 as Digest>::digest(account.as_bytes()));
+        let (minute, hour) = (Duration::from_secs(MINUTE_SECONDS), Duration::from_secs(HOUR_SECONDS));
+        let from_client =
+            Limit::new("password of an account from a client", MAX_FROM_CLIENT, minute).by(&account).by_client(client);
+        let of_client = Limit::new("passwords from a client", MAX_OF_CLIENT, minute).by_client(client);
+        let everywhere = Limit::new("password of an account", MAX_OF_ACCOUNT, hour).by(&account);
+        // The first that is exceeded ends the count, so a client that is refused uses up no try of the others.
+        let standing = limiter.take(&[from_client.clone(), of_client, everywhere.clone()]).await?;
+        if standing.is_exceeded() {
+            return Err(SignInFailure::TooMany { wait: standing.wait() });
+        }
+        Ok(Try { of_account: [from_client, everywhere] })
     }
 
-    /// Counts a try for the name from the client of that network, or refuses it where there were too many.
+    /// Forgets the tries at the account, since this one was the right password.
     #[unconfined]
-    pub(crate) fn count(&self, name: &str, client: Network, now: UnixMillis) -> Result<Counted, SignInFailure> {
-        // No network holds a blank, so no two of these texts are the same.
-        let (name, client) = (name.to_lowercase(), client.to_string());
-        let keys = [
-            (self.hash(&["both ", &client, " ", &name]), NAME_FROM_ADDRESS),
-            (self.hash(&["client ", &client]), ADDRESS),
-            (self.hash(&["name ", &name]), NAME),
-        ];
-        let mut tries = self.tries.lock().map_err(|_| Error::internal("the limits of the sign in are broken"))?;
-        match tries.count(&keys, now.as_u64()) {
-            Ok(()) => Ok(Counted { keys }),
-            Err(millis) => Err(SignInFailure::TooMany { wait: Duration::from_millis(millis) }),
-        }
-    }
-
-    /// Takes the try back, since it was the right one.
-    #[unconfined]
-    pub(crate) fn forgive(&self, counted: Counted) {
-        if let Ok(mut tries) = self.tries.lock() {
-            tries.forgive(&counted.keys);
-        }
-    }
-
-    fn hash(&self, parts: &[&str]) -> Key {
-        self.key.mac(parts.concat().as_bytes())
-    }
-}
-
-/// The time at which each key has all of its tries again. A key that has them all is forgotten.
-struct Tries {
-    free_at: BTreeMap<Key, u64>,
-    /// The same by the time, so that the ones that are over go first.
-    by_time: BTreeSet<(u64, Key)>,
-    max_keys: usize,
-}
-
-impl Tries {
-    fn new(max_keys: usize) -> Tries {
-        Tries { free_at: BTreeMap::new(), by_time: BTreeSet::new(), max_keys }
-    }
-
-    /// Counts one try for each of the keys, or for none of them and gives how many milliseconds to wait.
-    fn count(&mut self, keys: &[(Key, Rate)], now: u64) -> Result<(), u64> {
-        let mut wait = 0;
-        for (key, rate) in keys {
-            if let Err(millis) = rate.next(self.free_at.get(key).copied(), now) {
-                wait = millis.max(wait);
-            }
-        }
-        if wait > 0 {
-            return Err(wait);
-        }
-        self.forget_free(now);
-        for (key, rate) in keys {
-            if let Ok(free_at) = rate.next(self.free_at.get(key).copied(), now) {
-                self.set(*key, free_at);
-            }
-        }
-        Ok(())
-    }
-
-    fn forgive(&mut self, keys: &[(Key, Rate)]) {
-        for (key, rate) in keys {
-            if let Some(free_at) = self.free_at.get(key).copied() {
-                self.set(*key, free_at.saturating_sub(rate.interval_millis));
-            }
-        }
-    }
-
-    fn set(&mut self, key: Key, free_at: u64) {
-        if let Some(before) = self.free_at.insert(key, free_at) {
-            self.by_time.remove(&(before, key));
-        }
-        self.by_time.insert((free_at, key));
-        while self.free_at.len() > self.max_keys {
-            // The one that has its tries back first, so that a flood of names frees one that is guessed last.
-            let Some((_, key)) = self.by_time.pop_first() else {
-                return;
-            };
-            self.free_at.remove(&key);
-        }
-    }
-
-    fn forget_free(&mut self, now: u64) {
-        while let Some((free_at, key)) = self.by_time.first().copied() {
-            if free_at > now {
-                return;
-            }
-            self.by_time.remove(&(free_at, key));
-            self.free_at.remove(&key);
-        }
-    }
-}
-
-impl Rate {
-    /// When all tries are there again after one more at the time `now`, or how many milliseconds until there is one.
-    fn next(&self, free_at: Option<u64>, now: u64) -> Result<u64, u64> {
-        let full_at = now.saturating_add(self.count.saturating_mul(self.interval_millis));
-        // No try leads past `full_at`, so a later time comes from a clock that was set back since then.
-        let free_at = free_at.unwrap_or(now).clamp(now, full_at);
-        let next = free_at.saturating_add(self.interval_millis);
-        if next > full_at {
-            return Err(next.saturating_sub(full_at));
-        }
-        Ok(next)
+    pub(crate) async fn succeed(self, limiter: &RateLimiter) -> Result<()> {
+        limiter.forget(&self.of_account).await
     }
 }
