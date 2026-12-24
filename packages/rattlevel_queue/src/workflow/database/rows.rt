@@ -11,10 +11,10 @@ use crate::database::rows::{read_id, read_or_empty, read_time};
 use crate::id::JobId;
 use crate::tries::Counts;
 use crate::workflow::database::tables::{
-    CANCELLED, CANCELLING, DONE, FAILED, FAILING, OVER, RUNNING, WAITS, WAITS_UNTIL,
+    CANCELLED, CANCELLING, DONE, FAILED, FAILING, OVER, RETRIES, RUNNING, WAITS, WAITS_UNTIL,
 };
 use crate::workflow::limits::Load;
-use crate::workflow::store::{KeptRun, KeptSignal, KeptStep, NewRun, RunState, StepState, Turn, UndoReason};
+use crate::workflow::store::{KeptRun, KeptSignal, KeptStep, NewRun, RunEnd, RunState, StepState, Turn, UndoReason};
 
 /// A run with its last turn.
 pub(crate) struct StoredRun {
@@ -38,21 +38,32 @@ fn read_whole_run(row: &Row) -> Result<StoredRun, RowError> {
     let id = read_id(row)?;
     let begun =
         NewRun { id, name: row.get("name")?, version: row.get("version")?, started_at: row.get("started_at")? };
-    let state = read_run_state(row)?;
-    let ended_at = if state.has_ended() { Some(row.get::<DateTime>("ended_at")?) } else { None };
-    Ok(StoredRun { run: KeptRun { begun, state, ended_at }, turn: Turn { run: id, number: row.get("turn")? } })
+    let state = read_run_state(row, |column| row.get(column))?;
+    if state.has_ended() {
+        // The state has the start of 1970 where the time does not read.
+        row.get::<DateTime>("ended_at")?;
+    }
+    Ok(StoredRun { run: KeptRun { begun, state }, turn: Turn { run: id, number: row.get("turn")? } })
 }
 
-fn read_run_state(row: &Row) -> Result<RunState, RowError> {
-    Ok(match row.get::<String>("state")?.as_str() {
-        RUNNING => RunState::Running,
-        CANCELLING => RunState::Undoing(UndoReason::Cancelled),
-        FAILING => RunState::Undoing(UndoReason::Failed(row.get("error")?)),
-        DONE => RunState::Done(row.get("output")?),
-        FAILED => RunState::Failed(row.get("error")?),
-        CANCELLED => RunState::Cancelled,
+/// Where the run in the row is. `read_text` reads the output or the error that stands beside the word. An end whose
+/// time does not read is one at the start of 1970.
+fn read_run_state(row: &Row, read_text: impl Fn(&str) -> Result<String, RowError>) -> Result<RunState, RowError> {
+    let end = match row.get::<String>("state")?.as_str() {
+        RUNNING => return Ok(RunState::Running),
+        CANCELLING => return Ok(RunState::Undoing(UndoReason::Cancelled)),
+        FAILING => return Ok(RunState::Undoing(UndoReason::Failed(read_text("error")?))),
+        DONE => RunEnd::Done(read_text("output")?),
+        FAILED => RunEnd::Failed(read_text("error")?),
+        CANCELLED => RunEnd::Cancelled,
         _ => return Err(unknown_state(row, "the state of a run")),
-    })
+    };
+    Ok(RunState::Ended { end, at: read_time(row, "ended_at") })
+}
+
+/// The same with an empty text for one that does not read.
+fn read_shown_state(row: &Row) -> Result<RunState, RowError> {
+    read_run_state(row, |column| Ok(read_or_empty(row, column)))
 }
 
 /// The run in the row as a list shows it, whatever somebody wrote there, so that whoever looks at the list sees it.
@@ -61,20 +72,10 @@ pub(crate) fn show_run(row: &Row) -> Option<KeptRun> {
         id: read_id(row).ok()?,
         name: read_or_empty(row, "name"),
         version: read_or_empty(row, "version"),
-        started_at: read_time(row, "started_at")?,
+        started_at: read_time(row, "started_at"),
     };
-    let state = match read_word(row).as_str() {
-        FAILING => RunState::Undoing(UndoReason::Failed(read_or_empty(row, "error"))),
-        DONE => RunState::Done(read_or_empty(row, "output")),
-        FAILED => RunState::Failed(read_or_empty(row, "error")),
-        _ => read_run_state(row).unwrap_or_else(|error| RunState::Broken(error.to_string())),
-    };
-    let ended_at = if state.has_ended() { read_time(row, "ended_at") } else { None };
-    Some(KeptRun { begun, state, ended_at })
-}
-
-fn read_word(row: &Row) -> String {
-    read_or_empty(row, "state")
+    let state = read_shown_state(row).unwrap_or_else(|error| RunState::Broken(error.to_string()));
+    Some(KeptRun { begun, state })
 }
 
 /// Where a run is, for who has it undone, whatever somebody wrote into its row.
@@ -88,9 +89,10 @@ pub(crate) enum Standing {
 }
 
 pub(crate) fn read_standing(row: &Row) -> Standing {
-    match read_word(row).as_str() {
-        DONE | FAILED | CANCELLED => Standing::Ended { is_dated: row.get::<DateTime>("ended_at").is_ok() },
-        CANCELLING | FAILING if read_run_state(row).is_ok() => Standing::Undoing,
+    match read_shown_state(row) {
+        Ok(RunState::Ended { .. }) => Standing::Ended { is_dated: row.get::<DateTime>("ended_at").is_ok() },
+        // One whose reason does not read gets another one.
+        Ok(RunState::Undoing(_)) if read_run_state(row, |column| row.get(column)).is_ok() => Standing::Undoing,
         _ => Standing::Open,
     }
 }
@@ -115,7 +117,8 @@ fn read_whole_step(row: &Row) -> Result<KeptStep, RowError> {
             WAITS_UNTIL => {
                 StepState::Waits { since: row.get("waits_since")?, until: Some(row.get::<DateTime>("waits_until")?) }
             }
-            FAILED => StepState::Failed { error: row.get("error")?, until: row.get("waits_until")? },
+            RETRIES => StepState::Retries { error: row.get("error")?, until: row.get("waits_until")? },
+            FAILED => StepState::Failed { error: row.get("error")? },
             _ => return Err(unknown_state(row, "the state of a step")),
         },
     })

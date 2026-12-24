@@ -460,8 +460,8 @@ begins anew in each turn: behind a wait, behind a step that is tried again, and 
   either. The time counts from the first turn that came there.
 - **`run.signal::<T>(name)`** waits for what `runs.signal(id, name, &value)` sends, and `signal_within` for so long at
   most. A signal that comes before its wait is there at once. The first one of a name counts, and each further one
-  changes nothing, so it can be sent again after an `Err`. The answer of a wait is kept, so a signal that comes behind
-  the end of one changes nothing.
+  changes nothing, so it can be sent again after an `Err`. The answer of a wait is kept, so a signal that comes after a
+  `None` changes nothing.
 - **A run holds up to 1000 steps and 1000 signals**, and 32 MiB in all of them.
 
 **A run keeps its version.** A change of the order, the names, or the number of the steps would mislead the runs that
@@ -470,8 +470,8 @@ in `workflows()` until `workflow:list` shows none of its runs that is open. Wher
 `workflow.check-out.1` fails and the run stays open. It goes on by `queue:retry` once the function is back.
 
 **An `Err` of the function, or a step that failed for good, undoes the run**, and so does `runs.cancel(id)`. The undo of
-each finished step runs, the last step first, as a step `undo <name>` with three attempts at least. Then the run is
-`Failed` with the error, or `Cancelled`. This is what it does not do:
+each finished step runs, the last step first, as a step `undo <name>` with three attempts at least. Then the run ends as
+`Failed` with the error, or as `Cancelled`. This is what it does not do:
 
 - It undoes no step that failed, or whose process died before the result was kept, though that may have done a part. A
   step takes back by itself what it did before its `Err`. What nobody can know, such as whether a charge went through
@@ -487,8 +487,10 @@ each finished step runs, the last step first, as a step `undo <name>` with three
 - An undo that fails for good ends the run as `Failed` with both errors, and the steps before that one stay as they are.
 - A cancel drops nothing: the step that runs goes on to its end, and is undone then.
 
-`runs.find(id)` tells where a run is, and `runs.list(before, limit)` gives them page by page. In a transaction, by
-`runs.with(&database)`, a run begins with it or not at all, as a job does.
+`runs.find(id)` tells where a run is: `Running`, `Undoing` with the reason, or `Ended` with how and when it did.
+`runs.list(before, limit)` gives them page by page. In a transaction, by `runs.with(&database)`, a run begins with it or
+not at all, as a job does. Where `runs.start` gives an `Err`, a run that is there already ends as `Failed`, and one in a
+transaction goes when that is rolled back.
 
 | Command | Does |
 | --- | --- |
@@ -498,6 +500,8 @@ each finished step runs, the last step first, as a step `undo <name>` with three
 
 - **A run whose job has failed stays open**: `queue:failed` shows the job, `queue:retry` lets the run go on, and
   `workflow:cancel` has it undone, for which it runs the job again.
+- **A run without a job stays open too, and nothing drives it**, such as where the process died in the middle of
+  `runs.start`, or after `queue:forget`. `workflow:cancel` ends it as `Failed`, and undoes nothing.
 - **A run that nothing can bring to its end**, such as one whose row somebody broke, ends without its undoing:
   `queue:forget` with its id, and then `workflow:cancel`.
 - The errors of a run show no input, no result, and no signal. Those that a step gives stand there as they are, so a step

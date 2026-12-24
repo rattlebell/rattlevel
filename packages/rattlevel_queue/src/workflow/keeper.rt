@@ -15,7 +15,7 @@ use crate::queue::Queue;
 use crate::store::End;
 use crate::tries::{Counts, Tries};
 use crate::verdict::{judge, Attempted};
-use crate::workflow::replay::{answer_of_wait, is_turn_over};
+use crate::workflow::replay::is_turn_over;
 use crate::workflow::store::{KeptStep, RunState, StepState, Turn, WorkflowStore};
 
 /// Why a turn ends before its function does.
@@ -32,6 +32,22 @@ pub(crate) enum Word {
     Erred(Error),
 }
 
+impl Word {
+    /// The word of a step that failed for good, in the turn that saw it fail and in one that finds it so.
+    pub(crate) fn of_failed_step(name: &str, error: &str) -> Word {
+        Word::Failed(format!("the step {:?} failed: {}", name, error))
+    }
+
+    /// The word of a write that gave the error. Where the store would refuse the same at each further try, such as a
+    /// result past its limits, the run fails.
+    pub(crate) fn of_refused_write(error: Error) -> Word {
+        if matches!(error.extensions().get::<Retry>(), Some(Retry::Never)) {
+            return Word::Failed(error.log_text().to_string());
+        }
+        Word::Erred(error)
+    }
+}
+
 /// The turn, and where it keeps its steps.
 pub(crate) struct Keeper {
     pub store: Arc<dyn WorkflowStore>,
@@ -39,6 +55,7 @@ pub(crate) struct Keeper {
     pub queue: Queue,
     pub log: Log,
     pub turn: Turn,
+    /// Read before the turn was opened, so the turn has every signal that came before this time.
     pub began_at: DateTime,
 }
 
@@ -59,7 +76,8 @@ impl Keeper {
         }
     }
 
-    /// Keeps what became of the attempt that these counts have, and gives the result of one that went well.
+    /// Keeps what became of the attempt that these counts have, and gives the result of one that went well. Where the
+    /// store refuses that result for good, the step has failed for good.
     #[unconfined]
     pub(crate) async fn settle(
         &self,
@@ -70,32 +88,37 @@ impl Keeper {
     ) -> Result<String, Word> {
         let now = self.now()?;
         let attempted = match attempted {
-            Ok(result) => {
-                self.keep_over(name, counts, result.clone(), now).await?;
-                return Ok(result);
-            }
+            Ok(result) => match self.keep_over(name, counts, result.clone(), now).await {
+                Ok(()) => return Ok(result),
+                Err(Word::Failed(text)) => Attempted::Erred { text, retry: Some(Retry::Never) },
+                Err(word) => return Err(word),
+            },
             Err(attempted) => attempted,
         };
         match judge(attempted, counts, now, tries, now) {
             End::Later { due_at, counts, error } => {
                 let error = error.unwrap_or_default();
-                self.keep(name, counts, StepState::Failed { error: error.clone(), until: due_at }).await?;
+                self.keep(name, counts, StepState::Retries { error: error.clone(), until: due_at }).await?;
                 self.log.with("step", name).with("error", error).warn("a step failed, and is tried again");
                 Err(Word::GoOn(between(now, due_at)))
             }
             End::Failed { counts, error } => {
-                self.keep(name, counts, StepState::Failed { error: error.clone(), until: now }).await?;
-                Err(Word::Failed(format!("the step {:?} failed: {}", name, error)))
+                let word = Word::of_failed_step(name, &error);
+                match self.keep(name, counts, StepState::Failed { error }).await {
+                    // A run that is full has no room for the error either, and the step failed all the same.
+                    Ok(()) | Err(Word::Failed(_)) => Err(word),
+                    Err(other) => Err(other),
+                }
             }
             // An error is never judged so.
             End::Done => Err(Word::Failed(format!("the step {:?} has no result", name))),
         }
     }
 
-    /// Keeps that a wait is over.
+    /// Keeps that a wait is over, for `meet_wait`.
     #[unconfined]
     pub(crate) async fn end_wait(&self, name: &str, is_signalled: bool, now: DateTime) -> Result<(), Word> {
-        self.keep_over(name, Counts::default(), answer_of_wait(is_signalled), now).await
+        self.keep_over(name, Counts::default(), is_signalled.to_string(), now).await
     }
 
     /// Keeps that a wait has begun.
@@ -120,13 +143,7 @@ impl Keeper {
         match self.store.keep_step(self.turn, &step).await {
             Ok(true) => Ok(()),
             Ok(false) => Err(Word::Lost),
-            Err(error) if is_final(&error) => Err(Word::Failed(error.log_text().to_string())),
-            Err(error) => Err(Word::Erred(error)),
+            Err(error) => Err(Word::of_refused_write(error)),
         }
     }
-}
-
-/// Whether the store would refuse the same at each further try, such as a result past its limits.
-pub(crate) fn is_final(error: &Error) -> bool {
-    matches!(error.extensions().get::<Retry>(), Some(Retry::Never))
 }

@@ -40,7 +40,12 @@ pub fn over(name: &str, result: &str) -> KeptStep {
 
 /// What a step holds whose last attempt failed, and whose next one may begin 9 seconds after the start.
 pub fn missed(error: &str) -> StepState {
-    StepState::Failed { error: error.to_string(), until: at(9) }
+    StepState::Retries { error: error.to_string(), until: at(9) }
+}
+
+/// What a step holds that failed for good.
+pub fn given_up(error: &str) -> StepState {
+    StepState::Failed { error: error.to_string() }
 }
 
 /// A signal that was sent so many seconds after the start.
@@ -56,14 +61,18 @@ pub fn done() -> RunEnd {
     RunEnd::Done(String::from("{\"paid\":7}"))
 }
 
-/// Whether the call was refused by a limit, whose error has the text and says that no other try helps.
-fn is_refused<T>(outcome: Result<T>, text: &str) -> bool {
+/// The state of a run that ended so many seconds after the start.
+pub fn ended(end: RunEnd, seconds: i64) -> RunState {
+    RunState::Ended { end, at: at(seconds) }
+}
+
+/// The text of an error that no other try would mend.
+pub fn final_text<T>(outcome: Result<T>) -> String {
     let Err(error) = outcome else {
-        return false;
+        panic!("the call goes well");
     };
-    let is_final = error.extensions().get::<Retry>() == Some(&Retry::Never);
-    assert!(is_final && error.log_text().contains(text), "{}", error.log_text());
-    true
+    assert!(error.extensions().get::<Retry>() == Some(&Retry::Never), "{}", error.log_text());
+    error.log_text().to_string()
 }
 
 /// Holds the store to each promise of `WorkflowStore`. It has no run before, and none afterwards.
@@ -71,14 +80,14 @@ pub async fn hold_run_store(store: Arc<dyn WorkflowStore>) {
     let bench = Bench { store };
     nothing(&bench).await;
     begun_twice(&bench).await;
-    never_begun(&bench).await;
+    turn_without_a_run(&bench).await;
     steps_in_their_order(&bench).await;
     names_apart(&bench).await;
     overtaken(&bench).await;
     signals(&bench).await;
     undone(&bench).await;
     cancelled(&bench).await;
-    ended(&bench).await;
+    ends_once(&bench).await;
     listed(&bench).await;
     refused(&bench).await;
     cut_errors(&bench).await;
@@ -97,8 +106,10 @@ struct Bench {
 }
 
 impl Bench {
+    /// The next turn of the run, which begins where it is not there.
     async fn open(&self, number: u8) -> OpenTurn {
-        self.store.open_turn(&new_run(number)).await.unwrap()
+        self.store.begin(&new_run(number)).await.unwrap();
+        self.store.open_turn(id(number)).await.unwrap().unwrap()
     }
 
     async fn keep(&self, turn: Turn, step: KeptStep) -> bool {
@@ -155,21 +166,23 @@ async fn begun_twice(bench: &Bench) {
     let other = NewRun { name: String::from("other"), version: 3, started_at: at(5), ..new_run(1) };
     bench.store.begin(&new_run(1)).await.unwrap();
     bench.store.begin(&other).await.unwrap();
-    let begun = KeptRun { begun: new_run(1), state: RunState::Running, ended_at: None };
+    let begun = KeptRun { begun: new_run(1), state: RunState::Running };
     assert_eq!(bench.store.find(id(1)).await.unwrap(), Some(begun.clone()));
-    let open = bench.store.open_turn(&other).await.unwrap();
-    assert_eq!(open, open_run(1, 1));
-    bench.store.begin(&new_run(1)).await.unwrap();
-    assert_eq!(bench.open(1).await.turn, turn(1, 2));
+    assert_eq!(bench.store.open_turn(id(1)).await.unwrap(), Some(open_run(1, 1)));
+    bench.store.begin(&other).await.unwrap();
+    assert_eq!(bench.store.open_turn(id(1)).await.unwrap(), Some(open_run(1, 2)));
     assert_eq!(bench.store.find(id(1)).await.unwrap(), Some(begun));
     bench.clear().await;
 }
 
-async fn never_begun(bench: &Bench) {
-    assert_eq!(bench.open(1).await.turn, turn(1, 1));
-    let kept = bench.store.find(id(1)).await.unwrap().unwrap();
-    assert_eq!((kept.begun, kept.state, kept.ended_at), (new_run(1), RunState::Running, None));
+/// A turn begins no run, be it one that never was or one that is gone since a prune.
+async fn turn_without_a_run(bench: &Bench) {
+    assert_eq!(bench.store.open_turn(id(1)).await.unwrap(), None);
+    assert_eq!(bench.store.find(id(1)).await.unwrap(), None);
+    bench.open(1).await;
     bench.clear().await;
+    assert_eq!(bench.store.open_turn(id(1)).await.unwrap(), None);
+    assert_eq!(bench.list(None, 10).await, []);
 }
 
 /// A step keeps the place at which it was met first, and what it holds is what was kept last.
@@ -178,7 +191,8 @@ async fn steps_in_their_order(bench: &Bench) {
     let first = bench.open(1).await.turn;
     let waits = |until: Option<i64>| StepState::Waits { since: at(3), until: until.map(at) };
     let failed = KeptStep { counts: counts(4, 3), ..step("d", missed("it's away")) };
-    let met = [step("b", waits(Some(9))), over("a", odd), step("c", waits(None)), failed.clone()];
+    let lost = KeptStep { counts: counts(3, 3), ..step("e", given_up("it's gone")) };
+    let met = [step("b", waits(Some(9))), over("a", odd), step("c", waits(None)), failed, lost.clone()];
     for step in met.clone() {
         assert!(bench.keep(first, step).await);
     }
@@ -192,7 +206,7 @@ async fn steps_in_their_order(bench: &Bench) {
     assert!(bench.keep(second, over("0", "0")).await);
     let kept = bench.open(1).await;
     let b = KeptStep { counts: counts(2, 1), ..over("b", "[]") };
-    assert_eq!(kept.steps, [b, met[1].clone(), met[2].clone(), over("d", "null"), over("0", "0")]);
+    assert_eq!(kept.steps, [b, met[1].clone(), met[2].clone(), over("d", "null"), lost, over("0", "0")]);
     assert_eq!((kept.turn, kept.state), (turn(1, 3), RunState::Running));
     bench.clear().await;
 }
@@ -266,8 +280,7 @@ async fn undone(bench: &Bench) {
     assert_eq!(bench.end(second.turn, done(), 2).await, false);
     assert!(bench.end(second.turn, RunEnd::Failed(String::from("it is undone")), 2).await);
     assert_eq!(bench.undo(1, UndoReason::Cancelled).await, None);
-    let kept = bench.store.find(id(1)).await.unwrap().unwrap();
-    assert_eq!((kept.state, kept.ended_at), (RunState::Failed(String::from("it is undone")), Some(at(2))));
+    assert_eq!(bench.state(1).await, ended(RunEnd::Failed(String::from("it is undone")), 2));
     bench.clear().await;
 }
 
@@ -278,18 +291,18 @@ async fn cancelled(bench: &Bench) {
     let open = bench.open(1).await;
     assert_eq!((open.turn, open.state), (turn(1, 1), RunState::Undoing(UndoReason::Cancelled)));
     assert!(bench.end(open.turn, RunEnd::Cancelled, 3).await);
-    assert_eq!(bench.state(1).await, RunState::Cancelled);
+    assert_eq!(bench.state(1).await, ended(RunEnd::Cancelled, 3));
     bench.clear().await;
 }
 
 /// Nothing of a run changes behind its end, and no turn of it begins.
-async fn ended(bench: &Bench) {
+async fn ends_once(bench: &Bench) {
     let first = bench.open(1).await.turn;
     assert!(bench.keep(first, over("pay", "1")).await);
     assert!(bench.signal(1, signal("approved", "1", 0)).await);
     assert!(bench.end(first, done(), 5).await);
-    let state = RunState::Done(String::from("{\"paid\":7}"));
-    let kept = KeptRun { begun: new_run(1), state: state.clone(), ended_at: Some(at(5)) };
+    let state = ended(done(), 5);
+    let kept = KeptRun { begun: new_run(1), state: state.clone() };
 
     assert_eq!(bench.keep(first, over("mail", "1")).await, false);
     for end in [done(), RunEnd::Failed(String::from("late")), RunEnd::Cancelled] {
@@ -302,8 +315,9 @@ async fn ended(bench: &Bench) {
 
     // One that fails without having been undone.
     let turn = bench.open(2).await.turn;
-    assert!(bench.end(turn, RunEnd::Failed(String::from("its job is gone")), 5).await);
-    assert_eq!(bench.state(2).await, RunState::Failed(String::from("its job is gone")));
+    let gone = RunEnd::Failed(String::from("its job is gone"));
+    assert!(bench.end(turn, gone.clone(), 5).await);
+    assert_eq!(bench.state(2).await, ended(gone, 5));
     bench.clear().await;
 }
 
@@ -327,24 +341,23 @@ async fn listed(bench: &Bench) {
 /// What is past a limit changes nothing, and what is just at it is kept. The sizes count in bytes.
 async fn refused(bench: &Bench) {
     let long = |bytes: usize| "é".repeat(bytes / 2);
-    let named = |number: u8, name: String| NewRun { name, ..new_run(number) };
+    let named = |name: String| NewRun { name, ..new_run(1) };
     for name in [String::new(), long(102), String::from("a\0b")] {
-        assert!(is_refused(bench.store.begin(&named(1, name.clone())).await, "1 to 100 bytes"));
-        assert!(is_refused(bench.store.open_turn(&named(1, name)).await, "1 to 100 bytes"));
+        assert!(final_text(bench.store.begin(&named(name)).await).contains("1 to 100 bytes"));
     }
     assert_eq!(bench.list(None, 10).await, []);
-    bench.store.begin(&named(1, long(100))).await.unwrap();
+    bench.store.begin(&named(long(100))).await.unwrap();
 
     let turn = bench.open(1).await.turn;
     for name in [String::new(), long(202), String::from("a\0b")] {
-        assert!(is_refused(bench.store.keep_step(turn, &over(&name, "1")).await, "1 to 200 bytes"));
-        assert!(is_refused(bench.store.signal(id(1), &signal(&name, "1", 0)).await, "1 to 200 bytes"));
+        assert!(final_text(bench.store.keep_step(turn, &over(&name, "1")).await).contains("1 to 200 bytes"));
+        assert!(final_text(bench.store.signal(id(1), &signal(&name, "1", 0)).await).contains("1 to 200 bytes"));
     }
     let large = "x".repeat(MEBIBYTE + 1);
     let rule = "has 1048577 bytes, and may have 1048576";
-    assert!(is_refused(bench.store.keep_step(turn, &over("pay", &large)).await, rule));
-    assert!(is_refused(bench.store.signal(id(1), &signal("paid", &large, 0)).await, rule));
-    assert!(is_refused(bench.store.end(turn, &RunEnd::Done(large.clone()), at(1)).await, rule));
+    assert!(final_text(bench.store.keep_step(turn, &over("pay", &large)).await).contains(rule));
+    assert!(final_text(bench.store.signal(id(1), &signal("paid", &large, 0)).await).contains(rule));
+    assert!(final_text(bench.store.end(turn, &RunEnd::Done(large.clone()), at(1)).await).contains(rule));
     let open = bench.open(1).await;
     assert_eq!((open.state, open.steps, open.signals), (RunState::Running, vec![], vec![]));
 
@@ -354,7 +367,7 @@ async fn refused(bench: &Bench) {
     let open = bench.open(1).await;
     assert!(open.steps == [over(&long(200), fits)] && open.signals == [signal(&long(200), fits, 0)]);
     assert!(bench.end(open.turn, RunEnd::Done(fits.to_string()), 1).await);
-    assert!(bench.state(1).await == RunState::Done(fits.to_string()));
+    assert!(bench.state(1).await == ended(RunEnd::Done(fits.to_string()), 1));
     bench.clear().await;
 }
 
@@ -363,12 +376,13 @@ async fn cut_errors(bench: &Bench) {
     let (long, kept) = (["x", &"é".repeat(3_000)].concat(), ["x", &"é".repeat(1_999)].concat());
     let first = bench.open(1).await.turn;
     assert!(bench.keep(first, step("pay", missed(&long))).await);
+    assert!(bench.keep(first, step("mail", given_up(&long))).await);
     assert_eq!(bench.undo(1, failed(&long)).await, Some(first));
     let open = bench.open(1).await;
-    assert_eq!(open.steps, [step("pay", missed(&kept))]);
+    assert_eq!(open.steps, [step("pay", missed(&kept)), step("mail", given_up(&kept))]);
     assert_eq!(open.state, RunState::Undoing(failed(&kept)));
     assert!(bench.end(open.turn, RunEnd::Failed(long), 1).await);
-    assert_eq!(bench.state(1).await, RunState::Failed(kept));
+    assert_eq!(bench.state(1).await, ended(RunEnd::Failed(kept), 1));
     bench.clear().await;
 }
 
@@ -398,7 +412,8 @@ async fn many_steps(bench: &Bench) {
     for number in 0..1_000 {
         assert!(bench.keep(turn, over(&number.to_string(), "1")).await);
     }
-    assert!(is_refused(bench.store.keep_step(turn, &over("more", "1")).await, "may have 1000 steps, and no more"));
+    let one_more = over("more", "1");
+    assert!(final_text(bench.store.keep_step(turn, &one_more).await).contains("may have 1000 steps, and no more"));
     assert!(bench.keep(turn, over("7", "2")).await);
     let steps = bench.open(1).await.steps;
     let names: Vec<String> = steps.iter().map(|step| step.name.clone()).collect();
@@ -410,7 +425,7 @@ async fn many_steps(bench: &Bench) {
     for number in 1_000..2_000 {
         assert!(bench.keep(undone, over(&number.to_string(), "1")).await);
     }
-    assert!(is_refused(bench.store.keep_step(undone, &over("more", "1")).await, "may have 2000 steps, and no more"));
+    assert!(final_text(bench.store.keep_step(undone, &one_more).await).contains("may have 2000 steps, and no more"));
     assert!(bench.signal(1, signal("approved", "1", 0)).await);
     assert_eq!(bench.open(1).await.steps.len(), 2_000);
     bench.clear().await;
@@ -425,8 +440,8 @@ async fn many_bytes(bench: &Bench) {
     }
     assert!(bench.signal(1, signal("paid", &large, 0)).await);
     let rule = "may have 33554432 bytes";
-    assert!(is_refused(bench.store.keep_step(turn, &over("more", "1")).await, rule));
-    assert!(is_refused(bench.store.signal(id(1), &signal("more", "1", 0)).await, rule));
+    assert!(final_text(bench.store.keep_step(turn, &over("more", "1")).await).contains(rule));
+    assert!(final_text(bench.store.signal(id(1), &signal("more", "1", 0)).await).contains(rule));
     // One that is there already takes its own room again.
     assert!(bench.keep(turn, over("7", &large)).await);
     assert!(bench.signal(1, signal("paid", &large, 0)).await);
@@ -435,11 +450,11 @@ async fn many_bytes(bench: &Bench) {
 
     // While it is undone, its steps have 8 MiB more, of which a signal gets nothing.
     let undone = bench.undo(1, UndoReason::Cancelled).await.unwrap();
-    assert!(is_refused(bench.store.signal(id(1), &signal("more", "1", 0)).await, rule));
+    assert!(final_text(bench.store.signal(id(1), &signal("more", "1", 0)).await).contains(rule));
     for number in 31..39 {
         assert!(bench.keep(undone, over(&number.to_string(), &large)).await);
     }
-    assert!(is_refused(bench.store.keep_step(undone, &over("more", "1")).await, "may have 41943040 bytes"));
+    assert!(final_text(bench.store.keep_step(undone, &over("more", "1")).await).contains("may have 41943040 bytes"));
     let open = bench.open(1).await;
     assert_eq!((open.steps.len(), open.signals.len()), (39, 1));
     assert!(bench.keep(open.turn, over("7", "1")).await);

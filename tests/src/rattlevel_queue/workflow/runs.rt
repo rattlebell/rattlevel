@@ -1,26 +1,30 @@
 //! The service `Runs`: how a run begins and is cancelled, what becomes of one whose job cannot drive it, and its
 //! commands.
 
+use std::time::Duration;
+
 use beasync::block_on;
 use rattlebell__rattlevel_app::Ran;
 use rattlebell__rattlevel_database::{DatabaseSettings, FakeDriver};
 use rattlebell__rattlevel_query::Dialect;
 use rattlebell__rattlevel_queue::{
-    commands, DatabaseQueue, DatabaseRuns, JobId, Jobs, NewJob, NewRun, Queue, QueueSettings, QueueStore, RunEnd,
-    RunState, Runs, TestClock, Turn, UndoReason, WorkerSettings, Workflow, WorkflowStore,
+    commands, DatabaseQueue, DatabaseRuns, End, JobId, Jobs, NewJob, NewRun, Queue, QueueSettings, QueueStore,
+    RunEnd, RunState, Runs, TestClock, Turn, UndoReason, WorkerSettings, Workflow, WorkflowStore,
 };
 use rattlebell__serialize::{Deserialize, Serialize};
 
 use crate::database_tests::{changed, connection, open};
 use crate::rattlevel_queue::support::{start, worker_services, Bench, Urgent};
-use crate::rattlevel_queue::workflow::hall::{done, open_runs, perform, workflows, Hall, Script, Wavering};
+use crate::rattlevel_queue::workflow::hall::{done, open_runs, play_script, workflows, Call, Hall, Script, Wavering};
 use crate::rattlevel_queue::workplace::{Mood, Stage};
 use crate::stores::queues::{job, push_of};
 use crate::stores::runs::over;
-use crate::support::{bare_application, refuse, run_command, until, with_runtime, Output};
+use crate::support::{bare_application, refuse, run_command, with_runtime, Output};
 
 pub fn run() {
     begins();
+    begins_not();
+    pruned();
     refused_starts();
     behind_a_commit();
     within_a_transaction();
@@ -41,21 +45,57 @@ fn begins() {
         let id = hall.start(&["do a"]).await;
         assert_eq!(hall.state(id).await, RunState::Running);
         hall.work().await;
-        assert_eq!(hall.state(id).await, done("a"));
-        // One whose row was not written begins all the same.
-        hall.store.refuse("begin");
-        let id = hall.start(&["do b"]).await;
-        assert_eq!(hall.runs.find(id).await.unwrap(), None);
-        assert_eq!(hall.place.lines_with("a run has no row yet").len(), 1);
-        hall.work().await;
-        assert_eq!(hall.state(id).await, done("b"));
+        assert_eq!(hall.end(id).await, done("a"));
         // It goes to the queue that the service names, and stays there.
         let id = hall.runs.on_queue(Urgent).start(Script { acts: vec![String::from("sleep s 60")] }).await.unwrap();
         hall.work().await;
         hall.work_after(60).await;
-        assert_eq!(hall.state(id).await, done(""));
+        assert_eq!(hall.end(id).await, done(""));
         let queues = hall.place.lines_with("the job comes again");
         assert!(queues.len() == 1 && queues[0].contains("queue=urgent"), "{:?}", queues);
+    });
+}
+
+/// Who gets an `Err` has no run that goes on, whichever of the two stores gave it.
+fn begins_not() {
+    with_runtime(|handle| async move {
+        let hall = Hall::open(&handle).await;
+        let script = || Script { acts: vec![String::from("do a")] };
+        hall.store.refuse(Call::Begin);
+        let error = hall.runs.start(script()).await.unwrap_err();
+        assert_eq!(error.log_text(), "the store of the runs is away");
+        assert_eq!((hall.work().await.as_str(), hall.runs.list(None, 9).await.unwrap()), ("", vec![]));
+        assert!(hall.place.store.ends().is_empty());
+        // The job of the second one is there, though nobody learnt so.
+        for (mood, jobs) in [(Mood::Fails, 0), (Mood::LosesAnswer, 1)] {
+            hall.place.store.pushes(&[mood]);
+            let error = hall.runs.start(script()).await.unwrap_err();
+            assert_eq!(error.log_text(), "the store is gone");
+            let id = hall.runs.list(None, 1).await.unwrap()[0].begun.id;
+            assert_eq!((hall.work().await.as_str(), hall.place.store.ends().len()), ("", jobs));
+            assert_eq!(hall.error(id).await, "its job could not be queued");
+        }
+        // The log tells of a row that could not be ended.
+        hall.place.store.pushes(&[Mood::Fails]);
+        hall.store.refuse(Call::End);
+        assert_eq!(hall.runs.start(script()).await.unwrap_err().log_text(), "the store is gone");
+        assert_eq!(hall.place.lines_with("the store of the runs is away").len(), 1);
+    });
+}
+
+/// Its job is there still, such as where the worker died between the end of the run and that of the job.
+fn pruned() {
+    with_runtime(|handle| async move {
+        let hall = Hall::open(&handle).await;
+        let id = hall.start(&["do a"]).await;
+        let (turn, end) = (Turn { run: id, number: 0 }, RunEnd::Done(String::from("\"a\"")));
+        assert!(hall.store.memory.end(turn, &end, start()).await.unwrap());
+        hall.place.clock.move_by(Duration::from_secs(1));
+        assert_eq!(hall.runs.prune(hall.place.clock.now()).await.unwrap(), 1);
+        assert_eq!((hall.work().await.as_str(), hall.runs.find(id).await.unwrap()), ("", None));
+        assert_eq!(hall.place.store.ends(), [End::Done]);
+        let lines = hall.place.lines_with("the run is gone");
+        assert!(lines.len() == 1 && lines[0].contains(&id.to_string()), "{:?}", lines);
     });
 }
 
@@ -75,8 +115,6 @@ fn refused_starts() {
         assert_eq!(error.log_text(), "the workflow \"script\" of version 3 is not in the list of `Runs`");
         let error = hall.runs.start(Script { acts: vec!["a".repeat(1_000)] }).await.unwrap_err();
         assert!(error.log_text().starts_with("the job workflow.script.2 cannot be dispatched"), "{}", error.log_text());
-        hall.place.store.pushes(&[Mood::Fails]);
-        assert!(hall.runs.start(Script { acts: Vec::new() }).await.is_err());
         assert_eq!(hall.runs.list(None, 9).await.unwrap(), []);
     });
 }
@@ -125,7 +163,7 @@ fn within_a_transaction() {
     });
     let place_of = |text: &str| fake.texts().iter().position(|other| other.contains(text)).unwrap();
     let (job, run, commit) = (place_of("into \"jobs\""), place_of("into \"workflow_runs\""), place_of("commit"));
-    assert!(job < run && run < commit, "{:?}", fake.texts());
+    assert!(run < job && job < commit, "{:?}", fake.texts());
 }
 
 fn cancelled() {
@@ -136,13 +174,13 @@ fn cancelled() {
         assert!(hall.runs.cancel(id).await.unwrap());
         assert_eq!(hall.state(id).await, RunState::Undoing(UndoReason::Cancelled));
         assert_eq!(hall.work().await, "undo-b undo-a");
-        assert_eq!(hall.state(id).await, RunState::Cancelled);
+        assert_eq!(hall.end(id).await, RunEnd::Cancelled);
         assert!(!hall.runs.cancel(id).await.unwrap());
         assert!(!hall.runs.signal(id, "approved", &1u8).await.unwrap());
         // Before its first turn, and one that nobody knows.
         let id = hall.start(&["undoable a"]).await;
         assert!(hall.runs.cancel(id).await.unwrap());
-        assert_eq!((hall.work().await.as_str(), hall.state(id).await), ("", RunState::Cancelled));
+        assert_eq!((hall.work().await.as_str(), hall.end(id).await), ("", RunEnd::Cancelled));
         let unknown = hall.place.queue.draw_id().unwrap();
         assert!(!hall.runs.cancel(unknown).await.unwrap());
         assert!(!hall.runs.signal(unknown, "approved", &1u8).await.unwrap());
@@ -165,17 +203,12 @@ fn cancelled_under_way() {
             let hall = Hall::open(&handle).await;
             let id = hall.start(&acts).await;
             assert_eq!(hall.work().await, "a undo-b undo-a");
-            assert_eq!(hall.state(id).await, RunState::Cancelled);
+            assert_eq!(hall.end(id).await, RunEnd::Cancelled);
         }
         let hall = Hall::open(&handle).await;
         let id = hall.start(&["gate a", "do b"]).await;
-        let working = hall.place.work();
-        until(&handle, "the step", || hall.place.steps.count() == 1).await;
-        assert!(hall.runs.cancel(id).await.unwrap());
-        hall.place.gate.open(1);
-        until(&handle, "the end of the run", || !hall.place.lines_with("the job is done").is_empty()).await;
-        hall.place.stop(working).await;
-        assert_eq!((hall.news().as_str(), hall.state(id).await), ("begin end", RunState::Cancelled));
+        hall.work_through_gate(Box::pin(async { assert!(hall.runs.cancel(id).await.unwrap()) })).await;
+        assert_eq!((hall.news().as_str(), hall.end(id).await), ("begin end", RunEnd::Cancelled));
     });
 }
 
@@ -212,13 +245,13 @@ fn job_that_failed() {
         assert_eq!(gone.place.lines_with("a run got a signal, and its job has failed").len(), 1);
         assert_eq!(back.work().await, "");
         assert_eq!(back.place.queue.retry(&[id]).await.unwrap(), 1);
-        assert_eq!((back.work().await.as_str(), back.state(id).await), ("a", done("a yes")));
+        assert_eq!((back.work().await.as_str(), back.end(id).await), ("a", done("a yes")));
         // A cancel runs the job again, each time it is called.
         assert!(gone.runs.cancel(other).await.unwrap());
         gone.work().await;
         assert_eq!(gone.state(other).await, RunState::Undoing(UndoReason::Cancelled));
         assert!(back.runs.cancel(other).await.unwrap());
-        assert_eq!((back.work().await.as_str(), back.state(other).await), ("", RunState::Cancelled));
+        assert_eq!((back.work().await.as_str(), back.end(other).await), ("", RunEnd::Cancelled));
     });
 }
 
@@ -314,7 +347,7 @@ fn services_of_the_functions() {
     }
     assert!(!fault.contains("::Run\"") && !fault.contains("::Run "), "{}", fault);
 
-    let services = worker_services(WorkerSettings::new(), workflows().on(perform).jobs(), Bench::new().queue)
+    let services = worker_services(WorkerSettings::new(), workflows().on(play_script).jobs(), Bench::new().queue)
         .value(Stage::new())
         .value(TestClock::at(start()))
         .value(Wavering::new())
