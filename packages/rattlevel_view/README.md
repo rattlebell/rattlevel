@@ -267,14 +267,23 @@ assert_eq!(page.prop_as::<String>("reviews.0")?, "Strong.");
 The error of a nested field stands under the path of the field, so `page.prop("errors.address.city")` finds it. A test
 needs no built frontend: `Vite::dev_server` reads nothing.
 
-## What a package with sessions does for a page
+## What the sessions of `rattlevel_auth` do for a page
 
-- It puts `FieldErrors` and `Flash` into the extensions of the request, and both kinds of pages show them from there.
-  The errors of a refused form are those that `InputErrors::texts` gives in the extensions of its response. This package
-  keeps nothing over a request itself.
-- Its middleware stands around `HandleInertia`, so that a redirect which that one turns still has the cookie.
-- It keeps the flash data for one more request where a response is a 409 with `x-inertia-location` or
-  `x-inertia-redirect`, since no page has shown them.
+This package keeps nothing over a request itself. It shows the `FieldErrors` and the `Flash` in the extensions of the
+request, where [rattlevel_auth] puts them, or any middleware in its place:
+
+```rust
+async fn add_tea(Service(teas): Service<Teas>, session: Session, Valid(tea): Valid<NewTea>) -> Result<Redirect> {
+    teas.add(tea).await?;
+    session.flash("status", &"Saved.")?;
+    Ok(Redirect::to("/teas")?)
+}
+```
+
+- A form that is refused, by `Valid` or by the handler, leads back to its page. That one has the errors, and what the
+  visitor had filled in as `old_input` of the flash data. The client of Inertia keeps the fields by itself.
+- `Sessions` can stand around `HandleInertia` or behind it. Each 409 that sends the client on has the `Redirect` to its
+  target in the extensions of the response, so what waits for a page is still there once the client has loaded it anew.
 
 ## What an application has to know
 
@@ -314,4 +323,5 @@ Apache License 2.0, see [LICENSE](LICENSE).
 [template]: https://rattlebell.com/packages/rattlebell__template
 [rattlevel_http]: https://rattlebell.com/packages/rattlebell__rattlevel_http
 [rattlevel_app]: https://rattlebell.com/packages/rattlebell__rattlevel_app
+[rattlevel_auth]: https://rattlebell.com/packages/rattlebell__rattlevel_auth
 [notes]: https://github.com/rattlebell/rattlevel/tree/main/examples/notes
