@@ -6,16 +6,17 @@ mod keys;
 mod row;
 
 use std::collections::{BTreeMap, VecDeque};
-use std::sync::{Arc, Mutex};
 
 use rattlebell__datetime::DateTime;
 use rattlebell__rattlevel_http::{Error, Result};
 
-use crate::follow::{to_count, BatchFollowers, Followers};
+use crate::follow::{BatchFollowers, Followers};
 use crate::id::{BatchId, JobId};
+use crate::locked::{drop_where, older_than};
 use crate::settle::{settle, start_all, Ending, Settled};
 use crate::shelf::keys::Keys;
-use crate::shelf::row::{to_len, Place, Row};
+use crate::shelf::row::{Place, Row};
+use crate::sizes::{to_count, to_len};
 use crate::store::{
     BatchState, Claim, ClaimOrder, ClaimedJob, End, Ended, FailedJob, Kept, NewBatch, NewJob, Push, Pushed, Woken,
 };
@@ -25,39 +26,16 @@ use crate::unique::KeyLife;
 
 pub(crate) use row::Terms;
 
-/// A shelf behind a lock. A clone is the same shelf.
-#[derive(Clone)]
-pub(crate) struct SharedShelf {
-    shelf: Arc<Mutex<Shelf>>,
-}
-
-impl SharedShelf {
-    /// An empty one.
-    pub fn new() -> SharedShelf {
-        SharedShelf { shelf: Arc::new(Mutex::new(Shelf::default())) }
-    }
-
-    /// Calls `act` with the shelf. It waits for no other call but for as long as one takes, so a drop can call it.
-    #[unconfined]
-    pub fn with<R>(&self, act: impl FnOnce(&mut Shelf) -> R) -> Result<R> {
-        let mut shelf = self.shelf.lock().map_err(|_| broken())?;
-        Ok(act(&mut shelf))
-    }
-}
-
-/// The error where a lock of a store in memory is broken.
-pub(crate) fn broken() -> Error {
-    Error::internal("the queue in memory is broken")
-}
-
 /// The jobs with their keys and batches, and what a store does with them, over values alone.
 #[derive(Default)]
 pub(crate) struct Shelf {
     rows: BTreeMap<JobId, Row>,
     keys: Keys,
     batches: BTreeMap<BatchId, HeldBatch>,
-    /// The jobs that were written since somebody asked for them.
+    /// The jobs that were written since somebody took them, in their order.
     written: Vec<NewJob>,
+    /// What each push gives, once `refuse` was told.
+    refusal: Option<Error>,
 }
 
 struct HeldBatch {
@@ -68,9 +46,20 @@ struct HeldBatch {
 }
 
 impl Shelf {
-    /// The jobs that were written since the last call, those among them that followed others.
+    /// The jobs that were written since the last call of `take_written`, those among them that followed others. They
+    /// stay here once they are over.
+    pub fn written(&self) -> &[NewJob] {
+        &self.written
+    }
+
+    /// Gives the same, and forgets them.
     pub fn take_written(&mut self) -> Vec<NewJob> {
         std::mem::take(&mut self.written)
+    }
+
+    /// Has each push from now on give the error and write nothing. The jobs that are here go on, and start others.
+    pub fn refuse(&mut self, error: Error) {
+        self.refusal = Some(error);
     }
 
     /// Whether there is anything to do for the push, which is an `Err` where a batch takes none of its jobs.
@@ -99,6 +88,9 @@ impl Shelf {
     }
 
     pub fn push(&mut self, push: &Push, now: DateTime) -> Result<Vec<Pushed>> {
+        if let Some(error) = &self.refusal {
+            return Err(error.clone());
+        }
         if !self.takes(push)? {
             return Ok(vec![Pushed::Written; push.jobs.len()]);
         }
@@ -127,14 +119,12 @@ impl Shelf {
         if self.rows.contains_key(&job.id) {
             return Kept::There;
         }
-        match job.unique.and_then(|unique| self.keys.take(unique, job.id, now)) {
-            Some(holder) if holder == job.id => return Kept::There,
-            Some(_) => return Kept::KeyHeld,
-            None => {}
+        let kept = job.unique.map_or(Kept::New, |unique| self.keys.take(unique, job.id, now));
+        if kept == Kept::New {
+            self.written.push(job.clone());
+            self.rows.insert(job.id, Row::from(job));
         }
-        self.written.push(job.clone());
-        self.rows.insert(job.id, Row::from(job));
-        Kept::New
+        kept
     }
 
     /// Writes the jobs that follow others, and tells how many of them were not there.
@@ -275,8 +265,7 @@ impl Shelf {
     }
 
     pub fn failed(&self, before: Option<JobId>, limit: u32) -> Vec<FailedJob> {
-        let older = self.rows.iter().rev().filter(|(id, _)| before.is_none_or(|before| **id < before));
-        older.filter_map(|(id, row)| row.failure(*id)).take(to_len(limit)).collect()
+        older_than(&self.rows, before).filter_map(|(id, row)| row.failure(*id)).take(to_len(limit)).collect()
     }
 
     pub fn retry(&mut self, ids: &[JobId], now: DateTime) -> u64 {
@@ -288,7 +277,7 @@ impl Shelf {
             let batch = row.batch.filter(|batch| self.tally_of(*batch).is_some_and(takes_back));
             let weight = row.followers.weight();
             let until_over = row.unique.filter(|unique| unique.life == KeyLife::UntilOver);
-            if until_over.and_then(|unique| self.keys.take(unique, *id, now)).is_some() {
+            if until_over.is_some_and(|unique| self.keys.take(unique, *id, now) == Kept::KeyHeld) {
                 continue;
             }
             if let Some(row) = self.rows.get_mut(id) {
@@ -324,20 +313,14 @@ impl Shelf {
     }
 
     pub fn cancel_batch(&mut self, id: BatchId, now: DateTime) -> bool {
-        let Some(batch) = self.batches.get_mut(&id) else {
-            return false;
-        };
-        let Some(cancelled) = batch.tally.cancel() else {
-            return false;
-        };
-        batch.tally = cancelled;
-        self.hurry(id, now);
-        true
+        let is_open = self.tally_of(id).is_some_and(Tally::is_open);
+        if is_open {
+            self.count(id, Change::Cancelled, now);
+        }
+        is_open
     }
 
     pub fn prune_batches(&mut self, before: DateTime) -> u64 {
-        let count_before = self.batches.len();
-        self.batches.retain(|_, batch| batch.tally.ended_at.is_none_or(|ended_at| ended_at >= before));
-        to_count(count_before.saturating_sub(self.batches.len()))
+        drop_where(&mut self.batches, |batch| batch.tally.ended_at.is_some_and(|ended_at| ended_at < before))
     }
 }

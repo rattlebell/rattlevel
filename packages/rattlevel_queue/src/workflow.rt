@@ -17,7 +17,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use rattlebell__rattlevel_app::{LeadingArguments, ServiceKey};
-use rattlebell__rattlevel_http::{AsyncFunction, Boxed, Result};
+use rattlebell__rattlevel_http::{add_once, AsyncFunction, Boxed, Result};
 use rattlebell__serialize::{Deserialize, Serialize};
 
 use crate::handlers::{Jobs, Work};
@@ -91,14 +91,6 @@ pub trait Workflow: Serialize + Deserialize + Send + Sync + 'static {
     const VERSION: u32;
 }
 
-/// The function of one version of a workflow.
-struct ListedWorkflow {
-    name: &'static str,
-    version: u32,
-    needs: Vec<ServiceKey>,
-    function: Function,
-}
-
 /// Every workflow of an application, each version with its function:
 ///
 /// ```
@@ -112,7 +104,8 @@ struct ListedWorkflow {
 /// Give the list to `Runs::open`, and its jobs to the worker beside the others. A clone is the same list.
 #[derive(Clone, Default)]
 pub struct Workflows {
-    list: Vec<Arc<ListedWorkflow>>,
+    /// Those that drive the runs, one for each version.
+    jobs: Jobs,
 }
 
 impl Workflows {
@@ -125,7 +118,7 @@ impl Workflows {
     /// can take, and the `Run`. The output is kept as JSON, which `()` has no form of, so a function without one gives
     /// something small, such as `Ok(true)`.
     #[unconfined]
-    pub fn on<W, Args, O, F>(mut self, function: F) -> Workflows
+    pub fn on<W, Args, O, F>(self, function: F) -> Workflows
     where
         W: Workflow,
         Args: LeadingArguments<W>,
@@ -136,11 +129,12 @@ impl Workflows {
             let input = read_value::<W>(input, &format!("the input of the workflow {:?}", W::NAME))?;
             Ok(into_text(caller.call(&function, input)?))
         });
-        // The turn brings the run.
+        // The turn brings the run, and takes the service that keeps it.
         let run = ServiceKey::of::<Run>();
-        let needs = Args::needs().into_iter().filter(|need| *need != run).collect();
-        self.list.push(Arc::new(ListedWorkflow { name: W::NAME, version: W::VERSION, needs, function: call }));
-        self
+        let mut needs: Vec<ServiceKey> = Args::needs().into_iter().filter(|need| *need != run).collect();
+        add_once(&mut needs, ServiceKey::of::<Runs>());
+        let (name, work) = (job_name(W::NAME, W::VERSION), into_work(W::NAME, W::VERSION, call));
+        Workflows { jobs: self.jobs.add_listed(name, run_options(), needs, work) }
     }
 
     /// The jobs that drive the runs, one for each version, under the name `workflow.<NAME>.<VERSION>`. They take the
@@ -148,31 +142,23 @@ impl Workflows {
     /// tells what a function lacks.
     ///
     /// They need a worker. An `AtOnceQueue` cannot run them, since a run goes on in many turns.
-    #[unconfined]
     pub fn jobs(&self) -> Jobs {
-        self.list.iter().fold(Jobs::new(), |jobs, listed| {
-            let mut needs = listed.needs.clone();
-            let runs = ServiceKey::of::<Runs>();
-            if !needs.contains(&runs) {
-                needs.push(runs);
-            }
-            jobs.add_listed(job_name(listed.name, listed.version), run_options(), needs, into_work(listed.clone()))
-        })
+        self.jobs.clone()
     }
 
     pub(crate) fn has(&self, name: &str, version: u32) -> bool {
-        self.list.iter().any(|listed| listed.name == name && listed.version == version)
+        self.jobs.find(&job_name(name, version)).is_some()
     }
 }
 
-/// The work of the job that drives the runs of the workflow.
+/// The work of the job that drives the runs of this version of the workflow by its function.
 #[unconfined]
-fn into_work(listed: Arc<ListedWorkflow>) -> Work {
+fn into_work(workflow: &'static str, version: u32, function: Function) -> Work {
     Arc::new(move |caller, input| {
         let called = Called {
-            workflow: listed.name,
-            version: listed.version,
-            function: listed.function.clone(),
+            workflow,
+            version,
+            function: function.clone(),
             caller: caller.clone(),
             input: input.to_string(),
         };
