@@ -164,6 +164,10 @@ any other error.
 server of your own does the same, since `Response::into_wire` gives the answer for one. It costs a boxed future for each
 read and each write.
 
+What opens such a socket is an `AnyConnector`, over any `Connector` of [`net_async`][net_async]. A package for a client
+keeps one for all its servers, since a clone is the same connector, and can name the type of its connection. It costs a
+boxed future more for each connect.
+
 - Every middleware runs as for another request, before the connection changes hands: a login, a limit, and the log,
   which sees the 101. One that gives the response another status or another body takes the upgrade back.
 - The client gets the headers that the upgrade was made with, and none that a middleware adds, such as a cookie.
@@ -504,9 +508,10 @@ folder, by `..` or by a link, is the same 404 as a missing one, and so is a hidd
   any type, so they derive no comparison, and all but `Error` no `Debug`. That of `Error` leaves its members and its
   extensions out.
   `Cookies` has neither, since a cookie is often the key to a session. Nor have `UrlSigner` and `RequireSignature`,
-  which hold keys, and `Urls`, `Files`, and `Maintenance`, whose clones share one thing. `Messages` holds a closure, and
-  `Field`, `Reading`, `Members`, and `Slot` live for one request alone, so they have neither too. `Anyone` and `Today`
-  say one thing and have nothing to compare. A `Flash` has no order, since the `Value` of the package `json` has none.
+  which hold keys, and `AnyConnector`, `Urls`, `Files`, and `Maintenance`, whose clones share one thing. `Messages`
+  holds a closure, and `Field`, `Reading`, `Members`, and `Slot` live for one request alone, so they have neither too.
+  `Anyone` and `Today` say one thing and have nothing to compare. A `Flash` has no order, since the `Value` of the
+  package `json` has none.
 - The `Debug` of `InputFault`, `InputErrors`, `FieldErrors`, `Flash`, and `Upload` leaves out what the client sent: a
   path, whose keys a client can choose, the old input, and the name and the content of a file.
 
@@ -528,5 +533,6 @@ folder, by `..` or by a link, is the same 404 as a missing one, and so is a hidd
 Apache License 2.0, see [LICENSE](LICENSE).
 
 [http_async]: https://rattlebell.com/packages/rattlebell__http_async
+[net_async]: https://rattlebell.com/packages/rattlebell__net_async
 [websocket_async]: https://rattlebell.com/packages/rattlebell__websocket_async
 [packages]: https://github.com/rattlebell/rattlevel#the-packages

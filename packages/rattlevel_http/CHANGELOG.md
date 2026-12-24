@@ -16,3 +16,4 @@ What changed for a user of `rattlebell__rattlevel_http` in each release, the new
 - add the errors of fields and the flash data of a request (#37)
 - let a handler take its connection over, and name trusted pages by one list (#40)
 - give what a log tells of an error (#38)
+- add AnyConnector, the connector of a program for several clients
