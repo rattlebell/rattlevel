@@ -4,7 +4,7 @@
 //! hear of it. It asks nothing.
 
 use rattlebell__rattlevel_query::{
-    table, Assignment, Dialect, Dynamic, Expr, Feature, Insert, Operand, Query, Statement, ToValue, Value,
+    all, table, Assignment, Dialect, Dynamic, Expr, Feature, Insert, Operand, Query, Statement, ToValue, Value,
 };
 
 use crate::error::DatabaseError;
@@ -49,7 +49,7 @@ pub(crate) enum Written<M> {
     Row(M),
     /// It was written, and nobody read it again.
     Unread,
-    /// There is no row with the key any more.
+    /// There is no row with the key any more, or for a soft delete none that is not deleted yet.
     Gone,
 }
 
@@ -59,12 +59,19 @@ impl<M: Model> RowChange<M> {
         if M::stamps().deleted.is_some() { RowChange::SoftDelete(row) } else { RowChange::Delete(row) }
     }
 
+    /// The row of an update in which the caller names no other value than the row has, so there is nothing to write.
+    pub(crate) fn unchanged(&self) -> Option<&M> {
+        match self {
+            RowChange::Update { row, changes } if differing(row, changes.clone()).is_empty() => Some(row),
+            _ => None,
+        }
+    }
+
     /// The values that it writes at the moment, those of the program beside those of the caller. An update writes the
-    /// ones that differ, and none at all where the caller names no other value than the row has.
+    /// ones that differ.
     pub(crate) fn values(&self, moment: &Moment) -> Result<Vec<Assignment>, DatabaseError> {
         Ok(match self {
             RowChange::Create(row) => complete_new::<M>(row.clone(), moment)?,
-            RowChange::Update { row, changes } if differing(row, changes.clone()).is_empty() => Vec::new(),
             // `touch` sees all of them, so that a time the caller names wins also where the row has it already.
             RowChange::Update { row, changes } => differing(row, touch::<M>(changes.clone(), moment)),
             RowChange::SoftDelete(_) => set_deleted::<M>(Some(moment.time()), moment),
@@ -73,20 +80,17 @@ impl<M: Model> RowChange<M> {
         })
     }
 
-    /// The row of an update that writes no value, so there is nothing to ask.
-    pub(crate) fn unchanged(&self, values: &[Assignment]) -> Option<&M> {
-        match self {
-            RowChange::Update { row, .. } if values.is_empty() => Some(row),
-            _ => None,
-        }
-    }
-
     /// What it asks a server of the dialect, to write the values that `values` gave.
     pub(crate) fn write(&self, values: Vec<Assignment>, dialect: Dialect) -> Result<Write, DatabaseError> {
         match self {
             RowChange::Create(_) => write_new::<M>(values, dialect),
             RowChange::Update { row, .. } | RowChange::Restore(row) => write_change(row, values, dialect),
-            RowChange::SoftDelete(row) => Ok(Write::Unread(with_key::<M>(row.key()).update(values).build(dialect)?)),
+            // A row that another request deleted since keeps its time, and counts as one that is gone.
+            RowChange::SoftDelete(row) => {
+                let still_there = all(M::stamps().deleted.map(|column| column.is_null()));
+                let query = with_key::<M>(row.key()).filter(still_there);
+                Ok(Write::Unread(query.update(values).build(dialect)?))
+            }
             RowChange::Delete(row) => Ok(Write::Unread(with_key::<M>(row.key()).delete().build(dialect)?)),
         }
     }
@@ -105,14 +109,23 @@ impl<M: Model> RowChange<M> {
 
     /// What they hear once it is written: nothing of a row that was gone.
     pub(crate) fn into_event_after(self, written: &Written<M>) -> Option<ModelEvent<M>> {
-        match (self, written) {
-            (RowChange::Create(_), Written::Row(row)) => Some(ModelEvent::Created(row.clone())),
-            (RowChange::Update { row, .. }, Written::Row(after)) => {
-                Some(ModelEvent::Updated { before: row, after: after.clone() })
-            }
-            (RowChange::Restore(_), Written::Row(row)) => Some(ModelEvent::Restored(row.clone())),
-            (RowChange::SoftDelete(row) | RowChange::Delete(row), Written::Unread) => Some(ModelEvent::Deleted(row)),
-            _ => None,
+        match self {
+            RowChange::Create(_) => match written {
+                Written::Row(row) => Some(ModelEvent::Created(row.clone())),
+                Written::Unread | Written::Gone => None,
+            },
+            RowChange::Update { row, .. } => match written {
+                Written::Row(after) => Some(ModelEvent::Updated { before: row, after: after.clone() }),
+                Written::Unread | Written::Gone => None,
+            },
+            RowChange::Restore(_) => match written {
+                Written::Row(row) => Some(ModelEvent::Restored(row.clone())),
+                Written::Unread | Written::Gone => None,
+            },
+            RowChange::SoftDelete(row) | RowChange::Delete(row) => match written {
+                Written::Unread => Some(ModelEvent::Deleted(row)),
+                Written::Row(_) | Written::Gone => None,
+            },
         }
     }
 }
