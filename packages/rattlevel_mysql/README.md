@@ -84,7 +84,7 @@ on. The server is said by a URL or by its parts:
 | `DATABASE_TLS` | `require` or `disable`, see "TLS" |
 | `DATABASE_TLS_ROOTS` | a PEM file with the authorities to trust, in place of those of the system |
 | `DATABASE_SERVER_KEY` | a PEM file with the public key of the server, for a login without TLS, see "TLS" |
-| `DATABASE_PREPARED_STATEMENTS` | how many statements a connection keeps, 100 unless it is set, and one at least |
+| `DATABASE_PREPARED_STATEMENTS` | how many statements one use of a connection keeps, 100 unless it is set, and one at least |
 | `DATABASE_POOL_CONNECTIONS` | the most connections to each server at one time, 10 unless it is set |
 
 - **The other limits of the pool** are `DATABASE_POOL_IDLE`, `_POOL_WAIT`, `_POOL_LIFE`, and `_POOL_IDLE_TIME`, as
@@ -107,7 +107,13 @@ on. The server is said by a URL or by its parts:
 **A session has the same settings on every server**, whatever that one has as its default: the strict SQL mode, UTC,
 `utf8mb4`, and the collation `utf8mb4_0900_ai_ci` on MySQL and `utf8mb4_uca1400_ai_ci` on MariaDB. The collation decides
 where two values meet that belong to no column. A comparison with a column follows that of the column, so a table with
-another one works as it is. What a use of the connection sets is gone with it.
+another one works as it is. A value that the character set of the column does not hold is an error there, such as an
+emoji beside a `latin1`.
+
+**What a use of the connection leaves behind is gone with it**: what it set, its locks, its temporary tables, and its
+prepared statements. So a statement by itself is prepared each time, and one that repeats in a transaction or on the
+connection of `hold` once. Such a held connection sees no change of a column's character set on MySQL, whose kept
+statements refuse a text for it by `3988`: hold another one behind the migration.
 
 ## TLS
 
@@ -137,24 +143,25 @@ goes in the clear.
 ## Values
 
 Each type of the table "Values" of [`rattlevel_query`][rattlevel_query] goes to the server and comes back the same. What
-its `Value` has no case for comes as `Value::Text`, with the text that the server writes for it: a date with a year, a
-month, or a day of 0, and a `time` that is negative or longer than a day.
+its `Value` has no case for comes as `Value::Text`, with the text that the server writes for it: a date with a month or
+a day of 0, and a `time` that is negative or longer than a day.
 
-- **An unsigned integer** comes as the next wider one with a sign, and a `bigint unsigned` as `Value::UnsignedBigInt`. So
-  does a `bit`.
+- **An unsigned integer** comes as the next wider one with a sign, and a `bigint unsigned` as `Value::UnsignedBigInt`.
+  So does a `bit`.
 - **A document** is a `json` of MySQL and a text of MariaDB. A `Json<T>` reads both.
-- **A `datetime` has no time zone** and reads as a `LocalDateTime`, or as an instant in UTC. A `timestamp` is an instant.
+- **A `datetime` has no time zone** and reads as a `LocalDateTime`, or as an instant in UTC. A `timestamp` is one.
 - **Both keep whole seconds** unless the column says more, as a `time` does: MySQL rounds a fraction there, and MariaDB
   cuts it. Declare `datetime(6)` for a column that holds microseconds.
 
 **The number of changed rows** is 0 for a statement that only reads, and else what a caller asks for:
 
 - An update counts the rows it found, also those that had the new values already, as PostgreSQL counts them.
-- An upsert counts as the server does: 1 for a row that was added, 2 for one that was changed, and 0 for one that stayed.
+- An upsert counts as the server does: 1 for a row that was added, 2 for one that changed, and 0 for one that stayed.
 - `replace` counts a row that it put in the place of another one twice.
 
 **The key of `insert_for_key`** is that of a column with `auto_increment`, of several rows the first one's. A negative
-key that a row brings along is `None`, since the server answers it like one beyond an `i64`.
+key that a row brings along is `None` on MySQL, which answers it like one beyond an `i64`. MariaDB gives it by
+`returning`.
 
 ## Transactions
 
@@ -241,14 +248,15 @@ constraint. The words of the server stay out, since they repeat values.
 | `Unreachable` | no connection at all, with a code where the server refused the login |
 | `Other` | any other number |
 
-- **The name of a constraint** is read from the text of the error. The primary key is `PRIMARY` on both. MySQL gives none
-  for a table with a dot in its name, and MariaDB calls the check of a `json` column after the table and the column.
+- **The name of a constraint** is read from the text of the error. The primary key is `PRIMARY` on both. MySQL gives
+  none for a table with a dot in its name, and MariaDB calls the check of a `json` column after the table and the
+  column.
 - **A statement above `max_allowed_packet`** never ran, and the server ends the connection for it. It is an `Other` with
   `1153`. The limit is 64 MiB on MySQL and 16 MiB on MariaDB unless the server is set to another one.
 - **A connection that the server ended while it lay idle can fail one call**, within a second of its last use. After
   that second `rattlevel_database` checks each one before it lends it, so `wait_timeout` is no concern.
-- **`use`, `set role`, and `set session authorization` end the connection** once its use is over, since no reset takes
-  them back. Take a configuration of its own for another database.
+- **`use` and `set role` end the connection** once its use is over, since no reset takes them back. Take a configuration
+  of its own for another database.
 - A call that is cut or beyond its deadline is ended by `kill query`, over a second connection. It needs no right beyond
   that to log in, and a place under `max_connections`.
 
