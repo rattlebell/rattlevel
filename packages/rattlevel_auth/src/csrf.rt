@@ -5,37 +5,23 @@
 use std::fmt;
 use std::lang::rust::native::{Eq, Hash, Ord, PartialEq, PartialOrd};
 
-use rattlebell__base64::URL_SAFE_NO_PAD;
-use rattlebell__hmac::Hmac;
 use rattlebell__rattlevel_http::{
-    impl_fault, Error, Extract, IntoResponse, Method, Middleware, Next, Origin, OriginFault, PathPrefix,
-    PathPrefixFault, Request, RequestParts, Response, Result, RouteFacts, Status,
+    impl_display, impl_fault, Cookies, Error, Extract, IntoResponse, Method, Middleware, Next, Origin, OriginFault,
+    PathPrefix, PathPrefixFault, Request, RequestParts, Response, Result, RouteFacts, Status,
 };
-use rattlebell__secure_random::array;
-use rattlebell__sha2::Sha256;
 
 use crate::bearer::bearer_token;
-use crate::records::ledger::RecordSecret;
+use crate::csrf_token::{is_token_of, make_token, TokenCookie};
+use crate::secret::SecretBytes;
 use crate::session::Session;
 
 const FETCH_SITE: &str = "sec-fetch-site";
-
-/// The cookie by which Inertia and axios learn the token.
-const TOKEN_COOKIE: &str = "XSRF-TOKEN";
 
 /// The headers a token comes back in: that of a script of the application, and that of axios.
 const TOKEN_HEADERS: [&str; 2] = ["x-csrf-token", "x-xsrf-token"];
 
 /// The field of a form a token comes back in.
 const TOKEN_FIELD: &[u8] = b"_token";
-
-const FORM: &str = "application/x-www-form-urlencoded";
-
-/// What the token of a session is the HMAC of, under its id.
-const TOKEN_TEXT: &[u8] = b"csrf";
-
-/// The length of an HMAC of SHA-256, and of the random bytes that mask it.
-const TAG_LEN: usize = 32;
 
 /// Refuses a request that a page of another site made the browser send.
 ///
@@ -58,7 +44,7 @@ const TAG_LEN: usize = 32;
 /// A request with `authorization: Bearer` passes, since no browser adds that header for the page of another site.
 ///
 /// The refusal is a 403, whose response holds a `CsrfFault` among its extensions.
-#[derive(Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Csrf {
     trusted: Vec<Origin>,
     excepted: Vec<PathPrefix>,
@@ -76,15 +62,11 @@ pub enum CsrfFault {
     WrongToken,
 }
 
-impl fmt::Display for CsrfFault {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(match self {
-            CsrfFault::ForeignSite => "a page of another site sent the request",
-            CsrfFault::NoToken => "the request names neither its page nor a token",
-            CsrfFault::WrongToken => "the token of the request is not the one of its session",
-        })
-    }
-}
+impl_display!(CsrfFault {
+    ForeignSite => "a page of another site sent the request";
+    NoToken => "the request names neither its page nor a token";
+    WrongToken => "the token of the request is not the one of its session";
+});
 
 impl_fault!(CsrfFault);
 
@@ -116,7 +98,8 @@ impl Csrf {
     }
 
     /// Gives a browser that does not send `sec-fetch-site` the token in the cookie `XSRF-TOKEN`, which Inertia and
-    /// axios send back by themselves. Each visitor with such a browser has a session from the first page on.
+    /// axios send back by themselves. Each visitor with such a browser has a session from the first page on. A request
+    /// that `except` leaves out, or that has a bearer token, comes from no browser and gets neither.
     pub fn with_cookie(mut self) -> Csrf {
         self.has_cookie = true;
         self
@@ -124,39 +107,40 @@ impl Csrf {
 
     #[unconfined]
     async fn answer(&self, mut request: Request, next: Next) -> Result<Response> {
+        if self.leaves_out(&request) {
+            return Ok(next.run(request).await);
+        }
         let session = Session::extract(&mut request).await?;
-        if !self.lets_through(&request) {
-            let verdict = judge_site(&request, &self.trusted);
-            let fault = match verdict {
-                Verdict::Pass => None,
-                Verdict::Refuse => Some(CsrfFault::ForeignSite),
-                Verdict::AskToken => judge_token(&mut request, &session.secret()?).await?,
-            };
-            if let Some(fault) = fault {
-                return Err(refuse(fault));
-            }
+        let verdict = if is_safe(request.method()) { Verdict::Pass } else { judge_site(&request, &self.trusted) };
+        let fault = match verdict {
+            Verdict::Pass => None,
+            Verdict::Refuse => Some(CsrfFault::ForeignSite),
+            Verdict::AskToken => judge_token(&mut request, &session.secret()?).await?,
+        };
+        if let Some(fault) = fault {
+            return Err(refuse(fault));
         }
-        let needs_cookie = self.has_cookie && request.headers().get(FETCH_SITE).is_none();
-        let response = next.run(request).await;
-        if !needs_cookie {
-            return Ok(response);
+        if self.has_cookie && request.headers().get(FETCH_SITE).is_none() {
+            session.give_token_cookie(TokenCookie::of(&Cookies::extract(&mut request).await?))?;
         }
-        // After the handler, since a sign in gives the session a new id.
-        let token = CsrfToken::of(&session)?;
-        Ok(response.with_cookie(&session.policy()?.set_readable(TOKEN_COOKIE, token.as_str())?)?)
+        Ok(next.run(request).await)
     }
 
-    /// Whether nobody asks where the request comes from.
-    fn lets_through(&self, request: &RequestParts) -> bool {
-        matches!(request.method(), Method::Get | Method::Head | Method::Options | Method::Trace)
-            || bearer_token(request).is_some()
-            || self.excepted.iter().any(|prefix| request.path().starts_with(prefix))
+    /// Whether the request comes from no browser, so that no page of another site can have sent it.
+    fn leaves_out(&self, request: &RequestParts) -> bool {
+        bearer_token(request).is_some() || self.excepted.iter().any(|prefix| request.path().starts_with(prefix))
     }
+}
+
+/// Whether a request of the method changes nothing, as HTTP has it.
+fn is_safe(method: &Method) -> bool {
+    matches!(method, Method::Get | Method::Head | Method::Options | Method::Trace)
 }
 
 impl Middleware for Csrf {
     fn check(&self, facts: &mut RouteFacts<'_>) -> Vec<String> {
-        [Session::check(facts), facts.need_body()].into_iter().filter_map(|checked| checked.err()).collect()
+        let checks = [Session::check(facts), Cookies::check(facts), facts.need_body()];
+        checks.into_iter().filter_map(|checked| checked.err()).collect()
     }
 
     #[unconfined]
@@ -174,9 +158,8 @@ impl Middleware for Csrf {
 /// }
 /// ```
 ///
-/// It is an extractor behind `Sessions`. Whoever asks for one has a session from then on. Each has another text, so
-/// that a compressed page tells nothing of it, and all of a session are good until it gets a new id. A form of the kind
-/// `multipart/form-data` sends it in the header.
+/// It is an extractor behind `Sessions`. Whoever asks for one has a session from then on, and it is good until the
+/// session gets a new id. A form of the kind `multipart/form-data` sends it in the header.
 ///
 /// It has no `Debug`, since it is a secret of the visitor.
 #[derive(Clone)]
@@ -185,18 +168,10 @@ pub struct CsrfToken {
 }
 
 impl CsrfToken {
-    /// The token, 86 characters of base64url.
+    /// The token, 86 characters of base64url. That of the next request has another text, so that a compressed page
+    /// tells nothing of it.
     pub fn as_str(&self) -> &str {
         &self.text
-    }
-
-    #[unconfined]
-    fn of(session: &Session) -> Result<CsrfToken> {
-        let secret = session.use_secret()?;
-        let pad: [u8; TAG_LEN] = array()?;
-        let tag = <Hmac<Sha256>>::mac(secret.as_bytes(), TOKEN_TEXT);
-        let masked = mask(tag.as_ref(), &pad);
-        Ok(CsrfToken { text: URL_SAFE_NO_PAD.encode(&[pad.as_slice(), &masked].concat()) })
     }
 }
 
@@ -213,7 +188,8 @@ impl Extract for CsrfToken {
 
     #[unconfined]
     async fn extract(request: &mut Request) -> Result<CsrfToken> {
-        CsrfToken::of(&Session::extract(request).await?)
+        let secret = Session::extract(request).await?.use_secret()?;
+        Ok(CsrfToken { text: make_token(&secret)? })
     }
 }
 
@@ -236,11 +212,11 @@ fn judge_site(request: &RequestParts, trusted: &[Origin]) -> Verdict {
 }
 
 #[unconfined]
-async fn judge_token(request: &mut Request, secret: &RecordSecret) -> Result<Option<CsrfFault>> {
+async fn judge_token(request: &mut Request, secret: &SecretBytes) -> Result<Option<CsrfFault>> {
     let sent = TOKEN_HEADERS.iter().find_map(|name| request.headers().get(name)).map(|token| token.to_vec());
     let sent = match sent {
         Some(token) => Some(token),
-        None if is_form(request) => find_token(request.peek_body().await?).map(|token| token.to_vec()),
+        None if request.is_form() => find_token(request.peek_body().await?).map(|token| token.to_vec()),
         None => None,
     };
     Ok(match sent {
@@ -250,30 +226,10 @@ async fn judge_token(request: &mut Request, secret: &RecordSecret) -> Result<Opt
     })
 }
 
-fn is_form(request: &RequestParts) -> bool {
-    let kind = request.headers().text("content-type").and_then(|kind| kind.split(';').next());
-    kind.is_some_and(|kind| kind.trim().eq_ignore_ascii_case(FORM))
-}
-
 /// The value of the field in a form. Neither its name nor a token has a character that the encoding of a form changes,
 /// so the bytes are compared as they stand.
 fn find_token(form: &[u8]) -> Option<&[u8]> {
     form.split(|byte| *byte == b'&').find_map(|field| field.strip_prefix(TOKEN_FIELD)?.strip_prefix(b"="))
-}
-
-fn is_token_of(secret: &RecordSecret, token: &[u8]) -> bool {
-    let bytes = std::str::from_utf8(token).ok().and_then(|token| URL_SAFE_NO_PAD.decode(token).ok());
-    let Some((pad, masked)) = bytes.as_deref().and_then(|bytes| bytes.split_at_checked(TAG_LEN)) else {
-        return false;
-    };
-    let mut expected = <Hmac<Sha256>>::new(secret.as_bytes());
-    expected.update(TOKEN_TEXT);
-    masked.len() == TAG_LEN && expected.verify(&mask(masked, pad)).is_ok()
-}
-
-/// Each byte with that of the pad, which gives the bytes back when it is done twice.
-fn mask(bytes: &[u8], pad: &[u8]) -> Vec<u8> {
-    bytes.iter().zip(pad).map(|(byte, pad)| byte ^ pad).collect()
 }
 
 fn refuse(fault: CsrfFault) -> Error {
