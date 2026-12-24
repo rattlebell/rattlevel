@@ -1,30 +1,27 @@
-//! `MigrationCommand::Fresh` over all that a database can hold, and the search path.
+//! `MigrationCommand::Fresh` over what PostgreSQL alone has: extensions, what rests on the record, and the search path.
 
 use rattlebell__rattlevel_database::migrations::MigrationCommand::{Fresh, Run};
-use rattlebell__rattlevel_database::migrations::Migration;
-use rattlebell__rattlevel_query::schema::{objects, ObjectRow};
-use rattlebell__rattlevel_query::{DatabaseEnum, Dialect};
+use rattlebell__rattlevel_postgres::PostgresConfig;
+use rattlebell__rattlevel_query::schema::ObjectRow;
+use rattlebell__rattlevel_query::DatabaseEnum;
 
 use crate::database_tests::bench::Bench;
-use crate::database_tests::{create_users, show};
-use crate::rattlevel_postgres::migrations::support::{
-    migrator, on_new_database, on_new_database_with, run_as_previewed, show_status, tables,
-};
+use crate::database_tests::migrations::fresh::{held, users};
+use crate::database_tests::migrations::support::{migrator, on_new_database, show_status, tables, DATABASE};
+use crate::database_tests::server::TestServer;
+use crate::database_tests::show;
 use crate::rattlevel_postgres::server::PostgresServer;
+use crate::rattlevel_postgres::support::on_bench_with;
 
 pub fn run(server: &PostgresServer) {
-    everything(server);
-    view_over_the_record(server);
+    extension(&server.shared);
+    view_over_the_record(&server.shared);
     schemas_of_the_search_path(server);
-    records_of_two_schemas(server);
-}
-
-fn users() -> Vec<Migration> {
-    vec![Migration::one_way("users", create_users)]
+    records_of_two_schemas(&server.shared);
 }
 
 /// One of each kind that `objects` tells, each with something that rests on another one.
-const HOLDINGS: [&str; 26] = [
+pub const HOLDINGS: &[&str] = &[
     "create extension citext",
     "create type mood as enum ('calm', 'sad')",
     "create type place as (street text, number integer)",
@@ -57,44 +54,43 @@ const HOLDINGS: [&str; 26] = [
 const OF_THE_EXTENSION: &str = "select count(*)::text from pg_depend where deptype = 'e' \
     and refobjid = (select oid from pg_extension where extname = 'citext')";
 
-fn everything(server: &PostgresServer) {
+fn extension(server: &TestServer) {
     on_new_database(server, |bench| async move {
         for text in HOLDINGS {
             bench.run(text).await;
         }
         let of_the_extension = bench.look(OF_THE_EXTENSION).await;
-        let migrator = migrator(&bench, users());
-        assert_eq!(run_as_previewed(&bench, &migrator, Fresh).await, "up users 1");
-        assert_eq!(held(&bench).await, ["table public.migrations", "table public.users"]);
+        assert_eq!(show(&migrator(&bench, users()).run(Fresh).await.unwrap()), "up users 1");
+        assert_eq!(held_in_schemas(&bench).await, ["table public.migrations", "table public.users"]);
         assert_eq!(bench.look(OF_THE_EXTENSION).await, of_the_extension);
         assert_eq!(bench.look("select ('Ada'::citext = 'ada')::text").await, "true");
-        // Once more over what it made itself.
-        assert_eq!(run_as_previewed(&bench, &migrator, Fresh).await, "up users 1");
     });
 }
 
-/// All that `Fresh` would drop.
-async fn held(bench: &Bench) -> Vec<String> {
-    let found: Vec<ObjectRow> = bench.database().all(&objects(Dialect::Postgres).unwrap()).await.unwrap();
+/// All that `Fresh` would drop, each with its schema.
+async fn held_in_schemas(bench: &Bench) -> Vec<String> {
     let show = |row: &ObjectRow| format!("{} {}.{}", row.kind().text(), row.schema_name().unwrap(), row.name());
-    found.iter().map(show).collect()
+    held(bench).await.iter().map(show).collect()
 }
 
 /// What rests on the record goes with it. A preview cannot know that, and drops it once more.
-fn view_over_the_record(server: &PostgresServer) {
+fn view_over_the_record(server: &TestServer) {
     on_new_database(server, |bench| async move {
         let migrator = migrator(&bench, users());
         migrator.run(Run).await.unwrap();
         bench.run("create view last_batch as select max(batch) from migrations").await;
         assert_eq!(show(&migrator.run(Fresh).await.unwrap()), "up users 1");
-        assert_eq!(held(&bench).await, ["table public.migrations", "table public.users"]);
+        assert_eq!(held_in_schemas(&bench).await, ["table public.migrations", "table public.users"]);
     });
 }
 
 /// `Fresh` drops what is in each schema on the search path, and nothing in another one but the record, which a name
 /// with its schema finds there.
 fn schemas_of_the_search_path(server: &PostgresServer) {
-    on_new_database_with(server, &[("search_path", "shop, common")], |bench| async move {
+    server.shared.make_anew(DATABASE);
+    let mut login = server.login_to(DATABASE);
+    login.parameters.push(("search_path".to_string(), "shop, common".to_string()));
+    on_bench_with(server, PostgresConfig::new(login), |bench| async move {
         for text in [
             "create schema shop",
             "create schema common",
@@ -109,7 +105,7 @@ fn schemas_of_the_search_path(server: &PostgresServer) {
         }
         let migrator = migrator(&bench, users()).table("audit.migrations");
         assert_eq!(show(&migrator.run(Run).await.unwrap()), "up users 1");
-        assert_eq!(held(&bench).await, [
+        assert_eq!(held_in_schemas(&bench).await, [
             "table common.orders",
             "table shop.orders",
             "table shop.users",
@@ -118,7 +114,7 @@ fn schemas_of_the_search_path(server: &PostgresServer) {
         let preview = migrator.preview(Fresh).await.unwrap();
         assert_eq!(preview.drops().len(), 5);
         assert_eq!(show(&migrator.run(Fresh).await.unwrap()), "up users 1");
-        assert_eq!(held(&bench).await, ["table shop.users"]);
+        assert_eq!(held_in_schemas(&bench).await, ["table shop.users"]);
         assert_eq!(show_status(&migrator).await, "users Ran { batch: 1 }");
         let of_audit = "select string_agg(table_name || '.' || column_name, ' ' order by table_name, column_name) \
             from information_schema.columns where table_schema = 'audit'";
@@ -129,7 +125,7 @@ fn schemas_of_the_search_path(server: &PostgresServer) {
 
 /// Each of two schemas is migrated by itself, by the name of its record. Without a schema the name is that of the first
 /// record on the search path.
-fn records_of_two_schemas(server: &PostgresServer) {
+fn records_of_two_schemas(server: &TestServer) {
     on_new_database(server, |bench| async move {
         bench.run("create schema shop").await;
         let of = |record: &str| migrator(&bench, users()).table(record);
