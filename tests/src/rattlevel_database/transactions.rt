@@ -15,7 +15,7 @@ use rattlebell__rattlevel_query::{table, Dialect};
 use crate::database_tests::{changed, raw, Reports, DIALECTS};
 use crate::lawful::holds_laws;
 use crate::rattlevel_database::support::{
-    calls, failed, ids, on_bench, on_bench_with, on_bench_with_reports, run_beneath, two_connections, Bench,
+    calls, change, failed, ids, on_bench, on_bench_with, on_bench_with_reports, run_beneath, two_connections, Bench,
 };
 
 const LEVELS: [IsolationLevel; 3] =
@@ -56,12 +56,6 @@ fn all_options() -> Vec<TransactionOptions> {
     let with_levels = LEVELS.map(|level| TransactionOptions::new().isolation(level));
     let options = [TransactionOptions::new()].into_iter().chain(with_levels);
     options.flat_map(|options| [options, options.read_only()]).collect()
-}
-
-/// Runs a statement that has its reply.
-async fn change(bench: &Bench, database: &Database, text: &str) {
-    bench.fake.reply(changed(1));
-    assert_eq!(database.run(&raw(text)).await, Ok(1), "{}", text);
 }
 
 async fn begin(database: &Database) -> Transaction {
@@ -377,6 +371,23 @@ fn no_further_attempt() {
         assert!(!retry(&outer, 3).await);
         assert_eq!(bench.fake.texts().iter().filter(|text| *text == "a").count(), 1);
     });
+    // Nor can one begin where the session ended with the attempt, whose error is the one to tell: on a held connection
+    // whose driver could not say what is open, and in a test whose own transaction went with the deadlock.
+    for is_test in [false, true] {
+        on_bench(Dialect::MySql, |bench| async move {
+            let database = if is_test {
+                bench.databases.in_test_transaction().database()
+            } else {
+                bench.gated.hold("is gone").fail(FailureKind::Cancelled);
+                bench.database().hold().await.unwrap()
+            };
+            bench.fake.reply(failed(FailureKind::Deadlock));
+            let work = |database: Database| async move { Ok(database.run(&raw("a")).await?) };
+            let error = database.retry_transaction(TransactionOptions::new(), 2, work).await.unwrap_err();
+            assert!(error.detail().unwrap().contains("a deadlock ended the transaction"), "{:?}", error);
+            assert_eq!(database.run(&raw("b")).await, Err(DatabaseError::Ended));
+        });
+    }
 }
 
 fn ended_by_mysql() {
@@ -485,8 +496,7 @@ fn unanswered_questions() {
                 bench.fake.reply(reply);
                 let error = transaction.with_deadline(deadline).run(&raw("a")).await.unwrap_err();
                 assert_eq!(error.kind(), Some(due));
-                let tells = error.to_string().contains("nobody knows whether the transaction still stands");
-                assert_eq!(tells, due == silence);
+                assert_eq!(matches!(error, DatabaseError::TransactionUnclear(_)), due == silence);
                 assert_eq!(transaction.run(&raw("b")).await, Err(DatabaseError::Ended));
                 assert_eq!(transaction.commit().await, Err(DatabaseError::Ended));
                 assert_eq!(held.run(&raw("c")).await, Err(DatabaseError::Ended));
@@ -506,9 +516,24 @@ fn unanswered_questions() {
     on_bench(Dialect::MySql, |bench| async move {
         let transaction = begin(&bench.database()).await;
         bench.gated.hold("is gone").fail(FailureKind::Cancelled);
-        let error = transaction.raw().await.unwrap().finish().await.unwrap_err();
-        assert_eq!(error.kind(), Some(FailureKind::Cancelled));
+        let unclear = DatabaseError::TransactionUnclear(DriverError::new(FailureKind::Cancelled));
+        assert_eq!(transaction.raw().await.unwrap().finish().await, Err(unclear));
         assert_eq!(transaction.run(&raw("a")).await, Err(DatabaseError::Ended));
+    });
+    // On the ground of a test it comes behind the release too, which a statement beneath failed. Without an answer
+    // there is no way back to the savepoint.
+    on_bench(Dialect::Postgres, |bench| async move {
+        let database = bench.databases.in_test_transaction().database();
+        let mut connection = database.raw().await.unwrap();
+        bench.fake.reply(failed(FailureKind::UniqueViolation));
+        assert!(run_beneath(&mut connection, "a").await.is_err());
+        bench.gated.hold("is gone").release();
+        bench.gated.hold("is gone").fail(FailureKind::Cancelled);
+        let error = connection.finish().await.unwrap_err();
+        assert_eq!(error.kind(), Some(FailureKind::TransactionFailed));
+        assert_eq!(database.run(&raw("b")).await, Err(DatabaseError::Ended));
+        let (guard, release) = ("savepoint rattlevel_1", "release savepoint rattlevel_1");
+        assert_eq!(bench.close().await[2..], [guard, "a", release, "reset", "close"]);
     });
     // Why the statement failed stays kept, by which the transaction is worth another attempt.
     on_bench(Dialect::MySql, |bench| async move {
@@ -777,6 +802,20 @@ fn failures_on_the_ground() {
             let back = "rollback to savepoint rattlevel_1; release savepoint rattlevel_1";
             let due = [guard, "a", back, guard, "b", release, guard, "stream c", back, guard, "stream d", release];
             assert_eq!(calls[2..], due);
+        });
+    }
+    // Where the way back to the savepoint fails too, the error of the statement is still the one to tell.
+    for is_stream in [false, true] {
+        on_bench(Dialect::Postgres, |bench| async move {
+            let database = bench.databases.in_test_transaction().database();
+            bench.fake.reply(failed(FailureKind::UniqueViolation));
+            bench.fake.reply_to("rollback to savepoint rattlevel_1", failed(FailureKind::ConnectionLost));
+            let error = if is_stream {
+                database.rows::<(i64,)>(&raw("a")).await.unwrap().next().await.unwrap_err()
+            } else {
+                database.run(&raw("a")).await.unwrap_err()
+            };
+            assert_eq!(error.kind(), Some(FailureKind::UniqueViolation));
         });
     }
 }
