@@ -2,13 +2,14 @@
 
 //! A call of a function with the services of the application, from within one of them.
 
+use std::any::Any;
 use std::sync::{Arc, OnceLock, Weak};
 
 use rattlebell__rattlevel_http::{AsyncFunction, Boxed, Error, Result, TypeMap};
 
 use crate::log::Log;
 use crate::services::arguments::{Available, LeadingArguments};
-use crate::services::{Container, Shelf};
+use crate::services::{Container, ServiceWork, Shelf};
 
 /// Calls a function with the single services of the application at work. It is a service that the package gives, for
 /// what calls functions later than it got them, such as the worker of a queue:
@@ -26,24 +27,54 @@ use crate::services::{Container, Shelf};
 /// `Commands::calls`. One that lacks a service gives an `Err` here.
 ///
 /// The `Log` that the function takes, and that of each service of the package it takes, is the log of whoever calls:
-/// in a request that of the request. The spans of a `Tracer` that the function takes lie below that of the request too.
+/// in a request that of the request, and after `within` the one given there. The spans of a `Tracer` that the function
+/// takes lie below that of the request too.
 #[derive(Clone)]
 pub struct Caller {
     /// Weak, since the shelf holds the caller itself. Empty until the services are planned.
     shelf: Arc<OnceLock<Weak<Shelf>>>,
     log: Log,
+    /// Each puts a value of `with` into the scope of a call, in the order in which they came.
+    given: Vec<Arc<dyn Fn(&mut TypeMap) + Send + Sync>>,
+}
+
+/// What the function of one call finds.
+pub(crate) struct Opened {
+    container: Container,
+    /// What stands before the single services: what the package gives in the form for the log, and before that what
+    /// `with` put there.
+    scoped: TypeMap,
+}
+
+impl Opened {
+    pub(crate) fn services(&self) -> Result<Available<'_>> {
+        Ok(Available { scoped: &self.scoped, singles: self.container.singles()? })
+    }
 }
 
 impl Caller {
     #[unconfined]
     pub(crate) fn new(log: &Log) -> Caller {
-        Caller { shelf: Arc::new(OnceLock::new()), log: log.clone() }
+        Caller { shelf: Arc::new(OnceLock::new()), log: log.clone(), given: Vec::new() }
     }
 
-    /// The same caller in the log of a request.
+    /// The same caller in another log, such as one that says on each line which job a worker runs.
     #[unconfined]
-    pub(crate) fn within(&self, log: &Log) -> Caller {
+    pub fn within(&self, log: &Log) -> Caller {
         Caller { log: log.clone(), ..self.clone() }
+    }
+
+    /// The same caller, whose functions find the value among the services, in place of a single service of its type.
+    /// By this a call brings what belongs to it alone, as a worker does with the attempt it is at. It goes before what
+    /// the package gives too, such as a `Log`, and the last one of its type counts.
+    ///
+    /// Whoever lists such functions leaves the `ServiceKey` of the value out of their needs, since the start would miss
+    /// a service of that type. A `Caller` that the function takes brings the value no further.
+    #[unconfined]
+    pub fn with<T: Any + Clone + Send + Sync>(&self, value: T) -> Caller {
+        let mut caller = self.clone();
+        caller.given.push(Arc::new(move |scope: &mut TypeMap| scope.insert(value.clone())));
+        caller
     }
 
     pub(crate) fn log(&self) -> &Log {
@@ -64,11 +95,34 @@ impl Caller {
         Args: LeadingArguments<First>,
         F: AsyncFunction<Args>,
     {
+        let opened = self.open()?;
+        Ok(function.run_with(Args::take(first, &opened.services()?)?))
+    }
+
+    /// The future of work that takes services alone, an `Err` where `call` gives one. For the packages of this
+    /// repository.
+    #[doc(hidden)]
+    #[unconfined]
+    pub fn start<T: 'static>(&self, work: &ServiceWork<T>) -> Result<Boxed<Result<T>>> {
+        (work.work)(&self.open()?.services()?)
+    }
+
+    /// What such work gives, and the same `Err`.
+    #[unconfined]
+    pub(crate) async fn run<T: 'static>(&self, work: &ServiceWork<T>) -> Result<T> {
+        self.start(work)?.await
+    }
+
+    /// What a function finds, for a call that is no `AsyncFunction`, such as a command with its words.
+    #[unconfined]
+    pub(crate) fn open(&self) -> Result<Opened> {
         let container = self.container()?;
         let mut scoped = TypeMap::new();
         container.put_for_log(&self.log, &mut scoped);
-        let services = Available { scoped: &scoped, singles: container.singles()? };
-        Ok(function.run_with(Args::take(first, &services)?))
+        for put in &self.given {
+            put(&mut scoped);
+        }
+        Ok(Opened { container, scoped })
     }
 
     /// An `Err` where `call` gives one for every function.

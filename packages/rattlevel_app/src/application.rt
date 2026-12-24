@@ -24,7 +24,7 @@ use crate::events::{EventRecorder, Events, Listeners};
 use crate::exit::Exit;
 use crate::log::{Log, Logger};
 use crate::server::serve_connections;
-use crate::services::{Caller, Container, Job, ServiceArguments, ServiceFault, ServiceKey, Services};
+use crate::services::{Caller, Container, ServiceArguments, ServiceFault, ServiceKey, ServiceWork, Services};
 use crate::sockets::AppListener;
 use crate::span::OnSpan;
 use crate::stopping::Stopper;
@@ -76,7 +76,7 @@ enum Moment {
 /// A hook and when it runs.
 struct Step {
     moment: Moment,
-    job: Job,
+    work: ServiceWork<()>,
 }
 
 impl Application {
@@ -148,7 +148,7 @@ impl Application {
     {
         let before = self.steps.iter().filter(|step| step.moment == moment).count();
         let word = if moment == Moment::Start { "on_start" } else { "on_stop" };
-        self.steps.push(Step { moment, job: Job::new(format!("{} hook {}", word, before + 1), hook) });
+        self.steps.push(Step { moment, work: ServiceWork::new(format!("{} hook {}", word, before + 1), hook) });
         self
     }
 
@@ -161,7 +161,7 @@ impl Application {
         Args: ServiceArguments,
         T: AsyncFunction<Args, Output = Result<(), Error>>,
     {
-        self.ticks.push(Tick { job: Job::new(name.to_string(), tick), period });
+        self.ticks.push(Tick { work: ServiceWork::new(name.to_string(), tick), period });
         self
     }
 
@@ -204,7 +204,7 @@ impl Application {
         let Prepared { dispatcher, mut hooks, ticks, on_span } = self.prepare(handle, &log).await?;
         hooks.start().await?;
         let dispatcher = dispatcher.wrapped_in(Trace { log: log.clone(), on_span });
-        let ticking = Ticking::start(handle, ticks, &hooks.container, &log, &hooks.stopper.stopping());
+        let ticking = Ticking::start(handle, ticks, &hooks.caller, &log, &hooks.stopper.stopping());
         Ok(Started { dispatcher, ticking, hooks, settings })
     }
 
@@ -212,9 +212,9 @@ impl Application {
     #[unconfined]
     async fn prepare(self, handle: &Handle, log: &Log) -> Result<Prepared, StartFault> {
         let listeners = Arc::new(self.listeners);
-        let hooks_and_ticks = self.steps.iter().map(|step| &step.job).chain(self.ticks.iter().map(|tick| &tick.job));
+        let hooks_and_ticks = self.steps.iter().map(|step| &step.work).chain(self.ticks.iter().map(|tick| &tick.work));
         let users: Vec<(&str, &[ServiceKey])> =
-            hooks_and_ticks.map(Job::needs).chain(listeners.needs()).chain(self.commands.needs()).collect();
+            hooks_and_ticks.map(ServiceWork::needs).chain(listeners.needs()).chain(self.commands.needs()).collect();
         let (background, stopper) = (BackgroundWork::new(handle), Stopper::new());
         let caller = Caller::new(log);
         let events = Events::new(caller.clone(), listeners.clone(), self.recorder);
@@ -242,7 +242,8 @@ impl Application {
             return Err(StartFault::Failed { step, error });
         }
         let Application { steps, ticks, on_span, .. } = self;
-        let hooks = Hooks { steps, container, background, stopper, log: log.named(APPLICATION) };
+        let log = log.named(APPLICATION);
+        let hooks = Hooks { steps, caller, _container: container, background, stopper, log };
         Ok(Prepared { dispatcher, hooks, ticks, on_span })
     }
 
@@ -274,7 +275,9 @@ struct Prepared {
 /// hook of the stop and after the last.
 struct Hooks {
     steps: Vec<Step>,
-    container: Container,
+    caller: Caller,
+    /// Keeps the services for the caller, which holds them weakly.
+    _container: Container,
     background: BackgroundWork,
     stopper: Stopper,
     log: Log,
@@ -288,8 +291,8 @@ impl Hooks {
             let Some(step) = self.steps.get(index).filter(|step| step.moment == Moment::Start) else {
                 continue;
             };
-            if let Err(error) = step.job.run(&self.container).await {
-                let step = step.job.name().to_string();
+            if let Err(error) = self.caller.run(&step.work).await {
+                let step = step.work.name().to_string();
                 self.steps.truncate(index);
                 let _ = self.stop().await;
                 return Err(StartFault::Failed { step, error });
@@ -309,8 +312,8 @@ impl Hooks {
                 continue;
             }
             self.background.finish(&self.stopper).await;
-            if let Err(error) = step.job.run(&self.container).await {
-                let name = step.job.name();
+            if let Err(error) = self.caller.run(&step.work).await {
+                let name = step.work.name();
                 self.log.with("hook", name).with_error(&error).error("a hook of the stop failed");
                 if first_fault.is_ok() {
                     first_fault = Err(StopFault { step: name.to_string(), error });

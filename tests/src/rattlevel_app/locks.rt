@@ -1,8 +1,8 @@
-//! `MemoryLocks`: that it holds what each store of locks promises, and how many it takes. `Locks`: the owners and the
-//! times it asks a store with.
+//! `MemoryLocks`: that it holds what each store of locks promises, and how many it takes. `Locks`: work under a lock,
+//! the owners, and the times it asks a store with.
 
-use std::future::Future;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::future::{pending, Future};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -11,14 +11,19 @@ use beasync::Handle;
 use rattlebell__rattlevel_app::{
     LockOwner, LockOwnerFault, LockStore, Locks, MemoryLocks, StoreFuture, StoreKey, TimeToLive,
 };
-use rattlebell__rattlevel_http::Error;
+use rattlebell__rattlevel_http::{Error, Result};
 
 use crate::lawful::{hashes_alike, holds_laws, is_less, is_same};
-use crate::stores::hold_lock_store;
-use crate::support::{hour, with_runtime};
+use crate::stores::{hold_lock_store, is_free};
+use crate::support::{hour, soon, until, wait_for_ever, with_runtime, Steps};
 
 pub fn run() {
     hold_lock_store(|_| async { MemoryLocks::new() });
+    work_under_a_lock();
+    work_longer_than_its_lock();
+    work_that_lost_its_lock();
+    work_over_a_silent_store();
+    work_whose_lock_came_too_late();
     more_than_fits();
     owners();
     times_to_live();
@@ -27,6 +32,84 @@ pub fn run() {
 
 fn with_locks<F: Future<Output = ()>, T: FnOnce(Handle, Locks) -> F>(test: T) {
     with_runtime(|handle| test(handle.clone(), Locks::new(MemoryLocks::new(), handle)));
+}
+
+/// Work under the lock, beside which no other work under it begins.
+async fn print_report(locks: &Locks, steps: &Steps) -> Result<()> {
+    assert!(!is_free(locks, "report").await);
+    let second = locks.run("report", hour(), async { steps.add("second") }).await;
+    assert!(second.unwrap().is_none());
+    steps.add("first");
+    Err(Error::internal("no paper"))
+}
+
+/// What the work gives comes back as it is, also an `Err`, and the lock is free then.
+fn work_under_a_lock() {
+    let steps = Steps::new();
+    let printing = steps.clone();
+    with_locks(|_, locks| async move {
+        let printed = locks.run("report", hour(), print_report(&locks, &printing)).await.unwrap().unwrap();
+        assert!(printed.unwrap_err().log_text().contains("no paper"));
+        assert!(is_free(&locks, "report").await);
+    });
+    assert_eq!(steps.text(), "first");
+}
+
+fn work_longer_than_its_lock() {
+    with_locks(|handle, locks| async move {
+        let life = Duration::from_millis(300);
+        let work = async {
+            sleep(&handle, life * 2).await;
+            is_free(&locks, "report").await
+        };
+        assert_eq!(locks.run("report", life, work).await.unwrap(), Some(false));
+        assert!(is_free(&locks, "report").await);
+    });
+}
+
+/// A store that is gone while the work runs gives the lock up for it at the end of the lock.
+fn work_that_lost_its_lock() {
+    let (asked, steps) = (Asked::new(), Steps::new());
+    let (store, working) = (asked.clone(), steps.clone());
+    let lost = with_runtime(|handle| async move {
+        let locks = Locks::new(store.clone(), handle.clone());
+        let work = async {
+            store.is_broken.store(true, Ordering::SeqCst);
+            wait_for_ever(&working, "dropped").await
+        };
+        soon(&handle, "the end of the lock", locks.run("report", Duration::from_millis(50), work)).await
+    });
+    let error = lost.unwrap_err();
+    let text = error.log_text();
+    assert!(text.starts_with("the work was given up") && text.contains("the store is gone"), "{}", text);
+    assert_eq!(steps.text(), "begin dropped");
+    assert!(asked.lives.lock().unwrap().len() > 2);
+}
+
+/// A store that does not answer costs the work its lock only where it stays so, and never its output.
+fn work_over_a_silent_store() {
+    let store = Silent { extends: Arc::new(AtomicUsize::new(0)) };
+    let output = with_runtime(|handle| async move {
+        let locks = Locks::new(store.clone(), handle.clone());
+        let work = async {
+            until(&handle, "the second extend", || store.extends.load(Ordering::SeqCst) >= 2).await;
+            7
+        };
+        soon(&handle, "the output", locks.run("report", Duration::from_millis(600), work)).await
+    });
+    assert_eq!(output.unwrap(), Some(7));
+}
+
+/// By the time that the store answers somebody else may have the lock.
+fn work_whose_lock_came_too_late() {
+    let steps = Steps::new();
+    let working = steps.clone();
+    let refused = with_runtime(|handle| async move {
+        let locks = Locks::new(Slow { handle: handle.clone() }, handle.clone());
+        locks.run("report", Duration::from_millis(5), async { working.add("began") }).await
+    });
+    assert!(refused.unwrap_err().log_text().starts_with("the work did not begin"));
+    assert_eq!(steps.count(), 0);
 }
 
 /// A store of locks never gives one up before its end, so one too many is an error.
@@ -92,6 +175,49 @@ impl LockStore for Asked {
 
     fn extend<'a>(&'a self, _: &'a StoreKey, _: &'a LockOwner, life: TimeToLive) -> StoreFuture<'a, bool> {
         self.answer(life)
+    }
+
+    fn unlock<'a>(&'a self, _: &'a StoreKey, _: &'a LockOwner) -> StoreFuture<'a, bool> {
+        Box::pin(async { Ok(true) })
+    }
+}
+
+/// A store whose first `extend` and whose `unlock` never answer. It counts the extends.
+#[derive(Clone)]
+struct Silent {
+    extends: Arc<AtomicUsize>,
+}
+
+impl LockStore for Silent {
+    fn lock<'a>(&'a self, _: &'a StoreKey, _: &'a LockOwner, _: TimeToLive) -> StoreFuture<'a, bool> {
+        Box::pin(async { Ok(true) })
+    }
+
+    fn extend<'a>(&'a self, _: &'a StoreKey, _: &'a LockOwner, _: TimeToLive) -> StoreFuture<'a, bool> {
+        let is_first = self.extends.fetch_add(1, Ordering::SeqCst) == 0;
+        if is_first { Box::pin(pending()) } else { Box::pin(async { Ok(true) }) }
+    }
+
+    fn unlock<'a>(&'a self, _: &'a StoreKey, _: &'a LockOwner) -> StoreFuture<'a, bool> {
+        Box::pin(pending())
+    }
+}
+
+/// A store that gives each lock once its time is over.
+struct Slow {
+    handle: Handle,
+}
+
+impl LockStore for Slow {
+    fn lock<'a>(&'a self, _: &'a StoreKey, _: &'a LockOwner, life: TimeToLive) -> StoreFuture<'a, bool> {
+        Box::pin(async move {
+            sleep(&self.handle, life.as_duration()).await;
+            Ok(true)
+        })
+    }
+
+    fn extend<'a>(&'a self, _: &'a StoreKey, _: &'a LockOwner, _: TimeToLive) -> StoreFuture<'a, bool> {
+        Box::pin(async { Ok(true) })
     }
 
     fn unlock<'a>(&'a self, _: &'a StoreKey, _: &'a LockOwner) -> StoreFuture<'a, bool> {
