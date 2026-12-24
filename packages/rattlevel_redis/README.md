@@ -92,7 +92,9 @@ fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
 | `REDIS_POOL_WAIT_MILLIS` | how long a call waits for a connection of the pool | 30000                 | alone     |
 
 - A URL is `redis://[[user]:password@]host[:port][/database]`, or `rediss://` for TLS. What a password holds beside
-  letters and digits is percent-encoded there. With a URL, the five single variables of the server are not read.
+  letters and digits is percent-encoded there.
+- **A URL says the whole server.** So each of the five variables that follow it in the table is a fault beside it, since
+  it would count for nothing. `REDIS_DB` can stand beside it, and counts before the database of the URL.
 - A limit of 0 is a fault, since no call would get an answer then.
 - Every fault comes at once, by its key and never with its value.
 - A section read from an `Env::prefixed("SHOP")` has all of them behind that prefix, such as `SHOP_REDIS_URL`, and its
