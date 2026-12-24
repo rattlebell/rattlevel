@@ -1,0 +1,142 @@
+//! The lock that lets one process at a time migrate a database.
+
+use std::time::Duration;
+
+use beasync::{race, Either, Handle};
+use rattlebell__rattlevel_database::driver::{DriverError, FailureKind};
+use rattlebell__rattlevel_database::migrations::{Migration, MigrationCommand, MigrationFault, Migrator};
+use rattlebell__rattlevel_database::{
+    ConnectionSettings, DatabaseError, DatabaseSettings, Databases, FakeCall, FakeDriver,
+};
+use rattlebell__rattlevel_query::{Dialect, Parameters, PostgresParameter, SqliteParameter, Statement, Value};
+
+use crate::rattlevel_database::migrations::support::{create_teams, error_of, show, three, Talk, DIALECTS};
+use crate::support::{hour, until, with_runtime, Output};
+
+pub fn run() {
+    for dialect in DIALECTS {
+        free_at_last(dialect);
+        taken(dialect);
+        failure(dialect);
+        dropped(dialect);
+    }
+    lock_of_the_record();
+    file_beside_the_database();
+}
+
+const RUN: MigrationCommand = MigrationCommand::Run;
+
+/// Expects an attempt that another process refuses. SQLite leaves the file, so that two that wait do not keep each
+/// other from it.
+fn expect_refusal(talk: &mut Talk) {
+    talk.ask_for_lock(false);
+    if talk.dialect == Dialect::Sqlite {
+        talk.unlock();
+    }
+}
+
+fn free_at_last(dialect: Dialect) {
+    let mut talk = Talk::new(dialect);
+    talk.find_file();
+    expect_refusal(&mut talk);
+    expect_refusal(&mut talk);
+    talk.ask_for_lock(true);
+    talk.present(&["migrations"], &[]);
+    talk.up_teams();
+    talk.unlock();
+    let list = vec![Migration::one_way("teams", create_teams)];
+    let moved = talk.migrate(list, |migrator| async move { migrator.lock_wait(hour()).run(RUN).await.unwrap() });
+    assert_eq!(show(&moved), "up teams 1");
+}
+
+fn taken(dialect: Dialect) {
+    let mut talk = Talk::new(dialect);
+    talk.find_file();
+    expect_refusal(&mut talk);
+    let error = talk.migrate(three(), |migrator| async move {
+        error_of(migrator.lock_wait(Duration::ZERO).run(RUN).await)
+    });
+    assert!(matches!(error.fault(), MigrationFault::LockTaken));
+    assert_eq!(error.to_string(), "another process migrates this database");
+}
+
+/// An error that says nothing of a lock is no reason to wait.
+fn failure(dialect: Dialect) {
+    let driver = FakeDriver::new(dialect);
+    driver.reply(Err(DriverError::new(FailureKind::Other)));
+    with_runtime(|handle| async move {
+        let migrator = migrator_of(&handle, &driver);
+        let error = error_of(migrator.run(RUN).await);
+        assert!(matches!(error.fault(), MigrationFault::Database(DatabaseError::Statement { .. })));
+        assert_eq!(driver.texts().len(), 1);
+    });
+}
+
+fn migrator_of(handle: &Handle, driver: &FakeDriver) -> Migrator {
+    let settings = DatabaseSettings::new(ConnectionSettings::new(driver.clone()));
+    let databases = Databases::open(handle, &Output::new().logger().log(), settings).unwrap();
+    Migrator::new(databases.database(), three()).unwrap().lock_wait(hour())
+}
+
+/// A command that is dropped gives its connection back as new, and the lock goes with it.
+fn dropped(dialect: Dialect) {
+    let mut talk = Talk::new(dialect);
+    talk.find_file();
+    // More than one, for a machine on which the drop comes late.
+    for _ in 0..50 {
+        expect_refusal(&mut talk);
+    }
+    let driver = talk.driver;
+    let first_attempt = if dialect == Dialect::Sqlite { 5 } else { 1 };
+    with_runtime(|handle| async move {
+        let migrator = migrator_of(&handle, &driver);
+        let refused = until(&handle, "a first refusal", || driver.texts().len() >= first_attempt);
+        assert!(matches!(race(migrator.run(RUN), refused).await, Either::Second(())));
+        let is_reset = || driver.asked().iter().any(|asked| *asked.call() == FakeCall::Reset);
+        until(&handle, "the reset", is_reset).await;
+    });
+}
+
+/// The statements the driver got whose text begins so.
+fn statements_of(talk: Talk, start: &str) -> Vec<Statement> {
+    let driver = talk.driver.clone();
+    talk.migrate(Vec::new(), |migrator| async move { migrator.run(RUN).await.unwrap() });
+    let mut found = Vec::new();
+    for asked in driver.asked() {
+        if let FakeCall::Run(statements) = asked.call() {
+            found.extend(statements.iter().filter(|statement| statement.text().starts_with(start)).cloned());
+        }
+    }
+    found
+}
+
+/// The lock has the name of the record, so two of them in one database do not keep each other off. That of the
+/// database comes from the server.
+fn lock_of_the_record() {
+    let mut talk = Talk::new(Dialect::Postgres);
+    talk.lock();
+    talk.present(&[], &[]);
+    talk.unlock();
+    let locks = statements_of(talk, "select pg_");
+    let name = PostgresParameter::Text("migrations".to_string());
+    for lock in &locks {
+        assert!(matches!(lock.parameters(), Parameters::Postgres(parameters) if *parameters == vec![name.clone()]));
+    }
+    assert_eq!(locks.len(), 2);
+}
+
+fn file_beside_the_database() {
+    for (file, path) in [("/data/shop.db", "/data/shop.db-migration-lock"), ("", ":memory:")] {
+        let mut talk = Talk::new(Dialect::Sqlite);
+        let text = "select file from pragma_database_list where name = 'main'";
+        talk.rows(text, &["file"], vec![vec![Value::Text(file.to_string())]]);
+        talk.ask_for_lock(true);
+        talk.present(&[], &[]);
+        talk.unlock();
+        let attached = statements_of(talk, "attach");
+        let Parameters::Sqlite(parameters) = attached[0].parameters() else {
+            panic!("the parameters are those of SQLite");
+        };
+        assert!(*parameters == vec![SqliteParameter::Text(path.to_string())]);
+    }
+}
