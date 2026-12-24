@@ -66,6 +66,7 @@ assert_eq!(raw.build(Dialect::Postgres).unwrap().text(), "votes * $1 > 10 and se
     `group_by`, `having`, `order_by`, `limit`, `offset`, `lock(RowLock)`, `with`, `with_recursive`, `union`,
     `union_all`, `intersect`, `except`, `when(is_wanted, change)`, and
     `build(dialect) -> Result<Statement, BuildError>`;
+  - `take_orders()` and `take_limit()`, which take out what stands in the query, for who wraps it;
   - `count()`, `aggregate(..)`, and `exists()`, the queries of these answers;
   - `named(alias)`, the query as a `Source` of another, which `lateral()` lets see the tables before it;
   - `insert(rows)`, `insert_from(columns, query)`, `update(assignments)`, `increment`, `decrement`, `delete()`, and
@@ -89,19 +90,21 @@ assert_eq!(raw.build(Dialect::Postgres).unwrap().text(), "votes * $1 > 10 and se
     `lead`, `first_value`, `last_value`, `nth_value`; they and each aggregate take `over(Window)`.
   - `asc`, `desc`, then `nulls_first` or `nulls_last`; `case_when(condition, result)`; `search(columns, text)`.
 - `set! { name: value }` is a row of an insert or the change of an update, as `Assignments`; `Expr::set(value)` is
-  one `Assignment` of a typed column.
+  one `Assignment` of a typed column, which tells its `column()` and, where it is no expression, its `value()`. A struct
+  with `#[derive(IntoAssignments)]` is such a row or change too; see "A struct as a row".
 - `Insert`: `or_ignore()`, `on_conflict(key)` and then `update(columns)`, `set(assignments)`, or `ignore()`,
   `returning`, `build`, `build_split`. `Update` and `Delete`: `returning`, `build`. `Truncate`: `restart_identity`,
   and a `build` that gives a list.
 - `sql!` and `Raw`: see "Raw SQL".
-- `table!` and the trait `Table`, the derives `FromRow` and `DatabaseEnum`, the traits `ToValue`, `FromValue`, and
-  `IntoAssignments`, and `Statement`, `Parameters`, `Row`, `Columns`, and `Value`: see "For `rattlevel_database`".
+- `table!` and the trait `Table`, the derives `FromRow`, `IntoAssignments`, and `DatabaseEnum`, the traits `ToValue` and
+  `FromValue`, and `Statement`, `Parameters`, `Row`, `Columns`, and `Value`: see "For `rattlevel_database`".
 - The module `schema`: see "The schema".
-- `Date`, `Time`, `Decimal`, `Uuid`, and `Json<T>`, the values neither std nor `@rattlebell/datetime` and
-  `@rattlebell/timezone` have.
-- `BuildError`, `PageError`, `RowError`, `ValueError`, `DecimalError`, `UuidError`, and `schema::PresentTableError`,
-  each a `std::error::Error`. They name tables, columns, features, and types, never a value, so their texts may stand
-  in a log.
+- `Date`, `Time`, `Decimal`, `Uuid`, `Ulid`, and `Json<T>`, the values neither std nor `@rattlebell/datetime` and
+  `@rattlebell/timezone` have. `Uuid` and `Ulid` go into a document as their text, and `FromStr` reads it. The package
+  makes no random one.
+- `BuildError`, `PageError`, `RowError`, `ValueError`, `DecimalError`, `UuidError`, `UlidError`, and
+  `schema::PresentTableError`, each a `std::error::Error`. They name tables, columns, features, and types, never a
+  value, so their texts may stand in a log.
 
 The calls take what they get, and `build` answers the first thing that is wrong. `Dialect::supports(Feature)` tells
 before what a database lacks.
@@ -125,6 +128,31 @@ changes the type of an expression with nobody to check it.
 - In `like` a `%` or `_` of a text is that character; wildcards are `Pattern::any()` and `one()`.
 - `Users` as a table is read with its columns by name in place of `*`.
 
+## A struct as a row
+
+```rust
+use rattlebell__rattlevel_query::{table, Dialect, IntoAssignments};
+
+table! { pub struct Posts("posts") { id: i64, title: String, body: Option<String> } }
+
+#[derive(IntoAssignments)]
+#[database(columns = Posts)]
+struct EditPost {
+    title: String,
+    #[database(optional)]
+    body: Option<Option<String>>,
+}
+
+let edit = EditPost { title: String::from("Two"), body: None };
+let update = table("posts").filter(Posts::id().eq(1)).update(edit);
+assert_eq!(update.build(Dialect::Sqlite).unwrap().text(), "update `posts` set `title` = ? where `posts`.`id` = ?");
+```
+
+Each field sets the column that the function of its name on `Posts` gives. A field without such a function does not
+compile, nor does one of another type. `None` is NULL, unless `#[database(optional)]` stands on the field: then `None`
+leaves the column out, and an `Option<Option<T>>` tells NULL, `Some(None)`, from a column that stays as it is. The rows
+of one insert have the same columns, so a struct with such a field is for an update.
+
 ## Values
 
 | Rust | Bound on PostgreSQL | On MySQL and MariaDB | On SQLite |
@@ -137,6 +165,7 @@ changes the type of an expression with nobody to check it.
 | `String`, `&str` | text; a zero byte is an `Err` | text | text |
 | `Vec<u8>`, `&[u8]` | `bytea` | bytes | blob |
 | `Uuid` | `uuid` | text of 36 characters | text of 36 characters |
+| `Ulid` | text of 26 characters | text of 26 characters | text of 26 characters |
 | `Json<T>`, `rattlebell__json::Value` | `json` or `jsonb` | text | text |
 | an enum with `#[derive(DatabaseEnum)]` | text, or an enum of the server | text | text |
 | `Date`, `Time` | `date`, `time` | `date`, `time` | text, `2026-12-21`, `04:05:06` or `04:05:06.07` |
@@ -242,6 +271,9 @@ Expressions and queries nest 256 levels deep at most, else `BuildError::TooDeep`
 - `query.cursor_paginate(&keyset, per_page, token)?` starts at a row and not at a number, so a page far behind is as
   fast as the first. `Page::next()` and `previous()` are the tokens of the pages beside it. `finish` takes rows as
   `Row`; `Page::read::<T>()` turns them into a type.
+
+`Page::map` changes each item. Where the new items come from the database, `Page::with_items(items)` gives the same page
+with them.
 
 `Keyset::new().descending(Users::created_at()).ascending(Users::id())` names the columns of the order. They have to
 be typed columns, not `col(..)`, since the type is what a token is held to. Together they have to tell each two rows
@@ -421,13 +453,18 @@ What the package that runs the statements and holds the models can rest on, and 
   read and the plan would be undone.
 - A macro of a model writes what `table!` writes: a function for each column, whose body is
   `Expr::column(["users", "email"])` and whose type is `Expr<<T as FromValue>::Base>`, so a field of `Option<String>`
-  declares a column of `String`; and the trait `Table` with the name and the columns.
+  declares a column of `String`; and the trait `Table`, whose functions `table()` and `columns()` tell the name and the
+  columns of the type without a value of it. The hidden macros `__table_columns!` and `__row_reader!`, which `table!`
+  and `FromRow` call, write both and the reading of a row for a struct that stands already, by names the caller resolved.
 - `#[derive(FromRow)]` reads a struct by the names of its fields, a tuple is read by the order of the columns. A name
   that two columns of a row share is `RowError::AmbiguousColumn` and never the last one, so eager loading by a join
   names its columns apart with `alias`.
-- `IntoAssignments` turns a model into a row of `insert` or the change of `update`.
-- `#[database(rename = "..")]` is the one attribute, on a field of a row, on a column of `table!`, and on a variant
-  of a `DatabaseEnum`.
+- `IntoAssignments` turns a struct into a row of `insert` or the change of `update`. `Assignment::column()` and
+  `value()` tell what it sets, so that a runner can look at a row before it writes it. The value is `None` where the
+  database computes it.
+- `#[database(rename = "..")]` stands on a field of a row, on a column of `table!`, and on a variant of a
+  `DatabaseEnum`; `#[database(columns = ..)]` on a struct with `#[derive(IntoAssignments)]`, and `#[database(optional)]`
+  on a field of it. Any other word there does not compile.
 - `ToValue` and `FromValue` are the two ways of a type of the application. `Numeric`, `Textual`, `Dated`, `Timed`,
   and `Document` give its columns the operators of numbers, texts, dates, times, and JSON documents.
 - A panic in a trait of the application ends the process, and with it every request it answers. So an implementation
