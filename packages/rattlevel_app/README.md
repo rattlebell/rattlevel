@@ -121,6 +121,7 @@ person, or as JSON after `as_json()`. `Log`, an argument of a handler and a serv
 
 ```rust
 log.with("order", 7).info("the order is paid");
+log.with_error(&error).warn("no mail went out");
 ```
 
 - **One line stands for each request**: its method, the pattern of its route, the status, the time it took, its
@@ -134,7 +135,7 @@ log.with("order", 7).info("the order is paid");
 - `Application::on_span` gives the span of each request to a function, for an exporter. The crate
   `rattlebell__tracing`, which this package gives on, writes the spans as OTLP by `otlp_traces`.
 - A line is written whole, before the call returns. An output that is slow slows the request down, and one that is
-  closed drops the line.
+  closed drops the line. Where an output breaks off within a line, the next one still begins on a line of its own.
 
 ## Start and stop
 
