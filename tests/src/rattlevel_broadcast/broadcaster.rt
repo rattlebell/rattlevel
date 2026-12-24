@@ -1,0 +1,168 @@
+//! `Broadcaster` and the listener `broadcast`: an event of the application on its way, seen by a `BroadcastRecorder`.
+
+use beasync::block_on;
+use rattlebell__rattlevel_app::{Application, Events, Listeners, Retry, Service, Services};
+use rattlebell__rattlevel_broadcast::{
+    broadcast, Broadcast, BroadcastError, BroadcastRecorder, Broadcaster, CausingSocket, Channel, Message, Payload,
+    SocketId,
+};
+use rattlebell__rattlevel_http::{Path, Result};
+
+use super::support::{message, private, public};
+use crate::lawful::holds_laws;
+use crate::support::{application, get, replies_of, Output};
+
+pub fn run() {
+    listener();
+    failed_listener();
+    calls();
+    faults_of_an_event();
+    recorder();
+    laws();
+}
+
+#[derive(Clone)]
+struct OrderPaid {
+    order: u64,
+    page: Option<SocketId>,
+}
+
+impl Broadcast for OrderPaid {
+    const NAME: &'static str = "order.paid";
+
+    fn channels(&self) -> Result<Vec<Channel>> {
+        Ok(vec![Channel::private(&format!("orders.{}", self.order))?])
+    }
+
+    fn payload(&self) -> Payload {
+        Payload::new().with("order", &self.order)
+    }
+
+    fn left_out(&self) -> Option<SocketId> {
+        self.page
+    }
+
+    fn is_due(&self) -> bool {
+        self.order != 0
+    }
+}
+
+async fn pay(
+    Service(events): Service<Events>,
+    CausingSocket(page): CausingSocket,
+    Path(order): Path<u64>,
+) -> Result<()> {
+    events.fire(OrderPaid { order, page }).await
+}
+
+fn shop(output: &Output, recorder: &BroadcastRecorder, listeners: Listeners) -> Application {
+    application(output, |routes| {
+        routes.get("/pay/{order}", pay);
+    })
+    .services(Services::new().value(Broadcaster::new(recorder.clone())))
+    .listeners(listeners)
+}
+
+fn listener() {
+    let recorder = BroadcastRecorder::new();
+    let shop = shop(&Output::new(), &recorder, Listeners::new().on(broadcast::<OrderPaid>));
+    let requests = vec![get("/pay/7"), get("/pay/8").header("x-socket-id", "1.2"), get("/pay/0")];
+    assert!(replies_of(shop, requests).iter().all(|reply| reply.status().code() == 204));
+    let sent = recorder.sent();
+    // The one that is not due stays at home.
+    assert_eq!(sent.count(), 2);
+    let on_seven = sent.clone().named(OrderPaid::NAME).on(&private("orders.7"));
+    assert_eq!(on_seven.messages()[0].payload().read::<u64>("order"), Some(7));
+    assert_eq!(sent.messages()[1].left_out(), Some("1.2".parse().unwrap()));
+}
+
+/// Whoever fired the event hears of the failure by `on`, and the log alone by `on_or_log`.
+fn failed_listener() {
+    let recorder = BroadcastRecorder::new();
+    recorder.refuse(BroadcastError::Unreached { detail: "no way".to_string() });
+    let detail = "the event order.paid was not broadcast: nobody was reached who hands the message on: no way";
+    let status = |listeners: Listeners| {
+        let output = Output::new();
+        let replies = replies_of(shop(&output, &recorder, listeners), vec![get("/pay/7")]);
+        assert!(output.text().contains(detail), "{}", output.text());
+        replies[0].status().code()
+    };
+    assert_eq!(status(Listeners::new().on(broadcast::<OrderPaid>)), 500);
+    assert_eq!(status(Listeners::new().on_or_log(broadcast::<OrderPaid>)), 204);
+    assert!(recorder.sent().is_empty());
+}
+
+fn calls() {
+    let recorder = BroadcastRecorder::new();
+    let broadcaster = Broadcaster::new(recorder.clone());
+    let paid = OrderPaid { order: 7, page: None };
+    block_on(broadcaster.send(&paid)).unwrap();
+    // The two halves of it, for a queue between them.
+    let composed = Broadcaster::compose(&paid).unwrap().unwrap();
+    assert_eq!(Broadcaster::compose(&OrderPaid { order: 0, page: None }).unwrap(), None);
+    block_on(broadcaster.deliver(&composed)).unwrap();
+    block_on(broadcaster.deliver(&message("deploy.done", &[public("status")], 1))).unwrap();
+    let sent = recorder.sent();
+    assert_eq!(sent.messages()[..2], [composed.clone(), composed]);
+    assert_eq!((sent.clone().on(&public("status")).count(), sent.named("deploy.done").count()), (1, 1));
+
+    recorder.refuse(BroadcastError::Refused { status: 503, retry: Retry::Later });
+    let error = block_on(broadcaster.send(&paid)).unwrap_err();
+    assert_eq!(error.status().code(), 500);
+    assert_eq!(error.extensions().get::<Retry>(), Some(&Retry::Later));
+    let expected = BroadcastError::Refused { status: 503, retry: Retry::Later };
+    assert_eq!(error.extensions().get::<BroadcastError>(), Some(&expected));
+}
+
+/// Events that do not hold, each by its name.
+struct Broken(&'static str);
+
+impl Broadcast for Broken {
+    const NAME: &'static str = "broken";
+
+    fn channels(&self) -> Result<Vec<Channel>> {
+        match self.0 {
+            "no channel" => Ok(Vec::new()),
+            "marmalade jam" => Ok(vec![Channel::public(self.0)?]),
+            _ => Ok(vec![Channel::public("a")?]),
+        }
+    }
+
+    fn payload(&self) -> Payload {
+        Payload::new().with("ratio", &if self.0 == "payload" { f64::NAN } else { 1.0 })
+    }
+}
+
+/// The detail names the event and nothing of what it tells.
+fn faults_of_an_event() {
+    let detail_of = |name: &'static str| {
+        let error = Broadcaster::compose(&Broken(name)).unwrap_err();
+        assert_eq!(error.status().code(), 500);
+        error.detail().unwrap().to_string()
+    };
+    assert_eq!(detail_of("no channel"), "the event broken cannot be broadcast: the event names no channel");
+    let detail = detail_of("payload");
+    assert!(detail.starts_with("the event broken cannot be broadcast: the field `ratio` of the payload"), "{}", detail);
+    assert!(!detail_of("marmalade jam").contains("marmalade"));
+}
+
+fn recorder() {
+    let recorder = BroadcastRecorder::default();
+    let copy = recorder.clone();
+    block_on(Broadcaster::new(recorder).deliver(&message("a", &[public("a"), public("b")], 1))).unwrap();
+    let sent = copy.sent();
+    assert_eq!(sent.clone().on(&public("b")).named("a").count(), 1);
+    assert!(sent.clone().on(&public("c")).is_empty() && sent.named("b").is_empty());
+}
+
+fn laws() {
+    let refused = |status: u16| BroadcastError::Refused { status, retry: Retry::Never };
+    assert!(holds_laws(&refused(400), &refused(400), &refused(401)));
+    let sent = |total: u64| {
+        let recorder = BroadcastRecorder::new();
+        let message: Message = message("a", &[public("a")], total);
+        block_on(Broadcaster::new(recorder.clone()).deliver(&message)).unwrap();
+        recorder.sent()
+    };
+    assert!(holds_laws(&sent(1), &sent(1), &sent(2)));
+}

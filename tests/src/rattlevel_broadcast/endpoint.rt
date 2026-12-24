@@ -1,0 +1,157 @@
+//! `sign_subscriptions`: what a page gets as its proof, and who gets none.
+
+use rattlebell__rattlevel_app::{Application, Services};
+use rattlebell__rattlevel_auth::{session_keys, Records, Session, Sessions};
+use rattlebell__rattlevel_broadcast::{sign_subscriptions, Channel, Channels, Member};
+use rattlebell__rattlevel_http::{Error, Method, Path, Reply, Request, RequestBuilder, Result, Status};
+
+use super::support::{app, pages, presence, private, proof, user, KEY};
+use crate::support::{application, client_of, get, replies_of, with_runtime, Output};
+
+pub fn run() {
+    known_answers();
+    who_may_hear();
+    forged_requests();
+    broken_requests();
+}
+
+session_keys! {
+    UserId: u32 = "user";
+}
+
+/// The channels of a user who came through `/login/{user}`: an order belongs to the user with its number.
+fn channels() -> Channels {
+    let channels = Channels::new(|list| {
+        list.private("foobar", || async { Ok(true) });
+        list.private("orders.{order}", |session: Session, Path(order): Path<u32>| async move {
+            Ok(session.get(UserId) == Some(order))
+        });
+        list.presence("rooms.{room}", |session: Session, Path(room): Path<String>| async move {
+            let member = |id: u32| Member::new(id).with("name", &format!("user {}", id));
+            Ok(session.get(UserId).filter(|_| room != "closed").map(member))
+        });
+        list.private("broken", || async { Err(Error::of(Status::CONFLICT)) });
+        list.presence("long", || async { Ok(Some(Member::new(1).with("name", &"a".repeat(1024)))) });
+    });
+    channels.unwrap()
+}
+
+fn site(output: &Output) -> Application {
+    let routes = application(output, |routes| {
+        routes.middleware(Sessions::in_records());
+        routes.get("/login/{user}", log_in);
+        sign_subscriptions(routes, &app(), &channels(), &pages());
+    });
+    routes.services(Services::new().value(Records::in_memory()))
+}
+
+async fn log_in(session: Session, Path(user): Path<u32>) -> Result<()> {
+    Ok(session.put(UserId, &user)?)
+}
+
+/// What a page of the site asks for its connection.
+fn ask(channel: &str) -> RequestBuilder {
+    ask_from("same-origin", channel)
+}
+
+fn ask_from(site: &str, channel: &str) -> RequestBuilder {
+    let request = Request::builder(Method::Post, "/broadcasting/auth").header("host", "example.com");
+    request.header("sec-fetch-site", site).form(&[("socket_id", "1234.1234"), ("channel_name", channel)])
+}
+
+/// The replies to the requests of the user 7, sent one after the other.
+fn replies_to_seven(output: &Output, requests: Vec<RequestBuilder>) -> Vec<Reply> {
+    with_runtime(|handle| async move {
+        let started = site(output).start(&handle).await.unwrap();
+        let client = client_of(&started);
+        let login = client.send(get("/login/7").build().unwrap()).await;
+        let cookie = login.headers().text("set-cookie").unwrap().split(';').next().unwrap().to_string();
+        let mut replies = Vec::new();
+        for request in requests {
+            replies.push(client.send(request.header("cookie", &cookie).build().unwrap()).await);
+        }
+        started.stop().await.unwrap();
+        replies
+    })
+}
+
+fn statuses(replies: &[Reply]) -> Vec<u16> {
+    replies.iter().map(|reply| reply.status().code()).collect()
+}
+
+/// The examples in the documentation of the protocol, and the same way for what they do not show. The documentation
+/// writes another name into the second one than its signature covers.
+fn known_answers() {
+    let socket = "1234.1234".parse().unwrap();
+    let signature = "58df8b0c36d6982b82c3ecf6b4662e34fe8c25bba48f5369f135bf843651c3a4";
+    let in_room = r#"{"user_id":10,"user_info":{"name":"Mr. Pusher"}}"#;
+    let of_room = proof(socket, &presence("foobar"), Some(in_room));
+    assert!(of_room.contains(&format!("{}:afaed3695da2ffd16931f457e338e6c9f2921fa133ce7dac49f529792be6304c", KEY)));
+
+    let replies = replies_to_seven(&Output::new(), vec![ask("private-foobar"), ask("presence-rooms.1")]);
+    assert_eq!(statuses(&replies), [200, 200]);
+    assert_eq!(replies[0].text().unwrap(), format!(r#"{{"auth":"{}:{}"}}"#, KEY, signature));
+    assert_eq!(replies[0].headers().text("content-type"), Some("application/json"));
+    assert_eq!(replies[1].text().unwrap(), proof(socket, &presence("rooms.1"), Some(&user(7))));
+}
+
+fn who_may_hear() {
+    let output = Output::new();
+    let cases = [
+        ("private-orders.7", 200),
+        ("private-orders.8", 403),
+        ("presence-rooms.closed", 403),
+        // Neither is in the list, and a public channel needs no proof.
+        ("private-others.7", 403),
+        ("presence-orders.7", 403),
+        ("orders.7", 403),
+        // The type of the parameter does not fit, and the function has an answer of its own.
+        ("private-orders.a", 404),
+        ("private-broken", 409),
+        ("presence-long", 500),
+    ];
+    let replies = replies_to_seven(&output, cases.iter().map(|(channel, _)| ask(channel)).collect());
+    for ((channel, status), reply) in cases.iter().zip(&replies) {
+        assert_eq!(reply.status().code(), *status, "{}: {}", channel, reply.text().unwrap());
+        assert_eq!(reply.text().unwrap().contains("auth"), *status == 200, "{}", channel);
+    }
+    let detail = |place: usize| replies[place].error().unwrap().detail();
+    assert_eq!(detail(3), Some("no pattern of the channels takes the name"));
+    assert_eq!(detail(8), Some("what the others see of a member of a presence channel has more than 1 KiB"));
+
+    // A visitor without a session is asked about like everybody else.
+    let replies = replies_of(site(&output), vec![ask("private-foobar"), ask("private-orders.7"), ask("presence-rooms.1")]);
+    assert_eq!(statuses(&replies), [200, 403, 403]);
+}
+
+/// No page of another site gets a proof in the name of a visitor, but for those of the list.
+fn forged_requests() {
+    let requests = vec![
+        ask_from("cross-site", "private-orders.7"),
+        ask_from("cross-site", "private-orders.7").header("origin", "https://evil.example"),
+        ask_from("cross-site", "private-orders.7").header("origin", "https://app.example.com"),
+    ];
+    assert_eq!(statuses(&replies_to_seven(&Output::new(), requests)), [403, 403, 200]);
+    let forged = Request::builder(Method::Get, "/broadcasting/auth?socket_id=1.2&channel_name=private-foobar");
+    assert_eq!(statuses(&replies_to_seven(&Output::new(), vec![forged])), [405]);
+}
+
+fn broken_requests() {
+    let form = |fields: &[(&str, &str)]| {
+        let request = Request::builder(Method::Post, "/broadcasting/auth").header("sec-fetch-site", "same-origin");
+        request.form(fields)
+    };
+    let cases = vec![
+        form(&[("socket_id", "1.2")]),
+        form(&[("channel_name", "private-foobar")]),
+        form(&[("socket_id", "1.2:private-foobar"), ("channel_name", "private-foobar")]),
+        form(&[("socket_id", "01.2"), ("channel_name", "private-foobar")]),
+        form(&[("socket_id", "1.2"), ("channel_name", "private-foobar:{}")]),
+        form(&[("socket_id", "1.2"), ("channel_name", "private-encrypted-foobar")]),
+    ];
+    for reply in replies_to_seven(&Output::new(), cases) {
+        assert_eq!(reply.status().code(), 422, "{}", reply.text().unwrap());
+    }
+    // The names on the wire are those that the functions judge.
+    assert_eq!(Channel::parse("private-orders.7").unwrap(), private("orders.7"));
+}
