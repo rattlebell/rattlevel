@@ -6,6 +6,7 @@ use crate::dialect::Dialect;
 use crate::error::BuildError;
 use crate::expression::{value, Expr};
 use crate::name::{quote_part, IntoName, Name};
+use crate::raw::Raw;
 use crate::schema::foreign_key::ReferenceAction;
 use crate::writer::Statement;
 
@@ -85,6 +86,54 @@ schema_rows! {
         /// What happens to the rows that point to a row whose key changes.
         on_update: ReferenceAction, clone -> ReferenceAction;
     }
+
+    /// A row of the answer to `objects`: what `drop_objects` can drop.
+    ObjectRow {
+        /// What it is.
+        kind: ObjectKind, clone -> ObjectKind;
+        /// The schema it is in. PostgreSQL alone tells it, since each other database reads the one of the connection.
+        schema_name: Option<String>, as_deref -> Option<&str>;
+        /// The name.
+        name: String, as_str -> &str;
+        /// The types of the arguments of a routine of PostgreSQL, as the server writes them, which tell it from
+        /// another one of its name.
+        arguments: Option<String>, as_deref -> Option<&str>;
+    }
+}
+
+/// What an `ObjectRow` names. Its text is what stands behind `drop` in SQL, in lower case.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, crate::DatabaseEnum)]
+pub enum ObjectKind {
+    /// A table, with its rows, indexes, and triggers.
+    #[database(rename = "table")]
+    Table,
+    /// A view.
+    #[database(rename = "view")]
+    View,
+    /// A view of PostgreSQL that keeps its rows.
+    #[database(rename = "materialized view")]
+    MaterializedView,
+    /// A table of PostgreSQL whose rows another server has.
+    #[database(rename = "foreign table")]
+    ForeignTable,
+    /// A sequence of PostgreSQL or MariaDB that is not the one of a column.
+    #[database(rename = "sequence")]
+    Sequence,
+    /// A type of PostgreSQL that the application made: an enum, a domain, a range, or one with fields.
+    #[database(rename = "type")]
+    Type,
+    /// A function, a procedure, or an aggregate of PostgreSQL.
+    #[database(rename = "routine")]
+    Routine,
+    /// A function of MySQL or MariaDB.
+    #[database(rename = "function")]
+    Function,
+    /// A procedure of MySQL or MariaDB.
+    #[database(rename = "procedure")]
+    Procedure,
+    /// An event of MySQL or MariaDB, which runs at its time.
+    #[database(rename = "event")]
+    Event,
 }
 
 /// The statement that answers the names of the tables in the schema of the connection, in the column `name`. A table
@@ -105,14 +154,67 @@ pub fn tables(dialect: Dialect) -> Result<Statement, BuildError> {
              where table_type in ('BASE TABLE', 'SYSTEM VERSIONED') and table_schema = database() \
              order by table_name"
         ),
-        // The tables in which a virtual table keeps its rows have the type `shadow`. SQLite gives it by the name alone,
-        // so one of the application has it too, where a search with the option `content` reads its rows from there.
         Dialect::Sqlite => crate::sql!(
-            "select t.name as name from pragma_table_list t where t.schema = 'main' \
-             and (t.type in ('table', 'virtual') or t.type = 'shadow' and exists (select 1 from sqlite_schema v \
-             where v.type = 'table' and v.rootpage = 0 and v.name || '_content' = t.name collate nocase \
-             and replace(v.sql, ' ', '') like '%content=%')) \
-             and t.name not like 'sqlite!_%' escape '!' order by t.name"
+            "select t.name as name from pragma_table_list t where " {own_table_of_sqlite()} " order by t.name"
+        ),
+    };
+    sql.build(dialect)
+}
+
+/// Whether `t`, a row of `pragma_table_list`, is a table of the application.
+///
+/// The tables in which a virtual table keeps its rows have the type `shadow`. SQLite gives it by the name alone, so one
+/// of the application has it too, where a search with the option `content` reads its rows from there.
+fn own_table_of_sqlite() -> Raw {
+    crate::sql!(
+        "t.schema = 'main' and t.name not like 'sqlite!_%' escape '!' \
+         and (t.type in ('table', 'virtual') or t.type = 'shadow' and exists (select 1 from sqlite_schema v \
+         where v.type = 'table' and v.rootpage = 0 and v.name || '_content' = t.name collate nocase \
+         and replace(v.sql, ' ', '') like '%content=%'))"
+    )
+}
+
+/// The statement that answers an `ObjectRow` for everything that a change of the schema can make and that has to be
+/// dropped by itself, for `drop_objects`: each table and view, and what else the database has beside them, as
+/// `ObjectKind` lists it.
+///
+/// It reads the schema of the connection, on PostgreSQL every schema on the search path. What goes with something else
+/// is left out, such as a partition or the sequence of a column, and so is what belongs to an extension.
+pub fn objects(dialect: Dialect) -> Result<Statement, BuildError> {
+    let sql = match dialect {
+        Dialect::Postgres => crate::sql!(
+            "with o as (select c.oid, c.tableoid as class_id, c.relnamespace as schema_id, \
+             case c.relkind when 'v' then 'view' when 'm' then 'materialized view' when 'f' then 'foreign table' \
+             when 'S' then 'sequence' else 'table' end as kind, c.relname as name, null as arguments \
+             from pg_catalog.pg_class c where c.relkind in ('r', 'p', 'v', 'm', 'f', 'S') \
+             union all select t.oid, t.tableoid, t.typnamespace, 'type', t.typname, null \
+             from pg_catalog.pg_type t left join pg_catalog.pg_class c on c.oid = t.typrelid \
+             where t.typtype in ('d', 'e', 'r') or c.relkind = 'c' \
+             union all select p.oid, p.tableoid, p.pronamespace, 'routine', p.proname, \
+             pg_catalog.oidvectortypes(p.proargtypes) from pg_catalog.pg_proc p) \
+             select o.kind, n.nspname::text as schema_name, o.name::text as name, o.arguments \
+             from o join pg_catalog.pg_namespace n on n.oid = o.schema_id \
+             where n.nspname = any (current_schemas(false)) \
+             and n.nspname not in ('pg_catalog', 'information_schema') \
+             and not exists (select 1 from pg_catalog.pg_depend d where d.classid = o.class_id \
+             and d.objid = o.oid and d.objsubid = 0 and d.deptype in ('e', 'i', 'a')) \
+             order by o.kind, n.nspname, o.name, o.arguments"
+        ),
+        // MariaDB alone has sequences, and tables that keep their old rows.
+        Dialect::MySql | Dialect::MariaDb => crate::sql!(
+            "select case table_type when 'VIEW' then 'view' when 'SEQUENCE' then 'sequence' else 'table' end as kind, \
+             null as schema_name, table_name as name, null as arguments from information_schema.tables \
+             where table_type in ('BASE TABLE', 'SYSTEM VERSIONED', 'VIEW', 'SEQUENCE') \
+             and table_schema = database() \
+             union all select lower(routine_type), null, routine_name, null from information_schema.routines \
+             where routine_type in ('FUNCTION', 'PROCEDURE') and routine_schema = database() \
+             union all select 'event', null, event_name, null from information_schema.events \
+             where event_schema = database() order by kind, name"
+        ),
+        Dialect::Sqlite => crate::sql!(
+            "select case t.type when 'view' then 'view' else 'table' end as kind, null as schema_name, \
+             t.name as name, null as arguments from pragma_table_list t \
+             where t.schema = 'main' and t.type = 'view' or " {own_table_of_sqlite()} " order by kind, t.name"
         ),
     };
     sql.build(dialect)

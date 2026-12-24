@@ -301,8 +301,12 @@ assert_eq!(change.build(Dialect::Sqlite), Err(BuildError::NeedsPresentTable));
 - `tables(dialect)`, `columns(table, dialect)`, `indexes(table, dialect)`, and `foreign_keys(table, dialect)` are the
   statements that read the present schema. `ColumnRow`, `IndexRow`, and `ForeignKeyRow` read their rows. `tables` leaves
   out what an extension of PostgreSQL keeps for itself, and what a virtual table of SQLite stands on.
-- `drop_tables(tables, dialect)` is the `Plan` that removes them all, whatever points from one to another. On
-  PostgreSQL the views over them go too.
+- `objects(dialect)` reads everything in the schema that is dropped by itself, as an `ObjectRow` each: the tables and
+  the views, on MySQL and MariaDB also the functions, the procedures, the events, and the sequences, and on PostgreSQL,
+  for every schema on the search path, also the materialized views, the foreign tables, the sequences, the types, and
+  the routines. What goes with another object is left out, such as a partition, and what belongs to an extension.
+- `drop_objects(&rows, dialect)` is the `Plan` that removes them all, whatever points from one to another. On PostgreSQL
+  goes with each what rests on it.
 
 ### Columns
 
@@ -394,17 +398,20 @@ What the package that runs the statements and holds the models can rest on, and 
 - A `Plan` runs on one connection: the statements of `before()`; in one transaction those of `statements()` and of
   `checks()`, where a row in the answer of a check is a fault that rolls the transaction back; and at the end, also
   after a failure, those of `after()`. PostgreSQL has `statements()` alone. A plan of SQLite that builds a table anew or
-  drops one, and `drop_tables` on MySQL and MariaDB too, switch the foreign keys off for the change and leave them on,
+  drops one, and `drop_objects` on MySQL and MariaDB too, switch the foreign keys off for the change and leave them on,
   so a runner that wants them off sets them again. SQLite does that in no transaction. Its check reads the whole
   schema, so it also answers a row that pointed nowhere before the change.
+- `Plan::has_new_name()` tells that the table or a column has another name behind the change. The database writes it
+  into every other table that points there, so a present table that was read before counts no longer.
 - A runner that puts several changes into one transaction asks each by `Change::should_switch_foreign_keys(dialect)`
   before it begins. Where one says so, the statements of `switch_foreign_keys(dialect, false)` run ahead of the
   transaction, in place of each `before()`. At the end, outside the transaction and after a failure too, run those of
   `switch_foreign_keys(dialect, true)` and `after()` of every plan that was built, which also sets back what no
   rollback of SQLite takes back. `Feature::SchemaInTransaction` is lacking where a change of the schema commits the
   transaction it stands in.
-- `drop_tables(&names, dialect)` takes the names as the statement of `schema::tables` answers them, each a table in the
-  schema of the connection, so a dot in one parts nothing.
+- MySQL prepares no statement that makes or drops a function, a procedure, or an event, and answers the error 1295. So a
+  driver for it sends a statement without parameters as a query, or does so after that error. `drop_objects` gives such
+  statements.
 - Call `build(dialect)` of a `Change` first. On `BuildError::NeedsPresentTable`, run the statement
   `present_table(change.table())` on the same connection, read its rows with `PresentTable::from_rows`, and call
   `build_with(&present)`. Where several processes change a schema, lock it before that read: a change between the
