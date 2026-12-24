@@ -182,10 +182,10 @@ what the browser says of the page:
 2. Without it `origin`, compared with the host of the request.
 3. With neither a token, which `CsrfToken` gives a page: in the field `_token` of a form or the header `x-csrf-token`.
 
-`Csrf::trust` names an origin that may send too, and `Csrf::except` a path that no browser calls, such as a webhook.
-`Csrf::with_cookie` gives an old browser the token in the cookie `XSRF-TOKEN`, which Inertia and axios send back. A
-request with a bearer token passes, since no browser adds one by itself, and gets no such cookie, as one to an excepted
-path does not.
+`Csrf::trust` takes the `PageOrigins` of `rattlevel_http` whose pages may send too, and `Csrf::except` a path that no
+browser calls, such as a webhook. `Csrf::with_cookie` gives an old browser the token in the cookie `XSRF-TOKEN`, which
+Inertia and axios send back. A request with a bearer token passes, since no browser adds one by itself, and gets no such
+cookie, as one to an excepted path does not.
 
 `GET`, `HEAD`, `OPTIONS`, and `TRACE` pass always, so a handler of them changes nothing. Behind a proxy name it by
 `TrustedProxies` of `rattlevel_http`, and name your hosts by `TrustedHosts`, since step 2 rests on both.
