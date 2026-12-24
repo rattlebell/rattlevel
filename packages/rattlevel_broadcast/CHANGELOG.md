@@ -6,4 +6,4 @@ What changed for a user of `rattlebell__rattlevel_broadcast` in each release, th
 
 ### Features
 
-- add the package rattlebell__rattlevel_broadcast
+- add the package rattlebell__rattlevel_broadcast (#51)
