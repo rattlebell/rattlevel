@@ -1,0 +1,664 @@
+//! The search of models: what each engine asks, what the query of the caller keeps out whatever an engine says, and
+//! what an index holds behind a commit, a rollback, and an engine that fails.
+
+use std::lang::rust::LoosePartialEq;
+use std::sync::{Arc, Mutex};
+
+use rattlebell__rattlevel_app::{Events, Listeners, Services};
+use rattlebell__rattlevel_database::{
+    Database, DatabaseSearch, DatabaseSettings, Databases, Document, Encrypted, FakeDriver, Hits, Lookup, MemorySearch,
+    Model, ModelEvent, Search, SearchEngine, Searchable,
+};
+use rattlebell__rattlevel_http::{BoxedIn, Error, Result as HttpResult};
+use rattlebell__rattlevel_query::{Dialect, Expr, ExprList, FromValue, SearchLanguage, ToValue, Value};
+
+use crate::database_tests::{changed, quote};
+use crate::fake_database::{detail_of, on_bench, on_bench_with, Bench};
+use crate::lawful::holds_laws;
+use crate::models_of_rattlevel_database::fixture::{
+    at, bound, note, post, post_id, related, rows, user, Note, Post, Tenant, User,
+};
+use crate::models_of_rattlevel_database::scopes::last_condition;
+use crate::support::{application, Steps};
+
+pub fn run() {
+    statement_of_each_dialect();
+    in_a_language();
+    around_the_query_of_the_caller();
+    keys_in_the_order_of_the_engine();
+    keys_within_the_query();
+    a_foreign_key();
+    beside_a_relationship();
+    texts_without_a_word();
+    texts_that_are_too_long();
+    a_put_that_is_rolled_back();
+    a_put_behind_the_commit();
+    a_put_on_a_held_connection();
+    a_put_in_a_test();
+    a_put_past_a_reader();
+    a_put_of_a_row_that_is_gone();
+    a_row_that_is_removed();
+    an_engine_that_refuses();
+    portions();
+    portions_behind_a_commit();
+    portions_that_fail();
+    kept_in_step_by_a_listener();
+    without_the_value_of_a_scope();
+    faults_of_a_model();
+    columns_of_a_document();
+    in_memory();
+    laws();
+}
+
+impl Searchable for Post {
+    fn index() -> &'static str {
+        "posts"
+    }
+
+    fn searched() -> Vec<Expr> {
+        Post::title().into_exprs()
+    }
+}
+
+impl Searchable for Note {
+    fn index() -> &'static str {
+        "notes"
+    }
+
+    fn searched() -> Vec<Expr> {
+        Note::text().into_exprs()
+    }
+}
+
+/// Its listeners hear of a written row behind the commit, and one of its searched columns is encrypted.
+#[derive(Debug, Clone, Model)]
+#[database(table = "guides", events = GuideEvent, after_commit)]
+pub struct Guide {
+    #[database(key)]
+    id: i64,
+    title: String,
+    draft: String,
+    code: Encrypted<String>,
+}
+
+impl Searchable for Guide {
+    fn index() -> &'static str {
+        "guides"
+    }
+
+    fn searched() -> Vec<Expr> {
+        (Guide::title(), Guide::code()).into_exprs()
+    }
+}
+
+/// It names a column of another table.
+impl Searchable for User {
+    fn index() -> &'static str {
+        "users"
+    }
+
+    fn searched() -> Vec<Expr> {
+        Post::title().into_exprs()
+    }
+}
+
+fn guide(title: &str) -> Guide {
+    let code = Encrypted::from_value(&text("sealed")).unwrap();
+    Guide { id: 1, title: title.to_string(), draft: "hunter2".to_string(), code }
+}
+
+fn text(text: &str) -> Value {
+    Value::Text(text.to_string())
+}
+
+/// An engine that gives these keys, whatever it is asked.
+struct Fixed {
+    keys: Vec<Value>,
+}
+
+impl SearchEngine for Fixed {
+    fn find<'a>(&'a self, _lookup: &'a Lookup) -> BoxedIn<'a, HttpResult<Hits>> {
+        Box::pin(async move { Ok(Hits::Keys(self.keys.clone())) })
+    }
+
+    fn put<'a>(&'a self, _documents: &'a [Document]) -> BoxedIn<'a, HttpResult<()>> {
+        Box::pin(async move { Ok(()) })
+    }
+
+    fn remove<'a>(&'a self, _index: &'a str, _keys: &'a [Value]) -> BoxedIn<'a, HttpResult<()>> {
+        Box::pin(async move { Ok(()) })
+    }
+}
+
+fn finding(numbers: &[u8]) -> Search {
+    Search::new(Fixed { keys: numbers.iter().map(|number| post_id(*number).to_value().unwrap()).collect() })
+}
+
+/// The search over an index in memory, and the index.
+fn in_an_index() -> (Search, MemorySearch) {
+    let engine = MemorySearch::new();
+    (Search::new(engine.clone()), engine)
+}
+
+/// The first text of each document.
+fn titles(engine: &MemorySearch, index: &str) -> Vec<String> {
+    let title = |document: &Document| String::from_value(&document.fields()[0].1).unwrap();
+    engine.documents(index).iter().map(title).collect()
+}
+
+fn titled(number: u8, title: &str) -> Post {
+    Post { title: title.to_string(), ..post(number) }
+}
+
+fn statement_of_each_dialect() {
+    let in_postgres = "to_tsvector('simple', coalesce(`posts`.`headline`, '')) @@ plainto_tsquery('simple', ?) and \
+        `posts`.`deleted_at` is null order by ts_rank(to_tsvector('simple', coalesce(`posts`.`headline`, '')), \
+        plainto_tsquery('simple', ?)) desc, `posts`.`id` asc limit ?";
+    let in_mysql = "match (`posts`.`headline`) against (? in natural language mode) and `posts`.`deleted_at` is null \
+        order by match (`posts`.`headline`) against (? in natural language mode) desc, `posts`.`id` asc limit ?";
+    let in_sqlite = "`posts`.`headline` like ? escape '!' and `posts`.`headline` like ? escape '!' and \
+        `posts`.`deleted_at` is null order by `posts`.`id` asc limit ?";
+    let due = [
+        (Dialect::Postgres, in_postgres),
+        (Dialect::MySql, in_mysql),
+        (Dialect::MariaDb, in_mysql),
+        (Dialect::Sqlite, in_sqlite),
+    ];
+    for (dialect, condition) in due {
+        on_bench(dialect, |bench| async move {
+            let search = Search::new(DatabaseSearch::new());
+            bench.fake.reply(rows(&[post(2), post(1)]));
+            let found = search.find(&bench.database(), Post::query(), " red \t FOX ", 5).await.unwrap();
+            assert_eq!(found, [post(2), post(1)]);
+            assert_eq!(last_condition(&bench), quote(dialect, condition));
+            assert_eq!(bench.fake.texts().len(), 1);
+        });
+    }
+}
+
+fn in_a_language() {
+    on_bench(Dialect::Postgres, |bench| async move {
+        let language = SearchLanguage::new("english").unwrap();
+        let search = Search::new(DatabaseSearch::new().language(language));
+        bench.fake.reply(rows::<Post>(&[]));
+        search.find(&bench.database(), Post::query(), "foxes", 5).await.unwrap();
+        assert!(last_condition(&bench).contains("plainto_tsquery('english', $1)"), "{}", last_condition(&bench));
+    });
+}
+
+/// The filters and the scopes stand beside what the engine says, and its order takes the place of the one of the query.
+fn around_the_query_of_the_caller() {
+    on_bench(Dialect::Sqlite, |bench| async move {
+        let database = bench.database().with(Tenant { id: 7 });
+        let search = Search::new(DatabaseSearch::new());
+        bench.fake.reply(rows(&[note()]));
+        let query = Note::query().filter(Note::id().gt(3)).order_by(Note::text().desc()).limit(100);
+        assert_eq!(search.find(&database, query, "a", 5).await.unwrap(), [note()]);
+        let condition = last_condition(&bench);
+        for part in ["`id` > ?", "`text` like ?", "`tenant_id` = ?", "`deleted_at` is null"] {
+            assert!(condition.contains(part), "{}", condition);
+        }
+        assert!(condition.ends_with(" order by `notes`.`id` asc limit ?"), "{}", condition);
+    });
+}
+
+fn keys_in_the_order_of_the_engine() {
+    on_bench(Dialect::Postgres, |bench| async move {
+        let database = bench.database();
+        // The database answers in an order of its own, and a key that comes twice counts once.
+        bench.fake.reply(rows(&[post(1), post(2), post(3)]));
+        let found = finding(&[3, 1, 3, 2]).find(&database, Post::query(), "fox", 9).await.unwrap();
+        assert_eq!(found, [post(3), post(1), post(2)]);
+        assert_eq!(bound(&bench, 0).len(), 3);
+        // More than the limit are cut before anything is read.
+        bench.fake.reply(rows(&[post(1), post(3)]));
+        let found = finding(&[3, 1, 2]).find(&database, Post::query(), "fox", 2).await.unwrap();
+        assert_eq!(found, [post(3), post(1)]);
+        assert_eq!(bound(&bench, 1).len(), 2);
+        // Nothing is asked for no key, and for no row.
+        assert_eq!(finding(&[]).find(&database, Post::query(), "fox", 2).await.unwrap(), []);
+        assert_eq!(finding(&[1]).find(&database, Post::query(), "fox", 0).await.unwrap(), []);
+        assert_eq!(bench.fake.texts().len(), 2);
+    });
+}
+
+/// An index that names the row of another tenant shows nothing of it.
+fn keys_within_the_query() {
+    on_bench(Dialect::Postgres, |bench| async move {
+        let database = bench.database().with(Tenant { id: 7 });
+        let search = Search::new(Fixed { keys: vec![Value::Int(9), Value::Int(1)] });
+        bench.fake.reply(rows(&[note()]));
+        let query = Note::query().filter(Note::text().ne("b")).order_by(Note::text()).limit(1);
+        assert_eq!(search.find(&database, query, "a", 5).await.unwrap(), [note()]);
+        let due = "\"notes\".\"text\" <> $1 and \"notes\".\"id\" in ($2, $3) and \"notes\".\"tenant_id\" = $4 and \
+            \"notes\".\"deleted_at\" is null";
+        assert_eq!(last_condition(&bench), due);
+    });
+}
+
+fn a_foreign_key() {
+    on_bench(Dialect::Postgres, |bench| async move {
+        let search = Search::new(Fixed { keys: vec![text("hunter2")] });
+        let error = search.find(&bench.database(), Post::query(), "fox", 5).await.err().unwrap();
+        let detail = detail_of(error);
+        assert!(detail.contains("Post") && !detail.contains("hunter2"), "{}", detail);
+        assert!(bench.fake.asked().is_empty());
+    });
+}
+
+fn beside_a_relationship() {
+    on_bench(Dialect::Postgres, |bench| async move {
+        let database = bench.database();
+        for search in [finding(&[2, 1]), Search::new(DatabaseSearch::new())] {
+            bench.fake.reply(rows(&[post(2), post(1)]));
+            bench.fake.reply(related(&[(user(1), 1i64)]));
+            let query = Post::query().with(Post::author());
+            let found = search.find(&database, query, "fox", 5).await.unwrap();
+            assert_eq!(found, [(post(2), Some(user(1))), (post(1), Some(user(1)))]);
+        }
+    });
+}
+
+fn texts_without_a_word() {
+    on_bench(Dialect::Postgres, |bench| async move {
+        let (search, engine) = in_an_index();
+        engine.refuse("the engine was asked");
+        for text in ["", " \n\t ", "%", "& | !", "\0", "\u{a0}"] {
+            assert_eq!(search.find(&bench.database(), Post::query(), text, 5).await.unwrap(), [], "{:?}", text);
+        }
+        assert!(bench.fake.asked().is_empty());
+    });
+}
+
+/// The text of a client that is too long, or that a server refuses, is cut and is no error.
+fn texts_that_are_too_long() {
+    on_bench(Dialect::Sqlite, |bench| async move {
+        let search = Search::new(DatabaseSearch::new());
+        let long = "x".repeat(200);
+        let cases = [
+            ("a ".repeat(100_000), 16),
+            // The second word has no room, and none behind it counts.
+            (format!("{} {} a", long, long), 1),
+            ("a\0b".to_string(), 2),
+            ("100% a_b".to_string(), 2),
+        ];
+        for (text, words) in cases {
+            bench.fake.reply(rows::<Post>(&[]));
+            search.find(&bench.database(), Post::query(), &text, 5).await.unwrap();
+            assert_eq!(last_condition(&bench).matches(" like ").count(), words);
+        }
+        let asked = bench.fake.texts().len();
+        assert_eq!(search.find(&bench.database(), Post::query(), &"x".repeat(257), 5).await.unwrap(), []);
+        assert_eq!(bench.fake.texts().len(), asked);
+    });
+}
+
+fn a_put_that_is_rolled_back() {
+    on_bench(Dialect::Postgres, |bench| async move {
+        let (search, engine) = in_an_index();
+        let work = |database: Database| async move {
+            search.put(&database, &post(1)).await?;
+            search.remove(&database, &post(2)).await?;
+            search.put_all(&database, Post::query()).await?;
+            Err::<(), Error>(Error::internal("no"))
+        };
+        assert!(bench.database().transaction(work).await.is_err());
+        assert!(engine.documents("posts").is_empty());
+        assert_eq!(bench.fake.texts(), ["begin", "rollback"]);
+    });
+}
+
+/// The pool has one connection, so the read gets it only once the transaction gave it back.
+fn a_put_behind_the_commit() {
+    on_bench(Dialect::Postgres, |bench| async move {
+        let (search, engine) = in_an_index();
+        let kept = engine.clone();
+        bench.fake.reply(rows(&[titled(1, "stored since")]));
+        let work = |database: Database| async move {
+            // A savepoint waits for the outermost commit.
+            let inner = database.begin().await?;
+            search.put(&inner, &titled(1, "as written")).await?;
+            inner.commit().await?;
+            assert!(kept.documents("posts").is_empty());
+            Ok(())
+        };
+        bench.database().transaction(work).await.unwrap();
+        assert_eq!(titles(&engine, "posts"), ["stored since"]);
+        let calls = bench.close().await;
+        let commit = calls.iter().position(|call| call.ends_with("commit")).unwrap();
+        assert_eq!(calls[commit + 1], "reset");
+        assert!(calls[commit + 2].starts_with("select "), "{:?}", calls);
+    });
+}
+
+/// Its caller keeps the one connection of the pool, so the read runs on it.
+fn a_put_on_a_held_connection() {
+    on_bench(Dialect::Postgres, |bench| async move {
+        let (search, engine) = in_an_index();
+        let held = bench.database().hold().await.unwrap();
+        bench.fake.reply(rows(&[titled(1, "a")]));
+        let work = held.begin().await.unwrap();
+        search.put(&work, &post(1)).await.unwrap();
+        work.commit().await.unwrap();
+        assert_eq!(titles(&engine, "posts"), ["a"]);
+    });
+}
+
+fn a_put_in_a_test() {
+    on_bench(Dialect::Postgres, |bench| async move {
+        let (search, engine) = in_an_index();
+        let databases = bench.databases.in_test_transaction();
+        bench.fake.reply(rows(&[titled(1, "a")]));
+        let work = |database: Database| async move { search.put(&database, &post(1)).await };
+        databases.database().transaction(work).await.unwrap();
+        assert_eq!(titles(&engine, "posts"), ["a"]);
+        let texts = bench.fake.texts();
+        assert!(!texts.iter().any(|text| text == "commit" || text == "rollback"), "{:?}", texts);
+        databases.close().await;
+    });
+}
+
+/// An address that is only read may not have the row yet.
+fn a_put_past_a_reader() {
+    let copy = FakeDriver::new(Dialect::Postgres);
+    let reader = copy.clone();
+    on_bench_with(Dialect::Postgres, |main| DatabaseSettings::new(main.reader(reader)), |bench| async move {
+        let (search, engine) = in_an_index();
+        bench.fake.reply(rows(&[titled(1, "a")]));
+        search.put(&bench.database(), &post(1)).await.unwrap();
+        bench.fake.reply(rows(&[titled(2, "b")]));
+        search.put_all(&bench.database(), Post::query()).await.unwrap();
+        assert_eq!(titles(&engine, "posts"), ["a", "b"]);
+    });
+    assert!(copy.texts().is_empty());
+}
+
+fn a_put_of_a_row_that_is_gone() {
+    on_bench(Dialect::Postgres, |bench| async move {
+        let (search, engine) = in_an_index();
+        let database = bench.database();
+        bench.fake.reply(rows(&[post(1)]));
+        search.put(&database, &post(1)).await.unwrap();
+        assert_eq!(engine.documents("posts").len(), 1);
+        // One that is deleted softly is left out by the scope, so the read finds neither.
+        bench.fake.reply(rows::<Post>(&[]));
+        search.put(&database, &Post { deleted_at: Some(at(0)), ..post(1) }).await.unwrap();
+        assert!(last_condition(&bench).contains("\"posts\".\"deleted_at\" is null"));
+        assert!(engine.documents("posts").is_empty());
+    });
+}
+
+fn a_row_that_is_removed() {
+    on_bench(Dialect::Postgres, |bench| async move {
+        let (search, engine) = in_an_index();
+        let database = bench.database();
+        bench.fake.reply(rows(&[post(1), post(2)]));
+        search.put_all(&database, Post::query()).await.unwrap();
+        let (asked, kept) = (bench.fake.texts().len(), engine.clone());
+        search.remove(&database, &post(1)).await.unwrap();
+        assert_eq!(titles(&engine, "posts"), ["Post 2"]);
+        let work = |database: Database| async move {
+            search.remove(&database, &post(2)).await?;
+            assert_eq!(kept.documents("posts").len(), 1);
+            Ok(())
+        };
+        database.transaction(work).await.unwrap();
+        assert!(engine.documents("posts").is_empty());
+        // No row is read for it.
+        assert_eq!(bench.fake.texts().iter().skip(asked).filter(|text| text.starts_with("select \"")).count(), 0);
+    });
+}
+
+/// The write stands, and the log alone hears of the engine, with no value of the row.
+fn an_engine_that_refuses() {
+    on_bench(Dialect::Postgres, |bench| async move {
+        let (search, engine) = in_an_index();
+        engine.refuse("the index does not answer");
+        bench.fake.reply(changed(1));
+        bench.fake.reply(rows(&[titled(1, "hunter2")]));
+        let kept = search.clone();
+        let work = |database: Database| async move {
+            Post::query().update(&database, Post::votes().set(1)).await?;
+            kept.put(&database, &titled(1, "hunter2")).await?;
+            kept.remove(&database, &titled(1, "hunter2")).await
+        };
+        bench.database().transaction(work).await.unwrap();
+        assert!(bench.fake.texts().iter().any(|text| text == "commit"));
+        let due = "ERROR database: the work after a commit failed {error=\"the index does not answer\"}";
+        assert_eq!(bench.output.lines(), [due, due]);
+        // A search has a caller who hears of it.
+        let error = search.find(&bench.database(), Post::query(), "fox", 5).await.err().unwrap();
+        assert_eq!(detail_of(error), "the index does not answer");
+    });
+}
+
+/// A full portion and one behind it. The first query asks for one row more, which tells that another portion follows.
+fn portions() {
+    on_bench(Dialect::Postgres, |bench| async move {
+        let (search, engine) = in_an_index();
+        let database = bench.database().with(Tenant { id: 7 });
+        let notes: Vec<Note> = (1..=501).map(|id| Note { id, ..note() }).collect();
+        bench.fake.reply(rows(&notes));
+        bench.fake.reply(rows(&notes[500..]));
+        search.put_all(&database, Note::query().filter(Note::text().eq("a"))).await.unwrap();
+        assert_eq!(engine.documents("notes").len(), 501);
+        let texts = bench.fake.texts();
+        assert_eq!(texts.len(), 2);
+        assert!(texts[0].contains("\"notes\".\"tenant_id\" = "), "{}", texts[0]);
+        assert!(texts[1].contains("\"notes\".\"id\" > "), "{}", texts[1]);
+    });
+}
+
+fn portions_behind_a_commit() {
+    on_bench(Dialect::Postgres, |bench| async move {
+        let (search, engine) = in_an_index();
+        let kept = engine.clone();
+        bench.fake.reply(changed(2));
+        bench.fake.reply(rows(&[post(1), post(2)]));
+        let work = |database: Database| async move {
+            Post::query().update(&database, Post::votes().set(1)).await?;
+            search.put_all(&database, Post::query()).await?;
+            assert!(kept.documents("posts").is_empty());
+            Ok(())
+        };
+        bench.database().transaction(work).await.unwrap();
+        assert_eq!(engine.documents("posts").len(), 2);
+    });
+}
+
+/// A command hears that its index is not full, and a transaction that is over has nobody but the log.
+fn portions_that_fail() {
+    on_bench(Dialect::Postgres, |bench| async move {
+        let (search, engine) = in_an_index();
+        engine.refuse("the index does not answer");
+        bench.fake.reply(rows(&[post(1)]));
+        let error = search.put_all(&bench.database(), Post::query()).await.err().unwrap();
+        assert_eq!(detail_of(error), "the index does not answer");
+        assert!(bench.output.lines().is_empty());
+        bench.fake.reply(rows(&[post(1)]));
+        let kept = search.clone();
+        let work = |database: Database| async move { kept.put_all(&database, Post::query()).await };
+        bench.database().transaction(work).await.unwrap();
+        assert_eq!(bench.output.lines().len(), 1);
+        // A query that cannot be read in portions is told by the call, within a transaction too.
+        let work = |database: Database| async move { search.put_all(&database, Post::query().limit(3)).await };
+        assert!(bench.database().transaction(work).await.is_err());
+        assert_eq!(bench.output.lines().len(), 1);
+    });
+}
+
+/// The listener of the README. It asks on a connection of its own.
+async fn index_guides(
+    GuideEvent(event): GuideEvent,
+    databases: Databases,
+    search: Search,
+    steps: Steps,
+) -> HttpResult<()> {
+    let guide = match event {
+        ModelEvent::Created(guide) | ModelEvent::Restored(guide) | ModelEvent::Deleted(guide) => guide,
+        ModelEvent::Updated { after, .. } => after,
+        ModelEvent::Creating(_) | ModelEvent::Updating { .. } | ModelEvent::Deleting(_) => return Ok(()),
+    };
+    steps.add("put");
+    search.put(&databases.database(), &guide).await
+}
+
+fn kept_in_step_by_a_listener() {
+    on_bench(Dialect::Postgres, |bench| async move {
+        let (search, engine) = in_an_index();
+        let steps = Steps::new();
+        let kept: Arc<Mutex<Option<Events>>> = Arc::new(Mutex::new(None));
+        let slot = kept.clone();
+        let services = Services::new().value(bench.databases.clone()).value(search).value(steps.clone());
+        let application = application(&bench.output, |_| {})
+            .services(services)
+            .listeners(Listeners::new().on(index_guides))
+            .on_start(move |events: Events| {
+                *slot.lock().unwrap() = Some(events);
+                async { Ok(()) }
+            });
+        let _started = application.start(&bench.handle).await.unwrap();
+        let events = kept.lock().unwrap().take().unwrap();
+        let database = bench.database().with_events(events);
+
+        bench.fake.reply(rows(&[guide("a")]));
+        bench.fake.reply(rows(&[guide("a")]));
+        let created = Guide::create(&database, Guide::title().set("a")).await.unwrap();
+        assert_eq!(titles(&engine, "guides"), ["a"]);
+        bench.fake.reply(rows(&[guide("b")]));
+        bench.fake.reply(rows(&[guide("b")]));
+        let updated = created.update(&database, Guide::title().set("b")).await.unwrap();
+        assert_eq!(titles(&engine, "guides"), ["b"]);
+        // A change that is taken back reaches no listener, and so no index.
+        bench.fake.reply(rows(&[guide("c")]));
+        let row = updated.clone();
+        let failing = database.transaction(|database| async move {
+            row.update(&database, Guide::title().set("c")).await?;
+            Err::<(), Error>(Error::internal("no"))
+        });
+        assert!(failing.await.is_err());
+        assert_eq!(titles(&engine, "guides"), ["b"]);
+        bench.fake.reply(changed(1));
+        bench.fake.reply(rows::<Guide>(&[]));
+        updated.delete(&database).await.unwrap();
+        assert!(engine.documents("guides").is_empty());
+        assert_eq!((steps.text().as_str(), bench.output.text().as_str()), ("put put put", ""));
+    });
+}
+
+/// The call itself says so, in a transaction too, and no line in the log later.
+fn without_the_value_of_a_scope() {
+    on_bench(Dialect::Postgres, |bench| async move {
+        let (search, engine) = in_an_index();
+        let kept = search.clone();
+        let work = |database: Database| async move {
+            for outcome in [kept.put(&database, &note()).await, kept.put_all(&database, Note::query()).await] {
+                assert!(detail_of(outcome.err().unwrap()).contains("Tenant"));
+            }
+            Ok(())
+        };
+        bench.database().transaction(work).await.unwrap();
+        let database_search = Search::new(DatabaseSearch::new());
+        assert!(database_search.find(&bench.database(), Note::query(), "a", 5).await.is_err());
+        assert_eq!(bench.fake.texts(), ["begin", "select 1", "commit"]);
+        assert!(bench.output.lines().is_empty() && engine.documents("notes").is_empty());
+        // `remove` reads no row, so it needs none.
+        search.remove(&bench.database(), &note()).await.unwrap();
+    });
+}
+
+fn faults_of_a_model() {
+    on_bench(Dialect::Postgres, |bench| async move {
+        let (search, _) = in_an_index();
+        let database = bench.database();
+        let outcomes = [
+            search.put(&database, &user(1)).await,
+            search.put_all(&database, User::query()).await,
+            search.find(&database, User::query(), "a", 5).await.map(|_| ()),
+        ];
+        for outcome in outcomes {
+            assert!(detail_of(outcome.err().unwrap()).contains("posts.headline"));
+        }
+        assert!(bench.fake.asked().is_empty());
+    });
+}
+
+/// The columns that are searched and no other one, an encrypted one as it is stored.
+fn columns_of_a_document() {
+    on_bench(Dialect::Postgres, |bench| async move {
+        let (search, engine) = in_an_index();
+        bench.fake.reply(rows(&[guide("visible")]));
+        search.put(&bench.database(), &guide("visible")).await.unwrap();
+        let documents = engine.documents("guides");
+        let document = &documents[0];
+        assert_eq!((document.index(), document.key()), ("guides", &Value::BigInt(1)));
+        let due = [("title".to_string(), text("visible")), ("code".to_string(), text("sealed"))];
+        assert_eq!(document.fields(), due);
+        let shown = format!("{:?}", document);
+        assert!(!shown.contains("visible") && !shown.contains("sealed"), "{}", shown);
+        assert!(is_loosely_same(document, &document.clone()));
+    });
+}
+
+fn is_loosely_same<T: LoosePartialEq>(left: &T, right: &T) -> bool {
+    left == right
+}
+
+/// An engine that keeps what `Debug` shows of the lookup, and that gives nothing.
+#[derive(Clone)]
+struct Showing {
+    steps: Steps,
+}
+
+impl SearchEngine for Showing {
+    fn find<'a>(&'a self, lookup: &'a Lookup) -> BoxedIn<'a, HttpResult<Hits>> {
+        Box::pin(async move {
+            assert_eq!((lookup.index(), lookup.text(), lookup.limit()), ("posts", "Red fox", 5));
+            assert_eq!((lookup.columns().len(), lookup.dialect()), (1, Dialect::Postgres));
+            self.steps.add(&format!("{:?}", lookup));
+            Ok(Hits::Keys(Vec::new()))
+        })
+    }
+
+    fn put<'a>(&'a self, _documents: &'a [Document]) -> BoxedIn<'a, HttpResult<()>> {
+        Box::pin(async move { Ok(()) })
+    }
+
+    fn remove<'a>(&'a self, _index: &'a str, _keys: &'a [Value]) -> BoxedIn<'a, HttpResult<()>> {
+        Box::pin(async move { Ok(()) })
+    }
+}
+
+fn in_memory() {
+    on_bench(Dialect::Postgres, |bench| async move {
+        let (search, engine) = in_an_index();
+        let posts = [titled(1, "The red fox"), titled(2, "A RED Fox"), titled(3, "A red hen")];
+        put_each(&bench, &search, &posts).await;
+        // It takes the place of the one before.
+        put_each(&bench, &search, &[titled(1, "The red foxes")]).await;
+        assert_eq!(titles(&engine, "posts"), ["The red foxes", "A RED Fox", "A red hen"]);
+        assert!(engine.documents("notes").is_empty());
+        bench.fake.reply(rows(&posts));
+        let found = search.find(&bench.database(), Post::query(), "FOX red", 5).await.unwrap();
+        assert_eq!(found.iter().map(|post| post.id).collect::<Vec<_>>(), [post_id(1), post_id(2)]);
+        assert_eq!(bound(&bench, bench.fake.texts().len() - 1).len(), 2);
+
+        let steps = Steps::new();
+        let showing = Search::new(Showing { steps: steps.clone() });
+        showing.find(&bench.database(), Post::query(), "Red  fox", 5).await.unwrap();
+        assert_eq!(steps.text(), "Lookup(\"posts\", at most 5)");
+    });
+}
+
+/// Puts each row, which is stored as it is.
+async fn put_each(bench: &Bench, search: &Search, posts: &[Post]) {
+    for post in posts {
+        bench.fake.reply(rows(std::slice::from_ref(post)));
+        search.put(&bench.database(), post).await.unwrap();
+    }
+}
+
+fn laws() {
+    let english = || DatabaseSearch::new().language(SearchLanguage::new("english").unwrap());
+    assert!(holds_laws(&english(), &english(), &DatabaseSearch::new()));
+}
