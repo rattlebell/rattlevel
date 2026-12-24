@@ -6,4 +6,4 @@ What changed for a user of `rattlebell__rattlevel_redis` in each release, the ne
 
 ### Features
 
-- add the package rattlebell__rattlevel_redis
+- add the package rattlebell__rattlevel_redis (#50)
