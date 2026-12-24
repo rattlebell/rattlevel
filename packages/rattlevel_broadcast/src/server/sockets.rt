@@ -21,7 +21,7 @@ use crate::app::BroadcastApp;
 use crate::channels::Channels;
 use crate::error::BroadcastError;
 use crate::message::Message;
-use crate::server::connection::{describe_error, serve_connection, Greeting, Site};
+use crate::server::connection::{serve_connection, Greeting, Site};
 use crate::server::limits::SocketLimits;
 use crate::server::relayed::Relayed;
 use crate::server::rooms::Rooms;
@@ -113,30 +113,32 @@ impl AsyncFunction<Needs> for SocketServer {
             log: log.named("broadcast"),
         };
         Box::pin(async move {
-            background.run("the relay of the broadcasts", hear(handle.clone(), site.clone())).await;
+            let relaying = hand_on_relayed_texts(handle.clone(), site.clone());
+            background.run("the relay of the broadcasts", relaying).await;
             Ok(Sockets { handle, policy: Arc::new(policy), site })
         })
     }
 }
 
-/// Hands on what the relay brings, until the application stops. An error of the relay is a line in the log, and it is
-/// asked again after a pause.
+/// Hands on what the relay brings, until the application stops. A text that is none of this version is a line in the
+/// log, and so is an error of the relay, which is asked again after a pause.
 #[unconfined]
-async fn hear(handle: Handle, site: Site) -> HttpResult<()> {
+async fn hand_on_relayed_texts(handle: Handle, site: Site) -> HttpResult<()> {
     let mut pause = FIRST_PAUSE_SECS;
     loop {
         match race(site.stopping.wait(), site.relay.receive()).await {
             Either::First(()) => return Ok(()),
             Either::Second(Ok(text)) => {
                 pause = FIRST_PAUSE_SECS;
-                if let Some(relayed) = Relayed::parse(&text) {
-                    site.rooms.tell(relayed);
+                match Relayed::parse(&text) {
+                    Some(relayed) => site.rooms.tell(&relayed),
+                    None => site.log.warn("the relay brought a text that this version of the server does not read"),
                 }
                 // A relay that is never empty would hold the worker, since beasync has no budget of its own.
                 yield_now().await;
             }
             Either::Second(Err(error)) => {
-                let log = site.log.with("error", describe_error(&error));
+                let log = site.log.with_error(&error);
                 log.warn("the relay brings nothing, so the open pages miss what is broadcast");
                 race(site.stopping.wait(), sleep(&handle, Duration::from_secs(pause))).await;
                 pause = pause.saturating_mul(2).min(LONGEST_PAUSE_SECS);
@@ -160,11 +162,9 @@ impl Transport for Sockets {
     #[unconfined]
     fn send<'a>(&'a self, message: &'a Message) -> BoxedIn<'a, Result<(), BroadcastError>> {
         Box::pin(async move {
-            let unsupported = |reason: String| BroadcastError::Unsupported { reason };
-            let relayed = Relayed::of_message(message).map_err(|fault| unsupported(fault.to_string()))?;
-            let text = relayed.to_text().map_err(unsupported)?;
-            let published = self.site.relay.publish(&text).await;
-            published.map_err(|error| BroadcastError::Unanswered { detail: describe_error(&error) })
+            let relayed = Relayed::of_message(message)
+                .map_err(|fault| BroadcastError::Unsupported { reason: fault.to_string() })?;
+            self.site.publish(&relayed).await
         })
     }
 }

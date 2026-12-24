@@ -1,5 +1,5 @@
 //! What the tests of `rattlevel_broadcast` share: an application of the protocol, its channels and the proofs for them,
-//! and a server at work with the pages that visit it.
+//! the functions of a site with users, and a server at work with the pages that visit it.
 
 use std::future::Future;
 use std::net::{Ipv4Addr, SocketAddr};
@@ -13,14 +13,15 @@ use beasync::{block_on, join, Handle, Runtime};
 use rattlebell__hex as hex;
 use rattlebell__hmac::Hmac;
 use rattlebell__rattlevel_app::{sockets, AppListener, Secret, Services, Settings as ServerSettings};
+use rattlebell__rattlevel_auth::{session_keys, Session};
 use rattlebell__rattlevel_broadcast::rattlebell__websocket_async::{
-    connect_over, ConnectError, Connection, Ending, Message as Content, Receiver, Request, Settings,
+    connect_over, ConnectError, Ending, Message as Content, Receiver, Request, Sender, Settings, SharedMessage,
 };
 use rattlebell__rattlevel_broadcast::{
-    serve_sockets, BroadcastApp, Broadcaster, Channel, Channels, ClientFault, Member, Message, Payload, ProtocolClient,
-    ServerFrame, SocketId, SocketServer, Sockets,
+    serve_sockets, BroadcastApp, Broadcaster, Channel, ChannelEvent, Channels, ClientFault, Member, Message, Payload,
+    ProtocolClient, ServerFrame, SocketId, SocketServer, Sockets,
 };
-use rattlebell__rattlevel_http::{PageOrigins, Result};
+use rattlebell__rattlevel_http::{PageOrigins, Path, Result};
 use rattlebell__serialize::{json, Serialize};
 use rattlebell__sha2::Sha256;
 
@@ -91,6 +92,17 @@ struct Proof {
     channel_data: Option<String>,
 }
 
+/// Arrays within each other and nothing in them.
+#[derive(Serialize)]
+pub struct Nested(Vec<Nested>);
+
+impl Nested {
+    /// So many of them.
+    pub fn new(depth: usize) -> Nested {
+        (1..depth).fold(Nested(Vec::new()), |inner, _| Nested(vec![inner]))
+    }
+}
+
 /// The data by which a page enters a presence channel as this user.
 pub fn user(id: u32) -> String {
     format!(r#"{{"user_id":"{}","user_info":{{"name":"user {}"}}}}"#, id, id)
@@ -99,6 +111,29 @@ pub fn user(id: u32) -> String {
 /// The member that `user` stands for.
 pub fn member(id: u32) -> Member {
     Member::new(id).with("name", &format!("user {}", id))
+}
+
+session_keys! {
+    pub UserId: u32 = "user";
+}
+
+/// The handler of `/login/{user}`.
+pub async fn log_in(session: Session, Path(user): Path<u32>) -> Result<()> {
+    Ok(session.put(UserId, &user)?)
+}
+
+/// Judges the channel of an order, which belongs to the user with its number.
+pub async fn may_hear_order(session: Session, Path(order): Path<u32>) -> Result<bool> {
+    Ok(session.get(UserId) == Some(order))
+}
+
+/// Judges the channel of a room, which every user may enter but the one that is closed.
+pub async fn enter_room(session: Session, Path(room): Path<String>) -> Result<Option<Member>> {
+    Ok(session.get(UserId).filter(|_| room != "closed").map(member))
+}
+
+pub async fn open_broadcaster(sockets: Sockets) -> Result<Broadcaster> {
+    Ok(Broadcaster::new(sockets))
 }
 
 /// What a test has while a server is at work. The server stops once this is dropped.
@@ -132,18 +167,20 @@ impl Visit {
     }
 
     /// A WebSocket at this target, whose client says what it likes.
-    pub async fn dial(&self, target: &str) -> Connection {
+    pub async fn dial(&self, target: &str) -> Wire {
         self.dial_as(target, None).await.unwrap()
     }
 
     /// The same for a page of this origin, as far as it gets.
-    pub async fn dial_as(&self, target: &str, origin: Option<&str>) -> std::result::Result<Connection, ConnectError> {
+    pub async fn dial_as(&self, target: &str, origin: Option<&str>) -> std::result::Result<Wire, ConnectError> {
         let mut request = Request::new(&format!("ws://localhost{}", target)).unwrap();
         if let Some(origin) = origin {
             request = request.with_header("origin", origin).unwrap();
         }
         let (stream, most) = (Stream(self.connect().await), Duration::from_secs(10));
-        connect_over(&self.handle, stream, &request, Settings::default(), most).await
+        let connection = connect_over(&self.handle, stream, &request, Settings::default(), most).await?;
+        let (sender, receiver) = connection.split();
+        Ok(Wire { handle: self.handle.clone(), sender, receiver })
     }
 
     /// The broadcaster of the application, which is there once a page has connected.
@@ -173,16 +210,20 @@ impl Page {
         soon(&self.handle, "the next frame", self.client.next()).await.unwrap()
     }
 
+    /// The event that has to come next.
+    pub async fn next_event(&mut self) -> ChannelEvent {
+        match self.next().await {
+            ServerFrame::Event(event) => event,
+            other => panic!("no event but {:?}", other),
+        }
+    }
+
     /// The names and the totals of the next events, each `<channel> <event> <total>`.
     pub async fn events(&mut self, count: usize) -> Vec<String> {
         let mut events = Vec::new();
         for _ in 0..count {
-            match self.next().await {
-                ServerFrame::Event(event) => {
-                    events.push(format!("{} {} {}", event.channel, event.event, event.data.get("total").unwrap()));
-                }
-                other => panic!("no event but {:?}", other),
-            }
+            let event = self.next_event().await;
+            events.push(format!("{} {} {}", event.channel(), event.event(), event.data().get("total").unwrap()));
         }
         events
     }
@@ -193,11 +234,15 @@ impl Page {
         assert_eq!(self.next().await, ServerFrame::Pong);
     }
 
-    /// Why the connection is over, which it has to be next.
-    pub async fn end(&mut self) -> Ending {
-        match soon(&self.handle, "the end of the connection", self.client.next()).await {
-            Err(ClientFault::Ended(ending)) => ending,
-            other => panic!("no end but {:?}", other),
+    /// All that still comes, and why the connection is over then.
+    pub async fn read_out(&mut self) -> (Vec<ServerFrame>, Ending) {
+        let mut frames = Vec::new();
+        loop {
+            match soon(&self.handle, "the end of the connection", self.client.next()).await {
+                Ok(frame) => frames.push(frame),
+                Err(ClientFault::Ended(ending)) => return (frames, ending),
+                Err(fault) => panic!("{}", fault),
+            }
         }
     }
 
@@ -230,19 +275,37 @@ pub fn refused_event(code: Option<u16>, reason: &str) -> ServerFrame {
     ServerFrame::Error { code, message: reason.to_string() }
 }
 
-/// Why the WebSocket is over, which it has to be next.
-pub async fn end_of(handle: &Handle, receiver: &mut Receiver) -> Ending {
-    match soon(handle, "the end of the connection", receiver.receive()).await {
-        Err(ending) => ending,
-        Ok(content) => panic!("no end but {:?}", content),
-    }
+/// A WebSocket whose client says what it likes.
+pub struct Wire {
+    handle: Handle,
+    sender: Sender,
+    receiver: Receiver,
 }
 
-/// The next text of a WebSocket.
-pub async fn next_text(handle: &Handle, receiver: &mut Receiver) -> String {
-    match soon(handle, "the next text", receiver.receive()).await {
-        Ok(Content::Text(text)) => text,
-        other => panic!("no text but {:?}", other),
+impl Wire {
+    pub async fn say(&self, message: impl Into<SharedMessage>) {
+        self.sender.send(message).await.unwrap();
+    }
+
+    /// What comes next, or why nothing does.
+    pub async fn receive(&mut self) -> std::result::Result<Content, Ending> {
+        soon(&self.handle, "the next message", self.receiver.receive()).await
+    }
+
+    /// The text that has to come next.
+    pub async fn next(&mut self) -> String {
+        match self.receive().await {
+            Ok(Content::Text(text)) => text,
+            other => panic!("no text but {:?}", other),
+        }
+    }
+
+    /// Why the connection is over, which it has to be next.
+    pub async fn end(&mut self) -> Ending {
+        match self.receive().await {
+            Err(ending) => ending,
+            Ok(content) => panic!("no end but {:?}", content),
+        }
     }
 }
 
@@ -277,10 +340,6 @@ pub fn serve_two<F: Future<Output = ()>, V: FnOnce(Visit, Visit) -> F>(
     let (second, serving_second) = start(runtime.handle(), ServerSettings::default(), second, &output);
     let visiting = visit(first, second);
     block_on(join(join(serving_first, serving_second), visiting));
-}
-
-async fn open_broadcaster(sockets: Sockets) -> Result<Broadcaster> {
-    Ok(Broadcaster::new(sockets))
 }
 
 /// An application at work, up to its stop. It stays on the thread of the test, since the verified build proves of no
