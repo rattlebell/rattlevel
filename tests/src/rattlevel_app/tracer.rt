@@ -1,0 +1,156 @@
+//! The spans that a service writes: below which one each lies, what it holds, and that it ends in any case.
+
+use std::future::pending;
+use std::time::Duration;
+
+use beasync::time::timeout;
+use beasync::Handle;
+use rattlebell__rattlevel_app::rattlebell__tracing::Status as SpanStatus;
+use rattlebell__rattlevel_app::{Context, EndedSpan, Events, Listeners, Service, Services, SpanKind, Tracer, Value};
+use rattlebell__rattlevel_http::{Result, Status};
+
+use crate::support::{application, get, replies_of, with_spans, Output};
+
+pub fn run() {
+    below_the_request();
+    listener_of_a_request();
+    outside_of_a_request();
+    failed();
+    left_in_the_middle();
+    without_a_taker();
+}
+
+/// The names of the spans, in the order they ended.
+fn names_of(spans: &[EndedSpan]) -> Vec<&str> {
+    spans.iter().map(|span| span.span().name()).collect()
+}
+
+async fn find_place(Service(tracer): Service<Tracer>, context: Context) -> String {
+    let mut span = tracer.start(SpanKind::Client, "map", "find place");
+    span.set_attribute("places", 2);
+    span.set_attribute("places", 3);
+    context.span().traceparent()
+}
+
+fn below_the_request() {
+    let (application, spans) = with_spans(application(&Output::new(), |routes| {
+        routes.get("/", find_place);
+    }));
+    // The second one belongs to a caller that takes no samples.
+    let unsampled = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-00";
+    let replies = replies_of(application, vec![get("/"), get("/").header("traceparent", unsampled)]);
+    let spans = spans.lock().unwrap();
+    assert_eq!(names_of(&spans), ["find place", "GET /", "find place", "GET /"]);
+    for (pair, reply) in spans.chunks(2).zip(&replies) {
+        let (written, request) = (pair[0].span(), pair[1].span());
+        assert_eq!(written.parent().unwrap().traceparent(), reply.text().unwrap());
+        assert_eq!(written.parent(), Some(request.context()));
+        assert_eq!(written.context().trace_id(), request.context().trace_id());
+        assert_eq!(written.context().is_sampled(), request.context().is_sampled());
+        assert_eq!((written.target(), written.kind()), ("map", SpanKind::Client));
+        assert_eq!(written.attributes().iter().count(), 1);
+        assert_eq!(written.attributes().get("places"), Some(&Value::from(3)));
+        assert_eq!(*written.status(), SpanStatus::Unset);
+        assert!(written.start() >= request.start() && pair[0].duration_nanos() <= pair[1].duration_nanos());
+    }
+    assert!(spans[0].span().context().is_sampled() && !spans[2].span().context().is_sampled());
+}
+
+#[derive(Clone)]
+struct Found;
+
+async fn tell(Service(events): Service<Events>) -> Result<()> {
+    events.fire(Found).await
+}
+
+async fn hear(_: Found, tracer: Tracer) -> Result<()> {
+    tracer.start(SpanKind::Internal, "map", "hear");
+    Ok(())
+}
+
+fn listener_of_a_request() {
+    let (application, spans) = with_spans(application(&Output::new(), |routes| {
+        routes.get("/", tell);
+    }));
+    replies_of(application.listeners(Listeners::new().on(hear)), vec![get("/")]);
+    let spans = spans.lock().unwrap();
+    assert_eq!(names_of(&spans), ["hear", "GET /"]);
+    assert_eq!(spans[0].span().parent(), Some(spans[1].span().context()));
+}
+
+/// A service that is made once, with the `Tracer` that its factory took.
+#[derive(Clone)]
+struct Map {
+    tracer: Tracer,
+}
+
+async fn open_map(tracer: Tracer) -> Result<Map> {
+    tracer.start(SpanKind::Client, "map", "open");
+    Ok(Map { tracer })
+}
+
+async fn warm(tracer: Tracer) -> Result<()> {
+    tracer.start(SpanKind::Internal, "map", "warm");
+    Ok(())
+}
+
+async fn ask_map(Service(map): Service<Map>) -> Status {
+    map.tracer.start(SpanKind::Client, "map", "ask");
+    Status::NO_CONTENT
+}
+
+/// Each span begins a trace, also in a request where the service took its `Tracer` before.
+fn outside_of_a_request() {
+    let (application, spans) = with_spans(application(&Output::new(), |routes| {
+        routes.get("/", ask_map);
+    }));
+    replies_of(application.services(Services::new().single(open_map)).on_start(warm).on_stop(warm), vec![get("/")]);
+    let spans = spans.lock().unwrap();
+    assert_eq!(names_of(&spans), ["open", "warm", "ask", "GET /", "warm"]);
+    assert!(spans.iter().all(|span| span.span().parent().is_none() && span.span().context().is_sampled()));
+    let mut traces: Vec<String> = spans.iter().map(|span| span.span().context().trace_id().to_string()).collect();
+    traces.sort();
+    traces.dedup();
+    assert_eq!(traces.len(), 5);
+}
+
+fn failed() {
+    let (application, spans) = with_spans(application(&Output::new(), |routes| {
+        routes.get("/", |Service(tracer): Service<Tracer>| async move {
+            let mut span = tracer.start(SpanKind::Client, "map", "ask");
+            span.fail("the map is gone");
+            Status::NO_CONTENT
+        });
+    }));
+    replies_of(application, vec![get("/")]);
+    let spans = spans.lock().unwrap();
+    assert_eq!(*spans[0].span().status(), SpanStatus::Error("the map is gone".to_string()));
+    // The request answered all the same.
+    assert_eq!(*spans[1].span().status(), SpanStatus::Unset);
+}
+
+/// Work that never ends, whose caller gives up.
+async fn give_up(handle: Handle, tracer: Tracer) -> Result<()> {
+    let work = async {
+        let _span = tracer.start(SpanKind::Client, "map", "wait");
+        pending::<()>().await;
+    };
+    assert!(timeout(&handle, Duration::from_millis(5), work).await.is_err());
+    Ok(())
+}
+
+fn left_in_the_middle() {
+    let (application, spans) = with_spans(application(&Output::new(), |_| {}));
+    replies_of(application.on_start(give_up), Vec::new());
+    let spans = spans.lock().unwrap();
+    assert_eq!(names_of(&spans), ["wait"]);
+    assert!(spans[0].duration_nanos() >= 5_000_000);
+}
+
+fn without_a_taker() {
+    let application = application(&Output::new(), |routes| {
+        routes.get("/", find_place);
+    });
+    let replies = replies_of(application, vec![get("/")]);
+    assert_eq!(replies[0].status(), Status::OK);
+}
