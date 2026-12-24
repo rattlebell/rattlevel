@@ -69,7 +69,8 @@ assert_eq!(raw.build(Dialect::Postgres).unwrap().text(), "votes * $1 > 10 and se
   - `take_orders()` and `take_limit()`, which take out what stands in the query, for who wraps it;
   - `count()`, `aggregate(..)`, and `exists()`, the queries of these answers. Where one has to read the query as a table,
     as a limited one or a union with a condition around it, the table keeps the name of its first source without the
-    schema, so typed columns still name its rows;
+    schema, so typed columns still name its rows, also those with the schema: `log.entries.number` is written as
+    `entries.number` there. In a query within it that has another source with the alias `entries`, the name is an `Err`;
   - `named(alias)`, the query as a `Source` of another, which `lateral()` lets see the tables before it;
   - `insert(rows)`, `insert_from(columns, query)`, `update(assignments)`, `increment`, `decrement`, `delete()`, and
     `truncate()`, which start the statements of the same names, each with a `build`;
