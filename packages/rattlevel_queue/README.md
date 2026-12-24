@@ -296,12 +296,14 @@ application
 - **`time_zone(name)` reads the database of the system.** An image of a container often has none, and gets it by the
   package `tzdata`.
 - **`when(condition)`** asks an async function with services each time. Of several each has to hold.
-- **`without_overlap()`** leaves a time out while the run before still goes on.
+- **`without_overlap()`** leaves a time out while the run before still goes on. The scheduler does not see the end of a
+  job, so on a dispatch it is a fault of the start, and the handler of that job runs its work under `Locks::run`.
 - **With several servers** each of them runs a call, unless it is `on_one_server()`. A dispatch gives one job for each
   time by itself. `without_overlap` and `on_one_server` rest on the service `Locks` of `rattlevel_app`, whose store the
   servers have to share.
-- **A time that is missed does not come later.** Where no scheduler runs at 3:30, nothing runs that day. What has to
-  happen after all is a job.
+- **A time that is missed does not come later.** Where no scheduler runs at 3:30, nothing runs that day. One that was
+  held up runs the last time it slept through as soon as it goes on, where no other server has run that already. What
+  has to happen after all is a job.
 - `Scheduler::open` tells every `QueueFault` at once: an expression that does not read, a time that never comes such as
   the 30th of February, steps such as `every_minutes(7)`, which would end each hour with a shorter one, and two entries
   of one name.
