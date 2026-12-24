@@ -19,3 +19,4 @@ What changed for a user of `rattlebell__rattlevel_app` in each release, the newe
 - tell all that has no end of its own that the application stops (#42)
 - add a relay between processes, and say when another try makes sense (#44)
 - let a service write spans (#36)
+- write of an error of a client its status alone, whichever part of an application logs it (#43)
