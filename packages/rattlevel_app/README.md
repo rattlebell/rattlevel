@@ -82,6 +82,9 @@ config! {
 - `Environment` is a section that a package can share: `local`, `testing`, `staging`, or `production`, as `APP_ENV`
   says. One that is not set is `production`, so what an application forgot to say opens nothing: a developer writes
   `APP_ENV=local` into the `.env`. Every package that treats production otherwise asks this type.
+- `Env::prefixed("REPORTS")` holds the variables that begin with `REPORTS_`, each by the rest of its name. So one type
+  reads several of a kind, such as two databases, and a fault still names the whole variable. `Env::misfit` is the
+  fault of a `FromEnv` written by hand, for a rule over several variables.
 - A test gives its own variables by `Env::of`.
 
 ## Services
