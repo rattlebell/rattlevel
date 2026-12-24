@@ -137,6 +137,9 @@ request learns that another one wrote first. Its changes then run again on what 
 - Of two `put`s of one value the later response wins, and the log warns with the name of the value.
 - A session that ended or got a new id in the meantime takes no change any more, and the log warns.
 - An `end` ends the session, also where another request gives it a new id at the same time.
+- Of two sign ins each begins a session, since both rest on a proof and the browser goes on with either. The second one
+  takes along the values that the session has by then where the user is the same, as after a double click on the
+  button. Where the session is somebody else's by then, or has ended, it begins without them.
 - After eight tries the request gets a 503.
 
 A session that gets a new id is written under it before the record of the old one goes. So where the store fails in
@@ -145,8 +148,8 @@ between, the visitor still has the old one.
 A browser may have sent more requests with the old id before it learns the new one. For a minute the server knows such
 a request, and treats it as that of a guest: it sees no value of the session, since the new id is there to shake off
 whoever knew the old one, its changes are lost with a warning in the log, and it sets no cookie, so the browser keeps
-the new one. It can do two things. An `end` ends the session under its new id. A sign in begins a session of its own,
-which takes the values along where the user is the same, as after a double click on the button.
+the new one. It can do two things. An `end` ends the session under its new id, and a sign in begins a session of its
+own, as the second of two at once does.
 
 ### Two kinds of visitors
 
