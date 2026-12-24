@@ -35,8 +35,7 @@ pub(crate) struct Session {
 }
 
 struct State {
-    /// None while a call has it, and once the session has ended.
-    loan: Option<Loan>,
+    whereabouts: Whereabouts,
     /// The transactions that are open, the outermost first.
     open: Vec<Open>,
     next_id: u64,
@@ -44,9 +43,17 @@ struct State {
     owed: Option<usize>,
     /// Whether a stream or a raw connection has the connection for itself.
     is_busy: bool,
-    has_ended: bool,
     /// Why the last statement failed, by which an outermost transaction is worth another attempt.
     failure: Option<FailureKind>,
+}
+
+/// Where the connection of a session is.
+enum Whereabouts {
+    Here(Loan),
+    /// A call has it.
+    Away,
+    /// The session has ended.
+    Gone,
 }
 
 /// A transaction that is open.
@@ -114,7 +121,7 @@ impl Session {
     /// one, which its caller cannot see. On the ground of a test a call stands beside the open ones, as it would on a
     /// connection of its own outside of a test.
     fn check_innermost(&self, state: &State, transaction: Option<TransactionId>) -> Result<(), DatabaseError> {
-        if state.has_ended {
+        if matches!(state.whereabouts, Whereabouts::Gone) {
             return Err(DatabaseError::Ended);
         }
         let depth = match transaction {
@@ -132,10 +139,10 @@ impl Session {
         caller: &Caller,
     ) -> Result<Visit, DatabaseError> {
         let seat = self.turn.take().await;
-        let loan = self.state().loan.take().ok_or(DatabaseError::Ended)?;
+        let loan = self.state().lend().ok_or(DatabaseError::Ended)?;
         let is_ground = self.is_test && transaction.is_none();
         let home = Some(Home { session: self.clone(), is_ground, _seat: seat });
-        let mut visit = Visit { loan, home, open_count: 0 };
+        let mut visit = Visit { loan, home, open_count: 0, guard: None };
         // Another one can be dropped while a rollback runs, so what is open is looked at anew behind each.
         loop {
             let owed = {
@@ -247,6 +254,12 @@ impl Session {
         Ok(())
     }
 
+    /// Whether the transaction has not ended yet, by a call or by the server itself.
+    #[unconfined]
+    pub(crate) fn is_open(&self, transaction: TransactionId) -> bool {
+        self.state().depth_of(transaction).is_some()
+    }
+
     /// Whether others see the commit of the transaction.
     #[unconfined]
     pub(crate) fn is_outermost(&self, transaction: TransactionId) -> bool {
@@ -272,8 +285,8 @@ impl Session {
     #[unconfined]
     fn welcome(&self, loan: Loan) {
         let mut state = self.state();
-        if !state.has_ended && !loan.is_cut() {
-            state.loan = Some(loan);
+        if matches!(state.whereabouts, Whereabouts::Away) && !loan.is_cut() {
+            state.whereabouts = Whereabouts::Here(loan);
             return;
         }
         // Nobody knows what became of the call that was cut, and so what the transaction holds.
@@ -300,13 +313,24 @@ impl Session {
 impl State {
     fn new(loan: Loan) -> State {
         State {
-            loan: Some(loan),
+            whereabouts: Whereabouts::Here(loan),
             open: Vec::new(),
             next_id: 0,
             owed: None,
             is_busy: false,
-            has_ended: false,
             failure: None,
+        }
+    }
+
+    /// Gives the connection to a call, whose turn it is. `None` once the session has ended.
+    #[unconfined]
+    fn lend(&mut self) -> Option<Loan> {
+        match std::mem::replace(&mut self.whereabouts, Whereabouts::Away) {
+            Whereabouts::Here(loan) => Some(loan),
+            other => {
+                self.whereabouts = other;
+                None
+            }
         }
     }
 
@@ -347,10 +371,16 @@ impl State {
         }
     }
 
+    /// Takes every transaction off the stack, where the server has none any more, so none owes a rollback either.
+    /// They are to be dropped behind the lock.
+    fn clear(&mut self) -> Vec<Open> {
+        self.owed = None;
+        std::mem::take(&mut self.open)
+    }
+
     /// Ends the session, and gives what is to be dropped behind the lock.
-    fn end(&mut self) -> (Option<Loan>, Vec<Open>) {
-        self.has_ended = true;
-        (self.loan.take(), std::mem::take(&mut self.open))
+    fn end(&mut self) -> (Whereabouts, Vec<Open>) {
+        (std::mem::replace(&mut self.whereabouts, Whereabouts::Gone), self.clear())
     }
 }
 
@@ -372,6 +402,8 @@ pub(crate) struct Visit {
     home: Option<Home>,
     /// How many transactions were open on the session as the use began, none on a connection of a pool.
     open_count: usize,
+    /// The depth of the savepoint behind which the use stands on the ground of a test.
+    guard: Option<usize>,
 }
 
 /// Where a connection of a session goes back to.
@@ -386,7 +418,7 @@ struct Home {
 impl Visit {
     /// A connection of a pool.
     pub(crate) fn of_pool(loan: Loan) -> Visit {
-        Visit { loan, home: None, open_count: 0 }
+        Visit { loan, home: None, open_count: 0, guard: None }
     }
 
     /// Runs the statements.
@@ -396,65 +428,69 @@ impl Visit {
         caller: &Caller,
         statements: &[Statement],
     ) -> Result<Vec<Answer>, DatabaseError> {
-        let guard = self.raise_guard(caller).await?;
+        self.begin_use(caller).await?;
         let outcome = self.loan.run(caller, statements).await;
-        self.end_use(outcome.as_ref().err());
-        self.lower_guard(caller, guard, outcome.is_err()).await?;
+        self.end_use(caller, outcome.as_ref().err()).await?;
         outcome
     }
 
-    /// The connection for calls that go past `run`. They are framed by `Loan::begin_call` and `Loan::end_call`, and
-    /// `end_use` follows.
+    /// The connection for calls that go past `run`. They stand between `begin_use` and `end_use`, and there between
+    /// `Loan::begin_call` and `Loan::end_call`.
     pub(crate) fn loan(&mut self) -> &mut Loan {
         &mut self.loan
     }
 
-    /// Notes in the session what became of the calls.
+    /// Makes the connection ready for calls. On the ground of a test, a statement that fails would take the
+    /// transaction of the test with it, where outside of a test it leaves nothing behind. So there the calls stand
+    /// behind a savepoint.
     #[unconfined]
-    pub(crate) fn end_use(&mut self, error: Option<&DatabaseError>) {
+    pub(crate) async fn begin_use(&mut self, caller: &Caller) -> Result<(), DatabaseError> {
+        let is_ground = self.home.as_ref().is_some_and(|home| home.is_ground);
+        if is_ground && fails_whole(caller.connection.dialect) {
+            let depth = self.open_count + 1;
+            self.loan.step(caller, TransactionStep::Savepoint(depth)).await?;
+            self.guard = Some(depth);
+        }
+        Ok(())
+    }
+
+    /// Notes in the session what became of the calls, and takes the savepoint of `begin_use` away, or goes back to it.
+    #[unconfined]
+    pub(crate) async fn end_use(
+        &mut self,
+        caller: &Caller,
+        error: Option<&DatabaseError>,
+    ) -> Result<(), DatabaseError> {
+        self.note_end(error);
+        let Some(depth) = self.guard.take().filter(|_| !self.loan.is_cut()) else {
+            return Ok(());
+        };
+        if error.is_none() {
+            match self.loan.step(caller, TransactionStep::Release(depth)).await {
+                // A statement failed that nobody told of, such as on a raw connection.
+                Err(error) if error.kind() == Some(FailureKind::TransactionFailed) => {}
+                released => return released,
+            }
+        }
+        self.loan.step(caller, TransactionStep::RollBackTo(depth)).await
+    }
+
+    #[unconfined]
+    fn note_end(&self, error: Option<&DatabaseError>) {
         let Some(home) = &self.home else {
             return;
         };
         let is_gone = !self.loan.is_cut() && self.loan.is_transaction_gone();
         let mut state = home.session.state();
         state.keep_failure(error);
-        if !is_gone || (state.open.is_empty() && !home.session.is_test) {
+        if !is_gone {
             return;
         }
-        // The connection stands outside of a transaction now, where a held one goes on.
-        let left = if home.session.is_test { state.end().1 } else { std::mem::take(&mut state.open) };
+        // The connection stands outside of a transaction now, where a held one goes on and a test does not.
+        let open = state.clear();
+        let ended = if home.session.is_test { Some(state.end()) } else { None };
         drop(state);
-        drop(left);
-    }
-
-    /// On the ground of a test, a statement that fails would take the transaction of the test with it, where outside of
-    /// a test it leaves nothing behind. So there it stands behind a savepoint, whose depth this gives.
-    #[unconfined]
-    pub(crate) async fn raise_guard(&mut self, caller: &Caller) -> Result<Option<usize>, DatabaseError> {
-        let Some(home) = &self.home else {
-            return Ok(None);
-        };
-        if !home.is_ground || !fails_whole(caller.dialect) {
-            return Ok(None);
-        }
-        let depth = self.open_count + 1;
-        self.loan.step(caller, TransactionStep::Savepoint(depth)).await?;
-        Ok(Some(depth))
-    }
-
-    /// Takes the savepoint of `raise_guard` away, or goes back to it.
-    #[unconfined]
-    pub(crate) async fn lower_guard(
-        &mut self,
-        caller: &Caller,
-        guard: Option<usize>,
-        has_failed: bool,
-    ) -> Result<(), DatabaseError> {
-        let Some(depth) = guard.filter(|_| !self.loan.is_cut()) else {
-            return Ok(());
-        };
-        let step = if has_failed { TransactionStep::RollBackTo(depth) } else { TransactionStep::Release(depth) };
-        self.loan.step(caller, step).await
+        drop((open, ended));
     }
 }
 

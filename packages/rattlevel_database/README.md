@@ -55,7 +55,7 @@ stands, and in the transaction of a test too.
 | --- | --- |
 | `run(&statement)` | how many rows it changed |
 | `run_all(&statements)` | the same of several, all or none |
-| `insert_for_key(&insert, "id")` | the key that the server made for the first row |
+| `insert_for_key(&insert, "id")` | the key that the server made for the first row it added |
 | `all::<T>`, `first::<T>`, `one::<T>` | every row, the first or `None`, the first or a 404 for the client |
 | `value::<V>`, `column::<V>` | the one column of the first row, or of every row |
 | `exists(&query)`, `count(&query)` | whether the query answers a row, and how many |
@@ -70,11 +70,14 @@ stands, and in the transaction of a test too.
 A statement is what a builder of `rattlevel_query` is, a `Raw`, or a `Statement` that was built. `T` is a type with
 `FromRow`, a tuple by the order of the columns among them.
 
-- `rows` holds a connection from its begin to its last row or its drop, and at most two portions of 500 rows in memory.
-  `chunks` holds none between two portions, so it stands for minutes without harm.
+- `rows` holds a connection from its begin to its last row or its drop, and at most two portions of 500 rows in memory:
+  the one that is read, and the one behind it. `chunks` holds no connection between two portions, so it stands for
+  minutes without harm.
 - `first`, `one`, and `value` of a `Query` ask for one row, in place of the limit that the query has itself.
 - `insert_for_key` reads the key by `returning` where the dialect has it, else from the answer of the server, which on
-  MySQL knows it of a column with `auto_increment` alone.
+  MySQL knows it of a column with `auto_increment` alone. Where a conflict leaves rows out, it is the key of the first
+  one that was added, and `None` where none was.
+- `run_all` on MySQL and MariaDB keeps what ran up to a change of the schema, which commits there.
 - Each call has a deadline of 30 seconds, which `ConnectionSettings::deadline` and `with_deadline` set. It begins once
   the call has a connection, and holds for each portion of a stream. A call beyond it is cancelled on the server.
 
@@ -83,6 +86,10 @@ A statement is what a builder of `rattlevel_query` is, a `Raw`, or a `Statement`
 violated, where the server tells it. By `?` in a handler it is a 500 whose text goes into the log and not to the client.
 The text shows the statement with its placeholders, and never a value.
 
+This package calls code of the application: the hook of `on_call`, the closures of `transaction` and
+`retry_transaction`, the work of `after_commit`, and what a type does as a `FromRow` or a `ToStatement`. A panic there
+ends the process, with every other request in it, so give an `Err` in its place.
+
 ## Connections
 
 The pool is [`pool_async`][pool_async], one for each address, whose `Limits` and `TakeError` this package gives on.
@@ -90,11 +97,14 @@ The pool is [`pool_async`][pool_async], one for each address, whose `Limits` and
 
 - **More than one database**: `connection_names!` declares the names of the others as types, so a misspelled one does
   not compile. `DatabaseSettings::names::<AppConnections>()` holds the settings to them: a declared name without a
-  connection is a fault of the start, and so is a connection that stands twice. All faults come at once.
+  connection is a fault of the start, and so is a connection that stands twice.
+- **`Databases::open` gives every `SettingsFault` at once**: those of the names, an address that is only read and speaks
+  another dialect than its writer, and limits with which no call would ever get a connection.
 - **Copies that are only read**: `ConnectionSettings::reader(driver)` adds an address. A `Query` goes to one of them in
   turn. Everything else goes to the writer: a change, raw SQL, which can write by a function in a `select`, a query that
-  locks rows, and every transaction. A copy that cannot be reached is passed over for ten seconds, and where none can be
-  reached, the writer answers.
+  locks rows, and every transaction. A copy that cannot be reached is passed over for ten seconds, of which the log
+  hears with the cause, and where none can be reached, the writer answers. One that says nothing until the `wait` of
+  the pool is over counts as such too, so that wait is what a request loses to it, at most once in ten seconds.
 - **A request reads what it wrote**: after its first call to the writer of a connection, each later one goes there. That
   is why the `Database` of a request comes from `Database::for_request` as a scoped service. One that a single service
   keeps for good reads from the writer for ever after its first write, so let such a service keep the `Databases` and
@@ -146,9 +156,14 @@ let application = build_application(&config, databases.clone());
 ```
 
 So a test leaves nothing behind, and many of them run beside each other. What the application calls a transaction is a
-savepoint there, and still acts as one: its work of `after_commit` runs at its commit. Three things differ. An isolation
-level and `read_only` are without effect. Of two transactions that are open at the same time the later one has to end
-first. And a call that is cut ends the transaction of the test, with all that ran before.
+savepoint there, and still acts as one: its work of `after_commit` runs at its commit. These things differ:
+
+- An isolation level and `read_only` are without effect.
+- Of two transactions that are open at the same time the later one has to end first.
+- While a stream of `rows` or a `raw` connection is open, every other call is `ConnectionBusy`, since there is no
+  second connection for it. Code that writes for each row it reads takes `chunks`, which leaves room for it here too.
+- A call that is cut ends the transaction of the test, with all that ran before, and so does a change of the schema on
+  MySQL and MariaDB.
 
 **Without one**, `FakeDriver` answers what the test told it and keeps what it was asked:
 
@@ -180,7 +195,8 @@ wrong. Their docs say what each method owes. What they rest on:
 
 - **A driver knows no transaction.** This package writes each step as a `Statement`, `begin` as `savepoint`, and the
   driver runs it as any other. It answers one question alone, `is_transaction_gone`: whether the server ended the
-  open transaction by itself.
+  open transaction by itself. Each driver has to answer it, since a wrong `false` lets the statements behind such an
+  end stand for good.
 - **A driver prepares and keeps statements beneath `run`**, within a bound of its own, so nothing above it asks for
   that.
 - **A driver has no deadline and no pool.** This package holds the deadline of a call, drops its future, and has
@@ -190,11 +206,12 @@ wrong. Their docs say what each method owes. What they rest on:
 - The session is in UTC, and each value of a row is the case of `Value` that `rattlevel_query` names for the type of its
   column.
 - `Database::raw` gives the connection beneath, and `RawConnection::as_any_mut` the type of the driver. A driver gives
-  it out by a function of its own, such as for `copy` of PostgreSQL.
+  it out by a function of its own, such as for `copy` of PostgreSQL. `finish().await` gives it back.
 
 The traits were weighed against three servers. MySQL ends a transaction by itself, which `is_transaction_gone` tells,
 and gives the key of an insert in its answer. SQLite has no network and blocks its thread: each future may wait for a
-thread of its own, and `begin immediate` takes its one lock to write at the begin, where a second writer waits.
+thread of its own, and `begin immediate` takes its one lock to write at the begin, where a second writer waits. It ends
+a transaction by itself too, at some errors such as a full disk, and says so when it is asked for its state.
 
 ## For the packages built on it
 
