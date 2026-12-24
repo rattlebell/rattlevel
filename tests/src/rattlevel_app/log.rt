@@ -1,7 +1,7 @@
 //! `Logger` and `Log`: the lines, which of them are written, and an output that does not take them.
 
 use std::io::{self, Write};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
 use rattlebell__rattlevel_app::rattlebell__tracing::Secret;
@@ -117,24 +117,43 @@ fn line_feeds() {
     assert_eq!(lines[1], "INFO  \"a\\nb\": last");
 }
 
-/// An output that takes three bytes at a time, as one may.
-struct Narrow {
+/// An output that does all an output may: it takes three bytes at a time, and none once its room is used up, a signal
+/// interrupts each second write, and no flush succeeds.
+struct Flaky {
     output: Output,
+    room: Arc<AtomicUsize>,
+    is_interrupted: bool,
 }
 
-impl Write for Narrow {
+impl Flaky {
+    fn new(output: &Output, room: &Arc<AtomicUsize>) -> Flaky {
+        Flaky { output: output.clone(), room: room.clone(), is_interrupted: false }
+    }
+}
+
+impl Write for Flaky {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        self.output.write(bytes.get(..3).unwrap_or(bytes))
+        self.is_interrupted = !self.is_interrupted;
+        if self.is_interrupted {
+            return Err(io::Error::from(io::ErrorKind::Interrupted));
+        }
+        let room = self.room.load(Ordering::SeqCst);
+        if room == 0 {
+            return Err(io::Error::from(io::ErrorKind::StorageFull));
+        }
+        let count = self.output.write(bytes.get(..room.min(3)).unwrap_or(bytes))?;
+        self.room.store(room - count, Ordering::SeqCst);
+        Ok(count)
     }
 
     fn flush(&mut self) -> io::Result<()> {
-        Ok(())
+        Err(io::Error::from(io::ErrorKind::Other))
     }
 }
 
 fn whole_lines() {
     let output = Output::new();
-    let log = Logger::to(Narrow { output: output.clone() }).log();
+    let log = Logger::to(Flaky::new(&output, &Arc::new(AtomicUsize::new(usize::MAX)))).log();
     with_runtime(|handle| async move {
         let mut tasks = Vec::new();
         for number in 0..8 {
@@ -154,59 +173,13 @@ fn whole_lines() {
     assert!(lines.iter().all(|line| line.starts_with("INFO  app: a line of some length {task=")));
 }
 
-/// An output that fails while `is_broken` says so.
-struct Flaky {
-    output: Output,
-    is_broken: Arc<AtomicBool>,
-}
-
-impl Write for Flaky {
-    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        if self.is_broken.load(Ordering::SeqCst) {
-            return Err(io::Error::from(io::ErrorKind::StorageFull));
-        }
-        self.output.write(bytes)
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        Err(io::Error::from(io::ErrorKind::Other))
-    }
-}
-
 fn failing_output() {
-    let (output, is_broken) = (Output::new(), Arc::new(AtomicBool::new(true)));
-    let log = Logger::to(Flaky { output: output.clone(), is_broken: is_broken.clone() }).log();
+    let (output, room) = (Output::new(), Arc::new(AtomicUsize::new(0)));
+    let log = Logger::to(Flaky::new(&output, &room)).log();
     log.error("lost");
-    is_broken.store(false, Ordering::SeqCst);
+    room.store(usize::MAX, Ordering::SeqCst);
     log.info("written");
     assert_eq!(output.lines(), ["INFO  app: written"]);
-}
-
-/// An output with room for so many bytes, and then none. A signal interrupts each second write.
-struct Full {
-    output: Output,
-    room: Arc<AtomicUsize>,
-    is_interrupted: bool,
-}
-
-impl Write for Full {
-    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        self.is_interrupted = !self.is_interrupted;
-        if self.is_interrupted {
-            return Err(io::Error::from(io::ErrorKind::Interrupted));
-        }
-        let room = self.room.load(Ordering::SeqCst);
-        if room == 0 {
-            return Err(io::Error::from(io::ErrorKind::StorageFull));
-        }
-        let count = self.output.write(bytes.get(..room).unwrap_or(bytes))?;
-        self.room.store(room - count, Ordering::SeqCst);
-        Ok(count)
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        Ok(())
-    }
 }
 
 /// A line that broke off takes nothing of the one behind it, whichever form the lines have.
@@ -217,8 +190,7 @@ fn broken_lines() {
     ];
     for (form, due) in forms {
         let (output, room) = (Output::new(), Arc::new(AtomicUsize::new(3)));
-        let full = Full { output: output.clone(), room: room.clone(), is_interrupted: false };
-        let log = form(Logger::to(full)).log();
+        let log = form(Logger::to(Flaky::new(&output, &room))).log();
         log.info("broken");
         // Nothing of this one goes out, so it changes nothing.
         log.info("lost");
