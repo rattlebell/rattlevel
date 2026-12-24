@@ -328,7 +328,8 @@ async fn pay(Service(events): Service<Events>, Path(order): Path<u64>) -> Result
 - **What a fault does stands in the list.** An `Err` of one added by `on` goes to whoever fired the event, and none
   after it runs, but what those before it did stays done. An `Err` of one added by `on_or_log` is logged, and the next
   runs.
-- A listener with parameters is a type with the trait `Listener`, and `listener(value)` puts it into the list.
+- A listener with parameters is a closure that holds them, or a type that implements `AsyncFunction` for the event and
+  its services. The doc of `Listeners` shows one.
 - A listener runs outside of the request, so it can need no scoped service, and the event holds what it has to know. Its
   `Log` is the one of the request all the same. A service that a listener lacks is a fault of the start.
 - `Application::record_events(&recorder)` is for a test: each event is recorded and no listener runs, and
@@ -341,7 +342,8 @@ A package brings a listener of a kind of its own as a function around another on
 - It gives a type that implements `AsyncFunction` for arguments of its own, which implement `LeadingArguments`. Their
   `needs` are the services of the package and those of the listener inside, so the start tells what either lacks.
 - What runs the listener later, such as the worker of a queue, takes the service `Caller` and gives it the listener and
-  the event: `caller.call(&listener, event)?.await`.
+  the event: `caller.call(&listener, event)?.await`. `Events` tells its listeners in the same way, so a listener sees no
+  difference but the `Log`, which is that of whoever calls.
 - One that does the same with each event, such as sending it to browsers, is a generic async function whose bound is a
   trait of the package: `on(broadcast::<OrderPaid>)`.
 
@@ -413,7 +415,8 @@ started.stop().await?;
 - `Env` has no `Debug`, since it holds secrets. `Secret` has one that shows none, and no comparison, and so does
   `LockOwner`, which is a secret. `StartFault`, `StopFault`, and `RunError` have no comparison either, since they hold
   an `Error` of `rattlevel_http`, which has none, and `Context` has neither, since its clones share what is added to it.
-  The types that hold tasks, closures, a store, or an output are no values, so they have neither.
+  `ServiceKey` has no order, since the id of a type has none. The types that hold tasks, closures, a store, or an output
+  are no values, so they have neither.
 
 ## Not here
 
