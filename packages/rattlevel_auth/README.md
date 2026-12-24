@@ -156,6 +156,51 @@ whoever knew the old one, its changes are lost with a warning in the log, and it
 the new one. It can do two things. An `end` ends the session under its new id, and a sign in begins a session of its
 own, as the second of two at once does.
 
+### What waits for the next page
+
+A form ends in a redirect, and the page behind it says how it went. `Session::flash` leaves a value for that page, and
+`Sessions` leaves by itself what was wrong with a form and what the visitor had filled in:
+
+```rust
+async fn store(session: Session, Valid(note): Valid<NewNote>) -> Result<Redirect> {
+    session.update(Notes, move |notes| [notes.unwrap_or_default(), vec![note.text.clone()]].concat())?;
+    session.flash("status", &"Saved.")?;
+    Ok(Redirect::to("/notes")?)
+}
+
+async fn show_form(errors: FieldErrors, flash: Flash) -> Result<Html<String>> {
+    write_form(flash.get("status"), errors.first("text"), flash.get("old_input"))
+}
+```
+
+- **A form that is refused leads back to its page**, by a 303 to the `Referer` where that is a page of this site. This
+  goes for each response with `InputErrors` in its extensions: that of `Valid`, that of a handler which found a fault
+  itself, and that of `SignInFailure`. The page takes the texts as `FieldErrors`, and the old input under `old_input` in
+  its `Flash`, a map from the path of a field to its text.
+- **The answer stays as it is**, such as a 422 with the faults, for a client that likes anything else as well as a page,
+  without such a `Referer`, for a page whose own address is refused, where the session has no room for the errors, and
+  where it goes on without this request, as after a `renew` at the same time. Where the errors fit without the old
+  input, that is left out.
+- **It waits for one page.** After a redirect to a path of this site it is for that page and no other, however the
+  browser spells it, so that a request which the browser sends at the same time takes nothing away. After any other
+  answer it is for the next page. A page is the answer to a `GET` of a client that likes HTML best.
+- **It is shown once.** A page that answers with a further redirect has shown nothing, so what waited for it goes on to
+  the next one.
+- **What several requests leave for one page adds up.** A value takes the place of the one of its name, and the last
+  form that of the one before.
+- **It is over five minutes after the answer that left it**, and with the session. What is flashed after an `end`
+  belongs to the next session.
+- **It takes at most half of the session**, so that a form nobody comes back to leaves room for the values of the
+  application, and less where these take more than the other half. Where there is no room for all of it, what came
+  first goes. Flash data that have no room by themselves are dropped, and the log warns.
+
+`Sessions` stands around whatever makes another answer of a redirect, such as `HandleInertia` of `rattlevel_view`, and
+still learns its target from the `Redirect` in the extensions of the response. A middleware that lets the browser load a
+page anew by an answer of its own puts a `Redirect` to that page there, or what waited for the page is gone.
+
+The old input stands in the session for so long, so wrap a field that nobody may read there in `Secret`, as
+`rattlevel_http` says.
+
 ### Two kinds of visitors
 
 Customers and staff take one `Sessions` each, on a group of routes of their own and under two names of the cookie:
@@ -264,7 +309,9 @@ remembered browser and change its cookie, which a forged form must not bring abo
 and no `Csrf` does start, so put it there yourself: nothing else asks where a form comes from.
 
 - **`attempt` tells nobody who has an account.** A name that nobody has takes the time of a wrong password and fails
-  alike. A handler that shows its form again matches on `SignInFailure`; `?` makes it a 422 or a 429.
+  alike. `?` makes the failure a 422 or a 429, and leads a browser back to the form, whose `FieldErrors` have the text
+  under an empty path. A handler that puts it beside a field or keeps the name in the form matches on `SignInFailure`,
+  as below.
 - **Tries are bounded** by the `RateLimiter` of `rattlevel_app`: 5 a minute for a name from one address, 60 a minute
   from an address, and 100 an hour for a name from everywhere. Every try counts, a right one and one that the server
   fails to judge among them, and the right password ends the first of the three alone. Whoever spends the 100 of
@@ -281,6 +328,18 @@ and no `Csrf` does start, so put it there yourself: nothing else asks where a fo
   another protocol, as a WebSocket begins, has the user for itself alone: it leaves the session as it is, and changes
   the token only where the answer is no 101.
 - What an action does shows in `SignedIn` and `Identity` from the next request on.
+
+The form of a sign in that says what was wrong beside the field of the name, and still has the name:
+
+```rust
+let tried = auth.attempt(&form.mail, &form.password).await;
+if let Err(SignInFailure::Refused) = &tried {
+    let kind = FaultKind::new("sign_in", "The mail or the password is wrong.");
+    let errors = InputErrors::new(vec![InputFault::new(kind).in_key("mail")]);
+    return Err(errors.with_old_input(vec![("mail".to_string(), form.mail)]).into_error());
+}
+tried?;
+```
 
 Two kinds of users, such as customers and staff, are two types with `Account`, each with its `Users`, a `Guard`, and
 best with `Sessions` of its own, as above. A route has one guard.
@@ -453,7 +512,6 @@ match passwords.verify(&password, &hash).await? {
 
 ## Not here
 
-- No value that waits for the next page alone, no old input, and no faults of a form across a redirect yet.
 - No passkeys and no sign in by another site in 0.1.0. Both end where a sign in by a password does, in `Auth::sign_in`,
   so a package or an application can add them on top.
 - No second factor, and so no check of a password that signs nobody in.
