@@ -1,0 +1,85 @@
+//! Jobs that go with a transaction, where their store lives elsewhere: after the commit, or not at all.
+
+use beasync::Handle;
+use rattlebell__rattlevel_database::{ConnectionSettings, DatabaseSettings, Databases, FakeDriver};
+use rattlebell__rattlevel_http::{Error, Result};
+use rattlebell__rattlevel_query::Dialect;
+use rattlebell__rattlevel_queue::{Dispatch, Dispatched, Queue};
+
+use crate::rattlevel_queue::support::{Bench, Greet};
+use crate::support::{with_runtime, Output};
+
+pub fn run() {
+    outside_of_a_transaction();
+    behind_the_commit();
+    dropped_with_a_rollback();
+    refused_by_the_store();
+}
+
+/// Databases that take every statement.
+fn databases(handle: &Handle, output: &Output) -> Databases {
+    let settings = DatabaseSettings::new(ConnectionSettings::new(FakeDriver::new(Dialect::Postgres)));
+    Databases::open(handle, &output.logger().log(), settings).unwrap()
+}
+
+/// There the caller learns what became of the job.
+fn outside_of_a_transaction() {
+    with_runtime(|handle| async move {
+        let (bench, databases) = (Bench::new(), databases(&handle, &Output::new()));
+        let queue = bench.queue.with(&databases.database());
+        let greet = || Dispatch::of(Greet { guest: 1 }).unique(1);
+        assert!(matches!(queue.dispatch(greet()).await.unwrap(), Dispatched::Queued(_)));
+        assert_eq!(queue.dispatch(greet()).await.unwrap(), Dispatched::AlreadyThere);
+        bench.store.refuse(Error::internal("the store is away"));
+        let error = queue.dispatch(Greet { guest: 2 }).await.unwrap_err();
+        assert_eq!(error.log_text(), "the store is away");
+        assert_eq!(queue.failed(None, 1).await.unwrap(), []);
+    });
+}
+
+async fn greet_twice(queue: &Queue) -> Result<()> {
+    let first = queue.dispatch(Greet { guest: 1 }).await?;
+    assert!(matches!(first, Dispatched::AfterCommit(_)));
+    let more = queue.dispatch_all(vec![Greet { guest: 2 }.into(), Greet { guest: 3 }.into()]).await?;
+    assert!(matches!(more[..], [Dispatched::AfterCommit(_), Dispatched::AfterCommit(_)]));
+    Ok(())
+}
+
+fn behind_the_commit() {
+    with_runtime(|handle| async move {
+        let (bench, databases) = (Bench::new(), databases(&handle, &Output::new()));
+        let transaction = databases.database().begin().await.unwrap();
+        greet_twice(&bench.queue.with(&transaction)).await.unwrap();
+        assert!(bench.store.dispatched::<Greet>().is_empty());
+        transaction.commit().await.unwrap();
+        let guests: Vec<u64> = bench.store.dispatched::<Greet>().iter().map(|job| job.guest).collect();
+        assert_eq!(guests, [1, 2, 3]);
+    });
+}
+
+fn dropped_with_a_rollback() {
+    with_runtime(|handle| async move {
+        let (bench, databases) = (Bench::new(), databases(&handle, &Output::new()));
+        let transaction = databases.database().begin().await.unwrap();
+        greet_twice(&bench.queue.with(&transaction)).await.unwrap();
+        transaction.roll_back().await.unwrap();
+        assert!(bench.store.dispatched::<Greet>().is_empty());
+        // The queue without the transaction knows nothing of it.
+        bench.queue.dispatch(Greet { guest: 4 }).await.unwrap();
+        assert_eq!(bench.store.dispatched::<Greet>(), [Greet { guest: 4 }]);
+    });
+}
+
+/// By then nobody waits for the answer, so the log has it.
+fn refused_by_the_store() {
+    with_runtime(|handle| async move {
+        let (bench, output) = (Bench::new(), Output::new());
+        let databases = databases(&handle, &output);
+        let transaction = databases.database().begin().await.unwrap();
+        greet_twice(&bench.queue.with(&transaction)).await.unwrap();
+        bench.store.refuse(Error::internal("the store is away"));
+        transaction.commit().await.unwrap();
+        assert_eq!(output.lines().len(), 2, "{}", output.text());
+        assert!(output.lines().iter().all(|line| line.starts_with("ERROR") && line.contains("the store is away")));
+    });
+}
