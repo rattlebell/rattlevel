@@ -381,8 +381,10 @@ What the package that runs the statements and holds the models can rest on, and 
 - `Parameters` is one enum of each driver in a `Vec`: `PostgresParameter`, `MySqlParameter` for MySQL and MariaDB,
   `SqliteParameter`. Each has the cases of its database alone, so a `match` over it is whole, and none loses
   anything.
-- On PostgreSQL declare each parameter with `PostgresParameter::oid()`. It is 0 for a text, a document, and NULL,
-  whose type the server infers from their place; so a text fits an enum of the server.
+- On PostgreSQL bind each parameter as the type that its case names, but a text, a document, and NULL without a type:
+  the server infers it from their place, so a text fits an enum of the server. A time and a local date and time have
+  their type in the text of the statement, `$1::time` and `$1::timestamp`, for a client that has no value for them and
+  binds their text.
 - The session is in UTC: PostgreSQL by `set time zone 'UTC'`, MySQL and MariaDB by `set time_zone = '+00:00'`. The
   parts of an instant, such as `created_at.date()`, are those the session shows. On MySQL and MariaDB its character
   set is `utf8mb4`. The quoting mode is free.
