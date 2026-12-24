@@ -69,7 +69,8 @@ fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
 
 - A program names `beasync` among its own dependencies, since the two macros write its sockets into the program. One
   that serves nobody, such as a worker, declares the socket by `beasync_sockets!(Stream)` in place of `sockets!`.
-  `redis_connector!` writes the call of the client there too, see "For packages that build on this one".
+  `redis_connector!` writes two calls of the client there too, that for a request and that for a subscription, see "For
+  packages that build on this one".
 - `Redis::open` asks each server for an answer. **An application does not start without its servers**, and every
   connection that does not open is told at once, by its name and without its password.
 - **`.on_stop(Redis::close)` stands first among the hooks.** The hooks of the stop run in reverse, so the others can
@@ -259,16 +260,20 @@ async fn open_queue(redis: LastingRedis) -> Result<Queue> {
 - **A job that has to stand or fall with a transaction of the database needs the `DatabaseQueue`**, since Redis takes no
   part in that transaction. Over a `RedisQueue`, `queue.with(&database)` sends the job after the commit, and a process
   that ends in between loses it.
-- **A worker that waits holds one connection of the pool.** The server wakes it with the next job, so it does not ask in
-  a loop. `REDIS_POOL_CONNECTIONS` has a place for each worker of the process, beside what else blocks there. A worker
-  that finds none looks for jobs every `look_every` of its settings.
-- **What comes due by itself wakes nobody**: a job for later, one whose pause is over, and that of a worker that died. A
-  worker finds it when it looks the next time, after `look_every` at the latest.
+- **A dispatched job wakes a worker that waits**, at once and whatever its `look_every` is. A worker that has no free
+  seat for the job leaves it to the next one.
+- **What comes due by itself wakes nobody**: a job for later, one whose pause is over, and that of a worker that died.
+  So a worker that waits still looks into its queues every `look_every` of its settings, a second unless they say more,
+  and finds it then. Over a `RedisQueue` a longer `look_every` spares the server these looks, and delays no other jobs
+  than these.
+- **A worker that waits holds one connection of the pool.** `REDIS_POOL_CONNECTIONS` has a place for each worker of the
+  process, beside what else blocks there. A worker that finds none looks for jobs every `look_every` too.
 - Whether a job is due is judged by the clock of the worker, and a dispatch for now says so by the clock of its own
   process. So the machines keep their clocks in step. Behind a clock that is late, a job waits for the next look.
 - A server that is full refuses each dispatch, and the workers still run and end what is there.
-- One `dispatch_all` takes 64 MiB and 1,000,000 values at most, which are some 120,000 small jobs. A larger one is an
-  `Err` that says so, and none of its jobs is there.
+- One `dispatch_all` takes 64 MiB and 1,000,000 values at most, which are some 120,000 small jobs, and one job has
+  32 MiB at most, also where `QueueSettings::max_payload` allows more. A larger one is an `Err` that says so, and none
+  of its jobs is there.
 - All queues of one connection of `rattlevel_queue` stand behind the prefix. A second one, by
   `QueueSettings::connection`, needs a prefix or a database of its own.
 - `{queue}:job:<id>` holds a job with its payload, `{queue}:due:<queue>` the ids of a queue by the time they are due,
