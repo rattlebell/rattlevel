@@ -1,0 +1,257 @@
+#![dialect(Rust)]
+
+//! Which server an application speaks to and as whom, read from its variables.
+
+use std::net::IpAddr;
+
+use rattlebell__postgres_async::{Config, RootsSource, TlsMode};
+use rattlebell__rattlevel_app::{ConfigErrors, Env, FieldReader, FromEnv, VariableFault};
+use rattlebell__rattlevel_database::{read_limits, Limits};
+use rattlebell__rattlevel_http::rattlebell__serialize::ErrorKind;
+use rattlebell__rattlevel_http::Faults;
+
+use crate::completion::TIME_ZONE;
+
+/// The prefix of the variables of an application with one database.
+const PREFIX: &str = "DATABASE";
+
+/// The setting of a session by which the server tells one application from another.
+const APPLICATION_NAME: &str = "application_name";
+
+/// A server that is written to, those that are only read, and the pool that each of them has.
+///
+/// `connection` makes the `ConnectionSettings` of `rattlevel_database` of it. It holds the password, so it has no
+/// `Debug` and no comparison.
+#[derive(Clone)]
+pub struct PostgresConfig {
+    pub(crate) server: Config,
+    pub(crate) readers: Vec<Address>,
+    pub(crate) limits: Limits,
+}
+
+/// Where a server that is only read listens.
+#[derive(Clone)]
+pub(crate) struct Address {
+    pub(crate) host: String,
+    /// `None` for the port of the server that is written to.
+    pub(crate) port: Option<u16>,
+}
+
+impl PostgresConfig {
+    /// The server and the login of a configuration of the client, for what no variable says.
+    ///
+    /// Its `TlsMode::Prefer` is the default of the client and counts as nothing said: a server on another machine then
+    /// needs TLS. Its `Deadlines::call` counts for nothing, since `ConnectionSettings::deadline` holds in its place.
+    pub fn new(server: Config) -> PostgresConfig {
+        PostgresConfig { server, readers: Vec::new(), limits: Limits::default() }
+    }
+
+    /// Adds a server that is only read, such as a replica. The login and all else are those of the first one.
+    pub fn reader(mut self, host: impl Into<String>, port: u16) -> PostgresConfig {
+        self.readers.push(Address { host: host.into(), port: Some(port) });
+        self
+    }
+
+    /// How many connections the pool of each server keeps, and for how long.
+    pub fn limits(mut self, limits: Limits) -> PostgresConfig {
+        self.limits = limits;
+        self
+    }
+
+    /// The configuration of the client for the server that is written to, such as for a connection of its own that
+    /// listens to NOTIFY.
+    pub fn server(&self) -> &Config {
+        &self.server
+    }
+
+    /// Reads the configuration from the variables whose names start with `prefix`, or gives every fault of them.
+    /// `FromEnv` reads those of `DATABASE`. The README of this package lists them.
+    ///
+    /// ```
+    /// let main = PostgresConfig::from_env(&env)?;
+    /// let reports = PostgresConfig::read(&env, "REPORTS_DATABASE")?;
+    /// ```
+    pub fn read(env: &Env, prefix: &str) -> Result<PostgresConfig, ConfigErrors> {
+        let variables = Variables { env, prefix };
+        let mut reader = FieldReader::new();
+        let server = reader.keep(read_server(&variables));
+        let readers = reader.keep(read_readers(&variables));
+        let limits = reader.keep(read_limits(env, prefix));
+        let (Some(server), Some(readers), Some(limits)) = (server, readers, limits) else {
+            return Err(reader.into_errors());
+        };
+        Ok(PostgresConfig { server, readers, limits })
+    }
+}
+
+impl FromEnv for PostgresConfig {
+    fn from_env(env: &Env) -> Result<PostgresConfig, ConfigErrors> {
+        PostgresConfig::read(env, PREFIX)
+    }
+}
+
+/// The variables of one configuration, whose names start alike.
+struct Variables<'a> {
+    env: &'a Env,
+    prefix: &'a str,
+}
+
+impl<'a> Variables<'a> {
+    fn key(&self, name: &str) -> String {
+        [self.prefix, "_", name].concat()
+    }
+
+    /// The text of a variable, or `None` where it is not set.
+    fn text(&self, name: &str) -> Result<Option<&'a str>, VariableFault> {
+        self.env.get(&self.key(name))
+    }
+
+    /// The text of a variable that has to be set.
+    fn due(&self, name: &str) -> Result<&'a str, VariableFault> {
+        self.text(name)?.ok_or_else(|| VariableFault::Missing { key: self.key(name) })
+    }
+
+    fn is_set(&self, name: &str) -> bool {
+        !matches!(self.text(name), Ok(None))
+    }
+
+    fn misfit(&self, name: &str, reason: impl Into<String>) -> VariableFault {
+        VariableFault::Misfit { key: self.key(name), reason: ErrorKind::Custom(reason.into()) }
+    }
+}
+
+/// The server and the login: by the URL or by the parts, and what both of them take beside.
+fn read_server(variables: &Variables<'_>) -> Result<Config, ConfigErrors> {
+    let mut reader = FieldReader::new();
+    let server = match reader.keep(read_url(variables)) {
+        Some(Some(url)) => reader.keep(check_repeats(variables, &url)).map(|()| url),
+        Some(None) => reader.keep(read_parts(variables)),
+        None => None,
+    };
+    let password = reader.keep(variables.text("PASSWORD"));
+    let tls_mode = reader.keep(read_tls_mode(variables));
+    let roots = reader.keep(variables.text("TLS_ROOTS"));
+    let application_name = reader.keep(variables.text("APPLICATION_NAME"));
+    let search_path = reader.keep(variables.text("SEARCH_PATH"));
+    let time_zone = reader.keep(variables.text("TIME_ZONE"));
+    let statements = reader.keep(variables.env.read::<Option<usize>>(&variables.key("PREPARED_STATEMENTS")));
+    let (
+        Some(mut server),
+        Some(password),
+        Some(tls_mode),
+        Some(roots),
+        Some(application_name),
+        Some(search_path),
+        Some(time_zone),
+        Some(statements),
+    ) = (server, password, tls_mode, roots, application_name, search_path, time_zone, statements)
+    else {
+        return Err(reader.into_errors());
+    };
+    if let Some(password) = password {
+        server.password = Some(password.as_bytes().to_vec());
+    }
+    if let Some(mode) = tls_mode {
+        server.tls_mode = mode;
+    }
+    if let Some(path) = roots {
+        server.roots = RootsSource::File(path.to_string());
+    }
+    let session = [(APPLICATION_NAME, application_name), ("search_path", search_path), (TIME_ZONE, time_zone)];
+    for (setting, text) in session {
+        server.parameters.extend(text.map(|text| (setting.to_string(), text.to_string())));
+    }
+    if let Some(count) = statements {
+        server.cached_statements = count;
+    }
+    Ok(server)
+}
+
+fn read_url(variables: &Variables<'_>) -> Result<Option<Config>, VariableFault> {
+    let Some(url) = variables.text("URL")? else {
+        return Ok(None);
+    };
+    Config::from_url(url).map(Some).map_err(|error| variables.misfit("URL", error.to_string()))
+}
+
+/// Refuses each variable that says what the URL says too, since nobody who reads the two could tell which one counts.
+fn check_repeats(variables: &Variables<'_>, url: &Config) -> Result<(), ConfigErrors> {
+    let said = [
+        ("HOST", true),
+        ("PORT", true),
+        ("USER", true),
+        ("NAME", true),
+        ("PASSWORD", url.password.is_some()),
+        ("TLS", url.tls_mode != TlsMode::Prefer),
+        ("TLS_ROOTS", url.roots != RootsSource::System),
+        ("APPLICATION_NAME", url.parameters.iter().any(|(name, _)| name == APPLICATION_NAME)),
+    ];
+    let repeats = said.into_iter().filter(|(name, is_said)| *is_said && variables.is_set(name));
+    let reason = format!("set beside {}, which says it too", variables.key("URL"));
+    Faults::check(repeats.map(|(name, _)| variables.misfit(name, reason.as_str())).collect())
+}
+
+/// The server by a variable for each part of the URL.
+fn read_parts(variables: &Variables<'_>) -> Result<Config, ConfigErrors> {
+    if !["HOST", "PORT", "USER", "NAME"].into_iter().any(|name| variables.is_set(name)) {
+        // Nothing is said of a server at all, and the URL alone is enough to mend that.
+        return Err(VariableFault::Missing { key: variables.key("URL") }.into());
+    }
+    let mut reader = FieldReader::new();
+    let host = reader.keep(read_host(variables));
+    let port = reader.keep(variables.env.read::<Option<u16>>(&variables.key("PORT")));
+    let user = reader.keep(variables.due("USER"));
+    let name = reader.keep(variables.due("NAME"));
+    let (Some(host), Some(port), Some(user), Some(name)) = (host, port, user, name) else {
+        return Err(reader.into_errors());
+    };
+    let mut server = Config::new(host, user);
+    server.port = port.unwrap_or(server.port);
+    server.database = Some(name.to_string());
+    Ok(server)
+}
+
+fn read_host<'a>(variables: &Variables<'a>) -> Result<&'a str, VariableFault> {
+    let host = variables.due("HOST")?;
+    if is_host(host) {
+        return Ok(host);
+    }
+    let reason = format!("neither the name of a server nor its address, and {} has the port", variables.key("PORT"));
+    Err(variables.misfit("HOST", reason))
+}
+
+fn read_tls_mode(variables: &Variables<'_>) -> Result<Option<TlsMode>, VariableFault> {
+    match variables.text("TLS")? {
+        None => Ok(None),
+        Some("require") => Ok(Some(TlsMode::Require)),
+        Some("disable") => Ok(Some(TlsMode::Disable)),
+        Some(_) => Err(variables.misfit("TLS", "neither require nor disable")),
+    }
+}
+
+fn read_readers(variables: &Variables<'_>) -> Result<Vec<Address>, VariableFault> {
+    let Some(hosts) = variables.text("READ_HOSTS")? else {
+        return Ok(Vec::new());
+    };
+    let readers: Option<Vec<Address>> = hosts.split(',').map(|host| read_address(host.trim())).collect();
+    let reason = "no list such as db-2,db-3:5433,[::1]:5432, each a server with or without its port";
+    readers.ok_or_else(|| variables.misfit("READ_HOSTS", reason))
+}
+
+/// A host, with its port behind a colon or without one. An address of IPv6 that has a port stands in brackets.
+fn read_address(text: &str) -> Option<Address> {
+    if is_host(text) {
+        return Some(Address { host: text.to_string(), port: None });
+    }
+    let (host, port) = text.rsplit_once(':')?;
+    let host = host.strip_prefix('[').and_then(|inside| inside.strip_suffix(']')).unwrap_or(host);
+    let port = port.parse().ok()?;
+    is_host(host).then(|| Address { host: host.to_string(), port: Some(port) })
+}
+
+/// Whether the text is an address or can be a name. The client speaks over TCP alone, so the folder of a Unix socket is
+/// none.
+fn is_host(text: &str) -> bool {
+    let is_sign = |sign: char| sign.is_ascii_alphanumeric() || matches!(sign, '-' | '.' | '_');
+    text.parse::<IpAddr>().is_ok() || (!text.is_empty() && text.chars().all(is_sign))
+}
