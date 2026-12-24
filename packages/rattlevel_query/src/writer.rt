@@ -20,6 +20,7 @@ pub struct Statement {
     dialect: Dialect,
     text: String,
     parameters: Parameters,
+    is_locking: bool,
 }
 
 impl Statement {
@@ -45,13 +46,16 @@ impl Statement {
     where
         F: FnOnce(&mut Writer) -> Result<(), BuildError>,
     {
-        let mut writer = Writer { dialect, defined, text: String::new(), parameters: Parameters::new(dialect) };
+        let parameters = Parameters::new(dialect);
+        let statement = Statement { dialect, text: String::new(), parameters, is_locking: false };
+        let mut writer = Writer { defined, statement };
         write(&mut writer)?;
-        let (found, max) = (writer.parameters.len(), dialect.max_parameters());
+        let statement = writer.statement;
+        let (found, max) = (statement.parameters.len(), dialect.max_parameters());
         if found > max {
             return Err(BuildError::TooManyParameters { found, max });
         }
-        Ok(Statement { dialect, text: writer.text, parameters: writer.parameters })
+        Ok(statement)
     }
 
     /// The database it is built for.
@@ -59,7 +63,8 @@ impl Statement {
         self.dialect
     }
 
-    /// The SQL, with `$1`, `$2`, .. on PostgreSQL and `?` elsewhere in place of each value.
+    /// The SQL, with `$1`, `$2`, .. on PostgreSQL and `?` elsewhere in place of each value. On PostgreSQL a time and a
+    /// local date and time have their type behind it, such as `$1::timestamp`.
     pub fn text(&self) -> &str {
         &self.text
     }
@@ -67,6 +72,12 @@ impl Statement {
     /// The values, in the order of their places in the text.
     pub fn parameters(&self) -> &Parameters {
         &self.parameters
+    }
+
+    /// Whether it locks rows it reads by a `RowLock`, also by one in a query within it. A replica refuses such a
+    /// statement. Of a lock in raw SQL nothing is known here.
+    pub fn is_locking(&self) -> bool {
+        self.is_locking
     }
 
     /// The text and the values.
@@ -79,20 +90,25 @@ impl Statement {
 /// through `push_name`, `push_column`, `push_part`, or `push_alias`. `push` is for what is SQL already: that of this
 /// package, the raw SQL of the application, which it answers for, and the definitions SQLite keeps.
 pub(crate) struct Writer {
-    dialect: Dialect,
     /// The table whose parts the statement defines.
     defined: Option<Name>,
-    text: String,
-    parameters: Parameters,
+    /// The statement as far as it is written.
+    statement: Statement,
 }
 
 impl Writer {
     pub(crate) fn dialect(&self) -> Dialect {
-        self.dialect
+        self.statement.dialect
     }
 
     pub(crate) fn push(&mut self, sql: &str) {
-        self.text.push_str(sql);
+        self.statement.text.push_str(sql);
+    }
+
+    /// Adds the lock of a query on its rows.
+    pub(crate) fn push_lock(&mut self, sql: &str) {
+        self.statement.is_locking = true;
+        self.push(sql);
     }
 
     pub(crate) fn push_name(&mut self, name: &Name) -> Result<(), BuildError> {
@@ -113,7 +129,7 @@ impl Writer {
 
     /// Adds one part of a name.
     pub(crate) fn push_part(&mut self, part: &str) -> Result<(), BuildError> {
-        self.text.push_str(&quote_part(part, self.dialect)?);
+        self.push(&quote_part(part, self.dialect())?);
         Ok(())
     }
 
@@ -126,32 +142,30 @@ impl Writer {
     /// Adds a text the database has to see as a constant, as an operand of an expression.
     pub(crate) fn push_literal(&mut self, text: &str) -> Result<(), BuildError> {
         let literal = match self.defined {
-            Some(_) => quote_kept_text(text, self.dialect)?,
-            None => quote_text(text, self.dialect)?,
+            Some(_) => quote_kept_text(text, self.dialect())?,
+            None => quote_text(text, self.dialect())?,
         };
-        self.text.push_str(&literal);
+        self.push(&literal);
         Ok(())
     }
 
     /// Adds `value` as a literal, the whole of what stands there, such as a default.
     pub(crate) fn push_constant(&mut self, value: &Value) -> Result<(), BuildError> {
-        self.text.push_str(&quote_constant(value, self.dialect)?);
+        self.push(&quote_constant(value, self.dialect())?);
         Ok(())
     }
 
     /// Binds `value` and adds the placeholder of its parameter. In a definition it adds the literal, as an operand
     /// of an expression.
     pub(crate) fn push_value(&mut self, value: &Value) -> Result<(), BuildError> {
-        let dialect = self.dialect;
+        let dialect = self.dialect();
         if self.defined.is_some() {
-            self.text.push_str(&quote_operand(value, dialect)?);
+            self.push(&quote_operand(value, dialect)?);
             return Ok(());
         }
-        self.parameters.push(value).map_err(|fault| BuildError::UnfitValue { fault, dialect })?;
-        match dialect {
-            Dialect::Postgres => self.text.push_str(&format!("${}", self.parameters.len())),
-            Dialect::MySql | Dialect::MariaDb | Dialect::Sqlite => self.text.push('?'),
-        }
+        let placeholder =
+            self.statement.parameters.push(value).map_err(|fault| BuildError::UnfitValue { fault, dialect })?;
+        self.push(&placeholder);
         Ok(())
     }
 
@@ -197,9 +211,9 @@ impl Writer {
 
     /// An error where the database lacks `feature`.
     pub(crate) fn require(&self, feature: Feature) -> Result<(), BuildError> {
-        if self.dialect.supports(feature) {
+        if self.dialect().supports(feature) {
             return Ok(());
         }
-        Err(BuildError::Unsupported { feature, dialect: self.dialect })
+        Err(BuildError::Unsupported { feature, dialect: self.dialect() })
     }
 }

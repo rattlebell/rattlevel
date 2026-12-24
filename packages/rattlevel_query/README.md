@@ -299,7 +299,14 @@ assert_eq!(change.build(Dialect::Sqlite), Err(BuildError::NeedsPresentTable));
   `on_delete` and `on_update`. Each has a name by itself, of the table, the columns, and the kind, such as
   `users_email_unique`, or the one of `named`. A name longer than the database keeps is an `Err` and not cut.
 - `tables(dialect)`, `columns(table, dialect)`, `indexes(table, dialect)`, and `foreign_keys(table, dialect)` are the
-  statements that read the present schema. `ColumnRow`, `IndexRow`, and `ForeignKeyRow` read their rows.
+  statements that read the present schema. `ColumnRow`, `IndexRow`, and `ForeignKeyRow` read their rows. `tables` leaves
+  out what an extension of PostgreSQL keeps for itself, and what a virtual table of SQLite stands on.
+- `objects(dialect)` reads everything in the schema that is dropped by itself, as an `ObjectRow` each: the tables and
+  the views, on MySQL and MariaDB also the functions, the procedures, the events, and the sequences, and on PostgreSQL,
+  for every schema on the search path, also the materialized views, the foreign tables, the sequences, the types, and
+  the routines. What goes with another object is left out, such as a partition, and what belongs to an extension.
+- `drop_objects(&rows, dialect)` is the `Plan` that removes them all, whatever points from one to another. On PostgreSQL
+  goes with each what rests on it.
 
 ### Columns
 
@@ -362,7 +369,8 @@ The modifiers are `nullable`, `default`, `default_now`, `generated_stored`, `gen
   it (`InlineConstraint`); a name the table does not have (`NotInPresentTable`); and a step that builds the table anew
   behind a `rename_column`, whose new name the kept definitions do not know. Put the new name last.
 - `drop` on SQLite deletes no row that points to the table. The check of its plan finds such a row, where the others
-  refuse the drop.
+  refuse the drop. With `cascade()` no database refuses it: PostgreSQL drops what rests on the table with it, such as a
+  view or the foreign key of another table, and on the others such a key points nowhere from then on.
 
 ## For `rattlevel_database`
 
@@ -373,8 +381,10 @@ What the package that runs the statements and holds the models can rest on, and 
 - `Parameters` is one enum of each driver in a `Vec`: `PostgresParameter`, `MySqlParameter` for MySQL and MariaDB,
   `SqliteParameter`. Each has the cases of its database alone, so a `match` over it is whole, and none loses
   anything.
-- On PostgreSQL declare each parameter with `PostgresParameter::oid()`. It is 0 for a text, a document, and NULL,
-  whose type the server infers from their place; so a text fits an enum of the server.
+- On PostgreSQL bind each parameter as the type that its case names, but a text, a document, and NULL without a type:
+  the server infers it from their place, so a text fits an enum of the server. A time and a local date and time have
+  their type in the text of the statement, `$1::time` and `$1::timestamp`, for a client that has no value for them and
+  binds their text.
 - The session is in UTC: PostgreSQL by `set time zone 'UTC'`, MySQL and MariaDB by `set time_zone = '+00:00'`. The
   parts of an instant, such as `created_at.date()`, are those the session shows. On MySQL and MariaDB its character
   set is `utf8mb4`. The quoting mode is free.
@@ -386,11 +396,25 @@ What the package that runs the statements and holds the models can rest on, and 
   so that reading it as another type is an `Err`. SQLite has five types of values and no more: they are `Null`,
   `BigInt`, `Double`, `Text`, and `Bytes`, whatever type the column declares.
 - `Query::count()` and `exists()` answer one row with one column, `count` and `exists`.
+- `Statement::is_locking()` tells whether a query locks rows, also by a query within it. A replica refuses such a
+  statement. What raw SQL does, nobody can tell.
 - A `Plan` runs on one connection: the statements of `before()`; in one transaction those of `statements()` and of
   `checks()`, where a row in the answer of a check is a fault that rolls the transaction back; and at the end, also
-  after a failure, those of `after()`. Only SQLite has any besides `statements()`. They switch its foreign keys off
-  for the change, which no transaction does, and leave them on, so a runner that wants them off sets them again. The
-  check reads the whole schema, so it also answers a row that pointed nowhere before the change.
+  after a failure, those of `after()`. PostgreSQL has `statements()` alone. A plan of SQLite that builds a table anew or
+  drops one, and `drop_objects` and `cascade` on MySQL and MariaDB too, switch the foreign keys off for the change and
+  leave them on, so a runner that wants them off sets them again. SQLite does that in no transaction. Its check reads
+  the whole schema, so it also answers a row that pointed nowhere before the change.
+- `Plan::has_new_name()` tells that the table or a column has another name behind the change. The database writes it
+  into every other table that points there, so a present table that was read before counts no longer.
+- A runner that puts several changes into one transaction asks each by `Change::should_switch_foreign_keys(dialect)`
+  before it begins. Where one says so, the statements of `switch_foreign_keys(dialect, false)` run ahead of the
+  transaction, in place of each `before()`. At the end, outside the transaction and after a failure too, run those of
+  `switch_foreign_keys(dialect, true)` and `after()` of every plan that was built, which also sets back what no
+  rollback of SQLite takes back. `Feature::SchemaInTransaction` is lacking where a change of the schema commits the
+  transaction it stands in.
+- MySQL prepares no statement that makes or drops a function, a procedure, or an event, and answers the error 1295. So a
+  driver for it sends a statement without parameters as a query, or does so after that error. `drop_objects` gives such
+  statements.
 - Call `build(dialect)` of a `Change` first. On `BuildError::NeedsPresentTable`, run the statement
   `present_table(change.table())` on the same connection, read its rows with `PresentTable::from_rows`, and call
   `build_with(&present)`. Where several processes change a schema, lock it before that read: a change between the
