@@ -199,6 +199,34 @@ What was sent while the connection was broken is lost, and `Heard::Listening` co
 in a table and take a notification as the bell. One goes out by `select pg_notify('orders', '7')` on a `Database`, in a
 transaction at its commit.
 
+## Migrations
+
+The `Migrator` of `rattlevel_database` runs over this driver as it is. On PostgreSQL a change of a schema belongs to its
+transaction, so a migration that fails, that is dropped, or whose process dies leaves nothing of itself.
+
+**An index on a table that is written to meanwhile** is made by `create index concurrently`, which runs in no
+transaction. Where it fails, by a value that is there twice or a lost connection, the server keeps the index and marks
+it as invalid, and no query uses it. So drop what an earlier try left first:
+
+```rust
+use rattlebell__rattlevel_database::migrations::{Migration, Steps};
+use rattlebell__rattlevel_query::Raw;
+
+fn index_orders(steps: &mut Steps) {
+    steps.run(Raw::from_trusted("drop index concurrently if exists orders_by_user"));
+    steps.run(Raw::from_trusted("create index concurrently orders_by_user on orders (user_id)"));
+}
+
+let index = Migration::one_way("2026_12_24_index_orders", index_orders).outside_transaction();
+```
+
+- **One process at a time** holds by an advisory lock of the session, which goes with a process that dies. Migrate over
+  a connection to the server itself where the application goes through a PgBouncer in transaction mode.
+- **A table without a schema** is made in the first schema of `DATABASE_SEARCH_PATH` that is there, the record of the
+  migrations too. No migration makes that schema before the record needs it, so create it with the database.
+- **`Fresh` drops** by `cascade` what is in every schema on the search path. The view of another schema over such a
+  table goes with it, and so does a column there whose type goes. An extension stays, with its types and functions.
+
 ## What goes wrong
 
 A failure is a `DatabaseError` of `rattlevel_database`, with the SQLSTATE of the server, the name of the constraint, and
@@ -225,7 +253,6 @@ the position in the text. The words of the server stay out, since they repeat va
 
 ## Not here
 
-- No migrations yet, and no lock between the processes that run them.
 - No Unix sockets, and no login by a certificate of the client.
 - No declared type for a parameter: a cast in the statement says it.
 - No list of hosts of which the one that answers counts: a change of the server is a change of the configuration.

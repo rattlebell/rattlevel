@@ -92,7 +92,7 @@ hold applies to it here. What a package takes from the registry is held, which r
 | `scripts/check.sh`                | the check that builds and tests, the same on a machine and in CI                       |
 | `scripts/run-program.sh`          | the part of that check which builds and runs the test program and each example         |
 | `scripts/check-refused.mjs`       | the part of that check which builds the programs of `tests/refused`                    |
-| `scripts/check-databases.sh`      | the statements of `rattlevel_query` and the drivers on real databases, also in CI      |
+| `scripts/check-databases.sh`      | the statements, the drivers, and migrations on real databases, also in CI              |
 | `scripts/check-verified-build.sh` | the verified build of each package, its tests, and each example, on a machine as in CI |
 | `scripts/check-modules.mjs`       | the check that refuses a circle of modules in a package, with its test                |
 | `scripts/check-processes.mjs`     | the check of how a process with an application starts, and ends by a signal           |
