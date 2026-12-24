@@ -13,10 +13,13 @@ use beasync::sync::oneshot;
 use beasync::time::sleep;
 use beasync::{block_on, join, Handle, Runtime};
 use rattlebell__rattlevel_app::rattlebell__http_async::Listener;
-use rattlebell__rattlevel_app::{sockets, AppListener, Application, RunError, Service, Services, Settings};
+use rattlebell__rattlevel_app::rattlebell__tracing::Status as SpanStatus;
+use rattlebell__rattlevel_app::{
+    sockets, AppListener, Application, RunError, Service, Services, Settings, SpanKind, Tracer,
+};
 use rattlebell__rattlevel_http::{BodyLimit, Bytes, RequestParts, Result, Router};
 
-use crate::support::{application, soon, until, until_async, wait_for_ever, Gate, Output, Steps};
+use crate::support::{application, soon, until, until_async, wait_for_ever, with_spans, Gate, Output, Steps};
 
 sockets!(Listening, Stream);
 
@@ -29,6 +32,7 @@ pub fn run() {
     request_under_way_at_the_stop();
     request_without_a_turn_at_the_stop();
     past_the_deadline();
+    spans_past_the_deadline();
     accept_that_fails();
     accept_that_breaks();
     fault_of_the_start();
@@ -352,13 +356,13 @@ fn request_without_a_turn_at_the_stop() {
     .unwrap();
 }
 
-fn past_the_deadline() {
-    let (output, steps) = (Output::new(), Steps::new());
+/// Stops the application while its handler of `/never` runs, which adds its first step once it does, and lets the
+/// deadline pass.
+fn stop_past_the_deadline(application: Application, steps: &Steps) {
     let mut settings = Settings::default();
     settings.deadlines.stop = Duration::from_millis(20);
-    let application = gated(&output, &steps, &Gate::new()).server(settings);
     let seen = steps.clone();
-    serve(application, |visit| async move {
+    serve(application.server(settings), |visit| async move {
         let stream = visit.connect().await;
         stream.write_all(get("/never", false).as_bytes()).await.unwrap();
         until(&visit.handle, "the request", || seen.count() == 1).await;
@@ -366,10 +370,35 @@ fn past_the_deadline() {
         assert_eq!(visit.read_all(&stream).await, "");
     })
     .unwrap();
+}
+
+fn past_the_deadline() {
+    let (output, steps) = (Output::new(), Steps::new());
+    stop_past_the_deadline(gated(&output, &steps, &Gate::new()), &steps);
     // The handler is gone before a hook takes away what it uses.
     assert_eq!(steps.text(), "begin cut stop");
     // Nothing answered the request, so it has no line.
     assert_eq!(output.text(), "");
+}
+
+async fn never_find(Service(tracer): Service<Tracer>, steps: Service<Steps>) {
+    let _span = tracer.start(SpanKind::Client, "map", "find place");
+    wait_for_ever(&steps.0, "cut").await;
+}
+
+/// The span of a request that is cut comes too, after the one of its handler, which names it as its parent.
+fn spans_past_the_deadline() {
+    let steps = Steps::new();
+    let (application, spans) = with_spans(application(&Output::new(), |routes| {
+        routes.get("/never", never_find);
+    }));
+    stop_past_the_deadline(application.services(Services::new().value(steps.clone())), &steps);
+    let spans = spans.lock().unwrap();
+    assert_eq!(spans.len(), 2);
+    let (written, request) = (spans[0].span(), spans[1].span());
+    assert_eq!(written.name(), "find place");
+    assert_eq!(written.parent(), Some(request.context()));
+    assert_eq!(*request.status(), SpanStatus::Error("the request was cut before its answer".to_string()));
 }
 
 const EMFILE: i32 = 24;
