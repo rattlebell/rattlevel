@@ -1,4 +1,4 @@
-//! Every command over migrations of each kind, and what a migration leaves that fails.
+//! Every command over migrations of each kind, and how it goes on behind a migration that failed.
 
 use rattlebell__rattlevel_database::migrations::MigrationCommand::{self, Fresh, Refresh, Reset, Run, RunStepwise};
 use rattlebell__rattlevel_database::migrations::{Migration, RollBack, Steps};
@@ -9,18 +9,17 @@ use rattlebell__rattlevel_query::schema::{
 };
 use rattlebell__rattlevel_query::{col, set, table};
 
-use crate::database_tests::bench::run as run_text;
-use crate::database_tests::{error_of, raw, show};
-use crate::rattlevel_postgres::migrations::support::{
+use crate::database_tests::bench::Bench;
+use crate::database_tests::migrations::support::{
     failed_statement, migrator, on_new_database, run_as_previewed, show_status, tables, until_unlocked,
 };
-use crate::rattlevel_postgres::server::PostgresServer;
+use crate::database_tests::migrations::{Remainder, ServerMigrations};
+use crate::database_tests::server::TestServer;
+use crate::database_tests::{error_of, raw, show};
 
-pub fn run(server: &PostgresServer) {
-    commands(server);
-    failure(server);
-    failure_at_the_commit(server);
-    failure_of_an_index(server);
+pub fn run(server: &TestServer, migrations: &ServerMigrations) {
+    commands(server, migrations);
+    failure(server, &migrations.failed_logs);
 }
 
 fn create_users(steps: &mut Steps) {
@@ -59,37 +58,32 @@ fn drop_orders(steps: &mut Steps) {
     steps.change(drop("orders"));
 }
 
-/// Neither statement runs in a transaction.
-fn index_orders(steps: &mut Steps) {
-    steps.run(raw("create index concurrently orders_by_user on orders (user_id)"));
-}
-
-fn drop_index(steps: &mut Steps) {
-    steps.run(raw("drop index concurrently orders_by_user"));
-}
-
-fn list() -> Vec<Migration> {
+fn list(index: Migration) -> Vec<Migration> {
     vec![
         Migration::new("users", create_users, drop_users),
         Migration::new("names", add_names, drop_names),
         Migration::new("orders", create_orders, drop_orders),
-        Migration::new("index", index_orders, drop_index).outside_transaction(),
+        index,
     ]
 }
 
-fn commands(server: &PostgresServer) {
+async fn names(bench: &Bench) -> Vec<String> {
+    bench.database().column(&table("users").order_by("id").select(["name"])).await.unwrap()
+}
+
+fn commands(server: &TestServer, migrations: &ServerMigrations) {
     let take_back = MigrationCommand::RollBack;
     on_new_database(server, |bench| async move {
-        let migrator = migrator(&bench, list());
+        let migrator = migrator(&bench, list((migrations.index)()));
         let pending = "users Pending, names Pending, orders Pending, index Pending";
         assert_eq!(show_status(&migrator).await, pending);
 
         let all = "up users 1, up names 1, up orders 1, up index 1";
         assert_eq!(run_as_previewed(&bench, &migrator, Run).await, all);
         assert_eq!(tables(&bench).await, "orders users");
-        assert_eq!(bench.look("select string_agg(name, ' ' order by id) from users").await, "ada bob");
-        let is_valid = "select indisvalid::text from pg_index where indexrelid = 'orders_by_user'::regclass";
-        assert_eq!(bench.look(is_valid).await, "true");
+        assert_eq!(names(&bench).await, ["ada", "bob"]);
+        let has_index = raw(&["select ", migrations.has_index].concat());
+        assert_eq!(bench.database().value(&has_index).await, Ok(Some(true)));
         assert_eq!(run_as_previewed(&bench, &migrator, Run).await, "");
 
         let back = "down index 1, down orders 1, down names 1, down users 1";
@@ -108,7 +102,7 @@ fn commands(server: &PostgresServer) {
         let refreshed = ["down orders 3, down users 1, ", all].concat();
         assert_eq!(run_as_previewed(&bench, &migrator, Refresh).await, refreshed);
         assert_eq!(run_as_previewed(&bench, &migrator, Fresh).await, all);
-        assert_eq!(bench.look("select string_agg(name, ' ' order by id) from users").await, "ada bob");
+        assert_eq!(names(&bench).await, ["ada", "bob"]);
         assert_eq!(run_as_previewed(&bench, &migrator, Reset).await, back);
         assert_eq!((tables(&bench).await.as_str(), show_status(&migrator).await.as_str()), ("", pending));
         until_unlocked(&bench).await;
@@ -117,16 +111,16 @@ fn commands(server: &PostgresServer) {
 
 /// The second statement breaks the unique index of the first migration.
 fn repeat_a_user(steps: &mut Steps) {
-    steps.change(create("logs").add(integer("number")));
+    create_logs(steps);
     steps.run(table("users").insert([set! { email: "ada@example.com" }]));
 }
 
-fn create_logs(steps: &mut Steps) {
+pub fn create_logs(steps: &mut Steps) {
     steps.change(create("logs").add(integer("number")));
 }
 
-/// A migration that fails leaves nothing of itself. Those before it stay, and the next command goes on from there.
-fn failure(server: &PostgresServer) {
+/// The migrations before one that fails stay, and the next command goes on from there.
+fn failure(server: &TestServer, failed: &Remainder) {
     on_new_database(server, |bench| async move {
         let users = || Migration::new("users", create_users, drop_users);
         let broken = migrator(&bench, vec![users(), Migration::one_way("logs", repeat_a_user)]);
@@ -136,57 +130,12 @@ fn failure(server: &PostgresServer) {
         assert_eq!((name, fault.kind()), ("logs", Some(FailureKind::UniqueViolation)));
         assert_eq!(fault.constraint(), Some("users_email_unique"));
         assert!(!error.to_string().contains("ada@example.com"), "{}", error);
-        assert_eq!(tables(&bench).await, "users");
+        (failed.look)(&bench).await;
         assert_eq!(show_status(&broken).await, "users Ran { batch: 1 }, logs Pending");
 
-        let mended = migrator(&bench, vec![users(), Migration::one_way("logs", create_logs)]);
+        let mended = migrator(&bench, vec![users(), Migration::one_way("logs", failed.mended)]);
         assert_eq!(show(&mended.run(Run).await.unwrap()), "up logs 2");
         assert_eq!(tables(&bench).await, "logs users");
     });
 }
 
-/// A second try starts by what the first one may have left.
-fn index_names(steps: &mut Steps) {
-    steps.run(raw("drop index concurrently if exists users_by_name"));
-    steps.run(raw("create unique index concurrently users_by_name on users (name)"));
-}
-
-/// Outside of a transaction the server keeps an index that it could not fill, and marks it.
-fn failure_of_an_index(server: &PostgresServer) {
-    on_new_database(server, |bench| async move {
-        bench.run("create table users (id bigint primary key, name text)").await;
-        bench.run("insert into users values (1, 'Ada'), (2, 'Ada')").await;
-        let migrator = migrator(&bench, vec![Migration::one_way("index", index_names).outside_transaction()]);
-        let error = error_of(migrator.run(Run).await);
-        assert_eq!(failed_statement(&error).1.kind(), Some(FailureKind::UniqueViolation));
-        let is_valid = "select indisvalid::text from pg_index where indexrelid = 'users_by_name'::regclass";
-        assert_eq!(bench.look(is_valid).await, "false");
-        assert_eq!(show_status(&migrator).await, "index Pending");
-
-        bench.run("update users set name = 'Bob' where id = 2").await;
-        assert_eq!(show(&migrator.run(Run).await.unwrap()), "up index 1");
-        assert_eq!(bench.look(is_valid).await, "true");
-    });
-}
-
-fn point_nowhere(steps: &mut Steps) {
-    let key = "alter table orders add foreign key (user_id) references users (id) deferrable initially deferred";
-    steps.change(create("users").add(id("id")));
-    steps.change(create("orders").add(integer("user_id")));
-    steps.run(raw(key));
-    steps.run(raw("insert into orders values (7)"));
-}
-
-/// The server looks at such a key at the commit alone, so every statement of the migration went well.
-fn failure_at_the_commit(server: &PostgresServer) {
-    on_new_database(server, |bench| async move {
-        let migrator = migrator(&bench, vec![Migration::one_way("orders", point_nowhere)]);
-        let error = error_of(migrator.run(Run).await);
-        assert!(error.moved().is_empty());
-        assert_eq!(failed_statement(&error).1.kind(), Some(FailureKind::ForeignKeyViolation));
-        assert_eq!((tables(&bench).await.as_str(), show_status(&migrator).await.as_str()), ("", "orders Pending"));
-        // The connection is fine for the next use.
-        run_text(&bench.database(), "select 1").await;
-        until_unlocked(&bench).await;
-    });
-}
