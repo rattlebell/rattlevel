@@ -310,7 +310,7 @@ again, by the `Retry` of `rattlevel_app`:
 | `Unreached`   | nobody was reached, so no page heard it                          | `Later`                          |
 | `Unanswered`  | nobody answered, so some pages may hear it twice after a retry   | `Later`                          |
 | `Refused`     | the server beside the application said no                         | what its status and headers say  |
-| `Redirected`  | the server beside the application stands at another address       | `Never`, before that is written  |
+| `Redirected`  | the server is at another origin, and some pages may have heard it | `Never`, the origin is wrong     |
 
 `Broadcaster::send` and the listener give an `Error` whose extensions hold both, so a worker of a queue finds the
 `Retry` as it does that of every other package. An `Ok` says that the message is on its way, and not that somebody heard
