@@ -2,6 +2,7 @@
 
 //! The queues of an application: where their jobs go, and what became of those that failed.
 
+use std::collections::BTreeSet;
 use std::future::ready;
 use std::sync::Arc;
 
@@ -20,6 +21,9 @@ use crate::store::{FailedJob, NewJob, Pushed, QueueStore};
 
 /// A mebibyte.
 const MAX_PAYLOAD_BYTES: u32 = 1_048_576;
+
+/// How many failed jobs a walk over them asks the store for at a time.
+const MAX_PAGE: u32 = 100;
 
 /// The stores of an application, the names of its queues, and what a job may weigh. `Queue::open` takes it.
 ///
@@ -149,14 +153,26 @@ impl Queue {
     /// The same queue on the connection of the name. It is an `Err` where the settings have none of that name.
     #[unconfined]
     pub fn on<N: ConnectionName>(&self, _name: N) -> Result<Queue> {
-        let found = self.on_connection(N::TEXT);
-        found.ok_or_else(|| Error::internal(&format!("no queue has a connection {:?}", N::TEXT)))
+        self.on_connection(N::TEXT)
     }
 
+    /// The same by the text of the name, whose `Err` tells which there are.
     #[unconfined]
-    pub(crate) fn on_connection(&self, name: &str) -> Option<Queue> {
-        let (_, store) = self.shared.stores.iter().find(|(own, _)| *own == name)?;
-        Some(Queue { store: store.clone(), ..self.clone() })
+    pub(crate) fn on_connection(&self, name: &str) -> Result<Queue> {
+        let stores = &self.shared.stores;
+        let Some((_, store)) = stores.iter().find(|(own, _)| *own == name) else {
+            let declared: Vec<&str> = stores.iter().map(|(own, _)| *own).collect();
+            return Err(undeclared("connection", name, &declared));
+        };
+        Ok(Queue { store: store.clone(), ..self.clone() })
+    }
+
+    /// Refuses the name of a queue that nobody declared, and tells which there are.
+    pub(crate) fn check_name(&self, name: &str) -> Result<()> {
+        if !self.shared.names.iter().any(|own| *own == name) {
+            return Err(undeclared("queue", name, &self.shared.names));
+        }
+        Ok(())
     }
 
     /// The same queue, whose jobs go with the transaction that the database is in. So a job that tells of a change is
@@ -178,30 +194,44 @@ impl Queue {
         Queue { database: Some(database.clone()), ..self.clone() }
     }
 
+    /// An id for `Dispatch::id`, by the clock of the queue, so that a dispatch whose answer was lost can be made again.
+    #[unconfined]
+    pub fn draw_id(&self) -> Result<JobId> {
+        JobId::draw(self.now()?, 1)?.pop().ok_or_else(|| Error::internal("no id of a job was drawn"))
+    }
+
     /// Dispatches a job, or a `Dispatch`, which says more of it.
+    ///
+    /// Where the store gives an `Err`, nobody knows whether the job is there, since the answer alone may be lost. A
+    /// dispatch without an id that is made again can so write a second job. One with a `Dispatch::id` writes none as
+    /// long as the first one is there.
     #[unconfined]
     pub async fn dispatch(&self, dispatch: impl Into<Dispatch>) -> Result<Dispatched> {
-        self.push(vec![dispatch.into()]).await?.pop().ok_or_else(no_answer)
+        self.dispatch_all(vec![dispatch.into()]).await?.pop().ok_or_else(no_answer)
     }
 
-    /// Dispatches many jobs at once, all or none, and tells of each in their order what became of it.
+    /// Dispatches many jobs at once, all or none, and tells of each in their order what became of it. What an `Err` of
+    /// the store leaves open for one job, it does for all of them. Two with the same id are an `Err`, and nothing is
+    /// dispatched.
     #[unconfined]
     pub async fn dispatch_all(&self, dispatches: Vec<Dispatch>) -> Result<Vec<Dispatched>> {
-        self.push(dispatches).await
-    }
-
-    #[unconfined]
-    async fn push(&self, dispatches: Vec<Dispatch>) -> Result<Vec<Dispatched>> {
         if dispatches.is_empty() {
             return Ok(Vec::new());
         }
         let now = self.now()?;
-        let ids = JobId::draw(now, dispatches.len())?;
+        let drawn = JobId::draw(now, dispatches.len())?;
         let max_payload = usize::try_from(self.shared.max_payload).unwrap_or(usize::MAX);
-        let resolved = ids.iter().zip(dispatches);
-        let jobs: Vec<NewJob> = resolved
-            .map(|(id, dispatch)| dispatch.resolve(*id, &self.shared.names, max_payload, now))
+        let jobs: Vec<NewJob> = drawn
+            .into_iter()
+            .zip(dispatches)
+            .map(|(id, dispatch)| dispatch.resolve(id, &self.shared.names, max_payload, now))
             .collect::<Result<_>>()?;
+        let ids: Vec<JobId> = jobs.iter().map(|job| job.id).collect();
+        // The store would take the second one for the first, and nobody would learn that it is lost.
+        let mut seen = BTreeSet::new();
+        if let Some(twice) = ids.iter().find(|id| !seen.insert(**id)) {
+            return Err(Error::internal(&format!("two jobs of one dispatch have the id {}", twice)));
+        }
         let Some(database) = &self.database else {
             return tell(&ids, &self.store.push(&jobs, now).await?);
         };
@@ -237,6 +267,36 @@ impl Queue {
         self.place().forget(ids).await
     }
 
+    /// Runs every failed job again, as `retry` does, and tells how many. It goes page by page, so after an `Err` some
+    /// may run again already.
+    #[unconfined]
+    pub async fn retry_all(&self) -> Result<u64> {
+        let (mut count, mut pages) = (0u64, self.failed_pages());
+        while let Some(page) = pages.next(MAX_PAGE).await? {
+            let ids: Vec<JobId> = page.iter().map(|job| job.id).collect();
+            count = count.saturating_add(self.retry(&ids).await?);
+        }
+        Ok(count)
+    }
+
+    /// Deletes every failed job, or those alone that failed before the time, and tells how many. It goes page by page,
+    /// so after an `Err` some may be gone already.
+    #[unconfined]
+    pub async fn forget_all(&self, before: Option<DateTime>) -> Result<u64> {
+        let (mut count, mut pages) = (0u64, self.failed_pages());
+        while let Some(page) = pages.next(MAX_PAGE).await? {
+            let is_old = |job: &&FailedJob| before.is_none_or(|before| job.failed_at < before);
+            let ids: Vec<JobId> = page.iter().filter(is_old).map(|job| job.id).collect();
+            count = count.saturating_add(self.forget(&ids).await?);
+        }
+        Ok(count)
+    }
+
+    #[unconfined]
+    pub(crate) fn failed_pages(&self) -> FailedPages {
+        FailedPages { queue: self.clone(), last: None }
+    }
+
     /// Where it reads and changes jobs that are there already: in the transaction of `with`, where the store can.
     #[unconfined]
     fn place(&self) -> Arc<dyn QueueStore> {
@@ -254,11 +314,6 @@ impl Queue {
         &self.store
     }
 
-    /// The names of the connections, the default one first.
-    pub(crate) fn connections(&self) -> Vec<&'static str> {
-        self.shared.stores.iter().map(|(name, _)| *name).collect()
-    }
-
     /// The names of the queues, the one whose jobs come first in front.
     pub(crate) fn names(&self) -> &[&'static str] {
         &self.shared.names
@@ -266,6 +321,28 @@ impl Queue {
 
     pub(crate) fn max_payload(&self) -> u32 {
         self.shared.max_payload
+    }
+}
+
+/// The failed jobs of a queue page by page, each once. One that fails again meanwhile stands in no later page, so a
+/// walk comes to its end.
+pub(crate) struct FailedPages {
+    queue: Queue,
+    /// The last one of the page before.
+    last: Option<JobId>,
+}
+
+impl FailedPages {
+    /// The next page, of so many at most and of no more than `MAX_PAGE`, or `None` behind the last one and for a limit
+    /// of 0.
+    #[unconfined]
+    pub async fn next(&mut self, limit: u32) -> Result<Option<Vec<FailedJob>>> {
+        let page = self.queue.failed(self.last, limit.min(MAX_PAGE)).await?;
+        let Some(last) = page.last() else {
+            return Ok(None);
+        };
+        self.last = Some(last.id);
+        Ok(Some(page))
     }
 }
 
@@ -292,6 +369,10 @@ fn tell(ids: &[JobId], pushed: &[Pushed]) -> Result<Vec<Dispatched>> {
         Pushed::KeyHeld => Dispatched::AlreadyThere,
     });
     Ok(told.collect())
+}
+
+fn undeclared(entry: &str, name: &str, declared: &[&str]) -> Error {
+    Error::internal(&format!("the {} {:?} is not declared, only {}", entry, name, declared.join(", ")))
 }
 
 fn no_answer() -> Error {

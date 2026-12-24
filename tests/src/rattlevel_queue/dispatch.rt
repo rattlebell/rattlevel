@@ -1,12 +1,15 @@
 //! What a dispatch makes of a job, and what it refuses.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use rattlebell__datetime::DateTime;
+use rattlebell__rattlevel_app::StoreFuture;
 use rattlebell__rattlevel_http::Error;
 use rattlebell__rattlevel_query::Uuid;
 use rattlebell__rattlevel_queue::{
-    ClaimedJob, Dispatch, Dispatched, Job, JobId, MemoryQueue, NewJob, Queue, QueueSettings, QueueStore,
+    Claim, ClaimOrder, ClaimedJob, Dispatch, Dispatched, End, FailedJob, Job, JobId, MemoryQueue, NewJob, Pushed,
+    Queue, QueueSettings, QueueStore,
 };
 use rattlebell__serialize::{Deserialize, Serialize};
 
@@ -19,6 +22,10 @@ pub fn run() {
     unique_until_it_is_over();
     unique_for_a_time();
     size();
+    dispatched_again_after_a_lost_answer();
+    id_of_a_job_that_is_done();
+    two_jobs_of_one_id();
+    drawn_ids();
     jobs_that_do_not_go_back();
     all_or_none();
     refused_by_the_store();
@@ -111,11 +118,117 @@ fn size() {
         let fits = Bench::with(|settings| settings.max_payload(18));
         fits.queue.dispatch(mail()).await.unwrap();
         assert_eq!(fits.store.dispatched::<SendMail>(), [mail()]);
-        let is_short = Bench::with(|settings| settings.max_payload(17));
-        let error = is_short.queue.dispatch(mail()).await.unwrap_err();
+        let oversized = Bench::with(|settings| settings.max_payload(17));
+        let error = oversized.queue.dispatch(mail()).await.unwrap_err();
         let due = "the job send-mail cannot be dispatched: it has 18 bytes, and the queue takes 17";
         assert_eq!(error.log_text(), due);
-        assert!(is_short.store.dispatched::<SendMail>().is_empty());
+        assert!(oversized.store.dispatched::<SendMail>().is_empty());
+    });
+}
+
+/// A store in memory that does what a push says, and loses the answer to the first one.
+struct Forgetful {
+    memory: MemoryQueue,
+    has_answered: AtomicBool,
+}
+
+impl QueueStore for Forgetful {
+    fn push<'a>(&'a self, jobs: &'a [NewJob], now: DateTime) -> StoreFuture<'a, Vec<Pushed>> {
+        Box::pin(async move {
+            let pushed = self.memory.push(jobs, now).await?;
+            if self.has_answered.swap(true, Ordering::SeqCst) {
+                Ok(pushed)
+            } else {
+                Err(Error::internal("the answer is lost"))
+            }
+        })
+    }
+
+    fn claim<'a>(&'a self, order: &'a ClaimOrder, now: DateTime) -> StoreFuture<'a, Vec<ClaimedJob>> {
+        self.memory.claim(order, now)
+    }
+
+    fn extend<'a>(&'a self, claim: Claim, lease_end: DateTime) -> StoreFuture<'a, bool> {
+        self.memory.extend(claim, lease_end)
+    }
+
+    fn finish<'a>(&'a self, claim: Claim, end: &'a End, now: DateTime) -> StoreFuture<'a, bool> {
+        self.memory.finish(claim, end, now)
+    }
+
+    fn failed<'a>(&'a self, before: Option<JobId>, limit: u32) -> StoreFuture<'a, Vec<FailedJob>> {
+        self.memory.failed(before, limit)
+    }
+
+    fn retry<'a>(&'a self, ids: &'a [JobId], now: DateTime) -> StoreFuture<'a, u64> {
+        self.memory.retry(ids, now)
+    }
+
+    fn forget<'a>(&'a self, ids: &'a [JobId]) -> StoreFuture<'a, u64> {
+        self.memory.forget(ids)
+    }
+}
+
+/// Its own key does not keep the second dispatch out.
+fn dispatched_again_after_a_lost_answer() {
+    with_runtime(|_| async {
+        for is_unique in [false, true] {
+            let memory = MemoryQueue::new();
+            let store = Forgetful { memory: memory.clone(), has_answered: AtomicBool::new(false) };
+            let queue = Queue::open(QueueSettings::new(store)).unwrap();
+            let id = queue.draw_id().unwrap();
+            let greet = || {
+                let greet = Dispatch::of(Greet { guest: 1 }).id(id);
+                if is_unique { greet.unique(1) } else { greet }
+            };
+            assert_eq!(queue.dispatch(greet()).await.unwrap_err().log_text(), "the answer is lost");
+            assert_eq!(queue.dispatch(greet()).await.unwrap(), Dispatched::Queued(id));
+            assert_eq!(memory.dispatched::<Greet>(), [Greet { guest: 1 }]);
+        }
+    });
+}
+
+/// Behind the end of its job an id is a new job, but for a key that lives on.
+fn id_of_a_job_that_is_done() {
+    with_runtime(|_| async {
+        let bench = Bench::new();
+        let (plain, keyed) = (bench.queue.draw_id().unwrap(), bench.queue.draw_id().unwrap());
+        let dispatches = || {
+            let keyed = Dispatch::of(Greet { guest: 2 }).id(keyed).unique_for(2, Duration::from_secs(60));
+            vec![Dispatch::of(Greet { guest: 1 }).id(plain), keyed]
+        };
+        let due = [Dispatched::Queued(plain), Dispatched::Queued(keyed)];
+        assert_eq!(bench.queue.dispatch_all(dispatches()).await.unwrap(), due);
+        for job in bench.claim("default").await {
+            assert!(bench.store.finish(job.claim, &End::Done, bench.clock.now()).await.unwrap());
+        }
+        assert_eq!(bench.queue.dispatch_all(dispatches()).await.unwrap(), due);
+        let ids: Vec<JobId> = bench.claim("default").await.iter().map(|job| job.claim.id).collect();
+        assert_eq!(ids, [plain]);
+    });
+}
+
+fn two_jobs_of_one_id() {
+    with_runtime(|_| async {
+        let bench = Bench::new();
+        let id = bench.queue.draw_id().unwrap();
+        let greet = |guest: u64| Dispatch::of(Greet { guest });
+        let jobs = vec![greet(1).id(id), greet(2), greet(3).id(id)];
+        let error = bench.queue.dispatch_all(jobs).await.unwrap_err();
+        assert_eq!(error.log_text(), format!("two jobs of one dispatch have the id {}", id));
+        assert!(bench.store.dispatched::<Greet>().is_empty());
+    });
+}
+
+/// It tells the time of the clock of the queue, as the id of a dispatch does.
+fn drawn_ids() {
+    with_runtime(|_| async {
+        let bench = Bench::new();
+        let first = bench.queue.draw_id().unwrap();
+        assert!(first.to_string().starts_with("019d36ff-643a-7000-"), "{}", first);
+        bench.clock.move_by(Duration::from_millis(1));
+        let second = bench.queue.draw_id().unwrap();
+        assert!(second.to_string().starts_with("019d36ff-643b-7000-"), "{}", second);
     });
 }
 
