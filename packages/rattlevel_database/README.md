@@ -630,10 +630,14 @@ Post::tags().attach_with(&database, &post, [(news, PostTag::position().set(1))])
 - **A unique index over both columns belongs on the table.** Each call locks the row of its parent first, so calls from
   one side wait for one another. Two from both sides, a post that gets a tag and the tag that gets the post, lock
   different rows, and the index is what holds the pair: the later call finds the link of the other one. Without the
-  index the pair can stand twice. Within a transaction at repeatable read the later call cannot see that link, and gives
-  the violation as its error, as `first_or_create` does.
-- On MySQL and MariaDB a foreign key locks the rows it names too, so two calls from both sides can end in a deadlock.
-  `retry_transaction` calls anew after one.
+  index the pair can stand twice. Within a transaction at repeatable read a later `attach` cannot see that link, and
+  gives the violation as its error, as `first_or_create` does.
+- **`sync`, `detach`, and `toggle` within a transaction at repeatable read** lock the links on MySQL and MariaDB, and so
+  see the latest ones. MariaDB from 11.6 on gives an error in place of a link that changed since the first read, and
+  ends the transaction. On PostgreSQL they miss such a link, and say nothing of it: leave the transaction at
+  `IsolationLevel::ReadCommitted`, the default there.
+- On MySQL and MariaDB a foreign key locks the rows it names too, so two calls from both sides can end in a deadlock,
+  as can two that lock their links. `retry_transaction` calls anew after one.
 - **A key from a request is not looked up.** A foreign key refuses one that is no row, but knows no scope. So read the
   keys by `Tag::find_many` first where a client may not see every tag.
 - A relationship that `filter` or `limit` narrowed writes no links, and says so by an error: whether a link that it does

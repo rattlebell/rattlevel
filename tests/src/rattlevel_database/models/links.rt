@@ -4,7 +4,7 @@ use std::lang::rust::native::PartialEq;
 
 use rattlebell__datetime::DateTime;
 use rattlebell__rattlevel_database::driver::{Answer, DriverError};
-use rattlebell__rattlevel_database::{many_to_many, Carried, FailureKind, ManyToMany, Model, Scope, Synced};
+use rattlebell__rattlevel_database::{many_to_many, Carried, Database, FailureKind, ManyToMany, Model, Scope, Synced};
 use rattlebell__rattlevel_http::{Result as HttpResult, Status};
 use rattlebell__rattlevel_query::{set, Assignment, Dialect, Expr, PostgresParameter, ToValue, Ulid, Value};
 
@@ -29,6 +29,7 @@ pub fn run() {
     a_failure_in_the_middle();
     linked_from_the_other_side();
     linked_from_the_other_side_within_a_transaction();
+    the_latest_links_within_a_transaction();
     violations_of_another_index();
     narrowed_relationships();
     columns_that_name_a_key();
@@ -364,6 +365,59 @@ fn linked_from_the_other_side_within_a_transaction() {
             let commit: &[&str] = if dialect == Dialect::Postgres { &["select 1", "commit"] } else { &["commit"] };
             texts.extend(commit.iter().map(|text| text.to_string()));
             assert_eq!(bench.fake.texts(), texts);
+        });
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Call {
+    Attach,
+    AttachWith,
+    Detach,
+    Toggle,
+    Sync,
+    SyncWith,
+}
+
+const CALLS: [Call; 6] = [Call::Attach, Call::AttachWith, Call::Detach, Call::Toggle, Call::Sync, Call::SyncWith];
+
+/// Makes the call with the key 7, where the parent has no link, and gives the read of the links.
+async fn read_of(bench: &Bench, database: &Database, call: Call) -> String {
+    let before = bench.fake.texts().len();
+    reply_links(bench, &[]);
+    if call != Call::Detach {
+        bench.fake.reply(changed(1));
+    }
+    let (tags, post) = (Post::tags(), post(1));
+    match call {
+        Call::Attach => drop(tags.attach(database, &post, [id(7)]).await.unwrap()),
+        Call::AttachWith => drop(tags.attach_with(database, &post, [(id(7), at_position(1))]).await.unwrap()),
+        Call::Detach => assert_eq!(tags.detach(database, &post, [id(7)]).await.unwrap(), 0),
+        Call::Toggle => drop(tags.toggle(database, &post, [id(7)]).await.unwrap()),
+        Call::Sync => drop(tags.sync(database, &post, [id(7)]).await.unwrap()),
+        Call::SyncWith => drop(tags.sync_with(database, &post, [(id(7), at_position(1))]).await.unwrap()),
+    }
+    // The begin or the savepoint and the lock of the parent come first.
+    bench.fake.texts()[before + 2].clone()
+}
+
+/// A plain read within a transaction of the caller may show an old snapshot on MySQL and MariaDB, and one with a lock
+/// shows the latest links. `attach` goes without it, since the unique index tells it of a link that it did not see.
+fn the_latest_links_within_a_transaction() {
+    for dialect in DIALECTS {
+        on_bench(dialect, |bench| async move {
+            for call in CALLS {
+                let is_sync = matches!(call, Call::Sync | Call::SyncWith);
+                let [_, _, plain] = reads(dialect, if is_sync { "" } else { " and `post_tag`.`tag_id` in (?)" });
+                assert_eq!(read_of(&bench, &bench.database(), call).await, plain, "{:?} on its own", call);
+
+                let is_locked = matches!(dialect, Dialect::MySql | Dialect::MariaDb)
+                    && !matches!(call, Call::Attach | Call::AttachWith);
+                let due = if is_locked { [plain.as_str(), " for update"].concat() } else { plain };
+                let transaction = bench.database().begin().await.unwrap();
+                assert_eq!(read_of(&bench, &transaction, call).await, due, "{:?} in a transaction", call);
+                transaction.commit().await.unwrap();
+            }
         });
     }
 }
