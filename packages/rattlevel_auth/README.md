@@ -177,22 +177,28 @@ async fn show_form(errors: FieldErrors, flash: Flash) -> Result<Html<String>> {
   goes for each response with `InputErrors` in its extensions: that of `Valid`, that of a handler which found a fault
   itself, and that of `SignInFailure`. The page takes the texts as `FieldErrors`, and the old input under `old_input` in
   its `Flash`, a map from the path of a field to its text.
-- **The answer stays as it is**, such as a 422 with the faults, for a client that likes JSON as well as a page, without
-  such a `Referer`, for a `GET` that came from its own page, and where the session has no room for the errors. Where
-  they fit without the old input, that is left out.
-- **It waits for one page.** After a redirect to a path of this site it is for that page and no other, so that a request
-  which the browser sends at the same time takes nothing away. After any other answer it is for the next page. A page is
-  the answer to a `GET` of a client that likes a page more than JSON.
-- **It is shown once.** A page that answers with a further redirect has shown nothing, and neither has a 409 with
-  `x-inertia-location` or `x-inertia-redirect`, so what waited for it goes on to the next one.
+- **The answer stays as it is**, such as a 422 with the faults, for a client that likes anything else as well as a page,
+  without such a `Referer`, for a page whose own address is refused, where the session has no room for the errors, and
+  where it goes on without this request, as after a `renew` at the same time. Where the errors fit without the old
+  input, that is left out.
+- **It waits for one page.** After a redirect to a path of this site it is for that page and no other, however the
+  browser spells it, so that a request which the browser sends at the same time takes nothing away. After any other
+  answer it is for the next page. A page is the answer to a `GET` of a client that likes HTML best.
+- **It is shown once.** A page that answers with a further redirect has shown nothing, so what waited for it goes on to
+  the next one.
 - **What several requests leave for one page adds up.** A value takes the place of the one of its name, and the last
   form that of the one before.
-- **It is over after five minutes**, and with the session. What is flashed after an `end` belongs to the next session.
+- **It is over five minutes after the answer that left it**, and with the session. What is flashed after an `end`
+  belongs to the next session.
 - **It takes at most half of the session**, so that a form nobody comes back to leaves room for the values of the
-  application. Flash data without room are dropped, and the log warns.
+  application. Where there is no room for all of it, what came first goes. Flash data that have no room by themselves
+  are dropped, and the log warns.
 
-`Sessions` stands around whatever makes another answer of a redirect, such as `HandleInertia` of `rattlevel_view`. The
-old input stands in the session for so long, so wrap a field that nobody may read there in `Secret`, as
+`Sessions` stands around whatever makes another answer of a redirect, such as `HandleInertia` of `rattlevel_view`, and
+still learns its target from the `Redirect` in the extensions of the response. A middleware that lets the browser load a
+page anew by an answer of its own puts a `Redirect` to that page there, or what waited for the page is gone.
+
+The old input stands in the session for so long, so wrap a field that nobody may read there in `Secret`, as
 `rattlevel_http` says.
 
 ### Two kinds of visitors
