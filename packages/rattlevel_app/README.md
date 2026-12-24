@@ -354,19 +354,21 @@ async fn open_locks(handle: Handle) -> Result<Locks> {
 }
 
 async fn send_report(Service(locks): Service<Locks>, Service(reports): Service<Reports>) -> Result<&'static str> {
-    let Some(lock) = locks.take("report", Duration::from_secs(60)).await? else {
-        return Ok("Another one sends it.");
-    };
-    reports.send().await?;
-    lock.release().await?;
-    Ok("Sent.")
+    match locks.run("report", Duration::from_secs(60), reports.send()).await? {
+        Some(sent) => sent.map(|_| "Sent."),
+        None => Ok("Another one sends it."),
+    }
 }
 ```
 
-- `wait` takes a lock once it is free, within a patience. Those who wait have no order.
-- **A lock ends by itself**, so one whose owner is gone blocks nobody for ever. Work that may last longer calls
-  `lock.extend` in time, and stops where that gives `false`. The drop of a `Lock` frees nothing, since a drop cannot
-  wait for a store.
+- `run` holds the lock as long as the work runs, and extends it on the way. So the time says how soon another one may
+  begin once this process is gone, and not how long the work may take. Where the lock is lost, such as with its store,
+  the work is dropped where it stands, and `run` gives an `Err`.
+- `take` gives the `Lock` itself, for what frees it later or lets it end. `wait` takes one once it is free, within a
+  patience. Those who wait have no order.
+- **A lock ends by itself**, so one whose owner is gone blocks nobody for ever. Work beside a `Lock` of `take` that may
+  last longer calls `lock.extend` in time, and stops where that gives `false`. The drop of a `Lock` frees nothing, since
+  a drop cannot wait for a store.
 - `lock.owner()` is a random text by which `locks.release` frees the lock in another process. Whoever knows it can do
   so, and it goes to no client.
 - `MemoryLocks` holds at most 10,000 locks, and gives an `Err` for one more, since it gives up none before its end.
@@ -419,6 +421,21 @@ A package brings a listener of a kind of its own as a function around another on
   difference but the `Log`, which is that of whoever calls.
 - One that does the same with each event, such as sending it to browsers, is a generic async function whose bound is a
   trait of the package: `on(broadcast::<OrderPaid>)`.
+
+### What a call brings
+
+Whoever calls functions by the `Caller` can give a call more than the services, as a worker does for each job:
+
+```rust
+let caller = caller.within(&log.with("job", &id)).with(Attempt::new(2));
+caller.call(&send_invoice, job)?.await?;
+```
+
+- `within` calls in another log, so each line that the function and its services write names the job.
+- `with` puts a value among the services for this call alone: `send_invoice` takes the `Attempt` as it takes a service.
+  A `Caller` that the function takes brings the value no further.
+- The start does not know such a value and would miss it. So the list of these functions leaves
+  `ServiceKey::of::<Attempt>()` out of the needs that it tells.
 
 ## The console
 
@@ -577,6 +594,15 @@ the cause alone:
 
 ```rust
 mailer.deliver(&email).await.map_err(|error| error.retry().into_error(&error.to_string(), error))?;
+```
+
+`Backoff` says how long to pause before it, where the service named no pause: always the same with `fixed`, twice as
+long each time with `doubling`, or as a list says with `steps`. It counts no tries, so whoever tries again says when it
+is enough:
+
+```rust
+let backoff = Backoff::doubling(Duration::from_secs(1), Duration::from_secs(60));
+sleep(&handle, backoff.pause_after(tries)).await;
 ```
 
 ## A test without a socket

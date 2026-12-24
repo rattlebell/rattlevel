@@ -15,10 +15,13 @@ use rattlebell__rattlevel_http::Error;
 
 use crate::lawful::{hashes_alike, holds_laws, is_less, is_same};
 use crate::stores::hold_lock_store;
-use crate::support::{hour, with_runtime};
+use crate::support::{hour, soon, wait_for_ever, with_runtime, Steps};
 
 pub fn run() {
     hold_lock_store(|_| async { MemoryLocks::new() });
+    work_under_a_lock();
+    work_longer_than_its_lock();
+    work_that_lost_its_lock();
     more_than_fits();
     owners();
     times_to_live();
@@ -27,6 +30,59 @@ pub fn run() {
 
 fn with_locks<F: Future<Output = ()>, T: FnOnce(Handle, Locks) -> F>(test: T) {
     with_runtime(|handle| test(handle.clone(), Locks::new(MemoryLocks::new(), handle)));
+}
+
+async fn is_free(locks: &Locks, name: &str) -> bool {
+    match locks.take(name, hour()).await.unwrap() {
+        Some(lock) => lock.release().await.unwrap(),
+        None => false,
+    }
+}
+
+/// The work begins under the lock alone, and what it gives comes back as it is, also an `Err`.
+fn work_under_a_lock() {
+    with_locks(|_, locks| async move {
+        let work = async {
+            assert!(!is_free(&locks, "report").await);
+            // Somebody else has it, so this work never begins.
+            let second = locks.run("report", hour(), async { panic!("two run at once") }).await;
+            assert!(second.unwrap().is_none());
+            Err::<u32, &str>("no paper")
+        };
+        assert_eq!(locks.run("report", hour(), work).await.unwrap(), Some(Err("no paper")));
+        assert!(is_free(&locks, "report").await);
+    });
+}
+
+fn work_longer_than_its_lock() {
+    with_locks(|handle, locks| async move {
+        let life = Duration::from_millis(300);
+        let work = async {
+            sleep(&handle, life * 2).await;
+            is_free(&locks, "report").await
+        };
+        assert_eq!(locks.run("report", life, work).await.unwrap(), Some(false));
+        assert!(is_free(&locks, "report").await);
+    });
+}
+
+/// A store that is gone while the work runs gives the lock up for it at the end of the lock.
+fn work_that_lost_its_lock() {
+    let (asked, steps) = (Asked::new(), Steps::new());
+    let (store, working) = (asked.clone(), steps.clone());
+    let lost = with_runtime(|handle| async move {
+        let locks = Locks::new(store.clone(), handle.clone());
+        let work = async {
+            store.is_broken.store(true, Ordering::SeqCst);
+            wait_for_ever(&working, "dropped").await
+        };
+        soon(&handle, "the end of the lock", locks.run("report", Duration::from_millis(50), work)).await
+    });
+    let error = lost.unwrap_err();
+    let text = error.log_text();
+    assert!(text.starts_with("the work was given up") && text.contains("the store is gone"), "{}", text);
+    assert_eq!(steps.text(), "begin dropped");
+    assert!(asked.lives.lock().unwrap().len() > 2);
 }
 
 /// A store of locks never gives one up before its end, so one too many is an error.
