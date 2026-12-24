@@ -218,6 +218,7 @@ async fn store(Valid(booking): Valid<StoreBooking>) -> Result<Redirect> {
 | a struct of `input!`                         | a nested one with rules of its own; `Box` it where it holds itself     |
 | a type behind `field_type!`                  | what the `Deserialize` of a type of the application reads, as an enum  |
 | `Parsed<T>`                                  | what the `Deserialize` of a type of another package reads              |
+| `Secret<T>` of `rattlevel_app`               | the same for a password, which no debug print, log, or old input shows |
 
 - `Patch` is what a partial update needs: a field that is not sent stays as it is, and a null clears it.
 - `Upload::kind` reads the kind of a file from its first bytes. Its name and its content type are claims of the client,
@@ -276,9 +277,10 @@ holds a value that the client sent.
 - A client that wants JSON gets the 422 with the member `errors` that stands above. Any other gets a page that lists the
   faults.
 - The `InputErrors` in the extensions of that response hold the faults, and for a client that wants a page also what it
-  had filled in, in a form or in a query. A file is not among it, and neither is a list or a struct that a `Deserialize`
-  reads as a whole, since a part of it can be a secret that its type alone knows of. The middleware of a session takes
-  both from there, keeps them for the next request, and answers with a redirect to the form.
+  had filled in, in a form or in a query. A file is not among it, and neither is what was sent as a list or a struct and
+  a `Deserialize` reads as a whole, since a part of it can be a secret that its type alone knows of. A single text is,
+  so `Secret` stands around the whole type of such a field, as in `Secret<Parsed<Tokens>>`. The middleware of a session
+  takes both from there, keeps them for the next request, and answers with a redirect to the form.
 - A handler that finds a fault itself answers in the same form by `InputErrors::new(vec![fault]).into_error()`.
 
 ### For other packages
@@ -287,7 +289,8 @@ holds a value that the client sent.
 - **A rule that asks a database**: a type with the trait `AsyncRule`, which finds its pool by `request.state()` or
   through an extractor, and says in `check` that it needs it.
 - **A type of a field**: `FieldType`, by `field_type!` for one with a `Deserialize`, and by hand for a wrapper.
-  `Reading::without_old_input` keeps what it reads out of the old input, as a wrapper of a secret has to.
+  `Reading::read_secret` reads for a wrapper of a secret, such as the `Secret` of `rattlevel_app`: what it reads is not
+  among the old input, and no fault of its `Deserialize` tells a part of it.
 - `input!` works in a program and not in a library, since its functions need the mark `#[unconfined]` there, which no
   macro of another package can write. A library that offers an input writes its `FieldType` and its `Input` by hand.
 
