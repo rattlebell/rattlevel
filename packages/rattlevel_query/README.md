@@ -72,6 +72,8 @@ assert_eq!(raw.build(Dialect::Postgres).unwrap().text(), "votes * $1 > 10 and se
     as a limited one or a union with a condition around it, the table keeps the name of its first source without the
     schema, so typed columns still name its rows, also those with the schema: `log.entries.number` is written as
     `entries.number` there. In a query within it that has another source with the alias `entries`, the name is an `Err`;
+  - `name_own_rows()`, by which `log.entries.number` around a union of `log.entries` means a row of the union also
+    within another query of `log.entries`, where it means the row of that query else;
   - `named(alias)`, the query as a `Source` of another, which `lateral()` lets see the tables before it;
   - `insert(rows)`, `insert_from(columns, query)`, `update(assignments)`, `increment`, `decrement`, `delete()`, and
     `truncate()`, which start the statements of the same names, each with a `build`;
