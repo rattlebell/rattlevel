@@ -1,0 +1,152 @@
+#![dialect(Rust)]
+
+//! What a database is to this package: the traits a driver implements, and what it answers.
+//!
+//! A driver opens connections to one address, runs statements on them, and says what a server answered. All else is
+//! done above it, for each driver alike: the pool, the deadline of a statement, transactions, which run as statements
+//! of their dialect, and the hook that hears of each call.
+//!
+//! No text of an error, of a trace, and of a `Debug` may hold a value of a statement or a word of the server that could
+//! repeat one. `DriverError` has no place for either.
+
+mod error;
+
+use std::any::Any;
+use std::lang::rust::LoosePartialEq;
+use std::sync::Arc;
+
+use rattlebell__rattlevel_http::BoxedIn;
+use rattlebell__rattlevel_query::{Columns, Dialect, Row, RowError, Statement, Value};
+
+pub use error::{DriverError, FailureKind};
+
+/// What a method of a driver gives: a boxed future of its result.
+pub type DriverFuture<'a, T> = BoxedIn<'a, Result<T, DriverError>>;
+
+/// Opens connections to one address of a database, with one login.
+pub trait Driver: Send + Sync + 'static {
+    /// The dialect of the server.
+    fn dialect(&self) -> Dialect;
+
+    /// Opens a connection that is ready for statements, and whose session is in UTC. The driver has a deadline of its
+    /// own for it. A call that is dropped before it is ready leaves no connection behind.
+    #[unconfined]
+    fn connect(&self) -> DriverFuture<'_, Box<dyn Connection>>;
+}
+
+/// One connection. It is used by one caller at a time, and dropping it ends it.
+///
+/// A call that is dropped before it is ready leaves the connection in a state that `reset` can still mend, or else says
+/// so by an error of `reset`. Nothing but `reset`, `canceller`, and `close` is called behind such a drop.
+pub trait Connection: Send + 'static {
+    /// Runs the statements in their order, in one go where the server can, up to the first that fails, whose error it
+    /// gives. An `Ok` has one answer for each statement.
+    ///
+    /// Whether those before one that failed stand is open outside of a transaction, so a caller who needs all or none
+    /// begins one. A transaction is begun and ended by statements too. The driver prepares and keeps statements
+    /// beneath, and bounds how many.
+    #[unconfined]
+    fn run<'a>(&'a mut self, statements: &'a [Statement]) -> DriverFuture<'a, Vec<Answer>>;
+
+    /// Runs a statement whose rows come in portions of at most `portion`, so that no more than one is in memory.
+    /// Dropped between two portions, it leaves the connection ready for the next call.
+    #[unconfined]
+    fn stream<'a>(
+        &'a mut self,
+        statement: &'a Statement,
+        portion: usize,
+    ) -> DriverFuture<'a, Box<dyn Portions + 'a>>;
+
+    /// Whether the server ended the open transaction by itself with the last call, as MySQL does at a change of the
+    /// schema and at a deadlock. It is asked behind each call within a transaction, and never waits.
+    fn is_transaction_gone(&self) -> bool {
+        false
+    }
+
+    /// What ends the statement that runs on this connection, from beside it. `None` where the server knows no such
+    /// thing.
+    #[unconfined]
+    fn canceller(&self) -> Option<Arc<dyn Canceller>>;
+
+    /// Asks the server whether the connection still stands.
+    #[unconfined]
+    fn check(&mut self) -> DriverFuture<'_, ()>;
+
+    /// Makes the connection as new for the next caller, whatever ran on it: an open transaction rolls back, and
+    /// settings, locks, and temporary tables go. It first takes what is left of the answer of a call that was dropped.
+    #[unconfined]
+    fn reset(&mut self) -> DriverFuture<'_, ()>;
+
+    /// Ends the connection in the way the server expects.
+    #[unconfined]
+    fn close(self: Box<Self>) -> DriverFuture<'static, ()>;
+
+    /// The connection as a value of its own type, by which the package of a driver gives out what only its server can.
+    /// Its body is `self`.
+    #[unconfined]
+    fn as_any_mut(&mut self) -> &mut dyn Any;
+}
+
+/// The rows of a statement, a portion at a time.
+pub trait Portions: Send {
+    /// The next rows, at least one, or none at the end.
+    #[unconfined]
+    fn next(&mut self) -> DriverFuture<'_, Vec<Row>>;
+}
+
+/// Ends what runs on a connection, from beside it.
+pub trait Canceller: Send + Sync + 'static {
+    /// Asks the server to end the statement. It is no error that none runs any more.
+    #[unconfined]
+    fn cancel(&self) -> DriverFuture<'_, ()>;
+}
+
+/// What a server answered to one statement.
+#[derive(Debug, Clone, LoosePartialEq)]
+pub struct Answer {
+    rows: Vec<Row>,
+    changed: u64,
+    inserted_key: Option<i64>,
+}
+
+impl Answer {
+    /// The answer with its rows, and with how many rows the statement changed.
+    pub fn new(rows: Vec<Row>, changed: u64) -> Answer {
+        Answer { rows, changed, inserted_key: None }
+    }
+
+    /// The answer with rows of these columns, each given by its values in their order. It is an error where one has
+    /// more of them or fewer.
+    pub fn of_rows(columns: &[&str], rows: Vec<Vec<Value>>) -> Result<Answer, RowError> {
+        let columns = Columns::new(columns.iter().map(|name| name.to_string()).collect());
+        let rows = rows.into_iter().map(|values| Row::new(columns.clone(), values)).collect::<Result<Vec<Row>, _>>()?;
+        Ok(Answer::new(rows, 0))
+    }
+
+    /// The answer with the key the server made for a row that was inserted, for a server that tells it beside the
+    /// rows, as MySQL and SQLite do. Of several rows it is the first.
+    pub fn with_inserted_key(mut self, key: i64) -> Answer {
+        self.inserted_key = Some(key);
+        self
+    }
+
+    /// The rows.
+    pub fn rows(&self) -> &[Row] {
+        &self.rows
+    }
+
+    /// The rows by themselves.
+    pub fn into_rows(self) -> Vec<Row> {
+        self.rows
+    }
+
+    /// How many rows the statement changed.
+    pub fn changed(&self) -> u64 {
+        self.changed
+    }
+
+    /// The key of the row that was inserted, where the server told it beside the rows.
+    pub fn inserted_key(&self) -> Option<i64> {
+        self.inserted_key
+    }
+}
