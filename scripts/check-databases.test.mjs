@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 import { setTimeout as sleep } from 'node:timers/promises';
 
-import { startTestScript, withTestRepository, writeTestFiles } from './release/test-repository.mjs';
+import { withTestScript } from './release/test-repository.mjs';
 
 // A docker whose containers are named by their image, and whose clients answer each line that is no statement. It logs
 // what the clients read beside a case too.
@@ -55,18 +55,19 @@ const workflow = `
 
 // Starts the check in a repository of its own, with this docker, this sqlite3, and these cases, and hands it to the
 // test.
-const withDatabases = (environment, testRun) => withTestRepository(async (repositoryFolder) =>
-{
-  await writeTestFiles(repositoryFolder, {
-    '.github/workflows/ci.yml': workflow,
-    '.sqliterc': 'a header\n',
-    'bin/docker': docker,
-    'bin/sqlite3': sqlite,
-    'scripts/run-program.sh': runProgram,
-  });
-
-  return testRun(startTestScript(repositoryFolder, ['scripts/check-databases.sh'], environment));
-});
+const withDatabases = (environment, testRun) =>
+  withTestScript(
+    {
+      '.github/workflows/ci.yml': workflow,
+      '.sqliterc': 'a header\n',
+      'bin/docker': docker,
+      'bin/sqlite3': sqlite,
+      'scripts/run-program.sh': runProgram,
+    },
+    ['scripts/check-databases.sh'],
+    environment,
+    testRun,
+  );
 
 describe('check-databases.sh', () =>
 {
