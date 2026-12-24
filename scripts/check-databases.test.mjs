@@ -40,9 +40,9 @@ const sqlite = `#!/usr/bin/env bash
 grep -v ';$'
 `;
 
-// A test program that writes its one case for each client, and adds to the file DOCKER_LOG on which server its driver
-// and its migrators run, and whether it was built before. The driver ends with DRIVER_STATUS, the migrator that dies
-// with DYING_STATUS, and each other one with MIGRATOR_STATUS.
+// A test program that writes its one case for each client, and logs on which server its driver and its migrators run,
+// and whether it was built before. The driver ends with DRIVER_STATUS, the migrator that dies with DYING_STATUS, and
+// each other one with MIGRATOR_STATUS.
 const runProgram = `#!/usr/bin/env bash
 set -eu
 case "$1 $2" in
@@ -55,12 +55,12 @@ case "$1 $2" in
     done
     ;;
   "tests postgres-driver")
-    echo "driver $3 of $SERVER_CONTAINER, built: $IS_BUILT" >>"$DOCKER_LOG"
+    echo "driver $3 of $SERVER_CONTAINER, built: $IS_BUILT" >>"$COMMAND_LOG"
     echo "what the driver says" >&2
     exit "\${DRIVER_STATUS:-0}"
     ;;
   "tests postgres-migrator")
-    echo "migrator $4 at $3 of $SERVER_CONTAINER, built: $IS_BUILT" >>"$DOCKER_LOG"
+    echo "migrator $4 at $3 of $SERVER_CONTAINER, built: $IS_BUILT" >>"$COMMAND_LOG"
     [ "$4" != dying ] || exit "\${DYING_STATUS:-3}"
     exit "\${MIGRATOR_STATUS:-0}"
     ;;
