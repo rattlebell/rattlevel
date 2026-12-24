@@ -186,6 +186,9 @@ leaves a crate undecided, and so fails, at forms that `bell build` takes. `rattl
   in a helper of the tests: "no proof can be generated yet for a closure or a future that outlives a borrow in its
   type", or "for a call that needs a bound between lifetimes which the function's trait doesn't have". Make the closure
   in a function of its own that has neither.
+- **An `async` block or a closure that captures a slice of borrowed texts**, a `&[&str]` that the function around it
+  takes: "no proof can be generated yet for a call that needs a bound between lifetimes which the function's trait
+  doesn't have". Let it own a `Vec<String>`, and borrow the texts inside.
 - **An `async` block that holds the futures of a whole application beside type parameters**, as a helper of the tests
   does that starts one and awaits what a test gave it: "compiler bug: the proof generated for" the block "doesn't check,
   unless it needs a larger `--max-type-depth`". Await the parts in one `block_on` each.

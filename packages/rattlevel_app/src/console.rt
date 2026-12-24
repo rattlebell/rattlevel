@@ -1,0 +1,191 @@
+#![dialect(Rust)]
+
+//! How a command speaks to whoever called it, and asks them.
+
+mod answers;
+mod table;
+
+use std::fmt::Display;
+use std::io::{self, BufReader, IsTerminal};
+
+use beasync::Handle;
+use rattlebell__rattlevel_http::{Error, Result};
+use rattlebell__serialize::{json, Serialize};
+
+use crate::command_line::Manner;
+use crate::layout::{escape, escape_lines};
+use crate::log::describe_error;
+use crate::stream::Stream;
+
+pub(crate) use answers::Answers;
+
+/// What a command says and asks. A command takes it as a service:
+///
+/// ```
+/// async fn prune(arguments: PruneArguments, guests: Guests, console: Console) -> Result<()> {
+///     let old = guests.older_than(arguments.days).await?;
+///     console.table(&old)?;
+///     if console.confirm("Delete them?", false).await? {
+///         guests.delete(&old).await?;
+///         console.line("They are gone.")?;
+///     }
+///     Ok(())
+/// }
+/// ```
+///
+/// **Results** go to the standard output, by `show` and `table`, and with the option `--json` as JSON, one value on a
+/// line. Then it holds nothing else, and what `line` says goes to the standard error.
+///
+/// **Questions** go to the standard error. Each has a safe answer, which stands where somebody only presses return, and
+/// where nobody can answer: with `--no-questions`, and where the standard input or the standard error is no terminal.
+///
+/// Control characters are written as escapes, such as `\u{1b}`, since what a client sent could steer a terminal by
+/// them. An output that is gone, such as a pipe nobody reads, is an `Err`, so `?` ends the command.
+///
+/// A clone speaks by the same outputs.
+#[derive(Clone)]
+pub struct Console {
+    handle: Handle,
+    outlets: Outlets,
+    is_json: bool,
+}
+
+/// Where a command speaks, and who answers.
+#[derive(Clone)]
+pub(crate) struct Outlets {
+    pub output: Stream,
+    pub errors: Stream,
+    /// None where nobody is there to answer.
+    pub answers: Option<Answers>,
+}
+
+impl Outlets {
+    /// Those of the process.
+    #[unconfined]
+    pub(crate) fn of_process() -> Outlets {
+        let somebody_answers = io::stdin().is_terminal() && io::stderr().is_terminal();
+        Outlets {
+            output: Stream::to(io::stdout()),
+            errors: Stream::to(io::stderr()),
+            answers: somebody_answers.then(|| Answers::from(BufReader::new(io::stdin()))),
+        }
+    }
+}
+
+impl Console {
+    #[unconfined]
+    pub(crate) fn new(handle: &Handle, outlets: Outlets, manner: Manner) -> Console {
+        let answers = outlets.answers.filter(|_| manner.may_ask);
+        Console { handle: handle.clone(), outlets: Outlets { answers, ..outlets }, is_json: manner.is_json }
+    }
+
+    /// Writes a line for a person.
+    #[unconfined]
+    pub fn line(&self, text: &str) -> Result<()> {
+        let outlet = if self.is_json { &self.outlets.errors } else { &self.outlets.output };
+        write_line(outlet, &escape_lines(text))
+    }
+
+    /// Writes a line to the standard error, such as what the caller should know though the command goes on.
+    #[unconfined]
+    pub fn warn(&self, text: &str) -> Result<()> {
+        write_line(&self.outlets.errors, &escape_lines(text))
+    }
+
+    /// Writes a result: by its `Display`, or as JSON.
+    #[unconfined]
+    pub fn show<T: Display + Serialize>(&self, value: &T) -> Result<()> {
+        let text = if self.is_json { json::to_string(value)? } else { escape_lines(&value.to_string()) };
+        write_line(&self.outlets.output, &text)
+    }
+
+    /// Writes rows as columns below the names of their fields, or as one array of JSON. Without rows a person sees
+    /// nothing.
+    #[unconfined]
+    pub fn table<T: Serialize>(&self, rows: &[T]) -> Result<()> {
+        let text = json::to_string(&rows)?;
+        if self.is_json {
+            return write_line(&self.outlets.output, &text);
+        }
+        let rows = rattlebell__json::parse(&text)?;
+        match rows.as_array() {
+            Some(rows) if !rows.is_empty() => write_line(&self.outlets.output, &table::lay_out_rows(rows)),
+            _ => Ok(()),
+        }
+    }
+
+    /// Asks a question that `yes` or `no` answers, and asks again until one of them does. `safe` is the answer that
+    /// changes nothing.
+    #[unconfined]
+    pub async fn confirm(&self, question: &str, safe: bool) -> Result<bool> {
+        let safe_text = if safe { "yes" } else { "no" };
+        loop {
+            let Some(answer) = self.pose(question, safe_text).await? else {
+                return Ok(safe);
+            };
+            match answer.to_ascii_lowercase().as_str() {
+                "y" | "yes" => return Ok(true),
+                "n" | "no" => return Ok(false),
+                _ => self.warn("Answer with yes or no.")?,
+            }
+        }
+    }
+
+    /// Asks for a text. Blanks around the answer are dropped. The terminal shows what is typed, so it is nothing for a
+    /// secret.
+    #[unconfined]
+    pub async fn ask(&self, question: &str, safe: &str) -> Result<String> {
+        Ok(self.pose(question, safe).await?.unwrap_or(safe.to_string()))
+    }
+
+    /// Asks which of the options it is, by its text or by its number in the list that is shown, and asks again until
+    /// one of them is. `safe` is an option as the `others` are, and stands first.
+    #[unconfined]
+    pub async fn choose(&self, question: &str, safe: &str, others: &[&str]) -> Result<String> {
+        let mut options = vec![safe];
+        options.extend_from_slice(others);
+        for (index, option) in options.iter().enumerate() {
+            self.warn(&format!("{}. {}", index + 1, option))?;
+        }
+        loop {
+            let Some(answer) = self.pose(question, safe).await? else {
+                return Ok(safe.to_string());
+            };
+            let by_number = || answer.parse::<usize>().ok()?.checked_sub(1).and_then(|index| options.get(index));
+            match options.iter().find(|option| **option == answer).or_else(by_number) {
+                Some(option) => return Ok(option.to_string()),
+                None => self.warn("Answer with one of the options, or with its number.")?,
+            }
+        }
+    }
+
+    /// The answer to a question, or `None` where the safe one stands.
+    #[unconfined]
+    async fn pose(&self, question: &str, safe: &str) -> Result<Option<String>> {
+        let asked = format!("{} [{}] ", escape_lines(question), escape(safe));
+        let answer = match &self.outlets.answers {
+            Some(answers) => {
+                self.outlets.errors.write(&asked)?;
+                answers::read_answer(self.handle.clone(), answers.clone()).await?
+            }
+            None => {
+                write_line(&self.outlets.errors, &format!("{}(nobody is asked)", asked))?;
+                None
+            }
+        };
+        Ok(answer.map(|answer| answer.trim().to_string()).filter(|answer| !answer.is_empty()))
+    }
+
+    /// Tells the fault that ends the command.
+    #[unconfined]
+    pub(crate) fn fail(&self, error: &Error) {
+        // Nobody is left to tell it to where this fails.
+        let _ = self.warn(&format!("error: {}", describe_error(error)));
+    }
+}
+
+#[unconfined]
+fn write_line(outlet: &Stream, text: &str) -> Result<()> {
+    outlet.write(&format!("{}\n", text))?;
+    Ok(())
+}

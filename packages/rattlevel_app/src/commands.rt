@@ -1,0 +1,229 @@
+#![dialect(Rust)]
+
+//! The commands of an application, which its binary runs beside the server.
+
+use std::any::Any;
+use std::future::{pending, Future};
+use std::signal::Signal;
+use std::sync::Arc;
+
+use beasync::{race, Either};
+use rattlebell__rattlevel_http::{AsyncFunction, Boxed, Result, TypeMap};
+
+use crate::arguments::{FromWords, WordErrors, Words};
+use crate::command_line::{
+    find_faults, read_command_line, refuse_words, CommandFault, CommandLine, CommandSpec, Manner,
+};
+use crate::console::Console;
+use crate::exit::Exit;
+use crate::services::{Available, Container, LeadingArguments, ServiceArguments, ServiceKey};
+use crate::stopping::Stopping;
+
+/// The commands of an application, such as `migrate`, each an async function with a name and a line for the help.
+///
+/// ```
+/// async fn count_guests(database: Database, console: Console) -> Result<()> { … }
+///
+/// async fn prune(arguments: PruneArguments, database: Database, console: Console) -> Result<Exit> { … }
+///
+/// Commands::new()
+///     .add("guests:count", "Counts the guests.", count_guests)
+///     .add_with("guests:prune", "Deletes guests nobody saw for a while.", prune)
+///     .join(rattlevel_database::commands())
+/// ```
+///
+/// A command takes single services as its arguments, as a hook does, and beside them the `Console` it speaks by and
+/// `Stopping`, by which it hears that it is to end. It gives a `Result<()>`, or a `Result<Exit>` for an exit code of
+/// its own. Their order is that of the help, and two of one name are a fault of the start.
+pub struct Commands {
+    list: Vec<Command>,
+}
+
+struct Command {
+    spec: CommandSpec,
+    /// What a fault of its services calls it.
+    title: String,
+    /// Without the two that each call of a command brings.
+    needs: Vec<ServiceKey>,
+    /// Whether it ends by itself once it is told to.
+    takes_stopping: bool,
+    bind: Bind,
+}
+
+/// Reads the words of a command, and gives what runs it with them.
+type Bind = Box<dyn Fn(&Words) -> Result<Bound, WordErrors> + Send + Sync>;
+
+type Bound = Box<dyn FnOnce(&Available<'_>) -> Result<Boxed<Result<Exit>>> + Send>;
+
+/// What the words of a process ask for.
+pub(crate) enum Errand {
+    Serve,
+    Run(Call),
+    /// The help, which is this text.
+    Help(String),
+    /// The words do not fit, as this text tells.
+    Refused(String),
+}
+
+/// A command with its words, which fit it.
+pub(crate) struct Call {
+    pub manner: Manner,
+    takes_stopping: bool,
+    bound: Bound,
+}
+
+impl Commands {
+    /// No commands.
+    pub fn new() -> Commands {
+        Commands { list: Vec::new() }
+    }
+
+    /// Adds a command that takes no words. The name is ASCII letters, digits, `-`, `_`, and `:`, with a letter first.
+    #[unconfined]
+    pub fn add<Args, T, F>(self, name: &str, about: &str, function: F) -> Commands
+    where
+        Args: ServiceArguments,
+        T: Any + Into<Exit> + Send,
+        F: AsyncFunction<Args, Output = Result<T>>,
+    {
+        self.push(CommandSpec::of(name, about, Vec::new()), Args::needs(), bind_alone(Arc::new(function)))
+    }
+
+    /// Adds a command whose first argument is the struct of `arguments!` that is read from its words. Words that do not
+    /// fit end the process with the exit code 2, before any service is built.
+    #[unconfined]
+    pub fn add_with<First, Args, T, F>(self, name: &str, about: &str, function: F) -> Commands
+    where
+        First: FromWords,
+        Args: LeadingArguments<First>,
+        T: Any + Into<Exit> + Send,
+        F: AsyncFunction<Args, Output = Result<T>>,
+    {
+        let spec = CommandSpec::of(name, about, First::parameters());
+        self.push(spec, Args::needs(), bind_with::<First, Args, T, F>(Arc::new(function)))
+    }
+
+    /// Adds the commands of another list behind these, such as those that a package gives.
+    pub fn join(mut self, commands: Commands) -> Commands {
+        self.list.extend(commands.list);
+        self
+    }
+
+    #[unconfined]
+    fn push(mut self, spec: CommandSpec, needs: Vec<ServiceKey>, bind: Bind) -> Commands {
+        let stopping = ServiceKey::of::<Stopping>();
+        let brought = [ServiceKey::of::<Console>(), stopping];
+        let takes_stopping = needs.iter().any(|need| need.id == stopping.id);
+        let needs = needs.into_iter().filter(|need| brought.iter().all(|key| key.id != need.id)).collect();
+        let title = format!("the command {}", spec.name);
+        self.list.push(Command { spec, title, needs, takes_stopping, bind });
+        self
+    }
+
+    /// Every fault of the commands themselves.
+    pub(crate) fn find_faults(&self) -> Vec<CommandFault> {
+        find_faults(&self.specs())
+    }
+
+    /// The services that each command needs, with its name for a fault.
+    pub(crate) fn needs(&self) -> Vec<(&str, &[ServiceKey])> {
+        self.list.iter().map(|command| (command.title.as_str(), command.needs.as_slice())).collect()
+    }
+
+    /// What the words behind the name of the program ask for.
+    #[unconfined]
+    pub(crate) fn read(&self, words: Vec<String>) -> Errand {
+        match read_command_line(&self.specs(), words) {
+            CommandLine::Serve => Errand::Serve,
+            CommandLine::Help(text) => Errand::Help(text),
+            CommandLine::Refused(text) => Errand::Refused(text),
+            CommandLine::Run { place, words, manner } => self.call(place, &words, manner),
+        }
+    }
+
+    #[unconfined]
+    fn call(&self, place: usize, words: &Words, manner: Manner) -> Errand {
+        let Some(command) = self.list.get(place) else {
+            return Errand::Refused(String::new());
+        };
+        match (command.bind)(words) {
+            Ok(bound) => Errand::Run(Call { manner, takes_stopping: command.takes_stopping, bound }),
+            Err(faults) => Errand::Refused(refuse_words(&command.spec, &faults)),
+        }
+    }
+
+    fn specs(&self) -> Vec<&CommandSpec> {
+        self.list.iter().map(|command| &command.spec).collect()
+    }
+}
+
+impl Default for Commands {
+    fn default() -> Commands {
+        Commands::new()
+    }
+}
+
+#[unconfined]
+fn bind_alone<Args, T, F>(function: Arc<F>) -> Bind
+where
+    Args: ServiceArguments,
+    T: Any + Into<Exit> + Send,
+    F: AsyncFunction<Args, Output = Result<T>>,
+{
+    Box::new(move |_| {
+        let function = function.clone();
+        Ok(Box::new(move |services| Ok(end_with((*function).run_with(Args::take(services)?)))))
+    })
+}
+
+#[unconfined]
+fn bind_with<First, Args, T, F>(function: Arc<F>) -> Bind
+where
+    First: FromWords,
+    Args: LeadingArguments<First>,
+    T: Any + Into<Exit> + Send,
+    F: AsyncFunction<Args, Output = Result<T>>,
+{
+    Box::new(move |words| {
+        let first = First::from_words(words)?;
+        let function = function.clone();
+        Ok(Box::new(move |services| Ok(end_with((*function).run_with(Args::take(first, services)?)))))
+    })
+}
+
+#[unconfined]
+fn end_with<T: Any + Into<Exit> + Send>(running: Boxed<Result<T>>) -> Boxed<Result<Exit>> {
+    Box::pin(async move { Ok(running.await?.into()) })
+}
+
+impl Call {
+    /// Runs the command with the services, which have to be built, until its end or until `stop` gives a signal.
+    #[unconfined]
+    pub(crate) async fn run<P: Future<Output = Signal>>(
+        self,
+        container: &Container,
+        console: Console,
+        stop: P,
+    ) -> Result<Exit> {
+        let stopping = Stopping::new();
+        let mut scope = TypeMap::new();
+        scope.insert(console);
+        scope.insert(stopping.clone());
+        let running = (self.bound)(&Available { scoped: &scope, singles: container.singles()? })?;
+        match race(running, wait_for_signal(stop, stopping, self.takes_stopping)).await {
+            Either::First(outcome) => outcome,
+            Either::Second(signal) => Ok(Exit::of_signal(signal)),
+        }
+    }
+}
+
+/// Tells the command of the signal, and is ready with it unless the command ends by itself.
+#[unconfined]
+async fn wait_for_signal<P: Future<Output = Signal>>(stop: P, stopping: Stopping, takes_stopping: bool) -> Signal {
+    let signal = stop.await;
+    stopping.tell();
+    if takes_stopping {
+        pending::<()>().await;
+    }
+    signal
+}
