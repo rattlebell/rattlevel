@@ -107,6 +107,24 @@ const typeLine = (line) => (program) =>
   program.child.stdin.write(`${line}\n`);
 };
 
+// Types the line behind each prompt, as soon as it stands there.
+const answerEach = (prompt, line) => (program) =>
+{
+  let answeredCount = 0;
+  const answerPrompts = () =>
+  {
+    const promptCount = program.output.split(prompt).length - 1;
+
+    for (; answeredCount < promptCount; answeredCount += 1)
+    {
+      typeLine(line)(program);
+    }
+  };
+
+  answerPrompts();
+  program.child.stdout.on('data', answerPrompts);
+};
+
 const expectEnd = async (program, expectedCode, ...patterns) =>
 {
   const [exitCode, signalName] = await program.ending;
@@ -327,10 +345,15 @@ const buildCases = (hello, tests) => [
     judge: endAfter('Go on? [yes] ', typeLine('no'), 0, /false\r\n$/u),
   },
   {
-    // The line belongs to the question that waits for it, not to the one before that was given up.
+    // Each line belongs to the question that waits for it, not to the one before that was given up.
     name: 'a question behind one that was given up',
     ...onTerminal(tests, 'ask-again'),
-    judge: endAfter('Which color? [red] ', typeLine('blue'), 0, /nobody answered/u, /the color is blue\r\n$/u),
+    judge: endAfter(
+      'Which color? [red] ',
+      answerEach('Which color? [red] ', 'blue'),
+      0,
+      /200 days are unanswered, 200 colors are blue\r\n$/u,
+    ),
   },
   {
     name: 'words that do not fit',
