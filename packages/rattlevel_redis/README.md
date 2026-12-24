@@ -267,7 +267,8 @@ async fn open_queue(redis: LastingRedis) -> Result<Queue> {
   and finds it then. Over a `RedisQueue` a longer `look_every` spares the server these looks, and delays no other jobs
   than these.
 - **A worker that waits holds one connection of the pool.** `REDIS_POOL_CONNECTIONS` has a place for each worker of the
-  process, beside what else blocks there. A worker that finds none looks for jobs every `look_every` too.
+  process, beside what else blocks there. A worker that finds none still looks, after `look_every` at the latest, but no
+  dispatch wakes it.
 - Whether a job is due is judged by the clock of the worker, and a dispatch for now says so by the clock of its own
   process. So the machines keep their clocks in step. Behind a clock that is late, a job waits for the next look.
 - A server that is full refuses each dispatch, and the workers still run and end what is there.
