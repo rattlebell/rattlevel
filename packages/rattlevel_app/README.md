@@ -111,9 +111,9 @@ none is a fault of the start, and all of them come at once with the faults of th
 A service is a plain struct with a `Clone`, without type parameters, as a value of the state is. It is cloned for each
 use, so it holds what is shared behind an `Arc`.
 
-Seven are there without a word: the `Handle` of the runtime, the `Log`, the `Background`, the `Events`, the `Caller`,
-and in a request its `Context` and its `RequestParts`. Those are the head of the request, with its headers and with what
-the middleware put into its extensions until the service is made, such as who signed in.
+Eight are there without a word: the `Handle` of the runtime, the `Log`, the `Background`, the `Events`, the `Caller`,
+the `Tracer`, and in a request its `Context` and its `RequestParts`. Those are the head of the request, with its headers
+and with what the middleware put into its extensions until the service is made, such as who signed in.
 
 ## The log
 
@@ -132,10 +132,27 @@ log.with("order", 7).info("the order is paid");
   goes to the log: keep personal values out of the `Display` of an error type.
 - A request that brings a `traceparent` goes on with that trace, and `context.span().traceparent()` hands it to the
   next service, with `context.span().state()` as `tracestate` where it is not empty.
-- `Application::on_span` gives the span of each request to a function, for an exporter. The crate
-  `rattlebell__tracing`, which this package gives on, writes the spans as OTLP by `otlp_traces`.
+- `Application::on_span` gives each span to a function, for an exporter: that of each request, and those a service
+  writes. The crate `rattlebell__tracing`, which this package gives on, writes the spans as OTLP by `otlp_traces`.
 - A line is written whole, before the call returns. An output that is slow slows the request down, and one that is
   closed drops the line.
+
+### The spans of a service
+
+What asks another program, such as a database, writes a span around each question, by the service `Tracer`:
+
+```rust
+let mut span = tracer.start(SpanKind::Client, "map", "find place");
+let place = map.find().await.inspect_err(|error| span.fail(&error.to_string()))?;
+```
+
+- The span ends with its drop, so it has the time of the work also where the client left in the middle.
+- In a request it lies below the span of the request, and so it does in a listener that the request calls. A single
+  service takes its `Tracer` before any request, so its spans begin traces of their own: one that shall show in the
+  trace of a request lets the handler give it the `Tracer` of that request.
+- Its name, its attributes, and its failure go to whoever reads the traces, so they hold no value of a client and no
+  secret.
+- Without `on_span` it costs nothing: no span is made, and no clock is read.
 
 ## Start and stop
 
