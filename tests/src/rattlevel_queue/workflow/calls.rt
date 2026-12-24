@@ -2,18 +2,19 @@
 //! their limits, other connections, transactions, and deadlocks.
 
 use rattlebell__datetime::DateTime;
-use rattlebell__rattlevel_app::Retry;
 use rattlebell__rattlevel_database::driver::{Answer, DriverError};
 use rattlebell__rattlevel_database::{Databases, FailureKind, FakeDriver};
 use rattlebell__rattlevel_http::Result;
 use rattlebell__rattlevel_query::{Dialect, PostgresParameter, Value};
-use rattlebell__rattlevel_queue::{DatabaseRuns, KeptRun, NewRun, OpenTurn, RunState, UndoReason, WorkflowStore};
+use rattlebell__rattlevel_queue::{
+    DatabaseRuns, KeptRun, NewRun, OpenTurn, RunEnd, RunState, UndoReason, WorkflowStore,
+};
 
 use crate::database_tests::{changed, connection, open, with_reports, Reports, DIALECTS};
 use crate::rattlevel_queue::database::support::{count_of, on_store, parameters_of};
 use crate::rattlevel_queue::workflow::support::{ended_rows, load, no_row, run_row, signal_row, step_row, text};
 use crate::stores::queues::{at, id};
-use crate::stores::runs::{failed, new_run, over, signal, turn};
+use crate::stores::runs::{failed, final_text, new_run, over, signal, turn};
 use crate::support::{with_runtime, Output};
 
 type Reply = Result<Answer, DriverError>;
@@ -27,6 +28,7 @@ pub fn run() {
     past_the_limits();
     bounded_pages();
     turns_without_a_number();
+    turns_without_a_run();
     on_another_connection();
     within_a_transaction();
     after_a_deadlock();
@@ -39,17 +41,8 @@ fn answering(replies: Vec<Reply>) -> FakeDriver {
     fake
 }
 
-fn open_turn(fake: &FakeDriver) -> Result<OpenTurn> {
-    on_store(fake, |_, databases| async move { DatabaseRuns::new(databases).open_turn(&new_run(1)).await })
-}
-
-/// The text of an error that no other try would mend.
-fn final_text<T>(outcome: Result<T>) -> String {
-    let Err(error) = outcome else {
-        panic!("the call goes well");
-    };
-    assert!(error.extensions().get::<Retry>() == Some(&Retry::Never), "{}", error.log_text());
-    error.log_text().to_string()
+fn open_turn(fake: &FakeDriver) -> Result<Option<OpenTurn>> {
+    on_store(fake, |_, databases| async move { DatabaseRuns::new(databases).open_turn(id(1)).await })
 }
 
 /// Whatever stands in a column, the error names the run and shows nothing of the value.
@@ -81,24 +74,24 @@ fn broken_runs() {
 
 /// A list shows what somebody broke, so that whoever looks at it sees the run, and no value that stands there.
 fn shown_runs() {
-    let whole = KeptRun { begun: new_run(1), state: RunState::Running, ended_at: None };
+    let whole = KeptRun { begun: new_run(1), state: RunState::Running };
     let begun = |begun: NewRun| KeptRun { begun, ..whole.clone() };
     let is = |state: RunState| KeptRun { state, ..whole.clone() };
     let broken = |reason: &str| is(RunState::Broken(format!("the column \"state\": {}", reason)));
-    let undated = Some(DateTime::from_unix(0, 0).unwrap());
-    let ended = |state: RunState| KeptRun { ended_at: undated, ..is(state) };
+    let undated = DateTime::UNIX_EPOCH;
+    let ended = |end: RunEnd| is(RunState::Ended { end, at: undated });
     let cases = [
         (vec![], whole.clone()),
         (vec![("name", Value::Null)], begun(NewRun { name: String::new(), ..new_run(1) })),
         (vec![("version", Value::BigInt(-1))], begun(NewRun { version: 0, ..new_run(1) })),
         (vec![("turn", Value::Null)], whole.clone()),
-        (vec![("started_at", text("secret"))], begun(NewRun { started_at: undated.unwrap(), ..new_run(1) })),
+        (vec![("started_at", text("secret"))], begun(NewRun { started_at: undated, ..new_run(1) })),
         (vec![("state", text("secret"))], broken("a text does not fit the state of a run")),
         (vec![("state", Value::Null)], broken("expected a text, found NULL")),
         (vec![("state", text("failing"))], is(RunState::Undoing(failed("")))),
-        (vec![("state", text("failed"))], ended(RunState::Failed(String::new()))),
-        (vec![("state", text("done"))], ended(RunState::Done(String::new()))),
-        (vec![("state", text("cancelled"))], ended(RunState::Cancelled)),
+        (vec![("state", text("failed"))], ended(RunEnd::Failed(String::new()))),
+        (vec![("state", text("done"))], ended(RunEnd::Done(String::new()))),
+        (vec![("state", text("cancelled"))], ended(RunEnd::Cancelled)),
     ];
     for (changes, due) in cases {
         let fake = answering(vec![run_row(&changes)]);
@@ -155,7 +148,7 @@ fn broken_steps() {
         (vec![("result", Value::Null)], &named, "\"result\": expected a text, found NULL"),
         (vec![("state", text("failed"))], &named, "\"error\": expected a text, found NULL"),
         (
-            vec![("state", text("failed")), ("error", text("secret"))],
+            vec![("state", text("retries")), ("error", text("secret"))],
             &named,
             "\"waits_until\": expected an instant, found NULL",
         ),
@@ -246,9 +239,13 @@ fn turns_without_a_number() {
     let fake = answering(vec![run_row(&[("turn", Value::BigInt(i64::from(u32::MAX)))])]);
     let error = open_turn(&fake).unwrap_err();
     assert_eq!(error.log_text(), "a run has no number for another turn");
-    // Where the transaction around the call began before another one wrote the run.
-    let error = open_turn(&answering(vec![no_row(), changed(0), no_row()])).unwrap_err();
-    assert_eq!(error.log_text(), "another transaction wrote the run, and this one cannot see it yet");
+}
+
+/// A turn writes nothing for a run that is not there.
+fn turns_without_a_run() {
+    let fake = answering(vec![no_row()]);
+    assert_eq!(open_turn(&fake).unwrap(), None);
+    assert_eq!(count_of(&fake, "workflow_"), 1);
 }
 
 fn on_another_connection() {
