@@ -8,14 +8,14 @@ use std::time::Duration;
 use beasync::time::sleep;
 use beasync::{race, yield_now, Either, Handle};
 use rattlebell__datetime::DateTime;
-use rattlebell__rattlevel_app::{Backoff, Log, Seat, Seats, Stopper, Stopping, StoreFuture, Stopwatch, Tasks};
-use rattlebell__rattlevel_http::{Error, Result};
+use rattlebell__rattlevel_app::{Log, Seat, Seats, Stopper, Stopping, StoreFuture, Stopwatch, Tasks};
+use rattlebell__rattlevel_http::Result;
 
 use crate::clock::later;
 use crate::id::ClaimToken;
 use crate::runner::QUEUE;
 use crate::store::{ClaimOrder, ClaimedJob};
-use crate::worker::attempt::{attempt, Desk, Worked};
+use crate::worker::attempt::{attempt, pause_of_store, unanswered, Desk, Worked};
 use crate::worker::lease::Lease;
 
 /// A run of a worker that is about to begin.
@@ -64,7 +64,7 @@ impl Shift {
     /// so that a test and a single run hear of it. Else the log does, and the store is asked again after a pause.
     #[unconfined]
     async fn take_jobs(&self, tasks: &mut Tasks) -> Result<()> {
-        let backoff = Backoff::doubling(Duration::from_secs(1), Duration::from_secs(30));
+        let backoff = pause_of_store();
         let mut hands = Hands { free: Vec::new(), leases: Vec::new() };
         let mut failures = 0u32;
         while !self.desk.stopping.is_told() {
@@ -73,8 +73,7 @@ impl Shift {
             while let Some(seat) = self.seats.try_take() {
                 hands.free.push(seat);
             }
-            let free = hands.free.len();
-            if free == 0 {
+            if hands.free.is_empty() {
                 self.wait_for_seat(&mut hands).await;
                 continue;
             }
@@ -88,8 +87,8 @@ impl Shift {
                     continue;
                 }
             }
-            if hands.free.len() < free {
-                // Only a look that finds nothing says that nothing more is due.
+            if hands.free.is_empty() {
+                // More can be due, for which there was no seat.
                 continue;
             }
             if !self.ends_when_empty {
@@ -118,15 +117,19 @@ impl Shift {
         }
     }
 
-    /// Asks each queue in the order of their priority for as many jobs as there are free seats, and starts them. Those
-    /// that a queue gave run, also where the next one fails.
+    /// Asks each queue in the order of their priority for as many jobs as there are free seats, and starts them. The next
+    /// one gets a seat only once a claim says that nothing is due in the one before, since a store may give fewer than
+    /// it is asked for. The jobs that began run, also where a later claim fails.
     #[unconfined]
     async fn look(&self, hands: &mut Hands, tasks: &mut Tasks) -> Result<()> {
         for name in &self.names {
-            if hands.free.is_empty() || self.desk.stopping.is_told() {
-                break;
+            while !hands.free.is_empty() && !self.desk.stopping.is_told() {
+                let free = hands.free.len();
+                self.claim(name, hands, tasks).await?;
+                if hands.free.len() == free {
+                    break;
+                }
             }
-            self.claim(name, hands, tasks).await?;
         }
         Ok(())
     }
@@ -178,7 +181,7 @@ impl Shift {
         let patience = race(sleep(&self.desk.handle, self.desk.lease), self.desk.grace_over.wait());
         match race(asked, patience).await {
             Either::First(answer) => answer,
-            Either::Second(_) => Err(Error::internal("the store of the queue did not answer in time")),
+            Either::Second(_) => Err(unanswered()),
         }
     }
 }
