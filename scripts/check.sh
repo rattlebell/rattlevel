@@ -9,11 +9,7 @@
 # scripts/check-processes.mjs asks, and each program in tests/refused is refused. Exit 0 is a pass.
 # scripts/check-verified-build.sh and scripts/check-databases.sh are the other checks.
 set -eu
-# A loop over a folder that holds nothing runs not once, in place of once for the pattern itself.
-shopt -s nullglob
-
-# Without the CDPATH of the caller, under which cd may find another folder and print it.
-root=$(CDPATH= cd -- "$(dirname "$0")/.." && pwd)
+. "$(dirname "$0")/shared.sh"
 bell="$root/node_modules/.bin/bell"
 
 finish() {
@@ -24,11 +20,6 @@ finish() {
   exit "$status"
 }
 trap finish EXIT
-
-fail() {
-  echo "check.sh: $1" >&2
-  exit 1
-}
 
 step="test the scripts"
 node --test "$root"/scripts/*.test.mjs "$root"/scripts/release/*.test.mjs
@@ -58,6 +49,14 @@ for dir in "$root"/packages/*/; do
   # refuses the call without its mod line.
   grep -Fqx "    $name::run();" "$root/tests/src/main.rt" ||
     fail "packages/$name: tests/src/main.rt does not call $name::run(); on a line of its own"
+  # The verified build of the tests of one package leaves out each line that names another, so it would prove a line
+  # that names two for neither.
+  ! grep -Fw "$name" "$root/tests/src/main.rt" |
+    grep -Fw -f <(ls "$root/packages" | grep -Fvx "$name") ||
+    fail "packages/$name: the line above of tests/src/main.rt names another package too, so give each a line of its own"
+  # It leaves out the tests of the package too where it checks those of another.
+  ! grep -rnw "crate::$name" "$root/tests/src" --include="*.rt" --exclude-dir="$name" --exclude="$name.rt" ||
+    fail "packages/$name: the lines above use a module of its tests, so move what they share to tests/src/support.rt"
 done
 
 step="hold each package to the dependencies CONTRIBUTING.md allows"
