@@ -1,0 +1,131 @@
+#![dialect(Rust)]
+
+//! A number over the related rows of each parent, such as their count, without reading the rows.
+
+use std::collections::BTreeMap;
+use std::marker::PhantomData;
+
+use rattlebell__rattlevel_http::{BoxedIn, Error, Result as HttpResult};
+use rattlebell__rattlevel_query::{count_rows, Expr, FromValue, Query, Value};
+
+use crate::database::Database;
+use crate::models::load::Related;
+use crate::models::query::ModelQuery;
+use crate::models::relation::keys::{ParentKeys, ReadKey};
+use crate::models::relation::Relation;
+use crate::models::table_row::TableRow;
+use crate::to_statement::split_keys;
+
+/// A number over the rows of `C` that belong to a row of `P`, read as a `T`. `count` and `aggregate` of a relationship
+/// give it, and `ModelQuery::with` and `load` take it as they take a relationship.
+pub struct NumberOf<P, C, T> {
+    near: Expr,
+    far: Expr,
+    read_key: ReadKey,
+    related: ModelQuery<C>,
+    number: Expr,
+    /// What a parent without a related row gets.
+    of_none: Value,
+    types: PhantomData<fn() -> (P, T)>,
+}
+
+impl<P: TableRow, C: TableRow, N, L> Relation<P, C, N, L> {
+    /// How many related rows each parent has, 0 where it has none. It reads none of them:
+    ///
+    /// ```
+    /// let posts = Post::query().with(Post::comments().count()).all(&database).await?;
+    /// for (post, comments) in &posts {
+    ///     …
+    /// }
+    /// ```
+    ///
+    /// It counts every row that belongs to the parent and that the scopes and the conditions leave, also where the
+    /// relationship gives the first one alone, as `has_one` does. With a table between it counts the links. A
+    /// relationship with a `limit` is an error once it loads.
+    pub fn count(self) -> NumberOf<P, C, u64> {
+        self.number(count_rows().as_type(), Value::BigInt(0))
+    }
+
+    /// An aggregate over the related rows of each parent, over the same rows as `count`, and `None` where it is NULL,
+    /// as it is without a row:
+    ///
+    /// ```
+    /// let votes = Post::comments().aggregate(Comment::votes().sum());
+    /// let posts = Post::query().with((Post::comments().count(), votes)).all(&database).await?;
+    /// ```
+    ///
+    /// The expression may name a column of a table between too. A sum has the type of its column, and one that this
+    /// type cannot hold is an error.
+    pub fn aggregate<T: FromValue>(self, aggregate: Expr<T>) -> NumberOf<P, C, Option<T>> {
+        self.number(aggregate.as_type(), Value::Null)
+    }
+
+    fn number<T>(self, number: Expr, of_none: Value) -> NumberOf<P, C, T> {
+        NumberOf {
+            near: self.near,
+            far: self.far,
+            read_key: self.read_key,
+            related: self.query.without_loads(),
+            number,
+            of_none,
+            types: PhantomData,
+        }
+    }
+}
+
+impl<P, C, T> Clone for NumberOf<P, C, T> {
+    fn clone(&self) -> NumberOf<P, C, T> {
+        NumberOf {
+            near: self.near.clone(),
+            far: self.far.clone(),
+            read_key: self.read_key,
+            related: self.related.clone(),
+            number: self.number.clone(),
+            of_none: self.of_none.clone(),
+            types: PhantomData,
+        }
+    }
+}
+
+impl<P: TableRow, C: TableRow, T> NumberOf<P, C, T> {
+    /// The related rows of every parent.
+    fn rows(&self, database: &Database) -> HttpResult<Query> {
+        let mut related = self.related.to_query(database)?;
+        if related.take_limit().is_some() {
+            return Err(Error::internal("a relationship with a limit gives no number, since that is over all its rows"));
+        }
+        related.take_orders();
+        Ok(related)
+    }
+
+    /// The statement for the parents of the keys: each key with its number.
+    fn query(&self, related: &Query, keys: &[Value]) -> Query {
+        let of_parents = related.clone().filter(self.far.clone().is_in(keys.iter().cloned()));
+        of_parents.select((self.far.clone(), self.number.clone())).group_by(self.far.clone())
+    }
+}
+
+impl<P: TableRow, C: TableRow, T: FromValue + Clone + Send + Sync + 'static> Related<P> for NumberOf<P, C, T> {
+    type Loaded = T;
+
+    #[unconfined]
+    fn load_for<'a>(&'a self, database: &'a Database, parents: &'a [P]) -> BoxedIn<'a, HttpResult<Vec<T>>> {
+        Box::pin(async move {
+            let keys = ParentKeys::of(parents, &self.near, self.read_key)?;
+            let related = self.rows(database)?;
+            let distinct = keys.distinct();
+            let mut found = BTreeMap::new();
+            for part in split_keys(&distinct, &self.query(&related, &[]), database.dialect())? {
+                let numbers: Vec<(Value, Value)> = database.all(&self.query(&related, part)).await?;
+                for (key, number) in numbers {
+                    found.insert((self.read_key)(&key)?, number);
+                }
+            }
+            let mut loaded = Vec::new();
+            for number in keys.deal(&found) {
+                loaded.push(T::from_value(number.unwrap_or(&self.of_none))?);
+            }
+            Ok(loaded)
+        })
+    }
+}
