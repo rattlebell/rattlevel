@@ -208,6 +208,15 @@ if let Err(error) = mailer.deliver(&email).await {
   message names its own by `id`.
 - `resend` takes the id of the mail as its idempotency key, so for 24 hours a second try sends no second mail. SES has
   no such key: after an `Unanswered` the mail may come twice.
+- **`send_in_background` answers a request before the provider did.** It checks the mail first, so what does not hold is
+  still the error of the request. Then it hands the send to the `Background` of `rattlevel_app`, which logs its error
+  and which the stop of the application waits for. Nothing tries that mail again, and a crash loses it: one that has to
+  arrive belongs into a queue.
+
+  ```rust
+  mailer.send_in_background(&background, &Welcome { guest }).await?;
+  ```
+
 - `Receipt::id` is the id the provider gave the mail. Both providers write a `Message-ID` of their own.
 - **No key, no address, and no body stands in an error or a `Debug`.** The message of a provider is left out, since it
   can name an address: its status and its code stand there.
@@ -272,7 +281,6 @@ assert_eq!(sent.with_text("Look around").count(), 1);
 
 ## Not here
 
-- No send in the background yet, which takes a task that the application waits for at its end.
 - No SMTP: a transport over it is a package of its own, over the trait above.
 - No attachment from an address on the network, since a URL that came with a request would reach what lies within.
 - No address beyond ASCII and no conversion to `xn--`, since no published package holds it.
