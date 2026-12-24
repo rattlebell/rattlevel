@@ -1,17 +1,15 @@
 //! The commands of a queue: what each does, what it says, and which words it refuses.
 
-use beasync::block_on;
-use rattlebell__datetime::DateTime;
-use rattlebell__rattlevel_app::{Application, Ran, Services};
-use rattlebell__rattlevel_database::connection_names;
-use rattlebell__rattlevel_queue::{
-    commands, ClaimedJob, Counts, Dispatch, End, JobId, MemoryQueue, Queue, QueueSettings, QueueStore, TestClock,
-    Worker, WorkerSettings,
-};
+use std::time::Duration;
 
-use crate::rattlevel_queue::support::{claim_from, queued_id, start, AppQueues, Emails, Greet, Urgent};
-use crate::rattlevel_queue::workplace::{plays, Play, Stage};
-use crate::support::{bare_application, refuse, run_command, Gate, Output, Steps};
+use beasync::block_on;
+use rattlebell__rattlevel_app::{Application, Ran};
+use rattlebell__rattlevel_queue::{commands, JobId, MemoryQueue, QueueStore, WorkerSettings};
+
+use crate::database_tests::{Connections, Reports};
+use crate::rattlevel_queue::support::{worker_services, Bench, Emails, Greet, Urgent};
+use crate::rattlevel_queue::workplace::{act, plays, Stage};
+use crate::support::{bare_application, refuse, run_command, Output};
 
 pub fn run() {
     works();
@@ -24,40 +22,24 @@ pub fn run() {
     services_of_the_jobs();
 }
 
-connection_names! {
-    names Connections {
-        Reports = "reports";
-    }
-}
-
 /// A queue with a second connection, and what its commands say.
 struct Desk {
-    store: MemoryQueue,
+    bench: Bench,
     reports: MemoryQueue,
-    clock: TestClock,
-    queue: Queue,
     stage: Stage,
 }
 
 impl Desk {
     fn new() -> Desk {
-        let (store, reports, clock) = (MemoryQueue::new(), MemoryQueue::new(), TestClock::at(start()));
-        let settings = QueueSettings::new(store.clone())
-            .names::<AppQueues>()
-            .connection_names::<Connections>()
-            .connection(Reports, reports.clone())
-            .clock(clock.clone());
-        let stage = Stage { steps: Steps::new(), gate: Gate::new() };
-        Desk { store, reports, clock, queue: Queue::open(settings).unwrap(), stage }
+        let reports = MemoryQueue::new();
+        let there = reports.clone();
+        let bench = Bench::with(|settings| settings.connection_names::<Connections>().connection(Reports, there));
+        Desk { bench, reports, stage: Stage::new() }
     }
 
     fn application(&self) -> Application {
-        let services = Services::new()
-            .value(WorkerSettings::new())
-            .value(plays())
-            .value(self.stage.clone())
-            .value(self.queue.clone())
-            .single(Worker::open);
+        let services = worker_services(WorkerSettings::new(), plays(), self.bench.queue.clone());
+        let services = services.value(self.stage.clone());
         bare_application(&Output::new()).services(services).commands(commands(&plays()))
     }
 
@@ -81,44 +63,27 @@ impl Desk {
 
     /// The ids of so many jobs that failed at the time of the clock.
     fn fail(&self, count: u64) -> Vec<JobId> {
-        block_on(fail(&self.queue, &self.store, count, self.clock.now()))
+        block_on(self.bench.fail((0..count).map(|guest| Greet { guest }.into()).collect()))
     }
 
     fn count_failed(&self) -> usize {
-        block_on(self.queue.failed(None, 1_000)).unwrap().len()
+        block_on(self.bench.queue.failed(None, 1_000)).unwrap().len()
     }
-}
 
-async fn fail(queue: &Queue, store: &MemoryQueue, count: u64, now: DateTime) -> Vec<JobId> {
-    let jobs = (0..count).map(|guest| Dispatch::of(Greet { guest })).collect();
-    let ids = queue.dispatch_all(jobs).await.unwrap().into_iter().map(queued_id).collect();
-    let claimed: Vec<ClaimedJob> = claim_all(store, now).await;
-    for job in claimed {
-        let end = End::Failed { counts: Counts { attempts: 3, errors: 2 }, error: "it is away".to_string() };
-        assert!(store.finish(job.claim, &end, now).await.unwrap());
-    }
-    ids
-}
-
-async fn claim_all(store: &MemoryQueue, now: DateTime) -> Vec<ClaimedJob> {
-    let mut claimed = Vec::new();
-    loop {
-        let page = claim_from(store, "default", now).await;
-        if page.is_empty() {
-            return claimed;
-        }
-        claimed.extend(page);
+    /// How many jobs are due, each of which belongs to a worker now.
+    fn claim_due(&self) -> usize {
+        block_on(self.bench.claim_all("default")).len()
     }
 }
 
 fn works() {
     let desk = Desk::new();
-    let act = |act: &str| Dispatch::of(Play { act: act.to_string() });
+    let queue = &desk.bench.queue;
     let named = vec![act("a").on_queue(Urgent), act("b").on_queue(Emails)];
-    block_on(desk.queue.dispatch_all(named)).unwrap();
+    block_on(queue.dispatch_all(named)).unwrap();
     let others = vec![act("default"), act("fail-for-good"), act("again 5")];
-    block_on(desk.queue.dispatch_all(others)).unwrap();
-    block_on(desk.queue.on(Reports).unwrap().dispatch(act("report"))).unwrap();
+    block_on(queue.dispatch_all(others)).unwrap();
+    block_on(queue.on(Reports).unwrap().dispatch(act("report"))).unwrap();
     let words = ["queue:work", "--until-empty", "--queue", "emails, urgent", "--jobs", "1"];
     assert_eq!(desk.line(&words), "2 done, 0 to come again, 0 failed\n");
     assert_eq!(desk.stage.steps.take(), ["b", "a"]);
@@ -152,7 +117,8 @@ fn shows_failed() {
     let names: Vec<&str> = lines[0].split_whitespace().collect();
     assert_eq!(names, ["id", "job", "queue", "attempts", "failed_at", "error"]);
     let cells: Vec<&str> = lines[1].split_whitespace().collect();
-    assert_eq!(cells, [&ids[2].to_string(), "greet", "default", "3", "2026-03-29T00:30:00.25Z", "it", "is", "away"]);
+    let id = ids[2].to_string();
+    assert_eq!(cells, [&id, "greet", "default", "3", "2026-03-29T00:30:00.25Z", "the", "guest", "is", "away"]);
     assert!(lines[2].starts_with(&ids[1].to_string()));
     assert_eq!(lines[3], "Failed jobs shown: 2");
     assert_eq!(desk.line(&["queue:failed", "--connection", "reports"]), "Failed jobs shown: 0\n");
@@ -163,15 +129,15 @@ fn runs_again() {
     let ids = desk.fail(3);
     let (first, unknown) = (ids[0].to_string(), "00000000-0000-0000-0000-000000000000");
     assert_eq!(desk.line(&["queue:retry", &first, unknown]), "Failed jobs that run again: 1\n");
-    assert_eq!(block_on(claim_all(&desk.store, start())).len(), 1);
+    assert_eq!(desk.claim_due(), 1);
     assert_eq!(desk.line(&["queue:retry", "--all"]), "Failed jobs that run again: 2\n");
-    assert_eq!((desk.count_failed(), block_on(claim_all(&desk.store, start())).len()), (0, 2));
+    assert_eq!((desk.count_failed(), desk.claim_due()), (0, 2));
 }
 
 fn forgets() {
     let desk = Desk::new();
     let old = desk.fail(2);
-    desk.clock.move_by(std::time::Duration::from_secs(86_400));
+    desk.bench.clock.move_by(Duration::from_secs(86_400));
     desk.fail(2);
     assert_eq!(desk.line(&["queue:forget", &old[0].to_string()]), "Failed jobs that are forgotten: 1\n");
     assert_eq!(desk.line(&["queue:forget", "--before", "2026-03-29"]), "Failed jobs that are forgotten: 0\n");
@@ -211,17 +177,13 @@ fn page_by_page() {
     desk.fail(250);
     assert!(desk.line(&["queue:failed", "--limit", "120"]).ends_with("Failed jobs shown: 120\n"));
     assert_eq!(desk.line(&["queue:retry", "--all"]), "Failed jobs that run again: 250\n");
-    assert_eq!(block_on(claim_all(&desk.store, start())).len(), 250);
+    assert_eq!(desk.claim_due(), 250);
     assert_eq!(block_on(desk.reports.failed(None, 10)).unwrap().len(), 0);
 }
 
 /// The start tells what a handler lacks, and not the attempt, which each call brings.
 fn services_of_the_jobs() {
-    let services = Services::new()
-        .value(WorkerSettings::new())
-        .value(plays())
-        .value(Desk::new().queue)
-        .single(Worker::open);
+    let services = worker_services(WorkerSettings::new(), plays(), Bench::new().queue);
     let application = bare_application(&Output::new()).services(services).commands(commands(&plays()));
     let fault = format!("{:?}", refuse(application));
     assert!(fault.contains("the job play") && fault.contains("the job dawdle") && fault.contains("Stage"), "{}", fault);
