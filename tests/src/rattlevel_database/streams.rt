@@ -4,12 +4,13 @@
 use std::time::Duration;
 
 use beasync::time::sleep;
-use rattlebell__rattlevel_database::driver::Answer;
+use rattlebell__rattlevel_database::driver::{Answer, DriverError};
 use rattlebell__rattlevel_database::{Database, DatabaseError, FailureKind, FakeCall, RowStream};
 use rattlebell__rattlevel_query::{col, Dialect, Keyset, PageError, RowError, Value};
 
 use crate::database_tests::{changed, raw};
-use crate::rattlevel_database::support::{calls, failed, ids, on_bench, run_beneath, things, Things};
+use crate::rattlevel_database::support::{calls, failed, ids, on_bench, run_beneath, things, Bench, Things};
+use crate::support::soon;
 
 pub fn run() {
     many_rows();
@@ -17,6 +18,8 @@ pub fn run() {
     errors_of_a_stream();
     rows_of_another_type();
     readers_that_leave();
+    readers_that_leave_a_long_answer();
+    left_answers_that_do_not_end();
     readers_that_leave_a_call();
     busy_connections();
     deadline_of_a_portion();
@@ -39,6 +42,16 @@ async fn drain(rows: &mut RowStream<(i64,)>) -> Vec<i64> {
         found.push(id);
     }
     found
+}
+
+/// How `calls` shows a stream of `open` on PostgreSQL.
+const STREAM: &str = "stream select \"id\" from \"things\"";
+
+/// Reads the first row of a stream, and leaves the others.
+async fn leave(bench: &Bench, database: &Database) {
+    bench.fake.reply(ids(0..2_000));
+    let mut rows = open(database).await;
+    assert_eq!(rows.next().await, Ok(Some((0,))));
 }
 
 fn many_rows() {
@@ -138,19 +151,82 @@ fn readers_that_leave() {
             bench.fake.reply(changed(1));
             bench.database().run(&raw("a")).await.unwrap();
         }
-        // The server is between two portions, so nothing is there to cancel.
+        // The rest of the answer ends within the grace, so nothing is there to cancel.
         assert!(!calls(&bench.fake).contains(&"cancel".to_string()));
     });
-    // A transaction goes on behind it.
+    // A transaction goes on behind it, once the connection has taken the rest.
     on_bench(Dialect::Postgres, |bench| async move {
         let transaction = bench.database().begin().await.unwrap();
-        bench.fake.reply(ids(0..2_000));
-        let mut rows = open(&transaction).await;
-        assert_eq!(rows.next().await, Ok(Some((0,))));
-        drop(rows);
+        leave(&bench, &transaction).await;
         bench.fake.reply(changed(1));
         transaction.run(&raw("a")).await.unwrap();
         transaction.commit().await.unwrap();
+        assert_eq!(calls(&bench.fake)[1..6], ["begin", STREAM, "check", "a", "select 1; commit"]);
+    });
+    // An error in the rest can have ended the transaction, so the question for that comes behind it.
+    on_bench(Dialect::MySql, |bench| async move {
+        let transaction = bench.database().begin().await.unwrap();
+        let (check, question) = (bench.gated.hold("check"), bench.gated.hold("is gone"));
+        leave(&bench, &transaction).await;
+        check.reached(&bench.handle).await;
+        assert!(!question.is_reached());
+        check.release();
+        question.reached(&bench.handle).await;
+        question.release();
+        bench.fake.reply(changed(1));
+        assert_eq!(transaction.run(&raw("a")).await, Ok(1));
+    });
+}
+
+/// The rest of the answer does not end within the grace.
+fn readers_that_leave_a_long_answer() {
+    on_bench(Dialect::MySql, |bench| async move {
+        let _never_ready = bench.gated.hold("reset");
+        leave(&bench, &bench.database()).await;
+        bench.fake.reply(changed(1));
+        assert_eq!(bench.database().run(&raw("a")).await, Ok(1));
+        assert_eq!(calls(&bench.fake)[2..5], ["cancel", "reset", "a"]);
+    });
+    on_bench(Dialect::MySql, |bench| async move {
+        let transaction = bench.database().begin().await.unwrap();
+        let _never_ready = bench.gated.hold("check");
+        leave(&bench, &transaction).await;
+        bench.fake.reply(changed(1));
+        assert_eq!(transaction.run(&raw("a")).await, Ok(1));
+        transaction.commit().await.unwrap();
+        assert_eq!(calls(&bench.fake)[3..7], ["cancel", "check", "a", "commit"]);
+    });
+}
+
+/// Nobody knows what is left on the connection then, so the transaction ends with it.
+fn left_answers_that_do_not_end() {
+    let lost = || DriverError::new(FailureKind::ConnectionLost);
+    on_bench(Dialect::MySql, |bench| async move {
+        let transaction = bench.database().begin().await.unwrap();
+        bench.fake.fail_next(FakeCall::Check, lost());
+        leave(&bench, &transaction).await;
+        assert_eq!(transaction.run(&raw("a")).await, Err(DatabaseError::Ended));
+        assert_eq!(bench.close().await[3..], ["check", "reset", "close"]);
+    });
+    on_bench(Dialect::MySql, |bench| async move {
+        let transaction = bench.database().begin().await.unwrap();
+        let _never_ready = bench.gated.hold("check");
+        bench.fake.fail_next(FakeCall::Cancel, lost());
+        leave(&bench, &transaction).await;
+        assert_eq!(transaction.run(&raw("a")).await, Err(DatabaseError::Ended));
+        assert_eq!(bench.close().await[3..], ["cancel", "reset", "close"]);
+    });
+    // A server that fell silent answers neither before the cancel nor behind it. This one waits for the whole bound,
+    // which no setting makes shorter.
+    on_bench(Dialect::MySql, |bench| async move {
+        let transaction = bench.database().begin().await.unwrap();
+        let (_never_ready, second) = (bench.gated.hold("check"), bench.gated.hold("check"));
+        leave(&bench, &transaction).await;
+        let next = raw("a");
+        let ended = soon(&bench.handle, "the end of the transaction", transaction.run(&next)).await;
+        assert_eq!(ended, Err(DatabaseError::Ended));
+        assert!(second.is_reached());
+        assert_eq!(bench.close().await[3..], ["cancel", "reset", "close"]);
     });
 }
 
@@ -347,6 +423,15 @@ fn calls_on_the_ground() {
             bench.fake.reply(changed(1));
             assert_eq!(database.run(&raw("a")).await, Ok(1));
         }
+    });
+    // The savepoint around a stream that was left goes once the connection has taken the rest of the answer.
+    on_bench(Dialect::Postgres, |bench| async move {
+        let database = bench.databases.in_test_transaction().database();
+        leave(&bench, &database).await;
+        bench.fake.reply(changed(1));
+        assert_eq!(database.run(&raw("a")).await, Ok(1));
+        let (guard, release) = ("savepoint rattlevel_1", "release savepoint rattlevel_1");
+        assert_eq!(calls(&bench.fake)[2..], [guard, STREAM, "check", release, guard, "a", release]);
     });
     // A statement that fails on the connection of the driver leaves nothing behind either, though nobody told of it.
     on_bench(Dialect::Postgres, |bench| async move {
