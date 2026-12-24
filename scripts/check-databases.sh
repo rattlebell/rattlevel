@@ -5,7 +5,8 @@
 # which it reads quotes and backslashes another way, and the sqlite3 on the PATH.
 #
 # On PostgreSQL the test program runs them itself, over the driver of rattlevel_postgres, and the tests of that driver
-# behind them. For a database without a driver it writes each case as a script, and the client of the image runs that.
+# behind them. Then two processes of it at a time migrate one database. For a database without a driver it writes each
+# case as a script, and the client of the image runs that.
 #
 # CI names its service containers in CONTAINERS, with a blank between two; without them the script starts the images of
 # ci.yml itself and removes them at the end. Exit 0 is a pass.
@@ -69,6 +70,28 @@ compare() {
   echo "$label: $(grep -c '^== ' "$output") cases passed"
 }
 
+# Runs the test program with the arguments on the server of `check_driver`, whose image stands before each line of it.
+run_tests() {
+  IS_BUILT=true SERVER_CONTAINER="$container" "$root/scripts/run-program.sh" tests "$@" 2>&1 | sed "s|^|$image: |"
+}
+
+# Runs two processes that migrate one database at once, each by its part, and compares the status with which each ends
+# with the one due.
+migrate_at_once() {
+  run_tests postgres-migrator "$address" "$1" &
+  first=$!
+  run_tests postgres-migrator "$address" "$3" &
+  second=$!
+  first_status=0
+  second_status=0
+  wait "$first" || first_status=$?
+  wait "$second" || second_status=$?
+  [ "$first_status $second_status" = "$2 $4" ] || {
+    echo "$image: the processes $1 and $3 ended with $first_status and $second_status, not with $2 and $4" >&2
+    return 1
+  }
+}
+
 # Runs the test program on a server of PostgreSQL. It waits for the server, and makes the databases it needs.
 check_driver() {
   container=$1
@@ -78,8 +101,10 @@ check_driver() {
   addresses=$(docker inspect --format '{{range .NetworkSettings.Networks}}{{println .IPAddress}}{{end}}' "$container")
   read -r address <<<"$addresses"
   set -o pipefail
-  IS_BUILT=true SERVER_CONTAINER="$container" \
-    "$root/scripts/run-program.sh" tests postgres-driver "$address" 2>&1 | sed "s|^|$image: |"
+  run_tests postgres-driver "$address"
+  migrate_at_once twin 0 twin 0
+  # The first one ends itself in the middle of a migration, with the status that tells it from a failed test.
+  migrate_at_once dying 3 heir 0
 }
 
 check_server() {
