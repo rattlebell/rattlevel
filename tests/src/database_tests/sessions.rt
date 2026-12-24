@@ -1,0 +1,82 @@
+//! The sessions of a pool: what is gone after each use, a server that ends them, and the address that a read goes to.
+
+use std::time::Duration;
+
+use beasync::time::sleep;
+use rattlebell__rattlevel_database::FailureKind;
+use rattlebell__rattlevel_query::table;
+
+use crate::database_tests::bench::{driver_error, on_bench_with, on_one_connection, run as run_text, Bench, DATABASE};
+use crate::database_tests::server::{ConnectionNeeds, TestServer};
+use crate::database_tests::{one_connection, raw};
+
+/// What a use can leave in a session of the server.
+pub struct ServerSessions {
+    /// The statements that leave it: a setting, a temporary table, a lock by name, and whatever else the server has.
+    pub leave: &'static [&'static str],
+    /// Asks a session, as one text, what is left of all of them.
+    pub left: &'static str,
+    /// What a session answers in which nothing is left.
+    pub nothing: &'static str,
+}
+
+pub fn run(server: &TestServer, sessions: &ServerSessions) {
+    readers(server);
+    on_one_connection(server, |bench| async move {
+        comes_back_as_new(&bench, sessions).await;
+        ended_while_idle(&bench).await;
+    });
+}
+
+/// A query goes to the server that is only read, and to the writer once something was written. Both are one server
+/// here, so what tells them apart is the one connection of each.
+fn readers(server: &TestServer) {
+    let needs = ConnectionNeeds { reads_apart: true, limits: one_connection(), ..ConnectionNeeds::of(DATABASE) };
+    on_bench_with(server, needs, |bench| async move {
+        bench.run(&["create view connections as ", bench.server.own_number].concat()).await;
+        let writer = bench.number_of(&bench.database()).await;
+        let query = table("connections");
+        let reader: i64 = bench.database().value(&query).await.unwrap().unwrap();
+        assert_ne!(reader, writer);
+        let request = bench.database();
+        assert_eq!(request.value(&query).await.unwrap(), Some(reader));
+        run_text(&request, "create table written (id integer)").await;
+        assert_eq!(request.value(&query).await.unwrap(), Some(writer));
+        assert_eq!(bench.database().value(&query).await.unwrap(), Some(reader));
+    });
+}
+
+/// Nothing that one use leaves in the session reaches the next.
+async fn comes_back_as_new(bench: &Bench, sessions: &ServerSessions) {
+    let number = bench.number_of(&bench.database()).await;
+    let held = bench.database().hold().await.unwrap();
+    for text in sessions.leave {
+        run_text(&held, text).await;
+    }
+    drop(held);
+    assert_eq!(bench.number_of(&bench.database()).await, number);
+    assert_eq!(bench.ask(sessions.left).await, sessions.nothing);
+}
+
+/// A connection that the server ended while it lay idle fails one call at most, and none after a second, from which on
+/// the pool asks a connection before it lends it.
+async fn ended_while_idle(bench: &Bench) {
+    let first = bench.number_of(&bench.database()).await;
+    end(bench, first).await;
+    let outcome = bench.database().value::<i64>(&raw(bench.server.own_number)).await;
+    if outcome.is_err() {
+        assert_eq!(driver_error(outcome).kind(), FailureKind::ConnectionLost);
+    }
+    let second = bench.number_of(&bench.database()).await;
+    assert_ne!(first, second);
+    end(bench, second).await;
+    sleep(&bench.handle, Duration::from_millis(1_100)).await;
+    assert_ne!(bench.number_of(&bench.database()).await, second);
+}
+
+/// Ends the connection, and waits until it is gone.
+async fn end(bench: &Bench, number: i64) {
+    let number = number.to_string();
+    bench.intervene(&bench.server.end_connection.replace("{}", &number)).await;
+    bench.until("the end of the connection", &bench.server.is_gone.replace("{}", &number)).await;
+}
