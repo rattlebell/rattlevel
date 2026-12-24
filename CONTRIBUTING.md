@@ -170,6 +170,9 @@ leaves a crate undecided, and so fails, at forms that `bell build` takes. `rattl
   generated yet for sending this future". Await or `join` it, and say so in its doc.
 - **A function without `#[unconfined]` that drops a value whose `Drop` does IO**, also one it takes by value and passes
   on: `bell build` does not notice it. Mark each function such a value ends in.
+- **A function without `#[unconfined]` that names such a value as the type of a call**, such as `check::<RateLimiter>()`
+  where `check` has the bound `T: Any`: it counts as a drop too, though nothing is dropped. Take what the call needs of
+  the type in the constructor, which has the mark, and keep that.
 - **A pointer to a generic function**, such as `read::<T>` kept in a struct: "no proof can be generated yet for a
   pointer to a function that needs `T` or its bounds to last". Bound the type by `T: 'static`.
 - **A function that makes a trait object of what does IO** and has no mark itself, be it a type with an
@@ -179,6 +182,13 @@ leaves a crate undecided, and so fails, at forms that `bell build` takes. `rattl
 - **A macro of a package that writes a function with IO, called in a library**: it can neither write the mark
   `#[unconfined]` nor take it from its caller. So `input!` works in a program, which needs no mark, and in no library.
   Say so in the doc of such a macro.
+- **A closure for `'static` in a function that takes a reference or has type parameters**, such as a factory of services
+  in a helper of the tests: "no proof can be generated yet for a closure or a future that outlives a borrow in its
+  type", or "for a call that needs a bound between lifetimes which the function's trait doesn't have". Make the closure
+  in a function of its own that has neither.
+- **An `async` block that holds the futures of a whole application beside type parameters**, as a helper of the tests
+  does that starts one and awaits what a test gave it: "compiler bug: the proof generated for" the block "doesn't check,
+  unless it needs a larger `--max-type-depth`". Await the parts in one `block_on` each.
 
 Where the verified build takes a part in no form, leave the part out and say so in the README of the package. No rule is
 loosened for it.

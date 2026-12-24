@@ -2,7 +2,8 @@
 
 The application of the web framework rattlevel: how a process serves what [`rattlevel_http`][rattlevel_http] answers.
 It reads the configuration, builds the services, opens the socket, writes a line for each request, runs what recurs,
-and ends in order when the process is told to end. Its cache and its locks keep what many requests share.
+and ends in order when the process is told to end. Its cache and its locks keep what many requests share, and its rate
+limit refuses those who ask too often.
 
 Built without proofs so far: its functions are partial, so a `#[total]` caller cannot call them yet. Under 0.x a minor
 version may break the API.
@@ -223,6 +224,49 @@ was used the longest ago. So a client that picks the keys never makes it grow, b
 counter that protects something gets a store of its own. `MemoryStore::bounded(0, 0)` keeps nothing, for a test that
 has to see each value made.
 
+## The rate limit
+
+`RateLimiter` counts attempts against limits, by the counters of a cache. `RateLimit` is the middleware that does so for
+each request of a route or a group, and asks a function of the application for the limits:
+
+```rust
+async fn open_limiter(background: Background) -> Result<RateLimiter> {
+    Ok(RateLimiter::new(Cache::new(MemoryStore::new(), background)))
+}
+
+async fn limit_visitor(parts: RequestParts) -> Result<Vec<Limit>> {
+    let minute = Duration::from_secs(60);
+    Ok(vec![Limit::new("pages", 60, minute).by_client(parts.client_ip()), Limit::new("all pages", 6000, minute)])
+}
+
+routes.get("/guests", list_guests).middleware(RateLimit::new(limit_visitor));
+```
+
+The function takes its arguments as a handler does, so a limit can go by who has signed in, and no limits let the
+request pass. One request too many is answered with a 429 and `retry-after`. Each answer says in `x-ratelimit-limit` and
+`x-ratelimit-remaining` how the limit stands that has the fewest attempts left, and that of the middleware next to the
+handler counts. A handler asks the same limiter itself:
+
+```rust
+async fn sign_in(Service(limiter): Service<RateLimiter>, parts: RequestParts, Json(login): Json<Login>) -> Result<()> {
+    let limits = [Limit::new("login", 5, Duration::from_secs(60)).by_client(parts.client_ip())];
+    limiter.take(&limits).await?.admit()?;
+    check_password(&login).await?;
+    limiter.forget(&limits).await
+}
+```
+
+- **The limits are asked in their order, and the first that is exceeded ends the count.** So the narrowest stands first:
+  behind one for all, a client that is refused would use up what the others need.
+- **A limit is as good as its key.** A client that picks the key has a new limit with each one, and a key such as an
+  email lets a stranger use up the attempts of somebody else. `by_client` takes the address, or the first 64 bits of one
+  of IPv6. Those behind one address share a limit, and a client with more networks has more of them, against which a
+  limit for all stands. That one has its price too: enough clients together lock out everyone.
+- **A limiter gets a store of its own**, so that no kept value pushes out its counters. A client with enough addresses
+  still can, in a store that is bounded, and a counter that is lost opens a new window.
+- **Where the store cannot be asked, nobody passes**, and the answer is a 500. A handler that wants it otherwise decides
+  on the `Err` of `take`.
+
 ## Locks
 
 With `Locks`, one of many does something while the others see that it does. A lock has a name, an owner, and an end:
@@ -257,13 +301,18 @@ A store that several processes share, which a package of its own brings, makes s
 | What                     | Holds for all processes                                                                  |
 | ------------------------ | ---------------------------------------------------------------------------------------- |
 | a counter                | yes: no two additions get the same sum, as long as the store does not lose the entry     |
+| a rate limit             | yes, as its counters do: in one window as many attempts pass as the limit says           |
 | a lock                   | yes, up to its end by the clock of the store: work past its end is no longer alone       |
 | `forget_tag`             | yes: what was asked for before it is never found after it, also a value still being made |
 | `put`, `remove`, `clear` | but for a value that another process is making meanwhile: it is kept, and may be older    |
 | one maker of a value     | no: each process makes its own, so what one alone may make takes a lock                  |
 | the end of a value       | by the clock of the store, to a millisecond                                              |
 
-With `MemoryStore` and `MemoryLocks`, each process has its own, and a restart empties them.
+The window of a rate limit opens with the first attempt and not by the clock, so around the end of one up to twice as
+many attempts pass within the time, in one process as in several.
+
+With `MemoryStore` and `MemoryLocks`, each process has its own, so each one lets as many attempts pass as a limit says,
+and a restart empties them.
 
 ## A store of its own
 
@@ -296,7 +345,8 @@ started.stop().await?;
 ## What an application has to know
 
 - **A panic ends the process**, with every request in it. `rattlevel_http` says what that means for a handler, and it
-  holds for a factory, a hook, a tick, the work given to the `Background`, and the `make` of `get_or_make` too.
+  holds for a factory, a hook, a tick, the function of a `RateLimit`, the work given to the `Background`, and the `make`
+  of `get_or_make` too.
 - A handler that blocks its thread holds up every request of that thread. Give such work to `handle.spawn_blocking`.
 - `run` is the last call of `main`: it takes the signals before it starts a thread, and gives an error where the
   program has started one before. The application runs and is dropped on threads of its own, never on that of `main`.
@@ -309,8 +359,8 @@ started.stop().await?;
 - `Env` has no `Debug`, since it holds secrets. `Secret` has one that shows none, and no comparison, and so does
   `LockOwner`, which is a secret. `StartFault`, `StopFault`, and `RunError` have no comparison either, since they hold
   an `Error` of `rattlevel_http`, which has none, and `Context` has neither, since its clones share what is added to it.
-  The types that hold tasks, closures, a store, or an output, such as `Application`, `Services`, `Cache`, `Lock`, and
-  `Log`, are no values, so they have neither.
+  The types that hold tasks, closures, a store, or an output, such as `Application`, `Services`, `Cache`,
+  `RateLimiter`, `Lock`, and `Log`, are no values, so they have neither.
 
 ## Not here
 
