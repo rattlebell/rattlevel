@@ -413,7 +413,8 @@ query until a time. It stands on the `Signer` of the package `cookie`, which thi
 ```rust
 use rattlebell__rattlevel_http::rattlebell__cookie::Signer;
 
-let router = Router::new().state(UrlSigner::new(Signer::new(&key)?));
+let signer = Signer::new(&key).map_err(|fault| fault.to_string())?;
+let router = Router::new().state(UrlSigner::new(signer));
 
 async fn invite(urls: Urls, State(signer): State<UrlSigner>) -> Result<String> {
     let path = urls.path(InvitesShow, (7,))?;
@@ -424,7 +425,6 @@ async fn invite(urls: Urls, State(signer): State<UrlSigner>) -> Result<String> {
 ```
 
 - `try_elapsed` gives an `Err` where Linux does not let the process read the clock. `SystemTime::now` ends it there.
-
 - `absolute` puts the text of `Router::site` before a path, and never the host of a request.
 - A signed URL is a bearer token: whoever has it can use it, any number of times until its end. The signature covers the
   path and the query, not the host, the method, or the body.
