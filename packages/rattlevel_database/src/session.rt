@@ -270,12 +270,17 @@ impl Session {
         self.state().failure
     }
 
-    /// Keeps why the last call failed, where it did, and gives whether it ran in a transaction of the server. One that
-    /// was dropped meanwhile is one, since its rollback is still to come.
+    /// Keeps why the last call failed, where it did.
     #[unconfined]
-    fn keep_failure(&self, error: Option<&DatabaseError>) -> bool {
-        let mut state = self.state();
-        state.keep_failure(error);
+    fn keep_failure(&self, error: Option<&DatabaseError>) {
+        self.state().keep_failure(error);
+    }
+
+    /// Whether the connection stands in a transaction of the server. One that was dropped meanwhile is one, since its
+    /// rollback is still to come.
+    #[unconfined]
+    fn is_in_transaction(&self) -> bool {
+        let state = self.state();
         self.is_test || !state.open.is_empty() || state.owed.is_some()
     }
 
@@ -283,11 +288,12 @@ impl Session {
     /// transaction now, where a held one goes on and a test does not.
     #[unconfined]
     fn leave_transactions(&self) {
-        let mut state = self.state();
-        let open = state.clear();
-        let ended = if self.is_test { Some(state.end()) } else { None };
-        drop(state);
-        drop((open, ended));
+        if self.is_test {
+            return self.end();
+        }
+        let open = self.state().clear();
+        // Behind the lock, as in `abandon`.
+        drop(open);
     }
 
     /// Ends the session. Its connection goes back, at once or with the call that has it.
@@ -448,8 +454,7 @@ impl Visit {
     ) -> Result<Vec<Answer>, DatabaseError> {
         self.begin_use(caller).await?;
         let outcome = self.loan.run(caller, statements).await;
-        self.end_use(caller, statements, outcome.as_ref().err()).await?;
-        outcome
+        self.end_use(caller, outcome).await
     }
 
     /// The connection for calls that go past `run`. They stand between `begin_use` and `end_use`, and there between
@@ -472,8 +477,8 @@ impl Visit {
         Ok(())
     }
 
-    /// Ends what a reader left of the answer of a stream, so that a session goes on. A connection of a pool does so on
-    /// its way back, for which nobody waits.
+    /// Ends what is left of the answer of a stream that did not come to its end, so that a session goes on. A
+    /// connection of a pool does so on its way back, for which nobody waits.
     #[unconfined]
     pub(crate) async fn end_left_answer(&mut self) {
         if self.home.is_some() {
@@ -481,29 +486,32 @@ impl Visit {
         }
     }
 
-    /// Notes in the session what became of the calls, and takes the savepoint of `begin_use` away, or goes back to it.
-    ///
-    /// Statements that went well are an error here where nobody can tell whether their transaction still stands. The
-    /// session ends with them then.
+    /// Ends the use, and gives the outcome of its calls. Where they went well, an error of what follows them takes its
+    /// place. Where they failed, their own error tells the caller more than any behind it.
     #[unconfined]
-    pub(crate) async fn end_use(
+    pub(crate) async fn end_use<T>(
         &mut self,
         caller: &Caller,
-        statements: &[Statement],
-        error: Option<&DatabaseError>,
-    ) -> Result<(), DatabaseError> {
-        let noted = self.note_end(caller, error).await;
-        if let (Err(silence), None) = (noted, error) {
-            let silence = silence.with_detail("nobody knows whether the transaction still stands");
-            return Err(DatabaseError::of_statements(statements, silence));
-        }
+        outcome: Result<T, DatabaseError>,
+    ) -> Result<T, DatabaseError> {
+        let settled = self.settle(caller, outcome.as_ref().err()).await;
+        outcome.and_then(|value| settled.map(|()| value))
+    }
+
+    /// Notes in the session what became of the calls, and takes the savepoint of `begin_use` away, or goes back to it.
+    ///
+    /// It is an error where nobody can tell whether the transaction of the calls still stands. The session ends then.
+    #[unconfined]
+    async fn settle(&mut self, caller: &Caller, error: Option<&DatabaseError>) -> Result<(), DatabaseError> {
+        self.note_end(caller, error).await.map_err(DatabaseError::TransactionUnclear)?;
         let Some(depth) = self.guard.take().filter(|_| !self.loan.is_cut()) else {
             return Ok(());
         };
         if error.is_none() {
             match self.step(caller, TransactionStep::Release(depth)).await {
-                // A statement failed that nobody told of, such as on a raw connection.
-                Err(error) if error.kind() == Some(FailureKind::TransactionFailed) => {}
+                // A statement failed that nobody told of, such as on a raw connection. Where the driver could not say
+                // what is open behind that, the session ends in place of the way back.
+                Err(error) if error.kind() == Some(FailureKind::TransactionFailed) && !self.loan.is_cut() => {}
                 released => return released,
             }
         }
@@ -529,10 +537,10 @@ impl Visit {
         let Some(home) = &self.home else {
             return Ok(());
         };
-        let is_in_transaction = home.session.keep_failure(error);
+        home.session.keep_failure(error);
         let is_lost = error.and_then(|error| error.kind()) == Some(FailureKind::ConnectionLost);
         // A connection that was cut or lost can answer nothing.
-        if !is_in_transaction || is_lost || self.loan.is_cut() {
+        if !home.session.is_in_transaction() || is_lost || self.loan.is_cut() {
             return Ok(());
         }
         if self.loan.is_transaction_gone(caller.deadline()).await? {
