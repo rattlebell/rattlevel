@@ -55,7 +55,7 @@ fn build_application() -> Result<Application> {
 `Views` are the templates of an application, read and checked once at the start. The name of one is its path below the
 folder without `.html`, such as `products/list`, and `view_names!` makes each name a type, so a misspelled one does not
 compile, and one without a template is a fault of the start. All faults come at once, but for those within the
-templates, of which `template` tells the first.
+templates, of which `template` tells the first, and only once every file and folder can be read.
 
 A template has layouts, components, and slots, which the README of [`template`][template] explains:
 
@@ -106,8 +106,12 @@ let head = Head::new()
 ```
 
 Three layers lie over each other here too, those of `ViewsBuilder::head`, `SharedData::head`, and the page. For each
-name the upper one counts. A `title_template` goes around the titles above it, and `whole_title` around it. A page with
-any `og:` property gets `og:title` and `og:description` out of its title and description where it names none.
+name the upper one counts. A link is the same one by its relation, its address, its language, and its media together, and
+of `canonical` there is one alone.
+
+A `title_template` goes around the titles above it, and `whole_title` around it. One without a `{title}` is a fault of
+the start in the head of the application, and a 500 in that of a middleware or a page. A page with any `og:` property
+gets `og:title` and `og:description` out of its title and description where it names none.
 
 ## The assets of Vite
 
@@ -123,7 +127,9 @@ let vite = match &config.vite_address {
 ```
 
 - An entry is written with its styles, a `modulepreload` for each script it imports, and the script, each with its
-  `integrity`. A frontend that is not built, or an entry that the manifest lacks, is a fault of the start.
+  `integrity`. The styles of what a script imports stand before its own, as Vite orders them, so its own win.
+- A frontend that is not built, an entry that the manifest lacks, and a file of the build that does not read are faults
+  of the start, all told at once. So is an address of the files with a `?` or a `#`, behind which none could stand.
 - **The application serves the files itself**, by `Files` of `rattlevel_http` below the address it gave, or it gives the
   address of a network that delivers them. The names below `assets/` hold a hash, so they can stay in a cache for good.
 - React needs `import "@vitejs/plugin-react/preamble"` as the first line of the entry, since no template writes the
@@ -194,8 +200,9 @@ log.
 - `encrypting_history` has the browser encrypt what it keeps of a page for the way back, and `clearing_history` drop the
   key: a login page that follows a logout says so. Both need `https`.
 - `InertiaAppBuilder::server_rendering` has the component of a first visit rendered by the process that Inertia ships,
-  such as `node dist/ssr/ssr.js`. A process that is away, fails, or is later than the deadline leaves a warning in the
-  log and a page that the browser renders. The program declares the connections to it, as it does its own sockets:
+  such as `node dist/ssr/ssr.js`, at a URL of `http`. A process that is away, fails, or is later than the deadline
+  leaves a warning in the log and a page that the browser renders. The program declares the connections to it, as it does
+  its own sockets:
 
 ```rust
 beasync_sockets!(ClientStream);
