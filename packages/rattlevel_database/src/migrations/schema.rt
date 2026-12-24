@@ -4,12 +4,12 @@
 
 use std::slice;
 
-use rattlebell__rattlevel_query::schema::{present_table, switch_foreign_keys, Plan, PresentTable, PresentTableError};
+use rattlebell__rattlevel_query::schema::{present_table, switch_foreign_keys, Plan, PresentTable};
 use rattlebell__rattlevel_query::{BuildError, Feature, Row, Statement};
 
 use crate::database::Database;
 use crate::error::DatabaseError;
-use crate::migrations::error::MigrationFault;
+use crate::migrations::error::StepFault;
 use crate::migrations::migration::{SchemaChange, Step, Steps};
 use crate::migrations::plan::Move;
 use crate::transaction::Transaction;
@@ -18,23 +18,22 @@ use crate::transaction::Transaction;
 pub(crate) struct Stopped {
     /// Whether it stands nevertheless, with its row in the record: what set the connection back failed behind it.
     pub(crate) is_moved: bool,
-    pub(crate) fault: MigrationFault,
+    pub(crate) fault: StepFault,
 }
 
 /// Runs the steps of a migration, and the change `row` of the record with them.
 #[unconfined]
-pub(crate) async fn make_move(held: &Database, planned: &Move<'_>, row: &Statement) -> Result<(), Stopped> {
+pub(crate) async fn make_move(held: &Database, planned: &Move, row: &Statement) -> Result<(), Stopped> {
     let steps = Steps::declared_by(planned.declare);
-    let name = planned.name;
     if planned.is_in_transaction {
-        return run_stretch(held, name, &steps, Some(row), true).await;
+        return run_stretch(held, &steps, Some(row), true).await;
     }
     for step in &steps {
         // A change of the schema is several statements that belong together.
         let is_change = matches!(step, Step::Change(_));
-        run_stretch(held, name, slice::from_ref(step), None, is_change).await?;
+        run_stretch(held, slice::from_ref(step), None, is_change).await?;
     }
-    run_stretch(held, name, &[], Some(row), false).await
+    run_stretch(held, &[], Some(row), false).await
 }
 
 /// Runs a plan that belongs to no migration.
@@ -49,84 +48,62 @@ pub(crate) async fn run_alone(held: &Database, plan: &Plan) -> Result<(), Databa
 
 /// The present form of the table of the change, on which SQLite builds it anew.
 #[unconfined]
-pub(crate) async fn read_present_table(
-    database: &Database,
-    name: &str,
-    change: &SchemaChange,
-) -> Result<PresentTable, MigrationFault> {
-    let failed = |error: DatabaseError| MigrationFault::Statement { name: name.to_string(), error };
-    let statement = present_table(change.table()).map_err(|error| failed(error.into()))?;
-    let rows: Vec<Row> = database.all(&statement).await.map_err(failed)?;
-    PresentTable::from_rows(&rows).map_err(|error: PresentTableError| MigrationFault::UnreadTable {
-        name: name.to_string(),
-        table: change.table().last().to_string(),
-        error,
-    })
+async fn read_present_table(database: &Database, change: &SchemaChange) -> Result<PresentTable, StepFault> {
+    let rows: Vec<Row> = database.all(&present_table(change.table())?).await?;
+    let table = change.table().last();
+    PresentTable::from_rows(&rows).map_err(|error| StepFault::UnreadTable { table: table.to_string(), error })
 }
 
-/// Runs steps of the migration `name` that belong together, and the change of the record behind them.
+/// Runs steps of a migration that belong together, and the change of the record behind them.
 #[unconfined]
 async fn run_stretch(
     held: &Database,
-    name: &str,
     steps: &[Step],
     row: Option<&Statement>,
     is_in_transaction: bool,
 ) -> Result<(), Stopped> {
-    let failed = |error: DatabaseError| MigrationFault::Statement { name: name.to_string(), error };
     // Known before the transaction begins, since SQLite switches them outside of one alone.
     let is_switching = steps.iter().any(|step| step.should_switch_foreign_keys(held.dialect()));
     let opened = Frame::open(held, is_switching, is_in_transaction).await;
-    let mut frame = opened.map_err(|error| Stopped { is_moved: false, fault: failed(error) })?;
-    let outcome = run_steps(&mut frame, name, steps, row).await;
+    let mut frame = opened.map_err(|error| Stopped { is_moved: false, fault: error.into() })?;
+    let outcome = run_steps(&mut frame, steps, row).await;
     let closed = frame.close(outcome.is_ok()).await;
     outcome.map_err(|fault| Stopped { is_moved: false, fault })?;
-    closed.map_err(|failure| Stopped { is_moved: failure.is_kept && row.is_some(), fault: failed(failure.error) })
+    closed.map_err(|failure| Stopped { is_moved: failure.is_kept && row.is_some(), fault: failure.error.into() })
 }
 
 #[unconfined]
-async fn run_steps(
-    frame: &mut Frame<'_>,
-    name: &str,
-    steps: &[Step],
-    row: Option<&Statement>,
-) -> Result<(), MigrationFault> {
-    let failed = |error: DatabaseError| MigrationFault::Statement { name: name.to_string(), error };
+async fn run_steps(frame: &mut Frame<'_>, steps: &[Step], row: Option<&Statement>) -> Result<(), StepFault> {
     for step in steps {
         match step {
             Step::Change(change) => {
-                let plan = plan_change(frame.database(), name, &**change).await?;
-                frame.run_plan(&plan).await.map_err(failed)?;
+                let plan = plan_change(frame.database(), &**change).await?;
+                frame.run_plan(&plan).await?;
             }
             Step::Run(statement) => {
-                let statement = statement.to_statement(frame.held.dialect());
-                frame.database().run(&statement.map_err(|error| failed(error.into()))?).await.map_err(failed)?;
+                frame.database().run(&statement.to_statement(frame.held.dialect())?).await?;
             }
             Step::Work { work, .. } => {
-                let running = work(frame.database().clone());
-                running.await.map_err(|error| MigrationFault::Work { name: name.to_string(), error })?;
+                work.run_with((frame.database().clone(),)).await.map_err(StepFault::Work)?;
             }
         }
     }
-    if let Some((table, target)) = frame.find_broken_key().await.map_err(failed)? {
-        return Err(MigrationFault::BrokenForeignKey { name: name.to_string(), table, target });
+    if let Some((table, target)) = frame.find_broken_key().await? {
+        return Err(StepFault::BrokenForeignKey { table, target });
     }
     if let Some(row) = row {
-        frame.database().run(row).await.map_err(failed)?;
+        frame.database().run(row).await?;
     }
     Ok(())
 }
 
 /// The statements of the change on the database as it stands now.
 #[unconfined]
-async fn plan_change(database: &Database, name: &str, change: &SchemaChange) -> Result<Plan, MigrationFault> {
-    let plan = match change.build(database.dialect()) {
-        Err(BuildError::NeedsPresentTable) => {
-            change.build_with(&read_present_table(database, name, change).await?)
-        }
-        plan => plan,
-    };
-    plan.map_err(|error| MigrationFault::Statement { name: name.to_string(), error: error.into() })
+pub(crate) async fn plan_change(database: &Database, change: &SchemaChange) -> Result<Plan, StepFault> {
+    Ok(match change.build(database.dialect()) {
+        Err(BuildError::NeedsPresentTable) => change.build_with(&read_present_table(database, change).await?)?,
+        plan => plan?,
+    })
 }
 
 /// What stands around the changes: a transaction where the database can change a schema in one, and the settings of the

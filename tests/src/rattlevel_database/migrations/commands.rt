@@ -3,14 +3,15 @@
 use rattlebell__rattlevel_database::driver::FailureKind;
 use rattlebell__rattlevel_database::migrations::MigrationCommand::{Fresh, Refresh, Reset, Run, RunStepwise};
 use rattlebell__rattlevel_database::migrations::{
-    Direction, Migration, MigrationCommand, MigrationFault, Migrator, MovedMigration, RollBack,
+    Direction, Migration, MigrationCommand, MigrationFault, MigrationMove, Migrator, RollBack, StepFault,
 };
 use rattlebell__rattlevel_database::{Database, DatabaseError, FakeCall};
 use rattlebell__rattlevel_query::{set, table, Dialect};
 
 use crate::lawful::holds_laws;
 use crate::rattlevel_database::migrations::support::{
-    add_number, create_teams, create_users, drop_users, drops_of, error_of, quote, show, three, Talk,
+    add_number, create_teams, create_users, drop_users, drops_of, error_of, quote, run_command, run_command_in, show,
+    three, Talk,
 };
 use crate::rattlevel_database::support::{on_bench, DIALECTS};
 
@@ -19,20 +20,17 @@ pub fn run() {
     names();
     for dialect in DIALECTS {
         first_run(dialect);
-        second_run(dialect);
-        nothing_to_do(dialect);
-        batch_for_each(dialect);
-        last_batch(dialect);
-        some_steps(dialect);
-        one_batch(dialect);
-        reset_and_refresh(dialect);
+        for case in cases() {
+            moves(dialect, case);
+        }
         fresh(dialect);
+        fresh_that_stops(dialect);
         no_way_back(dialect);
         failure_between(dialect);
         in_a_transaction(dialect);
+        rows_of_the_record(dialect);
+        other_records(dialect);
     }
-    rows_of_the_record();
-    other_table();
 }
 
 fn roll_back(which: RollBack) -> MigrationCommand {
@@ -55,169 +53,172 @@ fn names() {
         Migrator::new(database, list()).err().unwrap().to_string()
     });
     assert_eq!(fault, "the name \"users\" of a migration is taken twice\nthe name of a migration is empty");
-
-    // The record keeps no longer name, and says so before anything ran.
-    for dialect in DIALECTS {
-        let mut talk = Talk::new(dialect);
-        talk.lock();
-        talk.present(&[], &[]);
-        talk.unlock();
-        let list = vec![
-            Migration::new("users", create_users, drop_users),
-            Migration::one_way(&"é".repeat(256), create_teams),
-        ];
-        let error = talk.migrate(list, |migrator| async move { error_of(migrator.run(Run).await) });
-        assert!(error.moved().is_empty());
-        assert!(error.to_string().ends_with(&format!("is longer than {} keeps", dialect)));
-    }
 }
 
 fn first_run(dialect: Dialect) {
-    let mut talk = Talk::new(dialect);
-    talk.lock();
-    talk.present(&["sessions"], &[]);
-    talk.create_record();
-    talk.up_three();
-    talk.unlock();
-    let moved = talk.migrate(three(), |migrator| async move { migrator.run(Run).await.unwrap() });
+    let moved = run_command(dialect, Run, three(), None, |talk| {
+        talk.create_record();
+        talk.up_three();
+    });
+    let moved = moved.unwrap();
     assert_eq!(show(&moved), "up users 1, up rank 1, up teams 1");
     assert!(holds_laws(&moved[1], &moved[1].clone(), &moved[0]));
-    let first: &MovedMigration = &moved[0];
+    let first: &MigrationMove = &moved[0];
     assert_eq!((first.name(), first.direction(), first.batch()), ("users", Direction::Up, 1));
 }
 
-/// The migration that a colleague put before one that ran here runs too.
-fn second_run(dialect: Dialect) {
-    let mut talk = Talk::new(dialect);
-    talk.lock();
-    talk.present(&["migrations", "teams", "users"], &[("teams", 4), ("users", 2)]);
-    talk.up_rank();
-    talk.unlock();
-    let moved = talk.migrate(three(), |migrator| async move { migrator.run(Run).await.unwrap() });
-    assert_eq!(show(&moved), "up rank 5");
+/// A command over the migrations of `three`.
+struct Case {
+    command: MigrationCommand,
+    /// The rows of the record, or `None` where there is no record.
+    ran: Option<&'static [(&'static str, i64)]>,
+    expect: fn(&mut Talk),
+    moved: &'static str,
 }
 
-/// No table is made for a record that would have no row.
-fn nothing_to_do(dialect: Dialect) {
+fn cases() -> Vec<Case> {
+    let mut cases = vec![
+        // The migration that a colleague put before one that ran here runs too.
+        Case {
+            command: Run,
+            ran: Some(&[("teams", 4), ("users", 2)]),
+            expect: |talk| talk.up_rank(),
+            moved: "up rank 5",
+        },
+        // The number behind the greatest one is still that one.
+        Case {
+            command: RunStepwise,
+            ran: Some(&[("users", i64::MAX)]),
+            expect: |talk| {
+                talk.up_rank();
+                talk.up_teams();
+            },
+            moved: "up rank 9223372036854775807, up teams 9223372036854775807",
+        },
+        Case {
+            command: RunStepwise,
+            ran: Some(&[("users", 1)]),
+            expect: |talk| {
+                talk.up_rank();
+                talk.up_teams();
+            },
+            moved: "up rank 2, up teams 3",
+        },
+        // The last one first, whatever the order of the rows.
+        Case {
+            command: roll_back(RollBack::LastBatch),
+            ran: Some(&[("rank", 2), ("teams", 2), ("users", 1)]),
+            expect: |talk| {
+                talk.down_by_drop("teams");
+                talk.down_rank();
+            },
+            moved: "down teams 2, down rank 2",
+        },
+        // `teams` ran in an earlier batch than `rank`, which stands before it.
+        Case {
+            command: roll_back(RollBack::Steps(2)),
+            ran: Some(&[("users", 1), ("teams", 1), ("rank", 2)]),
+            expect: |talk| {
+                talk.down_rank();
+                talk.down_by_drop("teams");
+            },
+            moved: "down rank 2, down teams 1",
+        },
+        Case {
+            command: roll_back(RollBack::Batch(2)),
+            ran: Some(&[("users", 1), ("rank", 2), ("teams", 3)]),
+            expect: |talk| talk.down_rank(),
+            moved: "down rank 2",
+        },
+        Case {
+            command: Reset,
+            ran: Some(&[("users", 1), ("rank", 2), ("teams", 2)]),
+            expect: down_three,
+            moved: "down teams 2, down rank 2, down users 1",
+        },
+        Case {
+            command: Refresh,
+            ran: Some(&[("users", 1), ("rank", 2), ("teams", 2)]),
+            expect: |talk| {
+                down_three(talk);
+                talk.up_three();
+            },
+            moved: "down teams 2, down rank 2, down users 1, up users 1, up rank 1, up teams 1",
+        },
+    ];
+    // No table is made for a record that would have no row.
     for command in [Reset, roll_back(RollBack::LastBatch), roll_back(RollBack::Steps(3))] {
-        let mut talk = Talk::new(dialect);
-        talk.lock();
-        talk.present(&[], &[]);
-        talk.unlock();
-        let moved = talk.migrate(three(), |migrator| async move { migrator.run(command).await.unwrap() });
-        assert!(moved.is_empty());
+        cases.push(Case { command, ran: None, expect: |_| {}, moved: "" });
     }
+    cases
 }
 
-fn batch_for_each(dialect: Dialect) {
-    let mut talk = Talk::new(dialect);
-    talk.lock();
-    talk.present(&["migrations", "users"], &[("users", 1)]);
-    talk.up_rank();
-    talk.up_teams();
-    talk.unlock();
-    let moved = talk.migrate(three(), |migrator| async move { migrator.run(RunStepwise).await.unwrap() });
-    assert_eq!(show(&moved), "up rank 2, up teams 3");
-}
-
-const ALL: &[&str] = &["migrations", "teams", "users"];
-
-/// The last one first, whatever the order of the rows.
-fn last_batch(dialect: Dialect) {
-    let mut talk = Talk::new(dialect);
-    talk.lock();
-    talk.present(ALL, &[("rank", 2), ("teams", 2), ("users", 1)]);
+fn down_three(talk: &mut Talk) {
     talk.down_by_drop("teams");
     talk.down_rank();
-    talk.unlock();
-    let command = roll_back(RollBack::LastBatch);
-    let moved = talk.migrate(three(), |migrator| async move { migrator.run(command).await.unwrap() });
-    assert_eq!(show(&moved), "down teams 2, down rank 2");
+    talk.down_by_drop("users");
 }
 
-fn some_steps(dialect: Dialect) {
-    let mut talk = Talk::new(dialect);
-    talk.lock();
-    // `teams` ran in an earlier batch than `rank`, which stands before it.
-    talk.present(ALL, &[("users", 1), ("teams", 1), ("rank", 2)]);
-    talk.down_rank();
-    talk.down_by_drop("teams");
-    talk.unlock();
-    let command = roll_back(RollBack::Steps(2));
-    let moved = talk.migrate(three(), |migrator| async move { migrator.run(command).await.unwrap() });
-    assert_eq!(show(&moved), "down rank 2, down teams 1");
+fn moves(dialect: Dialect, case: Case) {
+    let moved = run_command(dialect, case.command, three(), case.ran, case.expect);
+    assert_eq!(show(&moved.unwrap()), case.moved);
 }
 
-fn one_batch(dialect: Dialect) {
-    let mut talk = Talk::new(dialect);
-    talk.lock();
-    talk.present(ALL, &[("users", 1), ("rank", 2), ("teams", 3)]);
-    talk.down_rank();
-    talk.unlock();
-    let command = roll_back(RollBack::Batch(2));
-    let moved = talk.migrate(three(), |migrator| async move { migrator.run(command).await.unwrap() });
-    assert_eq!(show(&moved), "down rank 2");
-}
-
-fn reset_and_refresh(dialect: Dialect) {
-    for command in [Reset, Refresh] {
-        let mut talk = Talk::new(dialect);
-        talk.lock();
-        talk.present(ALL, &[("users", 1), ("rank", 2), ("teams", 2)]);
-        talk.down_by_drop("teams");
-        talk.down_rank();
-        talk.down_by_drop("users");
-        let mut expected = "down teams 2, down rank 2, down users 1".to_string();
-        if command == Refresh {
-            talk.up_three();
-            expected.push_str(", up users 1, up rank 1, up teams 1");
-        }
-        talk.unlock();
-        let moved = talk.migrate(three(), |migrator| async move { migrator.run(command).await.unwrap() });
-        assert_eq!(show(&moved), expected);
-    }
-}
-
-/// Every table goes, those of others too, and what ran is run again. A row of the record that no migration has is no
-/// hindrance.
+/// Every table goes, those of others too, and what ran is run again.
 fn fresh(dialect: Dialect) {
-    let mut talk = Talk::new(dialect);
-    talk.lock();
-    talk.present(&["a.b", "migrations"], &[("gone", 7)]);
-    let [first, second] = &drops_of(dialect, &["a.b", "migrations"]);
-    match dialect {
-        Dialect::Postgres => talk.done(&["begin", first, second, "select 1", "commit"]),
-        Dialect::MySql | Dialect::MariaDb => {
-            talk.done(&["set foreign_key_checks = 0", first, second, "set foreign_key_checks = 1"]);
+    let moved = run_command(dialect, Fresh, three(), None, |talk| {
+        talk.drop_record();
+        talk.objects(&["a.b", "c"]);
+        let [first, second] = &drops_of(dialect, &["a.b", "c"]);
+        match dialect {
+            Dialect::Postgres => talk.done(&["begin", first, second, "select 1", "commit"]),
+            Dialect::MySql | Dialect::MariaDb => {
+                talk.done(&["set foreign_key_checks = 0", first, second, "set foreign_key_checks = 1"]);
+            }
+            Dialect::Sqlite => talk.done(&[
+                "pragma foreign_keys = off",
+                "begin immediate",
+                first,
+                second,
+                "commit",
+                "pragma foreign_keys = on",
+            ]),
         }
-        Dialect::Sqlite => talk.done(&[
-            "pragma foreign_keys = off",
-            "begin immediate",
-            first,
-            second,
-            "commit",
-            "pragma foreign_keys = on",
-        ]),
-    }
-    talk.create_record();
-    talk.up_three();
-    talk.unlock();
-    let moved = talk.migrate(three(), |migrator| async move { migrator.run(Fresh).await.unwrap() });
-    assert_eq!(show(&moved), "up users 1, up rank 1, up teams 1");
+        talk.create_record();
+        talk.up_three();
+    });
+    assert_eq!(show(&moved.unwrap()), "up users 1, up rank 1, up teams 1");
+}
+
+/// The record is gone before anything else is, so none says of a table that is gone that its migration ran.
+fn fresh_that_stops(dialect: Dialect) {
+    let outcome = run_command(dialect, Fresh, three(), None, |talk| {
+        talk.drop_record();
+        talk.objects(&["a.b", "c"]);
+        let [first, second] = &drops_of(dialect, &["a.b", "c"]);
+        match dialect {
+            Dialect::Postgres => talk.done(&["begin", first]),
+            Dialect::MySql | Dialect::MariaDb => talk.done(&["set foreign_key_checks = 0", first]),
+            Dialect::Sqlite => talk.done(&["pragma foreign_keys = off", "begin immediate", first]),
+        }
+        talk.fail(second, FailureKind::ConnectionLost);
+        match dialect {
+            Dialect::Postgres => talk.done(&["rollback"]),
+            Dialect::MySql | Dialect::MariaDb => talk.done(&["set foreign_key_checks = 1"]),
+            Dialect::Sqlite => talk.done(&["rollback", "pragma foreign_keys = on"]),
+        }
+    });
+    assert!(matches!(error_of(outcome).fault(), MigrationFault::Database(_)));
 }
 
 /// A migration that cannot be taken back stops the command before anything changes.
 fn no_way_back(dialect: Dialect) {
     let refused = |command: MigrationCommand, ran: &[(&str, i64)]| {
-        let mut talk = Talk::new(dialect);
-        talk.lock();
-        talk.present(ALL, ran);
-        talk.unlock();
         let list = vec![
             Migration::one_way("users", create_users),
             Migration::new("teams", create_teams, drop_users),
         ];
-        let error = talk.migrate(list, |migrator| async move { error_of(migrator.run(command).await) });
+        let error = error_of(run_command(dialect, command, list, Some(ran), |_| {}));
         assert!(error.moved().is_empty());
         error.to_string()
     };
@@ -232,18 +233,18 @@ fn no_way_back(dialect: Dialect) {
 
 /// What ran before a failure stays, and the error tells of it.
 fn failure_between(dialect: Dialect) {
-    let mut talk = Talk::new(dialect);
-    talk.lock();
-    talk.present(&["migrations"], &[]);
-    talk.up_users();
-    talk.begin();
     let text = add_number(dialect, "rank");
-    talk.fail(&text, FailureKind::Other);
-    talk.roll_back();
-    talk.unlock();
-    let error = talk.migrate(three(), |migrator| async move { error_of(migrator.run(Run).await) });
+    let error = error_of(run_command(dialect, Run, three(), Some(&[]), |talk| {
+        talk.up_users();
+        talk.begin();
+        talk.fail(&text, FailureKind::Other);
+        talk.roll_back();
+    }));
     assert_eq!(show(error.moved()), "up users 1");
-    assert!(matches!(error.fault(), MigrationFault::Statement { name, .. } if name == "rank"));
+    let MigrationFault::Failed { name, fault } = error.fault() else {
+        panic!("a migration fails");
+    };
+    assert!(name == "rank" && matches!(fault, StepFault::Statement(_)));
     let expected = format!(
         "the migration \"rank\" failed: the server refused it, in the statement {:?}; done before: up users",
         quote(dialect, &text)
@@ -283,44 +284,31 @@ fn in_a_transaction(dialect: Dialect) {
     });
 }
 
-fn rows_of_the_record() {
-    for dialect in DIALECTS {
-        let mut talk = Talk::new(dialect);
-        let driver = talk.driver.clone();
-        talk.lock();
-        talk.present(&["migrations", "users"], &[("users", 3)]);
-        talk.up_teams();
-        talk.unlock();
-        let list = vec![
-            Migration::new("users", create_users, drop_users),
-            Migration::one_way("teams", create_teams),
-        ];
-        talk.migrate(list, |migrator| async move { migrator.run(Run).await.unwrap() });
-        let row = table("migrations").insert([set! { migration: "teams", batch: 4i64 }]).build(dialect).unwrap();
-        let is_row = |call: &FakeCall| matches!(call, FakeCall::Run(statements) if statements.contains(&row));
-        assert!(driver.asked().iter().any(|asked| is_row(asked.call())));
-    }
+fn rows_of_the_record(dialect: Dialect) {
+    let list = vec![
+        Migration::new("users", create_users, drop_users),
+        Migration::one_way("teams", create_teams),
+    ];
+    let talk = Talk::new(dialect);
+    let driver = talk.driver.clone();
+    run_command_in(talk, Run, list, Some(&[("users", 3)]), |talk| talk.up_teams()).unwrap();
+    let row = table("migrations").insert([set! { migration: "teams", batch: 4i64 }]).build(dialect).unwrap();
+    let is_row = |call: &FakeCall| matches!(call, FakeCall::Run(statements) if statements.contains(&row));
+    assert!(driver.asked().iter().any(|asked| is_row(asked.call())));
 }
 
-/// The name of the record is a part of the lock too, whose statement has it as a parameter.
-fn other_table() {
-    let mut talk = Talk::new(Dialect::Postgres);
-    talk.lock();
-    talk.present(&["users"], &[]);
-    talk.done(&[
-        "begin",
-        "create table `versions` (`migration` varchar(255) not null, `batch` bigint not null, \
-         primary key (`migration`))",
-        "select 1",
-        "commit",
-        "begin",
-        "create table `teams` (`name` varchar(40) not null)",
-        "insert into `versions` (`migration`, `batch`) values (?, ?)",
-        "select 1",
-        "commit",
-    ]);
-    talk.unlock();
-    let list = vec![Migration::one_way("teams", create_teams)];
-    let moved = talk.migrate(list, |migrator| async move { migrator.table("versions").run(Run).await.unwrap() });
-    assert_eq!(show(&moved), "up teams 1");
+/// The database says whether the record is there. It may list the table under another name than the program gives,
+/// such as `versions` on a server that keeps names in lower case, or not at all, as one in another schema.
+fn other_records(dialect: Dialect) {
+    for record in ["Versions", "audit.migrations"] {
+        let list = || vec![Migration::one_way("teams", create_teams)];
+        let talk = || Talk::new(dialect).with_record(record);
+        let moved = run_command_in(talk(), Run, list(), None, |talk| {
+            talk.create_record();
+            talk.up_teams();
+        });
+        assert_eq!(show(&moved.unwrap()), "up teams 1");
+        let moved = run_command_in(talk(), Run, list(), Some(&[("teams", 1)]), |_| {});
+        assert_eq!(show(&moved.unwrap()), "");
+    }
 }

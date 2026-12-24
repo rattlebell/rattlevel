@@ -2,7 +2,9 @@
 //! connection back.
 
 use rattlebell__rattlevel_database::driver::{DriverError, FailureKind};
-use rattlebell__rattlevel_database::migrations::{Migration, MigrationCommand, MigrationFault, Steps};
+use rattlebell__rattlevel_database::migrations::{
+    Migration, MigrationCommand, MigrationError, MigrationFault, MigrationMove, StepFault, Steps,
+};
 use rattlebell__rattlevel_database::Database;
 use rattlebell__rattlevel_http::{Error, Result};
 use rattlebell__rattlevel_query::schema::{
@@ -10,7 +12,7 @@ use rattlebell__rattlevel_query::schema::{
 };
 use rattlebell__rattlevel_query::{col, set, sql, table, Columns, Dialect, Row, Value};
 
-use crate::rattlevel_database::migrations::support::{add_number, error_of, show, Talk};
+use crate::rattlevel_database::migrations::support::{add_number, error_of, run_command, show, Talk};
 use crate::rattlevel_database::support::DIALECTS;
 
 pub fn run() {
@@ -31,21 +33,21 @@ pub fn run() {
     table_that_is_missing();
 }
 
-const RUN: MigrationCommand = MigrationCommand::Run;
+type Moved = std::result::Result<Vec<MigrationMove>, MigrationError>;
 
-/// Expects a command that has one migration to run.
-fn begin_command(dialect: Dialect) -> Talk {
-    let mut talk = Talk::new(dialect);
-    talk.lock();
-    talk.present(&["migrations", "users"], &[]);
-    talk
+/// Runs the migrations on a database where none ran yet.
+fn run_all(dialect: Dialect, list: Vec<Migration>, expect: impl FnOnce(&mut Talk)) -> Moved {
+    run_command(dialect, MigrationCommand::Run, list, Some(&[]), expect)
 }
 
-/// Runs the one migration, which fails.
-fn fail(talk: Talk, migration: Migration) -> MigrationFault {
-    let error = talk.migrate(vec![migration], |migrator| async move { error_of(migrator.run(RUN).await) });
+/// What the one migration of this name failed at.
+fn fault_of(outcome: Moved, due: &str) -> StepFault {
+    let error = error_of(outcome);
     assert!(error.moved().is_empty());
-    error.fault().clone()
+    match error.fault() {
+        MigrationFault::Failed { name, fault } if name == due => fault.clone(),
+        other => panic!("{}", other),
+    }
 }
 
 /// Reads rows, and changes them by what it read.
@@ -62,19 +64,16 @@ fn work(dialect: Dialect) {
         steps.work("give each user a name", fill_names);
     }
 
-    let mut talk = begin_command(dialect);
-    talk.begin();
-    let ids = vec![vec![Value::BigInt(1)], vec![Value::BigInt(2)]];
-    talk.rows("select `id` from `users`", &["id"], ids);
-    let update = "update `users` set `name` = ? where `id` = ?";
-    talk.done(&[update, update]);
-    talk.add_row();
-    talk.commit();
-    talk.unlock();
-    let moved = talk.migrate(vec![Migration::one_way("names", up)], |migrator| async move {
-        migrator.run(RUN).await.unwrap()
+    let moved = run_all(dialect, vec![Migration::one_way("names", up)], |talk| {
+        talk.begin();
+        let ids = vec![vec![Value::BigInt(1)], vec![Value::BigInt(2)]];
+        talk.rows("select `id` from `users`", &["id"], ids);
+        let update = "update `users` set `name` = ? where `id` = ?";
+        talk.done(&[update, update]);
+        talk.add_row();
+        talk.commit();
     });
-    assert_eq!(show(&moved), "up names 1");
+    assert_eq!(show(&moved.unwrap()), "up names 1");
 }
 
 fn failed_work(dialect: Dialect) {
@@ -86,13 +85,15 @@ fn failed_work(dialect: Dialect) {
         steps.work("read the names", stumble);
     }
 
-    let mut talk = begin_command(dialect);
-    talk.begin();
-    talk.roll_back();
-    talk.unlock();
-    let fault = fail(talk, Migration::one_way("names", up));
-    assert!(matches!(&fault, MigrationFault::Work { name, .. } if name == "names"));
-    assert_eq!(fault.to_string(), "the migration \"names\" failed: the file with the names is gone");
+    let outcome = run_all(dialect, vec![Migration::one_way("names", up)], |talk| {
+        talk.begin();
+        talk.roll_back();
+    });
+    let text = "the migration \"names\" failed: the file with the names is gone";
+    assert_eq!(outcome.as_ref().unwrap_err().to_string(), text);
+    let fault = fault_of(outcome, "names");
+    assert!(matches!(&fault, StepFault::Work(_)));
+    assert_eq!(format!("{:?}", fault), "failed: the file with the names is gone");
 }
 
 fn change_and_run(steps: &mut Steps) {
@@ -109,24 +110,23 @@ fn expect_change(talk: &mut Talk) {
 }
 
 fn outside_of_a_transaction(dialect: Dialect) {
-    let mut talk = begin_command(dialect);
-    expect_change(&mut talk);
-    talk.done(&["create index concurrently users_rank on users (rank)"]);
-    talk.add_row();
-    talk.unlock();
     let migration = Migration::one_way("rank", change_and_run).outside_transaction();
-    let moved = talk.migrate(vec![migration], |migrator| async move { migrator.run(RUN).await.unwrap() });
-    assert_eq!(show(&moved), "up rank 1");
+    let moved = run_all(dialect, vec![migration], |talk| {
+        expect_change(talk);
+        talk.done(&["create index concurrently users_rank on users (rank)"]);
+        talk.add_row();
+    });
+    assert_eq!(show(&moved.unwrap()), "up rank 1");
 }
 
 /// What ran before the failure stays, and the migration counts as one that did not run.
 fn failure_outside_of_a_transaction(dialect: Dialect) {
-    let mut talk = begin_command(dialect);
-    expect_change(&mut talk);
-    talk.fail("create index concurrently users_rank on users (rank)", FailureKind::Other);
-    talk.unlock();
-    let fault = fail(talk, Migration::one_way("rank", change_and_run).outside_transaction());
-    assert!(matches!(fault, MigrationFault::Statement { .. }));
+    let migration = Migration::one_way("rank", change_and_run).outside_transaction();
+    let outcome = run_all(dialect, vec![migration], |talk| {
+        expect_change(talk);
+        talk.fail("create index concurrently users_rank on users (rank)", FailureKind::Other);
+    });
+    assert!(matches!(fault_of(outcome, "rank"), StepFault::Statement(_)));
 }
 
 fn failed_commit(dialect: Dialect) {
@@ -134,16 +134,15 @@ fn failed_commit(dialect: Dialect) {
         steps.run(sql!("delete from users"));
     }
 
-    let mut talk = begin_command(dialect);
-    talk.begin();
-    talk.done(&["delete from users"]);
-    talk.add_row();
-    talk.driver.reply_to("commit", Err(DriverError::new(FailureKind::SerializationFailure)));
-    talk.commit();
-    talk.roll_back();
-    talk.unlock();
-    let fault = fail(talk, Migration::one_way("empty", up));
-    assert!(matches!(fault, MigrationFault::Statement { .. }));
+    let outcome = run_all(dialect, vec![Migration::one_way("empty", up)], |talk| {
+        talk.begin();
+        talk.done(&["delete from users"]);
+        talk.add_row();
+        talk.driver.reply_to("commit", Err(DriverError::new(FailureKind::SerializationFailure)));
+        talk.commit();
+        talk.roll_back();
+    });
+    assert!(matches!(fault_of(outcome, "empty"), StepFault::Statement(_)));
 }
 
 /// Expects the table to be read and to be built anew by the change, whose own statements are those of
@@ -174,36 +173,34 @@ fn widen_both(steps: &mut Steps) {
 
 /// The foreign keys are off for all of it, the check runs once, and each setting is set back once.
 fn tables_built_anew() {
-    let mut talk = begin_command(Dialect::Sqlite);
-    talk.done(&["pragma foreign_keys = off", "begin immediate"]);
-    expect_rebuild(&mut talk, &widen("users"));
-    expect_rebuild(&mut talk, &widen("teams"));
-    talk.done(&["drop table `logs`", "pragma `foreign_key_check`"]);
-    talk.add_row();
-    talk.done(&["commit", "pragma foreign_keys = on", "pragma legacy_alter_table = off"]);
-    talk.unlock();
-    let list = vec![Migration::one_way("widen", widen_both)];
-    let moved = talk.migrate(list, |migrator| async move { migrator.run(RUN).await.unwrap() });
-    assert_eq!(show(&moved), "up widen 1");
+    let moved = run_all(Dialect::Sqlite, vec![Migration::one_way("widen", widen_both)], |talk| {
+        talk.done(&["pragma foreign_keys = off", "begin immediate"]);
+        expect_rebuild(talk, &widen("users"));
+        expect_rebuild(talk, &widen("teams"));
+        talk.done(&["drop table `logs`", "pragma `foreign_key_check`"]);
+        talk.add_row();
+        talk.done(&["commit", "pragma foreign_keys = on", "pragma legacy_alter_table = off"]);
+    });
+    assert_eq!(show(&moved.unwrap()), "up widen 1");
 }
 
 /// What sets the connection back runs behind the rollback.
 fn failure_of_a_table_built_anew() {
-    let mut talk = begin_command(Dialect::Sqlite);
-    talk.done(&["pragma foreign_keys = off", "begin immediate"]);
-    expect_rebuild(&mut talk, &widen("users"));
-    talk.read_table("teams", None);
-    talk.done(&["rollback", "pragma foreign_keys = on", "pragma legacy_alter_table = off"]);
-    talk.unlock();
-    let fault = fail(talk, Migration::one_way("widen", widen_both));
-    let MigrationFault::UnreadTable { name, table, error } = &fault else {
-        panic!("the table is there");
-    };
-    assert_eq!((name.as_str(), table.as_str(), error), ("widen", "teams", &PresentTableError::Missing));
+    let outcome = run_all(Dialect::Sqlite, vec![Migration::one_way("widen", widen_both)], |talk| {
+        talk.done(&["pragma foreign_keys = off", "begin immediate"]);
+        expect_rebuild(talk, &widen("users"));
+        talk.read_table("teams", None);
+        talk.done(&["rollback", "pragma foreign_keys = on", "pragma legacy_alter_table = off"]);
+    });
     assert_eq!(
-        fault.to_string(),
+        outcome.as_ref().unwrap_err().to_string(),
         "the migration \"widen\" cannot build the table \"teams\" anew: there is no such table"
     );
+    let fault = fault_of(outcome, "widen");
+    let StepFault::UnreadTable { table, error } = &fault else {
+        panic!("the table is there");
+    };
+    assert_eq!((table.as_str(), error), ("teams", &PresentTableError::Missing));
 }
 
 fn drop_logs(steps: &mut Steps) {
@@ -211,22 +208,21 @@ fn drop_logs(steps: &mut Steps) {
 }
 
 fn broken_key() {
-    let mut talk = begin_command(Dialect::Sqlite);
-    talk.done(&["pragma foreign_keys = off", "begin immediate", "drop table `logs`"]);
-    let row = vec![
-        Value::Text("entries".to_string()),
-        Value::BigInt(4711),
-        Value::Text("logs".to_string()),
-        Value::BigInt(0),
-    ];
-    talk.rows("pragma `foreign_key_check`", &["table", "rowid", "parent", "fkid"], vec![row]);
-    talk.done(&["rollback", "pragma foreign_keys = on"]);
-    talk.unlock();
-    let fault = fail(talk, Migration::one_way("logs", drop_logs));
-    assert!(matches!(&fault, MigrationFault::BrokenForeignKey { .. }));
+    let outcome = run_all(Dialect::Sqlite, vec![Migration::one_way("logs", drop_logs)], |talk| {
+        talk.done(&["pragma foreign_keys = off", "begin immediate", "drop table `logs`"]);
+        let row = vec![
+            Value::Text("entries".to_string()),
+            Value::BigInt(4711),
+            Value::Text("logs".to_string()),
+            Value::BigInt(0),
+        ];
+        talk.rows("pragma `foreign_key_check`", &["table", "rowid", "parent", "fkid"], vec![row]);
+        talk.done(&["rollback", "pragma foreign_keys = on"]);
+    });
     // It names no row.
     let text = "the migration \"logs\" leaves a row of \"entries\" that points to none of \"logs\"";
-    assert_eq!(fault.to_string(), text);
+    assert_eq!(outcome.as_ref().unwrap_err().to_string(), text);
+    assert!(matches!(fault_of(outcome, "logs"), StepFault::BrokenForeignKey { .. }));
 }
 
 /// The migration stands by then, so the error counts it among those that ran, and nothing runs behind it.
@@ -235,24 +231,27 @@ fn failure_behind_the_commit() {
         steps.change(create("teams").add(string("name", 40)));
     }
 
-    let mut talk = begin_command(Dialect::Sqlite);
-    talk.done(&["pragma foreign_keys = off", "begin immediate", "drop table `logs`", "pragma `foreign_key_check`"]);
-    talk.add_row();
-    talk.done(&["commit"]);
-    talk.fail("pragma foreign_keys = on", FailureKind::Other);
-    talk.unlock();
     let list = vec![Migration::one_way("logs", drop_logs), Migration::one_way("teams", create_teams)];
-    let error = talk.migrate(list, |migrator| async move { error_of(migrator.run(RUN).await) });
+    let error = error_of(run_all(Dialect::Sqlite, list, |talk| {
+        talk.done(&["pragma foreign_keys = off", "begin immediate", "drop table `logs`"]);
+        talk.done(&["pragma `foreign_key_check`"]);
+        talk.add_row();
+        talk.done(&["commit"]);
+        talk.fail("pragma foreign_keys = on", FailureKind::Other);
+    }));
     assert_eq!(show(error.moved()), "up logs 1");
-    assert!(matches!(error.fault(), MigrationFault::Statement { name, .. } if name == "logs"));
+    assert!(matches!(
+        error.fault(),
+        MigrationFault::Failed { name, fault: StepFault::Statement(_) } if name == "logs"
+    ));
 }
 
 fn failure_of_the_switch() {
-    let mut talk = begin_command(Dialect::Sqlite);
-    talk.fail("pragma foreign_keys = off", FailureKind::Other);
-    talk.done(&["pragma foreign_keys = on"]);
-    talk.unlock();
-    assert!(matches!(fail(talk, Migration::one_way("logs", drop_logs)), MigrationFault::Statement { .. }));
+    let outcome = run_all(Dialect::Sqlite, vec![Migration::one_way("logs", drop_logs)], |talk| {
+        talk.fail("pragma foreign_keys = off", FailureKind::Other);
+        talk.done(&["pragma foreign_keys = on"]);
+    });
+    assert!(matches!(fault_of(outcome, "logs"), StepFault::Statement(_)));
 }
 
 /// Steps before it made no table of this name either.
@@ -261,10 +260,10 @@ fn table_that_is_missing() {
         steps.change(widen("users"));
     }
 
-    let mut talk = begin_command(Dialect::Sqlite);
-    talk.done(&["pragma foreign_keys = off", "begin immediate"]);
-    talk.read_table("users", None);
-    talk.done(&["rollback", "pragma foreign_keys = on"]);
-    talk.unlock();
-    assert!(matches!(fail(talk, Migration::one_way("widen", up)), MigrationFault::UnreadTable { .. }));
+    let outcome = run_all(Dialect::Sqlite, vec![Migration::one_way("widen", up)], |talk| {
+        talk.done(&["pragma foreign_keys = off", "begin immediate"]);
+        talk.read_table("users", None);
+        talk.done(&["rollback", "pragma foreign_keys = on"]);
+    });
+    assert!(matches!(fault_of(outcome, "widen"), StepFault::UnreadTable { .. }));
 }
