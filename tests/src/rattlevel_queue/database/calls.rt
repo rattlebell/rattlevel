@@ -3,29 +3,21 @@
 
 use std::future::Future;
 
-use beasync::Handle;
 use rattlebell__rattlevel_database::driver::{Answer, DriverError};
 use rattlebell__rattlevel_database::{
-    connection_names, ConnectionSettings, Database, DatabaseSettings, Databases, FailureKind, FakeCall, FakeDriver,
+    connection_names, Database, DatabaseSettings, Databases, FailureKind, FakeCall, FakeDriver,
 };
 use rattlebell__rattlevel_query::{Dialect, Parameters, PostgresParameter, Value};
 use rattlebell__rattlevel_queue::{ClaimOrder, DatabaseQueue, KeyLife, NewJob, Pushed, QueueStore};
 
-use crate::database_tests::one_connection;
-use crate::rattlevel_queue::database::support::{
-    at, changed, due_rows, id, job, no_rows, open, order, told, unique_job, DIALECTS,
-};
+use crate::database_tests::{changed, connection, open, with_reports, Reports, DIALECTS};
+use crate::rattlevel_queue::database::support::{due_rows, in_backticks, told};
+use crate::stores::queues::{at, id, ids_of, job, order, unique_job};
 use crate::support::{with_runtime, Output};
 
 const LOOK: &str = "select exists (select * from \"jobs\" where \"queue\" = $1 and \"due_at\" <= $2) as \"exists\"";
 
 const BEGIN: &str = "begin isolation level read committed";
-
-connection_names! {
-    names Connections {
-        Reports = "reports";
-    }
-}
 
 connection_names! {
     names OtherConnections {
@@ -53,7 +45,7 @@ where
     T: FnOnce(DatabaseQueue, Databases) -> F,
 {
     with_runtime(|handle| {
-        let databases = open(&handle, fake);
+        let databases = open(&handle, &Output::new(), DatabaseSettings::new(connection(fake.clone())));
         test(DatabaseQueue::new(databases.clone()), databases)
     })
 }
@@ -104,7 +96,7 @@ fn broken_rows() {
         let rows = due_rows(vec![(1, column, value), (2, "errors", Value::Int(0))]);
         [is_due(), rows, changed(1), changed(0), changed(1)].into_iter().for_each(|reply| fake.reply(reply));
         let claimed = on_store(&fake, |store, _| async move { store.claim(&order(9), at(0)).await.unwrap() });
-        assert_eq!(claimed.iter().map(|job| job.claim.id).collect::<Vec<_>>(), [id(2)], "{}", reason);
+        assert_eq!(ids_of(&claimed), [id(2)], "{}", reason);
         let failed = parameters_of(&fake, "\"failed_at\" = $3");
         let due = format!("the row of the job cannot be read: the column {}", reason);
         assert!(failed[0][3] == PostgresParameter::Text(due), "{}", reason);
@@ -128,7 +120,7 @@ fn only_broken_rows() {
 fn bounded_claims() {
     for (limit, max_payload, due) in [(10, 1_000, 10), (5_000, 1_000, 1_000), (100, 1 << 20, 32), (9, u32::MAX, 1)] {
         let fake = FakeDriver::new(Dialect::Postgres);
-        [is_due(), no_rows()].into_iter().for_each(|reply| fake.reply(reply));
+        [is_due(), changed(0)].into_iter().for_each(|reply| fake.reply(reply));
         let order = ClaimOrder { limit, max_payload, ..order(9) };
         on_claimed_nothing(&fake, order);
         assert!(parameters_of(&fake, "skip locked")[0][4] == PostgresParameter::Int8(due), "{}", limit);
@@ -156,19 +148,12 @@ fn large_pushes() {
     assert_eq!(fake.texts().first().map(String::as_str), Some("begin"));
 }
 
-/// The databases with the other driver as their connection `Reports`.
-fn open_two(handle: &Handle, main: &FakeDriver, reports: &FakeDriver) -> Databases {
-    let connection = |fake: &FakeDriver| ConnectionSettings::new(fake.clone()).limits(one_connection());
-    let settings = DatabaseSettings::new(connection(main)).names::<Connections>();
-    let settings = settings.connection(Reports, connection(reports));
-    Databases::open(handle, &Output::new().logger().log(), settings).unwrap()
-}
-
 fn on_another_connection() {
     let (main, reports) = (FakeDriver::new(Dialect::Postgres), FakeDriver::new(Dialect::Postgres));
     reports.reply(changed(1));
     with_runtime(|handle| {
-        let databases = open_two(&handle, &main, &reports);
+        let settings = with_reports(connection(main.clone()), connection(reports.clone()));
+        let databases = open(&handle, &Output::new(), settings);
         async move { ask_each_connection(&databases).await }
     });
     assert_eq!((main.texts().len(), reports.texts().len()), (0, 1));
@@ -233,8 +218,7 @@ fn after_a_deadlock() {
 /// Claims from an empty queue until one of them asks for the ended keys, for which `replies` stand ready.
 fn claim_until_cleanup(dialect: Dialect, keys: Vec<usize>) -> FakeDriver {
     let fake = FakeDriver::new(dialect);
-    let look = LOOK.replace('"', if dialect == Dialect::Postgres { "\"" } else { "`" });
-    let look = if dialect == Dialect::Postgres { look } else { look.replace("$1", "?").replace("$2", "?") };
+    let look = if dialect == Dialect::Postgres { LOOK.to_string() } else { in_backticks(&[LOOK]) };
     for count in keys {
         let rows = (0..count).map(|key| vec![Value::BigInt(key as i64)]).collect();
         fake.reply(Ok(Answer::of_rows(&["key"], rows).unwrap()));
