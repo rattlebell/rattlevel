@@ -1,0 +1,171 @@
+//! What the tests on a server share: databases over its driver, and a second pool that watches the server beside them.
+
+use std::future::{pending, Future};
+
+use beasync::{race, Either, Handle};
+use rattlebell__rattlevel_database::driver::DriverError;
+use rattlebell__rattlevel_database::{
+    CallEvent, ConnectionSettings, Database, DatabaseError, DatabaseSettings, Databases, TakeError,
+};
+use rattlebell__rattlevel_query::schema::Change;
+
+use crate::database_tests::server::{open, ConnectionNeeds, TestServer};
+use crate::database_tests::{one_connection, raw};
+use crate::support::{cut, soon, until_async, with_runtime, Output, Steps};
+
+/// The database of the tests that need none of their own. It is made anew before the first of them.
+pub const DATABASE: &str = "rattlevel";
+
+/// The databases that a test is about.
+pub struct Bench {
+    pub handle: Handle,
+    pub output: Output,
+    pub databases: Databases,
+    /// The text of each statement that ran over them, once it was over.
+    pub heard: Steps,
+    pub server: TestServer,
+    /// Has connections of its own, so that it sees what the others leave at the server.
+    watcher: Database,
+}
+
+/// Runs the test over the database of the tests.
+pub fn on_bench<F: Future, T: FnOnce(Bench) -> F>(server: &TestServer, test: T) -> F::Output {
+    on_bench_with(server, ConnectionNeeds::of(DATABASE), test)
+}
+
+/// The same with a pool of one.
+pub fn on_one_connection<F: Future, T: FnOnce(Bench) -> F>(server: &TestServer, test: T) -> F::Output {
+    on_bench_with(server, ConnectionNeeds { limits: one_connection(), ..ConnectionNeeds::of(DATABASE) }, test)
+}
+
+/// The same with connections as the test needs them, which can be to another database.
+pub fn on_bench_with<F, T>(server: &TestServer, needs: ConnectionNeeds, test: T) -> F::Output
+where
+    F: Future,
+    T: FnOnce(Bench) -> F,
+{
+    with_runtime(|handle| {
+        let connection = server.connection(&handle, &needs);
+        test(Bench::open(handle, server, &needs.database, connection))
+    })
+}
+
+impl Bench {
+    /// The bench over a connection to the database that a driver made itself, for what no `ConnectionNeeds` says.
+    pub fn open(handle: Handle, server: &TestServer, database: &str, connection: ConnectionSettings) -> Bench {
+        let output = Output::new();
+        let heard = Steps::new();
+        let hearing = heard.clone();
+        let hear = move |event: &CallEvent<'_>| event.texts().iter().for_each(|text| hearing.add(text));
+        let databases = open(&handle, &output, DatabaseSettings::new(connection).on_call(hear));
+        let watching = server.connection(&handle, &ConnectionNeeds::of(database));
+        let watcher = open(&handle, &output, DatabaseSettings::new(watching)).database();
+        Bench { handle, output, databases, heard, server: server.clone(), watcher }
+    }
+
+    pub fn database(&self) -> Database {
+        self.databases.database()
+    }
+
+    /// Makes a change of the schema, a statement after the other, each of which has to go well.
+    pub async fn change(&self, change: &impl Change) {
+        let database = self.database();
+        for statement in change.build(database.dialect()).unwrap().statements() {
+            database.run(statement).await.unwrap_or_else(|error| panic!("{}", error));
+        }
+    }
+
+    /// Runs a statement of the test that has to go well.
+    pub async fn run(&self, text: &str) -> u64 {
+        run(&self.database(), text).await
+    }
+
+    /// The one text that a statement of the test answers.
+    pub async fn ask(&self, text: &str) -> String {
+        ask(&self.database(), text).await
+    }
+
+    /// Runs a statement beside those of the test.
+    pub async fn intervene(&self, text: &str) -> u64 {
+        run(&self.watcher, text).await
+    }
+
+    /// The one text that a statement beside those of the test answers.
+    pub async fn look(&self, text: &str) -> String {
+        ask(&self.watcher, text).await
+    }
+
+    /// Waits until the condition holds at the server.
+    pub async fn until(&self, what: &str, condition: &str) {
+        let question = raw(&["select ", condition].concat());
+        let holds = || async { self.watcher.value::<bool>(&question).await.unwrap() == Some(true) };
+        until_async(&self.handle, what, holds).await
+    }
+
+    /// Whether the server runs the statement now.
+    pub async fn is_active(&self, text: &str) -> bool {
+        self.watcher.exists(&(self.server.running)(text)).await.unwrap()
+    }
+
+    /// Waits until the server runs the statement, and gives the number of its connection.
+    pub async fn until_active(&self, text: &str) -> i64 {
+        until_async(&self.handle, "the statement at the server", || self.is_active(text)).await;
+        self.watcher.value(&(self.server.running)(text)).await.unwrap().unwrap()
+    }
+
+    /// Waits until the server no longer runs the statement.
+    pub async fn until_over(&self, text: &str) {
+        let is_over = || async { !self.is_active(text).await };
+        until_async(&self.handle, "the end of the statement at the server", is_over).await
+    }
+
+    /// The number by which the server knows the connection.
+    pub async fn number_of(&self, database: &Database) -> i64 {
+        database.value(&raw(self.server.own_number)).await.unwrap().unwrap()
+    }
+
+    /// Runs the call until the server runs the statement, and drops it there.
+    pub async fn cut(&self, text: &str, call: impl Future) {
+        cut(call, self.until_active(text)).await
+    }
+
+    /// What the call gives, whose statement somebody else ends at the server.
+    pub async fn end_statement<F: Future>(&self, text: &str, call: F) -> F::Output {
+        self.end_by(self.server.end_statement, text, call).await
+    }
+
+    /// What the call gives, whose connection somebody else ends at the server while it runs the statement.
+    pub async fn end_connection<F: Future>(&self, text: &str, call: F) -> F::Output {
+        self.end_by(self.server.end_connection, text, call).await
+    }
+
+    /// What the call gives, against whose connection the command runs once the server runs the statement.
+    async fn end_by<F: Future>(&self, command: &str, text: &str, call: F) -> F::Output {
+        let ending = async {
+            let number = self.until_active(text).await;
+            self.intervene(&command.replace("{}", &number.to_string())).await;
+            pending::<()>().await
+        };
+        match race(soon(&self.handle, "the end of the statement", call), ending).await {
+            Either::First(outcome) => outcome,
+            Either::Second(()) => unreachable!(),
+        }
+    }
+}
+
+pub async fn run(database: &Database, text: &str) -> u64 {
+    database.run(&raw(text)).await.unwrap_or_else(|error| panic!("{}", error))
+}
+
+pub async fn ask(database: &Database, text: &str) -> String {
+    database.value(&raw(text)).await.unwrap_or_else(|error| panic!("{}", error)).unwrap()
+}
+
+/// What the driver says of a call that failed.
+pub fn driver_error<T>(outcome: Result<T, DatabaseError>) -> DriverError {
+    match outcome.err().unwrap() {
+        DatabaseError::Statement { error, .. }
+        | DatabaseError::NoConnection { cause: TakeError::Open(error), .. } => error,
+        other => panic!("{}", other),
+    }
+}
