@@ -193,8 +193,9 @@ let state = queue.batch(id).await?; // Some(BatchState { total: 20, open: 13, fa
   belongs to no batch.
 - **The first failure cancels a batch**, unless it has `allow_failures()`. With that, `then` waits until each failed job
   was run again and is done.
-- **`queue.cancel_batch(id)`** lets no job of the batch begin any more, and those that wait leave the store. One that
-  runs goes on, so a long one looks at `queue.batch(id)` now and then.
+- **`queue.cancel_batch(id)`** lets no job of the batch begin any more. One that runs goes on, so a long one looks at
+  `queue.batch(id)` now and then. Those that wait leave the store, and the `total`, once a worker meets them. So the
+  batch ends, and `at_end` starts, only where a worker takes the jobs of their queues.
 - **A job adds others to its batch** by `Attempt::batch()` and `queue.add_to_batch(id, jobs)`. The batch has not ended as
   long as that job runs, but it may be cancelled, which is an `Err`. Where the job runs twice, it adds them twice,
   unless each has a `unique_for` key.
@@ -202,7 +203,12 @@ let state = queue.batch(id).await?; // Some(BatchState { total: 20, open: 13, fa
   of what came before: a job that has a result writes it where the next one finds it.
 - What follows a job, or a batch, has to fit into `max_payload` together. It cannot be unique, and nothing can follow
   it.
-- **An ended batch stays** until `queue.prune_batches(before)` or `queue:prune-batches` deletes it.
+- **With an id of `queue.draw_batch_id()?`**, by `Batch::id`, a batch whose dispatch gave an `Err` can be dispatched
+  again, as a job can.
+- In a transaction, by `queue.with(&database)`, a cancel or a dispatch into a batch that is there holds up the ends of
+  its jobs until the commit. So keep such a transaction short.
+- **An ended batch stays** until `queue.prune_batches(before)` or `queue:prune-batches` deletes it, which belongs into
+  the schedule.
 
 ## Queues and connections
 
@@ -450,15 +456,21 @@ Jobs::new().on(send_invoice).join(rattlevel_mail::jobs())
   twice: a job whose id is there already counts as written.
 - **A job has one time at which it is due.** While it runs, that is the end of its lease. So the job of a worker that
   died comes again by itself, and no store sweeps.
-- **A store decides nothing.** The worker says by an `End` what becomes of a job, with the counts that hold then. Each
-  write names the token of the claim, and changes nothing where the job belongs to another one by then.
+- **The worker decides.** It says by an `End` what becomes of a job, with the counts that hold then, and a store departs
+  from it in the two cases of `Ended` alone. Each write names the token of the claim, and changes nothing where the job
+  belongs to another one by then.
+- **The end of a job is one step with all that it brings**: its key is free, what follows starts, and its batch counts
+  it. A store in a server of its own does that there, such as by a script that reads `Followers`, which are JSON of a
+  bounded size.
+- `hold_queue_store` in `tests/src/stores` of this repository holds a store to all of it.
 - `within` gives the same store in the transaction of a `Database`, for one that lives there. Any other leaves it out.
 - `wait` is a pause unless a store knows better, such as by a list of Redis that wakes who waits.
 - A payload in a store may come from anybody: `ClaimOrder::max_payload` says how much of one to give.
 
-`Queue`, `QueueSettings`, `Jobs`, `JobHandler`, `Queued`, `Worker`, `Dispatch`, `Schedule`, `Entry`, `Scheduler`, the
-stores, and `TestClock` hold closures, connections, an error, or what a test changes, so they are no values and have
-neither a comparison nor a `Debug`. The `Debug` of `NewJob` and `ClaimedJob` shows the payload, so neither belongs into a log.
+`Queue`, `QueueSettings`, `Jobs`, `JobHandler`, `Queued`, `Worker`, `Dispatch`, `Batch`, `Schedule`, `Entry`,
+`Scheduler`, the stores, and `TestClock` hold closures, connections, an error, or what a test changes, so they are no
+values and have neither a comparison nor a `Debug`. The `Debug` of `NewJob`, `ClaimedJob`, and `Follower` shows the
+payload, so none of them belongs into a log.
 
 ## The tables
 
