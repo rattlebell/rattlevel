@@ -8,3 +8,4 @@ What changed for a user of `rattlebell__rattlevel_database` in each release, the
 
 - add the package rattlebell__rattlevel_database (#47)
 - add migrations, seeders, the lists of pages, and the rules unique and exists (#48)
+- add models: structs that are rows of a table, with typed columns, scopes, soft deletes, and encrypted values (#56)

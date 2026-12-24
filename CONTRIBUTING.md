@@ -224,6 +224,18 @@ leaves a crate undecided, and so fails, at forms that `bell build` takes. `rattl
   same holds for a closure with an `async` block that uses no type parameter: put it into a function without any.
 - **A `{:?}` of references inside of references in an `async` block**, such as a `&[(&str, &str)]`: "no proof can be
   generated yet for a call that needs a bound between lifetimes". Print a text.
+- **A method without IO that carries a bound whose trait has an impl with IO**, such as a `filter` of a query beside a
+  bound on what the query loads: "the function around this uses" the method of that impl, "which may do any IO", though
+  `filter` calls none. Put such methods into an `impl` block without the bound, as the methods of `ModelQuery` in
+  `rattlevel_database` that only build stand apart from those that ask.
+- **A closure handed to `transaction` inside a provided generic method of a trait**: "compiler bug: the proof generated
+  for" the method "doesn't check, unless it needs a larger `--max-type-depth`". Let the method call a free `async fn`
+  that takes `begin`, and then `commit` or `roll_back`, as `models/model/write.rt` of `rattlevel_database` does with
+  `end_by`, which chooses between the two.
+- **An `async fn extract` in an impl over two type parameters that each name a model by an associated type**, such as
+  `P: PathModel` and `C: PathModel`: it stays undecided, and its log begins "compared part by part, the two types first
+  differ where one has `RattleDescriptions.Function.lasts_the_call`". Bound the parameters by the models themselves, as
+  `P: Model` and `C: Model`.
 
 Where the verified build takes a part in no form, leave the part out and say so in the README of the package. No rule is
 loosened for it.
