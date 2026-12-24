@@ -14,6 +14,21 @@
 //!
 //! Any other text is a fault. A fault names the field and the kinds, and holds no text that was read. What a
 //! `Deserialize` written by hand says with `Error::custom` is given on as it is, to a client too, so it names no value.
+//!
+//! The name of a field can nest it, by a key in brackets after its own:
+//!
+//! - `address[city]` is the member `city` of the field `address`, for a struct or a map,
+//! - `items[0][price]` is a member of an element of `items`. Digits alone make a list, in the order of the numbers,
+//!   of which some may be left out, so the third row of a page whose second one was deleted is the second element,
+//! - `tags[]` is one more element of `tags`, as `tags` itself is where it stands several times.
+//!
+//! A bracket that opens nothing or closes nothing makes no key: such a name stands for itself, whole.
+//!
+//! A name that stands several times is a list in the order of its texts, and a fault where the type asks for one value.
+//! A name that does not stand is missing. So a list that may be empty and a box that may stay unchecked, which a
+//! browser does not send, need `#[serialize(default)]` in a type with a `Deserialize`, and an `or` in one of `input!`.
+//! Names that contradict each other, as `a` beside `a[b]`, are a fault, and so is one with more than 32 keys in
+//! brackets.
 
 use std::collections::BTreeMap;
 use std::vec::IntoIter;
@@ -21,26 +36,19 @@ use std::vec::IntoIter;
 use rattlebell__serialize::{Deserialize, Error, Kind, Node, Source};
 use rattlebell__url::form_encode;
 
+use crate::text_form::parse_digits;
+use crate::upload::Upload;
+
+/// The most keys in one name.
+const MAX_NESTING: usize = 32;
+
 /// The value of one text.
 ///
 /// ```
 /// let port: u16 = read_text("8080")?;
 /// ```
 pub fn read_text<T: Deserialize>(text: &str) -> Result<T, Error> {
-    T::deserialize(Field::Text(text.to_string()))
-}
-
-/// The value of named texts, such as the fields of a form: a struct by the names of its fields, or a map.
-///
-/// A name that stands several times is a list in the order of its texts, and a fault where the type asks for one value.
-/// A name that does not stand is missing, so a list that may be empty and a box that may stay unchecked, which a
-/// browser does not send, need `#[serialize(default)]`.
-pub fn read_pairs<T: Deserialize>(pairs: Vec<(String, String)>) -> Result<T, Error> {
-    let mut texts_of: BTreeMap<String, Vec<String>> = BTreeMap::new();
-    for (name, text) in pairs {
-        texts_of.entry(name).or_default().push(text);
-    }
-    T::deserialize(Field::Fields(texts_of.into_iter().map(|(name, texts)| (name, Field::of(texts))).collect()))
+    T::deserialize(FieldView::Text(text))
 }
 
 /// The pairs as a query or the body of a form, each name and text encoded.
@@ -55,63 +63,187 @@ pub(crate) fn encode_pairs(pairs: &[(&str, &str)]) -> String {
 /// `None` stands for an optional parameter that the path does not have. It is a field that is not there, and in a tuple
 /// or alone it is null.
 pub fn read_params<T: Deserialize>(params: &[(String, Option<String>)]) -> Result<T, Error> {
-    let read = |text: &Option<String>| text.clone().map_or(Field::Absent, Field::Text);
-    T::deserialize(Field::Parameters(params.iter().map(|(name, text)| (name.clone(), read(text))).collect()))
+    T::deserialize(FieldView::Params(params))
 }
 
-enum Field {
+/// The fields of a query or a form by their names, those with a key in brackets below the name they start with.
+pub(crate) struct FieldTree {
+    fields: BTreeMap<String, Entry>,
+}
+
+/// What stands under one name.
+enum Entry {
+    Text(String),
+    File(Upload),
+    /// The entries of a name that stands several times, or with `[]`.
+    List(Vec<Entry>),
+    /// The entries below the keys in brackets.
+    Keyed(BTreeMap<String, Entry>),
+}
+
+/// A pair of brackets behind a name.
+enum Bracket<'a> {
+    /// `[]`.
+    Next,
+    /// `[key]`.
+    Key(&'a str),
+}
+
+impl FieldTree {
+    pub(crate) fn new() -> FieldTree {
+        FieldTree { fields: BTreeMap::new() }
+    }
+
+    /// Adds a text under its name. The fault is one of the names.
+    pub(crate) fn add_text(&mut self, name: &str, text: String) -> Result<(), Error> {
+        self.add(name, Entry::Text(text))
+    }
+
+    /// Adds a file under its name. The fault is one of the names.
+    pub(crate) fn add_file(&mut self, name: &str, file: Upload) -> Result<(), Error> {
+        self.add(name, Entry::File(file))
+    }
+
+    /// The tree as a source of values.
+    pub(crate) fn view(&self) -> FieldView<'_> {
+        FieldView::Keyed(&self.fields)
+    }
+
+    fn add(&mut self, name: &str, leaf: Entry) -> Result<(), Error> {
+        let (name, brackets) = split_name(name)?;
+        let standing = self.fields.remove(name);
+        let Some(grown) = grow(standing, &brackets, leaf) else {
+            return Err(Error::custom("the names of the fields contradict each other"));
+        };
+        self.fields.insert(name.to_string(), grown);
+        Ok(())
+    }
+}
+
+/// The entry that stands under a name with one more leaf below the brackets, or `None` where the name was used in
+/// another way before. It calls itself once for each bracket, of which `split_name` lets `MAX_NESTING` through.
+fn grow(standing: Option<Entry>, brackets: &[Bracket<'_>], leaf: Entry) -> Option<Entry> {
+    let (bracket, inner) = match brackets.split_first() {
+        Some((bracket, inner)) => (bracket, inner),
+        // The name once more is one more element, as with `[]`.
+        None if standing.is_some() => (&Bracket::Next, brackets),
+        None => return Some(leaf),
+    };
+    match (bracket, standing) {
+        (Bracket::Key(key), None) => Some(Entry::Keyed(BTreeMap::from([(key.to_string(), grow(None, inner, leaf)?)]))),
+        (Bracket::Key(key), Some(Entry::Keyed(mut entries))) => {
+            let below = entries.remove(*key);
+            entries.insert(key.to_string(), grow(below, inner, leaf)?);
+            Some(Entry::Keyed(entries))
+        }
+        (Bracket::Next, None) => Some(Entry::List(vec![grow(None, inner, leaf)?])),
+        (Bracket::Next, Some(Entry::List(mut entries))) => {
+            entries.push(grow(None, inner, leaf)?);
+            Some(Entry::List(entries))
+        }
+        (Bracket::Next, Some(first @ (Entry::Text(_) | Entry::File(_)))) => {
+            Some(Entry::List(vec![first, grow(None, inner, leaf)?]))
+        }
+        (Bracket::Key(_), Some(_)) | (Bracket::Next, Some(Entry::Keyed(_))) => None,
+    }
+}
+
+/// A name apart from the brackets behind it, or the whole of one whose brackets do not close or hold more than keys.
+/// More than `MAX_NESTING` of them are a fault.
+fn split_name(whole: &str) -> Result<(&str, Vec<Bracket<'_>>), Error> {
+    let start = whole.find('[').unwrap_or(whole.len());
+    let (name, mut rest) = whole.split_at(start);
+    let mut brackets = Vec::new();
+    if name.is_empty() {
+        return Ok((whole, brackets));
+    }
+    while !rest.is_empty() {
+        let inside = rest.strip_prefix('[').and_then(|rest| rest.split_once(']'));
+        let Some((key, after)) = inside.filter(|inside| !inside.0.contains('[')) else {
+            return Ok((whole, Vec::new()));
+        };
+        if brackets.len() == MAX_NESTING {
+            return Err(Error::custom(&format!("the name of a field nests deeper than {}", MAX_NESTING)));
+        }
+        brackets.push(if key.is_empty() { Bracket::Next } else { Bracket::Key(key) });
+        rest = after;
+    }
+    Ok((name, brackets))
+}
+
+/// Texts and files as a source of values, which a type reads itself from.
+#[derive(Clone, Copy)]
+pub(crate) enum FieldView<'a> {
     /// A parameter that the path does not have.
     Absent,
-    Text(String),
-    /// An element of a list. It is no list itself, since a type that nests itself in lists would read it without end.
-    Item(String),
-    /// The texts of a name that stands several times.
-    Texts(Vec<String>),
-    Fields(Vec<(String, Field)>),
-    Parameters(Vec<(String, Field)>),
+    Text(&'a str),
+    File(&'a Upload),
+    /// An element of a list that is a text. It is no list itself, since a type that nests itself in lists would read it
+    /// without end.
+    TextItem(&'a str),
+    /// The same for a file.
+    FileItem(&'a Upload),
+    List(&'a [Entry]),
+    Keyed(&'a BTreeMap<String, Entry>),
+    /// The parameters of a path.
+    Params(&'a [(String, Option<String>)]),
 }
 
-impl Field {
-    fn of(mut texts: Vec<String>) -> Field {
-        match (texts.pop(), texts.is_empty()) {
-            (Some(text), true) => Field::Text(text),
-            (Some(text), false) => {
-                texts.push(text);
-                Field::Texts(texts)
-            }
-            (None, _) => Field::Absent,
+impl<'a> FieldView<'a> {
+    fn of(entry: &'a Entry) -> FieldView<'a> {
+        match entry {
+            Entry::Text(text) => FieldView::Text(text),
+            Entry::File(file) => FieldView::File(file),
+            Entry::List(entries) => FieldView::List(entries),
+            Entry::Keyed(entries) => FieldView::Keyed(entries),
+        }
+    }
+
+    fn of_param(text: &'a Option<String>) -> FieldView<'a> {
+        text.as_deref().map_or(FieldView::Absent, FieldView::Text)
+    }
+
+    /// The same as an element of a list.
+    fn as_item(self) -> FieldView<'a> {
+        match self {
+            FieldView::Text(text) => FieldView::TextItem(text),
+            FieldView::File(file) => FieldView::FileItem(file),
+            other => other,
         }
     }
 }
 
-impl Source for Field {
-    type Text = String;
-    type Items = IntoIter<Field>;
-    type Members = IntoIter<(String, Field)>;
+impl<'a> Source for FieldView<'a> {
+    type Text = &'a str;
+    type Items = IntoIter<FieldView<'a>>;
+    type Members = IntoIter<(&'a str, FieldView<'a>)>;
 
     fn is_null(&self) -> bool {
         match self {
-            Field::Absent => true,
-            Field::Text(text) | Field::Item(text) => text.is_empty(),
-            Field::Parameters(parameters) => matches!(parameters.as_slice(), [(_, Field::Absent)]),
-            Field::Texts(_) | Field::Fields(_) => false,
+            FieldView::Absent => true,
+            FieldView::Text(text) | FieldView::TextItem(text) => text.is_empty(),
+            FieldView::Params(params) => matches!(params, [(_, None)]),
+            FieldView::File(_) | FieldView::FileItem(_) | FieldView::List(_) | FieldView::Keyed(_) => false,
         }
     }
 
-    fn into_node(self, wanted: Kind) -> Node<Field> {
+    fn into_node(self, wanted: Kind) -> Node<FieldView<'a>> {
         match self {
-            Field::Absent => Node::Null,
-            Field::Text(text) if wanted == Kind::List => Node::List(to_items(vec![text])),
-            Field::Text(text) | Field::Item(text) => open_text(text, wanted),
-            Field::Texts(texts) => Node::List(to_items(texts)),
-            Field::Fields(fields) => Node::Map(fields.into_iter()),
-            Field::Parameters(parameters) => open_parameters(parameters, wanted),
+            FieldView::Absent => Node::Null,
+            FieldView::Text(_) | FieldView::File(_) if wanted == Kind::List => to_list(vec![self]),
+            FieldView::Text(text) | FieldView::TextItem(text) => open_text(text, wanted),
+            // A file is no kind of a value. So a type that asks for one gets another, which it refuses.
+            FieldView::File(_) | FieldView::FileItem(_) if wanted == Kind::Map => to_list(Vec::new()),
+            FieldView::File(_) | FieldView::FileItem(_) => to_map(Vec::new()),
+            FieldView::List(entries) => to_list(entries.iter().map(FieldView::of).collect()),
+            FieldView::Keyed(entries) => open_keyed(entries, wanted),
+            FieldView::Params(params) => open_params(params, wanted),
         }
     }
 }
 
 /// A text that is not of the kind stays a text, which the type then refuses by the two kinds.
-fn open_text(text: String, wanted: Kind) -> Node<Field> {
+fn open_text(text: &str, wanted: Kind) -> Node<FieldView<'_>> {
     match wanted {
         Kind::Text => Node::Text(text),
         _ if text.is_empty() => Node::Null,
@@ -120,7 +252,7 @@ fn open_text(text: String, wanted: Kind) -> Node<Field> {
             Ok(number) if number.is_finite() => Node::Float(number),
             _ => Node::Text(text),
         },
-        Kind::Bool => match text.as_str() {
+        Kind::Bool => match text {
             "true" | "1" | "on" => Node::Bool(true),
             "false" | "0" | "off" => Node::Bool(false),
             _ => Node::Text(text),
@@ -129,27 +261,35 @@ fn open_text(text: String, wanted: Kind) -> Node<Field> {
     }
 }
 
-fn open_parameters(mut parameters: Vec<(String, Field)>, wanted: Kind) -> Node<Field> {
-    match wanted {
-        Kind::List => {
-            let fields: Vec<Field> = parameters.into_iter().map(|parameter| parameter.1).collect();
-            Node::List(fields.into_iter())
+/// A list where the type asks for one and each key is a number, else a map.
+fn open_keyed(entries: &BTreeMap<String, Entry>, wanted: Kind) -> Node<FieldView<'_>> {
+    let numbered: Option<Vec<(u64, &Entry)>> = match wanted {
+        Kind::List => entries.iter().map(|(key, entry)| Some((parse_digits::<u64>(key)?, entry))).collect(),
+        _ => None,
+    };
+    match numbered {
+        Some(mut numbered) => {
+            numbered.sort_by_key(|entry| entry.0);
+            to_list(numbered.into_iter().map(|entry| FieldView::of(entry.1)).collect())
         }
-        Kind::Map => {
-            parameters.retain(|parameter| !matches!(parameter.1, Field::Absent));
-            Node::Map(parameters.into_iter())
-        }
-        _ => match (parameters.pop(), parameters.is_empty()) {
-            (Some((_, field)), true) => field.into_node(wanted),
-            (last, _) => {
-                parameters.extend(last);
-                Node::Map(parameters.into_iter())
-            }
-        },
+        None => to_map(entries.iter().map(|(key, entry)| (key.as_str(), FieldView::of(entry))).collect()),
     }
 }
 
-fn to_items(texts: Vec<String>) -> IntoIter<Field> {
-    let fields: Vec<Field> = texts.into_iter().map(Field::Item).collect();
-    fields.into_iter()
+fn open_params(params: &[(String, Option<String>)], wanted: Kind) -> Node<FieldView<'_>> {
+    let named = params.iter().map(|(name, text)| (name.as_str(), FieldView::of_param(text)));
+    match (wanted, params) {
+        (Kind::List, _) => Node::List(named.map(|param| param.1).collect::<Vec<_>>().into_iter()),
+        (Kind::Map, _) => to_map(named.filter(|param| !matches!(param.1, FieldView::Absent)).collect()),
+        (_, [(_, text)]) => FieldView::of_param(text).into_node(wanted),
+        _ => to_map(named.collect()),
+    }
+}
+
+fn to_list(entries: Vec<FieldView<'_>>) -> Node<FieldView<'_>> {
+    Node::List(entries.into_iter().map(FieldView::as_item).collect::<Vec<_>>().into_iter())
+}
+
+fn to_map<'a>(members: Vec<(&'a str, FieldView<'a>)>) -> Node<FieldView<'a>> {
+    Node::Map(members.into_iter())
 }
