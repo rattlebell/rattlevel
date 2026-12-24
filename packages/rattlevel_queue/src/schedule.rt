@@ -17,9 +17,9 @@ use crate::times::Times;
 /// Entry::dispatch("weekly-report", Times::weekly_on(Weekday::Monday, 8, 0), || SendReport { week: 1 })
 /// ```
 ///
-/// A run that is missed does not come later: where no scheduler runs at its time, or one was held up over several
-/// times, the last of which it runs. So an entry does what is to do by then, and not what one time stands for. What
-/// has to happen after all is a job, which waits in its store.
+/// A time at which no scheduler runs is missed and does not come later, and one that was held up over several times
+/// runs the last of them alone. So an entry does what is to do by then, and not what one time stands for. What has to
+/// happen after all is a job, which waits in its store.
 pub struct Entry {
     pub(crate) name: &'static str,
     pub(crate) times: Times,
@@ -27,16 +27,19 @@ pub struct Entry {
     pub(crate) zone: Option<TimeZone>,
     pub(crate) conditions: Vec<ServiceWork<bool>>,
     pub(crate) act: Act,
-    /// How it gets to the locks, for one that needs them, so that no other asks for a service that nobody registered.
-    pub(crate) locks: Option<ServiceWork<Locks>>,
-    pub(crate) is_without_overlap: bool,
-    pub(crate) is_on_one_server: bool,
 }
 
 /// What an entry does.
 pub(crate) enum Act {
-    Call(ServiceWork<()>),
-    Dispatch(Box<dyn Fn() -> Dispatch + Send + Sync>),
+    /// It calls the function. Each promise beside it brings its own way to the locks it rests on, so that an entry
+    /// without one asks for no service that nobody registered.
+    Call {
+        work: ServiceWork<()>,
+        on_one_server: Option<ServiceWork<Locks>>,
+        without_overlap: Option<ServiceWork<Locks>>,
+    },
+    /// It dispatches the job. The start refuses one that is to run without overlap.
+    Dispatch { make: Box<dyn Fn() -> Dispatch + Send + Sync>, is_without_overlap: bool },
 }
 
 impl Entry {
@@ -51,7 +54,8 @@ impl Entry {
         Args: ServiceArguments,
         F: AsyncFunction<Args, Output = Result<()>>,
     {
-        Entry::new(name, times, Act::Call(ServiceWork::new(name.to_string(), function)))
+        let work = ServiceWork::new(name.to_string(), function);
+        Entry::new(name, times, Act::Call { work, on_one_server: None, without_overlap: None })
     }
 
     /// Dispatches the job that the function gives, at the times. However many servers run the schedule, there is one job
@@ -62,14 +66,13 @@ impl Entry {
         times: Times,
         make: impl Fn() -> J + Send + Sync + 'static,
     ) -> Entry {
-        Entry::new(name, times, Act::Dispatch(Box::new(move || Dispatch::of(make()))))
+        let make = Box::new(move || Dispatch::of(make()));
+        Entry::new(name, times, Act::Dispatch { make, is_without_overlap: false })
     }
 
     #[unconfined]
     fn new(name: &'static str, times: Times, act: Act) -> Entry {
-        let conditions = Vec::new();
-        let (is_without_overlap, is_on_one_server) = (false, false);
-        Entry { name, times, zone: None, conditions, act, locks: None, is_without_overlap, is_on_one_server }
+        Entry { name, times, zone: None, conditions: Vec::new(), act }
     }
 
     /// Its times are those of a clock in the zone, in place of that of the schedule.
@@ -90,24 +93,27 @@ impl Entry {
     }
 
     /// It does not begin while its run before still goes on, on this server or another one. For this it takes the
-    /// service `Locks`. Of a job that an entry dispatches, the middleware `NoOverlap` says the same.
+    /// service `Locks`.
+    ///
+    /// The scheduler does not see the end of a job, so on an entry that dispatches one this is a fault of the start.
+    /// The handler of that job runs its work under `Locks::run` instead.
     #[unconfined]
     pub fn without_overlap(mut self) -> Entry {
-        self.is_without_overlap = true;
-        self.with_locks()
+        match &mut self.act {
+            Act::Call { without_overlap, .. } => *without_overlap = Some(way_to_locks(self.name)),
+            Act::Dispatch { is_without_overlap, .. } => *is_without_overlap = true,
+        }
+        self
     }
 
     /// Of the servers that run the schedule one alone calls the function at each time. For this it takes the service
-    /// `Locks`, whose store has to be one that these servers share. A job is dispatched once without it.
+    /// `Locks`, whose store has to be one that these servers share. A job is dispatched once for each time anyway, so
+    /// on an entry that dispatches one this changes nothing and takes nothing.
     #[unconfined]
     pub fn on_one_server(mut self) -> Entry {
-        self.is_on_one_server = true;
-        self.with_locks()
-    }
-
-    #[unconfined]
-    fn with_locks(mut self) -> Entry {
-        self.locks = Some(ServiceWork::new(self.name.to_string(), take_locks));
+        if let Act::Call { on_one_server, .. } = &mut self.act {
+            *on_one_server = Some(way_to_locks(self.name));
+        }
         self
     }
 
@@ -115,17 +121,22 @@ impl Entry {
     #[unconfined]
     pub(crate) fn needs(&self) -> Vec<ServiceKey> {
         let mut needs: Vec<ServiceKey> = Vec::new();
-        if let Act::Call(work) = &self.act {
-            needs.extend_from_slice(work.needs().1);
-        }
         for condition in &self.conditions {
             needs.extend_from_slice(condition.needs().1);
         }
-        if let Some(locks) = &self.locks {
-            needs.extend_from_slice(locks.needs().1);
+        if let Act::Call { work, on_one_server, without_overlap } = &self.act {
+            needs.extend_from_slice(work.needs().1);
+            for locks in on_one_server.iter().chain(without_overlap) {
+                needs.extend_from_slice(locks.needs().1);
+            }
         }
         needs
     }
+}
+
+#[unconfined]
+fn way_to_locks(entry: &'static str) -> ServiceWork<Locks> {
+    ServiceWork::new(entry.to_string(), take_locks)
 }
 
 #[unconfined]
