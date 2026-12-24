@@ -1,0 +1,163 @@
+#![dialect(Rust)]
+
+//! A connection of the client as one of `rattlevel_database`.
+
+use std::any::Any;
+use std::sync::Arc;
+use std::time::Duration;
+
+use rattlebell__postgres_async as client;
+use rattlebell__rattlevel_database::driver::{Answer, Canceller, Connection, DriverError, DriverFuture, Portions};
+use rattlebell__rattlevel_database::RawConnection;
+use rattlebell__rattlevel_query::{Row, Statement};
+
+use crate::failure::{read_error, read_open_error};
+use crate::transaction_watch::TransactionWatch;
+use crate::value::{read_parameters, RowReader};
+
+/// What makes a session as the login gave it, once no transaction is open. `DISCARD ALL` would take the prepared
+/// statements too.
+const RESET: &str = "CLOSE ALL; SET SESSION AUTHORIZATION DEFAULT; RESET ALL; UNLISTEN *; \
+    SELECT pg_advisory_unlock_all(); DISCARD TEMP; DISCARD SEQUENCES";
+
+/// The connection of the client beneath a `RawConnection`, for a COPY, an advisory lock, and all else that only
+/// PostgreSQL can. `None` where the connection is that of another driver.
+///
+/// ```
+/// let mut raw = database.raw().await?;
+/// if let Some(connection) = connection_of(&mut raw) {
+///     let mut copy = connection.copy_in("COPY orders (id, item) FROM STDIN").await?;
+///     copy.send(lines).await?;
+///     copy.finish().await?;
+/// }
+/// raw.finish();
+/// ```
+///
+/// No deadline holds on it before `set_call_deadline` sets one, which is gone with the use of the connection.
+#[unconfined]
+pub fn connection_of(raw: &mut RawConnection) -> Option<&mut client::Connection> {
+    let own = raw.as_any_mut()?.downcast_mut::<PostgresConnection>()?;
+    own.watch.lose_sight();
+    Some(&mut own.connection)
+}
+
+pub(crate) struct PostgresConnection {
+    server: client::Database,
+    connection: client::Connection,
+    watch: TransactionWatch,
+}
+
+impl PostgresConnection {
+    #[unconfined]
+    pub(crate) fn new(server: client::Database, connection: client::Connection) -> PostgresConnection {
+        PostgresConnection { server, connection, watch: TransactionWatch::default() }
+    }
+}
+
+impl Connection for PostgresConnection {
+    #[unconfined]
+    fn run<'a>(&'a mut self, statements: &'a [Statement]) -> DriverFuture<'a, Vec<Answer>> {
+        Box::pin(async move {
+            let parameters = statements.iter().map(read_parameters).collect::<Result<Vec<_>, DriverError>>()?;
+            let texts = statements.iter().map(Statement::text);
+            let sent: Vec<client::Statement<'_>> =
+                texts.zip(&parameters).map(|(sql, parameters)| client::Statement { sql, parameters }).collect();
+            self.watch.begin(statements.iter().map(Statement::text));
+            let answers = self.connection.run(&sent).await.map_err(read_error)?;
+            self.watch.succeed(statements.iter().map(Statement::text));
+            answers.iter().map(read_answer).collect()
+        })
+    }
+
+    #[unconfined]
+    fn stream<'a>(
+        &'a mut self,
+        statement: &'a Statement,
+        portion: usize,
+    ) -> DriverFuture<'a, Box<dyn Portions + 'a>> {
+        Box::pin(async move {
+            let parameters = read_parameters(statement)?;
+            let size = u32::try_from(portion).unwrap_or(u32::MAX);
+            self.watch.begin([statement.text()].into_iter());
+            let rows = self.connection.stream(statement.text(), &parameters, size).await.map_err(read_error)?;
+            let portions: Box<dyn Portions + 'a> =
+                Box::new(PostgresPortions { rows, portion, reader: RowReader::default() });
+            Ok(portions)
+        })
+    }
+
+    #[unconfined]
+    fn canceller(&self) -> Option<Arc<dyn Canceller>> {
+        let request = self.connection.cancel_request()?;
+        Some(Arc::new(PostgresCanceller { server: self.server.clone(), request }))
+    }
+
+    #[unconfined]
+    fn check(&mut self) -> DriverFuture<'_, ()> {
+        Box::pin(async move { self.connection.ping().await.map_err(read_error) })
+    }
+
+    #[unconfined]
+    fn reset(&mut self) -> DriverFuture<'_, ()> {
+        Box::pin(async move {
+            self.connection.set_call_deadline(Duration::MAX);
+            let rollback = if self.watch.may_be_open() { "ROLLBACK; " } else { "" };
+            self.connection.run_script(&[rollback, RESET].concat()).await.map_err(read_error)?;
+            self.watch = TransactionWatch::default();
+            Ok(())
+        })
+    }
+
+    #[unconfined]
+    fn close(self: Box<Self>) -> DriverFuture<'static, ()> {
+        Box::pin(async move {
+            self.connection.close().await;
+            Ok(())
+        })
+    }
+
+    #[unconfined]
+    fn as_any_mut(&mut self) -> &mut dyn Any {
+        self
+    }
+}
+
+fn read_answer(answer: &client::Answer) -> Result<Answer, DriverError> {
+    let mut reader = RowReader::default();
+    let rows = answer.rows.iter().map(|row| reader.read(row)).collect::<Result<Vec<Row>, DriverError>>()?;
+    Ok(Answer::new(rows, answer.changed))
+}
+
+struct PostgresPortions<'a> {
+    rows: client::RowStream<'a>,
+    portion: usize,
+    reader: RowReader,
+}
+
+impl Portions for PostgresPortions<'_> {
+    #[unconfined]
+    fn next(&mut self) -> DriverFuture<'_, Vec<Row>> {
+        Box::pin(async move {
+            let mut rows = Vec::new();
+            while rows.len() < self.portion.max(1) {
+                match self.rows.next().await.map_err(read_error)? {
+                    Some(row) => rows.push(self.reader.read(&row)?),
+                    None => break,
+                }
+            }
+            Ok(rows)
+        })
+    }
+}
+
+struct PostgresCanceller {
+    server: client::Database,
+    request: client::CancelRequest,
+}
+
+impl Canceller for PostgresCanceller {
+    #[unconfined]
+    fn cancel(&self) -> DriverFuture<'_, ()> {
+        Box::pin(async move { self.server.cancel(&self.request).await.map_err(read_open_error) })
+    }
+}
