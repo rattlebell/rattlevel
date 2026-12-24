@@ -18,10 +18,14 @@ use rattlebell__rattlevel_query::{Query, Value};
 
 use crate::database::site::{rows, Sites};
 use crate::id::JobId;
-use crate::workflow::database::rows::{read_load, read_run, read_signal, read_step, StoredRun};
-use crate::workflow::limits::{check_end, check_load, check_run, check_signal, check_step, size_of, Load};
+use crate::workflow::database::rows::{
+    read_load, read_run, read_signal, read_standing, read_step, read_turn, show_run, Standing, StoredRun,
+};
+use crate::workflow::limits::{
+    check_end, check_load, check_run, check_signal, check_signals, check_step, size_of, Load,
+};
 use crate::workflow::store::{
-    KeptRun, KeptSignal, KeptStep, NewRun, OpenTurn, RunEnd, RunState, Turn, UndoReason, WorkflowStore,
+    KeptRun, KeptSignal, KeptStep, NewRun, OpenTurn, RunEnd, Turn, UndoReason, WorkflowStore,
 };
 
 pub(crate) use tables::migrations;
@@ -126,7 +130,7 @@ impl WorkflowStore for DatabaseRuns {
             }
             let database = self.sites.site()?.database;
             let list = statements::list_runs(before, limit.min(RUNS_PER_PAGE), database.dialect());
-            rows(&database, &list).await?.iter().map(|row| Ok(read_run(row)?.run)).collect()
+            Ok(rows(&database, &list).await?.iter().filter_map(show_run).collect())
         })
     }
 
@@ -162,9 +166,9 @@ async fn lock_open(database: &Database, id: JobId) -> Result<Option<StoredRun>> 
 fn open_turn<'a>(database: Database, run: &'a NewRun) -> StoreFuture<'a, OpenTurn> {
     Box::pin(async move {
         let dialect = database.dialect();
-        let StoredRun { run: KeptRun { state, .. }, turn } = lock_or_begin(&database, run).await?;
+        let StoredRun { run: KeptRun { begun, state, .. }, turn } = lock_or_begin(&database, run).await?;
         if state.has_ended() {
-            return Ok(OpenTurn { turn, state, steps: Vec::new(), signals: Vec::new() });
+            return Ok(OpenTurn { turn, begun, state, steps: Vec::new(), signals: Vec::new() });
         }
         let number = turn.number.checked_add(1);
         let number = number.ok_or_else(|| Error::internal("a run has no number for another turn"))?;
@@ -173,11 +177,12 @@ fn open_turn<'a>(database: Database, run: &'a NewRun) -> StoreFuture<'a, OpenTur
         // Their sizes first, so that no answer is larger than a driver takes.
         let steps = load(&database, &statements::load_of_steps(run.id, None, dialect)).await?;
         let signals = load(&database, &statements::load_of_signals(run.id, None, dialect)).await?;
-        check_load(run.id, steps, signals)?;
+        check_load(run.id, &state, steps, signals)?;
         let steps = rows(&database, &statements::find_steps(run.id, dialect)).await?;
         let signals = rows(&database, &statements::find_signals(run.id, dialect)).await?;
         Ok(OpenTurn {
             turn,
+            begun,
             state,
             steps: steps.iter().map(|row| read_step(row, run.id)).collect::<Result<_>>()?,
             signals: signals.iter().map(|row| read_signal(row, run.id)).collect::<Result<_>>()?,
@@ -209,12 +214,12 @@ async fn load(database: &Database, query: &Query) -> Result<Load> {
 fn keep_step<'a>(database: Database, turn: Turn, step: &'a KeptStep) -> StoreFuture<'a, bool> {
     Box::pin(async move {
         let dialect = database.dialect();
-        if !lock_open(&database, turn.run).await?.is_some_and(|stored| stored.turn == turn) {
+        let Some(stored) = lock_open(&database, turn.run).await?.filter(|stored| stored.turn == turn) else {
             return Ok(false);
-        }
+        };
         let others = load(&database, &statements::load_of_steps(turn.run, Some(&step.name), dialect)).await?;
         let signals = load(&database, &statements::load_of_signals(turn.run, None, dialect)).await?;
-        check_load(turn.run, others.and(size_of(step)), signals)?;
+        check_load(turn.run, &stored.run.state, others.and(size_of(step)), signals)?;
         // No step is ever taken out alone, so a new one stands behind as many as there are.
         database.run(&statements::keep_step(turn.run, others.count, step)).await?;
         Ok(true)
@@ -234,7 +239,7 @@ fn keep_signal<'a>(database: Database, id: JobId, signal: &'a KeptSignal) -> Sto
         // Where it is one too many, the error takes it back out.
         let steps = load(&database, &statements::load_of_steps(id, None, dialect)).await?;
         let signals = load(&database, &statements::load_of_signals(id, None, dialect)).await?;
-        check_load(id, steps, signals)?;
+        check_signals(id, steps, signals)?;
         Ok(true)
     })
 }
@@ -242,13 +247,28 @@ fn keep_signal<'a>(database: Database, id: JobId, signal: &'a KeptSignal) -> Sto
 #[unconfined]
 fn undo<'a>(database: Database, id: JobId, reason: &'a UndoReason) -> StoreFuture<'a, Option<Turn>> {
     Box::pin(async move {
-        let Some(stored) = lock_open(&database, id).await? else {
+        let found = rows(&database, &statements::lock_run(id, database.dialect())).await?;
+        let Some(row) = found.first() else {
             return Ok(None);
         };
-        if stored.run.state == RunState::Running {
-            database.run(&statements::undo(id, reason)).await?;
+        match read_standing(row) {
+            Standing::Ended { is_dated } => {
+                if !is_dated {
+                    database.run(&statements::date_end(id)).await?;
+                }
+                return Ok(None);
+            }
+            Standing::Undoing => {}
+            Standing::Open => {
+                database.run(&statements::undo(id, reason)).await?;
+            }
         }
-        Ok(Some(stored.turn))
+        if let Some(number) = read_turn(row) {
+            return Ok(Some(Turn { run: id, number }));
+        }
+        let turn = Turn { run: id, number: 0 };
+        database.run(&statements::begin_turn(turn)).await?;
+        Ok(Some(turn))
     })
 }
 
