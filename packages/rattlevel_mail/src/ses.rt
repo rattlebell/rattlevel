@@ -2,19 +2,38 @@
 
 //! The transport over the HTTP API of Amazon SES, version 2.
 
-use rattlebell__http_client_async::Client;
-use rattlebell__rattlevel_http::BoxedIn;
+use rattlebell__base64 as base64;
+use rattlebell__datetime::DateTime;
+use rattlebell__http_client_async::{Body, Client};
+use rattlebell__rattlevel_http::{read_clock, BoxedIn};
+use rattlebell__serialize::{Deserialize, Patch, Serialize};
 
-use crate::aws::credentials::AwsCredentialsSource;
+use crate::address::Address;
+use crate::answer::{ask, read_word, send_deadlines, Answer};
+use crate::aws::credentials::{AwsCredentials, AwsCredentialsSource};
+use crate::aws::signature::Signer;
+use crate::aws::Region;
 use crate::email::Email;
 use crate::error::SendError;
 use crate::mailer_fault::MailerFault;
+use crate::payload::{present, unless_empty, write_json};
 use crate::transport::{Receipt, Transport};
 
-/// Sends through the HTTP API of Amazon SES, version 2.
+const PATH: &str = "/v2/email/outbound-emails";
+
+/// The name of SES in the scope of a signature.
+const SERVICE: &str = "ses";
+
+const CONTENT_TYPE: &str = "application/json";
+
+/// Sends through the HTTP API of
+/// [Amazon SES, version 2](https://docs.aws.amazon.com/ses/latest/APIReference-V2/API_SendEmail.html).
+///
+/// SES gets the bytes of the mail, `Email::to_bytes`, and writes a `Message-ID` of its own. It knows no idempotency key,
+/// so after an `Unanswered` a second try can send a second mail.
 pub struct Ses {
     client: Client,
-    region: String,
+    region: Region,
     credentials: AwsCredentialsSource,
     configuration_set: Option<String>,
 }
@@ -22,12 +41,60 @@ pub struct Ses {
 impl Ses {
     /// The transport of a region, such as `eu-central-1`.
     pub fn new(client: Client, region: &str, credentials: AwsCredentialsSource) -> Result<Ses, MailerFault> {
-        Ok(Ses { client, region: region.to_string(), credentials, configuration_set: None })
+        let region = Region::parse(region).ok_or(MailerFault::InvalidRegion)?;
+        Ok(Ses::of(client, region, credentials))
+    }
+
+    pub(crate) fn of(client: Client, region: Region, credentials: AwsCredentialsSource) -> Ses {
+        Ses { client, region, credentials, configuration_set: None }
     }
 
     /// The same, whose mails go under the configuration set.
     pub fn with_configuration_set(self, name: &str) -> Ses {
         Ses { configuration_set: Some(name.to_string()), ..self }
+    }
+
+    /// Asks SES once, with the credentials and at the time.
+    #[unconfined]
+    async fn ask(&self, body: String, credentials: &AwsCredentials, now: DateTime) -> Result<Answer, SendError> {
+        let host = format!("email.{}.amazonaws.com", self.region.name());
+        let signer = Signer::new(credentials, self.region.name(), SERVICE, now);
+        let headers = [("content-type", CONTENT_TYPE), ("host", host.as_str())];
+        let authorization = signer.sign(PATH, &headers, body.as_bytes());
+        let request = self
+            .client
+            .post(&["https://", &host, PATH].concat())
+            .with_header("content-type", CONTENT_TYPE)
+            .with_header("x-amz-date", signer.time())
+            .with_credential("authorization", &authorization)
+            .with_body(Body::from(body));
+        let request = match credentials.token() {
+            Some(token) => request.with_credential("x-amz-security-token", token.expose()),
+            None => request,
+        };
+        ask(request, send_deadlines()).await
+    }
+
+    /// The error of an answer that is no success.
+    #[unconfined]
+    async fn judge(&self, answer: &Answer, credentials: &AwsCredentials) -> SendError {
+        let code = read_code(answer);
+        let is_passing = match code.as_deref() {
+            // They come with a 400 too, which else says that no other try can succeed.
+            Some(
+                "ThrottlingException"
+                | "TooManyRequestsException"
+                | "RequestAbortedException"
+                | "RequestTimeoutException",
+            ) => true,
+            Some("ExpiredTokenException" | "UnrecognizedClientException" | "InvalidClientTokenId") => {
+                self.credentials.replace(credentials).await
+            }
+            // So a `LimitExceededException` and a `SendingPausedException` are final: a person has to ask AWS for more, or
+            // to resume the account.
+            _ => answer.is_passing(),
+        };
+        answer.refusal(code.as_deref(), is_passing)
     }
 }
 
@@ -35,8 +102,106 @@ impl Transport for Ses {
     #[unconfined]
     fn send<'a>(&'a self, email: &'a Email) -> BoxedIn<'a, Result<Receipt, SendError>> {
         Box::pin(async move {
-            let _ = (&self.client, &self.region, &self.credentials, &self.configuration_set, email);
-            Err(SendError::Unsupported { reason: "SES sends nothing yet".to_string() })
+            let body = write_payload(email, self.configuration_set.as_deref())?;
+            let now = read_clock().and_then(|clock| DateTime::from_system_time(clock).ok()).ok_or_else(|| {
+                SendError::NoCredentials { detail: "the clock of the machine gives no time to sign with".to_string() }
+            })?;
+            let credentials = self.credentials.current(now).await?;
+            let answer = self.ask(body, &credentials, now).await?;
+            if !answer.is_success() {
+                return Err(self.judge(&answer, &credentials).await);
+            }
+            Ok(Receipt::new(answer.json::<Taken>().and_then(|taken| read_word(&taken.message_id))))
         })
     }
+}
+
+/// The answer for a mail that SES took.
+#[derive(Deserialize)]
+struct Taken {
+    #[serialize(rename = "MessageId")]
+    message_id: String,
+}
+
+/// The answer for one it refused. Its message is left out, since it can name an address.
+#[derive(Deserialize)]
+struct Fault {
+    #[serialize(rename = "__type")]
+    kind: Option<String>,
+    code: Option<String>,
+}
+
+/// The code of a fault, which AWS writes into a header or into the body, and either way at times between the name of a
+/// service and an address: `com.amazonaws.sesv2#MessageRejected:http://internal.amazon.com/`.
+fn read_code(answer: &Answer) -> Option<String> {
+    let named = answer.header("x-amzn-errortype").map(str::to_string);
+    let text = named.or_else(|| answer.json::<Fault>().and_then(|fault| fault.kind.or(fault.code)))?;
+    let (text, _) = text.split_once(':').unwrap_or((&text, ""));
+    let (_, code) = text.rsplit_once('#').unwrap_or(("", text));
+    Some(code.to_string())
+}
+
+/// The body of the request, by the names of SES. A part the mail has not is left out.
+#[derive(Serialize)]
+struct Payload<'a> {
+    #[serialize(rename = "FromEmailAddress")]
+    from: &'a str,
+    #[serialize(rename = "Destination")]
+    destination: Destination<'a>,
+    #[serialize(rename = "Content")]
+    content: Content,
+    #[serialize(rename = "EmailTags")]
+    tags: Patch<Vec<Tag<'a>>>,
+    #[serialize(rename = "ConfigurationSetName")]
+    configuration_set: Patch<&'a str>,
+}
+
+/// Whom SES sends to, whatever the headers of the mail say, so this alone names the hidden ones.
+#[derive(Serialize)]
+struct Destination<'a> {
+    #[serialize(rename = "ToAddresses")]
+    to: Patch<Vec<&'a str>>,
+    #[serialize(rename = "CcAddresses")]
+    cc: Patch<Vec<&'a str>>,
+    #[serialize(rename = "BccAddresses")]
+    bcc: Patch<Vec<&'a str>>,
+}
+
+#[derive(Serialize)]
+struct Content {
+    #[serialize(rename = "Raw")]
+    raw: Raw,
+}
+
+#[derive(Serialize)]
+struct Raw {
+    /// The base64 of the bytes of the mail.
+    #[serialize(rename = "Data")]
+    data: String,
+}
+
+#[derive(Serialize)]
+struct Tag<'a> {
+    #[serialize(rename = "Name")]
+    name: &'a str,
+    #[serialize(rename = "Value")]
+    value: &'a str,
+}
+
+fn write_payload(email: &Email, configuration_set: Option<&str>) -> Result<String, SendError> {
+    write_json(&Payload {
+        from: email.from().email(),
+        destination: Destination {
+            to: unless_empty(plain_addresses(email.to())),
+            cc: unless_empty(plain_addresses(email.cc())),
+            bcc: unless_empty(plain_addresses(email.bcc())),
+        },
+        content: Content { raw: Raw { data: base64::encode(&email.to_bytes()?) } },
+        tags: unless_empty(email.tags().iter().map(|(name, value)| Tag { name, value }).collect()),
+        configuration_set: present(configuration_set),
+    })
+}
+
+fn plain_addresses(addresses: &[Address]) -> Vec<&str> {
+    addresses.iter().map(Address::email).collect()
 }
