@@ -1,16 +1,17 @@
 //! `Ses` against a fake that answers as its documentation says: the signed request, each kind of answer, and what an error
 //! says of another try. Whatever `answer` does for both providers is held by the tests of `Resend`.
 
+use std::time::SystemTime;
+
 use rattlebell__base64 as base64;
-use rattlebell__datetime::parse_rfc3339;
 use rattlebell__rattlevel_app::Secret;
 use rattlebell__rattlevel_mail::rattlebell__http_client_async::{Client, Fake, Reply, Sent};
-use rattlebell__rattlevel_mail::{
-    AwsCredentials, AwsCredentialsSource, Email, MailerFault, Receipt, Retry, SendError, Ses, Signer,
-};
+use rattlebell__rattlevel_mail::{AwsCredentials, AwsCredentialsSource, DateTime, MailerFault, Retry, SendError, Ses};
 
-use super::aws::credentials;
-use super::support::{email, moved, send_over};
+use super::aws::authorization;
+use super::support::{
+    answered, body_of, email, error_of, moved, send_over, taken_by, unsent_error, with_client, FOREIGN_BODY,
+};
 
 pub fn run() {
     request();
@@ -21,41 +22,28 @@ pub fn run() {
     taken();
     refused();
     codes();
-    unanswered();
+    redirected();
     hidden();
 }
 
 /// The answer to a mail that SES took.
 pub const TAKEN: &str = r#"{"MessageId":"0100019a-1f2e-000000"}"#;
 
+/// The transport with the credentials that `source` gets by the client.
+pub fn ses_over<S: FnOnce(Client) -> AwsCredentialsSource>(client: Client, source: S) -> Ses {
+    Ses::new(client.clone(), "eu-central-1", source(client)).unwrap()
+}
+
 fn ses(client: Client) -> Ses {
-    ses_with(client, credentials("AKIDEXAMPLE", "marmalade"))
+    ses_over(client, |_| fixed("AKIDEXAMPLE"))
 }
 
-fn ses_with(client: Client, credentials: AwsCredentials) -> Ses {
-    Ses::new(client, "eu-central-1", AwsCredentialsSource::fixed(credentials)).unwrap()
+fn fixed(key_id: &str) -> AwsCredentialsSource {
+    AwsCredentialsSource::fixed(credentials(key_id))
 }
 
-/// The one request that the mail makes through the transport.
-fn sent_by<F: FnOnce(Client) -> Ses>(transport: F, mail: &Email) -> Sent {
-    let fake = Fake::new(|_| Reply::new(200).with_body(TAKEN));
-    let receipt = send_over(&fake, transport, mail).unwrap();
-    assert_eq!(receipt.id(), Some("0100019a-1f2e-000000"));
-    let mut sent = fake.sent();
-    assert_eq!(sent.len(), 1);
-    sent.remove(0)
-}
-
-fn body_of(sent: &Sent) -> &str {
-    std::str::from_utf8(&sent.body).unwrap()
-}
-
-fn answered(reply: Reply) -> Result<Receipt, SendError> {
-    send_over(&Fake::new(move |_| reply.clone()), ses, &email(&[]))
-}
-
-fn error_of(reply: Reply) -> SendError {
-    answered(reply).err().unwrap()
+fn credentials(key_id: &str) -> AwsCredentials {
+    AwsCredentials::new(key_id, Secret::new("marmalade".to_string()))
 }
 
 /// An error in the form that SES gives it.
@@ -66,35 +54,35 @@ fn fault(status: u16, code: &str) -> Reply {
         .with_body(r#"{"message":"Email address is not verified: ada@example.com"}"#)
 }
 
-/// What the request says of its signature, which is made once more here, out of what was sent.
-fn check_signature(sent: &Sent, credentials: &AwsCredentials) {
-    // `20260102T030405Z` as RFC 3339.
-    let time = sent.headers.get_str("x-amz-date").unwrap();
-    assert_eq!(time.len(), 16);
-    let (date, clock) = (&time[..8], &time[9..15]);
-    let text = format!(
-        "{}-{}-{}T{}:{}:{}Z",
-        &date[..4],
-        &date[4..6],
-        &date[6..],
-        &clock[..2],
-        &clock[2..4],
-        &clock[4..]
-    );
-    let signer = Signer::new(credentials, "eu-central-1", "ses", parse_rfc3339(&text).unwrap());
-    let headers = [("host", "email.eu-central-1.amazonaws.com"), ("content-type", "application/json")];
-    let expected = signer.sign("/v2/email/outbound-emails", &headers, &sent.body);
+/// Holds the signature of the request to the one that AWS calculates out of what was sent.
+fn check_signature(sent: &Sent, key_id: &str) {
+    let mut headers = vec![("host", "email.eu-central-1.amazonaws.com")];
+    for name in ["content-type", "x-amz-date", "x-amz-security-token"] {
+        headers.extend(sent.headers.get_str(name).map(|value| (name, value)));
+    }
+    let place = ("eu-central-1", "ses");
+    let expected = authorization((key_id, "marmalade"), place, "/v2/email/outbound-emails", &headers, &sent.body);
     assert_eq!(sent.headers.get_str("authorization"), Some(expected.as_str()));
+}
+
+/// The time in the form of `x-amz-date`, such as `20260102T030405Z`.
+fn now() -> String {
+    let seconds = DateTime::from_system_time(SystemTime::now()).unwrap().unix_seconds();
+    DateTime::from_unix(seconds, 0).unwrap().to_string().replace(['-', ':'], "")
 }
 
 fn request() {
     let mail = email(&[]);
-    let sent = sent_by(ses, &mail);
+    let before = now();
+    let (receipt, sent) = taken_by(ses, TAKEN, &mail);
+    assert_eq!(receipt.id(), Some("0100019a-1f2e-000000"));
+    let time = sent.headers.get_str("x-amz-date").unwrap();
+    assert!(time.len() == 16 && before.as_str() <= time && time <= now().as_str(), "{}", time);
     let url = "https://email.eu-central-1.amazonaws.com/v2/email/outbound-emails";
     assert_eq!((sent.method.as_str(), sent.url.to_string().as_str()), ("POST", url));
     assert_eq!(sent.headers.get_str("content-type"), Some("application/json"));
     assert_eq!(sent.headers.get_str("x-amz-security-token"), None);
-    check_signature(&sent, &credentials("AKIDEXAMPLE", "marmalade"));
+    check_signature(&sent, "AKIDEXAMPLE");
 
     let expected = format!(
         r#"{{"FromEmailAddress":"shop@example.com","Destination":{{"ToAddresses":["ada@example.com"]}},"Content":{{"Raw":{{"Data":"{}"}}}}}}"#,
@@ -104,12 +92,13 @@ fn request() {
 }
 
 fn with_token() {
-    let credentials = || credentials("ASIAEXAMPLE", "marmalade").with_token(Secret::new("token+/=".to_string()));
-    let sent = sent_by(|client| ses_with(client, credentials()), &email(&[]));
+    let credentials = credentials("ASIAEXAMPLE").with_token(Secret::new("token+/=".to_string()));
+    let transport = |client: Client| ses_over(client, |_| AwsCredentialsSource::fixed(credentials));
+    let (_, sent) = taken_by(transport, TAKEN, &email(&[]));
     assert_eq!(sent.headers.get_str("x-amz-security-token"), Some("token+/="));
     let authorization = sent.headers.get_str("authorization").unwrap();
     assert!(authorization.contains("SignedHeaders=content-type;host;x-amz-date;x-amz-security-token,"));
-    check_signature(&sent, &credentials());
+    check_signature(&sent, "ASIAEXAMPLE");
     let shown = format!("{:?}", sent);
     assert!(!shown.contains("token+/=") && !shown.contains("Signature="), "{}", shown);
 }
@@ -122,7 +111,7 @@ fn whole_payload() {
         ("bcc", r#"["Cy <cy@example.com>","dan@example.com"]"#),
         ("tags", r#"[["kind","order"],["shop","7"]]"#),
     ]);
-    let sent = sent_by(|client| ses(client).with_configuration_set("orders"), &mail);
+    let (_, sent) = taken_by(|client| ses(client).with_configuration_set("orders"), TAKEN, &mail);
     let (head, rest) = body_of(&sent).split_once(r#""Data":""#).unwrap();
     let (data, tail) = rest.split_once('"').unwrap();
     let destination = r#"{"CcAddresses":["bea@example.com"],"BccAddresses":["cy@example.com","dan@example.com"]}"#;
@@ -141,49 +130,33 @@ fn whole_payload() {
 
 /// A mail whose body another provider makes reaches nobody, and asks for no credentials.
 fn unsupported() {
-    let options = r#"[{"name":"resend.template","json":"{}","brings_body":true}]"#;
-    let fake = Fake::new(|_| Reply::new(200));
-    let of_machine = |client: Client| {
-        let source = AwsCredentialsSource::of_machine(client.clone());
-        Ses::new(client, "eu-central-1", source).unwrap()
-    };
-    let error = send_over(&fake, of_machine, &email(&[("options", options), ("text", "null")])).err().unwrap();
+    let of_machine = |client: Client| ses_over(client, AwsCredentialsSource::of_machine);
+    let error = unsent_error(of_machine, &email(&FOREIGN_BODY));
     assert!(matches!(error, SendError::Unsupported { .. }), "{}", error);
-    assert!(fake.sent().is_empty());
 
-    let broken = |client: Client| ses_with(client, credentials("a\nb", "marmalade"));
-    let error = send_over(&fake, broken, &email(&[])).err().unwrap();
+    let error = unsent_error(|client| ses_over(client, |_| fixed("a\nb")), &email(&[]));
     assert!(error.retry() == Retry::Never && !error.to_string().contains("marmalade"), "{}", error);
-    assert!(fake.sent().is_empty());
 }
 
 fn regions() {
     let longest = "a".repeat(63);
     let too_long = "a".repeat(64);
-    let check = |region: &str| {
-        let fake = Fake::new(|_| Reply::new(200));
-        let mut fault = None;
-        let build = |client: Client| {
-            let source = AwsCredentialsSource::fixed(credentials("a", "b"));
-            fault = Ses::new(client.clone(), region, source).err();
-            ses(client)
-        };
-        send_over(&fake, build, &email(&[])).unwrap();
-        fault
+    let fault_of = |region: &str| {
+        with_client(&Fake::new(|_| Reply::lost()), |client| Ses::new(client, region, fixed("a")).err())
     };
     for region in ["us-east-1", "eu-isoe-west-1", "a", longest.as_str()] {
-        assert!(check(region).is_none(), "{}", region);
+        assert!(fault_of(region).is_none(), "{}", region);
     }
     let wrong = ["", "eu.central", "eu-central-1/", "EU-CENTRAL-1", "eu central", "a@b", "-a", "a-", "\u{e4}", &too_long];
     for region in wrong {
-        assert!(matches!(check(region), Some(MailerFault::InvalidRegion)), "{:?}", region);
+        assert!(matches!(fault_of(region), Some(MailerFault::InvalidRegion)), "{:?}", region);
     }
 }
 
 /// The status alone says that the mail was taken.
 fn taken() {
     for body in ["", "<html>", r#"{"MessageId":null}"#, r#"{"MessageId":"to ada@example.com"}"#] {
-        assert_eq!(answered(Reply::new(200).with_body(body)).unwrap().id(), None, "{:?}", body);
+        assert_eq!(answered(ses, Reply::new(200).with_body(body)).unwrap().id(), None, "{:?}", body);
     }
 }
 
@@ -210,13 +183,14 @@ fn refused() {
         (503, "ServiceUnavailable", Retry::Later),
     ];
     for (status, code, retry) in cases {
-        assert_eq!(error_of(fault(status, code)), SendError::Refused { status, code: Some(code.to_string()), retry });
+        let error = error_of(ses, fault(status, code));
+        assert_eq!(error, SendError::Refused { status, code: Some(code.to_string()), retry });
     }
 }
 
 /// The places and the forms in which AWS names a code.
 fn codes() {
-    let code_of = |reply: Reply| match error_of(reply) {
+    let code_of = |reply: Reply| match error_of(ses, reply) {
         SendError::Refused { code, .. } => code,
         other => panic!("{}", other),
     };
@@ -235,14 +209,13 @@ fn codes() {
     }
     assert_eq!(code_of(Reply::new(400).with_body(r#"{"code":"Throttled"}"#)).as_deref(), Some("Throttled"));
     for body in ["", "<html>", "{}", r#"{"__type":7}"#] {
-        assert_eq!(error_of(Reply::new(502).with_body(body)).retry(), Retry::Later);
+        assert_eq!(error_of(ses, Reply::new(502).with_body(body)).retry(), Retry::Later);
         assert_eq!(code_of(Reply::new(400).with_body(body)), None, "{:?}", body);
     }
 }
 
-fn unanswered() {
-    let lost = error_of(Reply::lost());
-    assert!(matches!(lost, SendError::Unanswered { .. }), "{}", lost);
+/// The answer of another page is none.
+fn redirected() {
     let outcome = send_over(&moved(302, Reply::new(200).with_body(TAKEN)), ses, &email(&[]));
     assert!(matches!(outcome, Err(SendError::Unanswered { .. })), "{:?}", outcome);
 }
@@ -250,7 +223,7 @@ fn unanswered() {
 /// No error holds the message of SES, which names an address here, nor anything of the credentials.
 fn hidden() {
     for reply in [fault(400, "MessageRejected"), fault(400, "to ada@example.com"), Reply::lost()] {
-        let error = error_of(reply);
+        let error = error_of(ses, reply);
         for text in [error.to_string(), format!("{:?}", error)] {
             assert!(!text.contains("ada") && !text.contains("marmalade") && !text.contains("AKID"), "{}", text);
         }
