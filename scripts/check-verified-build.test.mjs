@@ -114,12 +114,13 @@ describe('check-verified-build.sh', () =>
     });
   }
 
-  it('checks the tests of each package alone, and each example, without a cache', async () =>
+  it('checks the packages without their tests, the tests of each alone, and each example, without a cache', async () =>
   {
     const { status, stderr, commands } = await checkVerifiedBuild([], checkoutFiles);
 
     assert.deepEqual({ status, stderr }, { status: 0, stderr: '' });
     assert.deepEqual(commands, [
+      'check: support',
       'check: hex support',
       'check: hex_text support',
       'check: first',
@@ -135,7 +136,11 @@ describe('check-verified-build.sh', () =>
     );
 
     assert.deepEqual({ status, stderr }, { status: 0, stderr: '' });
-    assert.deepEqual(commands, ['check --timeout 1800: hex_text support', 'check --timeout 1800: first']);
+    assert.deepEqual(commands, [
+      'check --timeout 1800: support',
+      'check --timeout 1800: hex_text support',
+      'check --timeout 1800: first',
+    ]);
   });
 
   it('checks an example without src/main.rt, whose manifest may name another root', async () =>
@@ -161,9 +166,10 @@ describe('check-verified-build.sh', () =>
       });
 
       assert.deepEqual({ status, stderr }, { status: 0, stderr: '' });
-      assert.equal(commands.length, 2);
+      assert.equal(commands.length, 3);
       assert.equal(commands[0], 'chown -R checker /bazel-disk-cache');
-      assert.match(commands[1], /^check: hex support common --disk_cache=\/.*\/cache$/u);
+      assert.match(commands[1], /^check: support common --disk_cache=\/.*\/cache$/u);
+      assert.match(commands[2], /^check: hex support common --disk_cache=\/.*\/cache$/u);
     });
   }
 
@@ -180,7 +186,7 @@ describe('check-verified-build.sh', () =>
       stderr,
       'packages/hex: the verified build failed\nexamples/first: the verified build failed\n',
     );
-    assert.equal(commands.length, 4);
+    assert.equal(commands.length, 5);
   });
 
   it('fails after an install that fails, and goes on with the next program', async () =>
@@ -199,7 +205,7 @@ describe('check-verified-build.sh', () =>
     });
 
     assert.equal(status, 130);
-    assert.deepEqual(commands, ['check: hex support', 'check: hex_text support']);
+    assert.deepEqual(commands, ['check: support', 'check: hex support', 'check: hex_text support']);
   });
 
   const jobsUsage = /usage: scripts\/check-verified-build\.sh jobs <limit>$/mu;
