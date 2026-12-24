@@ -307,7 +307,8 @@ async fn show_orders(SignedIn(customer): SignedIn<Customer>) -> Result<Html<Stri
 
 Where a route has both, `Csrf` stands before the `Guard`, or the application does not start: the guard may sign in a
 remembered browser and change its cookie, which a forged form must not bring about. A route with a guard by the session
-and no `Csrf` does start, so put it there yourself: nothing else asks where a form comes from.
+and no `Csrf` does start, so put it there yourself, or let the route ask for it by `Unforged`: nothing else asks where a
+form comes from.
 
 - **`attempt` tells nobody who has an account.** A name that nobody has takes the time of a wrong password and fails
   alike. `?` makes the failure a 422 or a 429, and leads a browser back to the form, whose `FieldErrors` have the text
@@ -469,6 +470,9 @@ what the browser says of the page:
 browser calls, such as a webhook. `Csrf::with_cookie` gives an old browser the token in the cookie `XSRF-TOKEN`, which
 Inertia and axios send back. A request with a bearer token passes, since no browser adds one by itself, and gets no such
 cookie, as one to an excepted path does not.
+
+A route that must not stand without `Csrf` takes `Unforged` as an argument, and a middleware asks by `Unforged::check`.
+Where no `Csrf` stands before it, the application does not start.
 
 `GET`, `HEAD`, `OPTIONS`, and `TRACE` pass always, so a handler of them changes nothing. Behind a proxy name it by
 `TrustedProxies` of `rattlevel_http`, and name your hosts by `TrustedHosts`, since step 2 rests on both.
