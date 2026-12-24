@@ -148,7 +148,7 @@ let mut span = tracer.start(SpanKind::Client, "map", "find place");
 let place = map.find().await.inspect_err(|error| span.fail(&error.to_string()))?;
 ```
 
-- The span ends with its drop, so it has the time of the work also where the client left in the middle.
+- The span ends with its drop, so it has the time of the work also where the work is cut in the middle.
 - In a request it lies below the span of the request, and so it does in a listener that the request calls. A single
   service takes its `Tracer` before any request, so its spans begin traces of their own: one that shall show in the
   trace of a request lets the handler give it the `Tracer` of that request.
@@ -194,9 +194,9 @@ async fn register(Service(background): Service<Background>, Json(guest): Json<Gu
 ```
 
 At most 1024 run at once. Past that, and after the stop, the work runs inside the call, which then ends with it, so a
-flood of requests slows itself down. Such work is cut together with its request where the client leaves, and the log
-says so. All of it lives in this process alone, so a crash or a second signal loses it too. What must not be lost
-belongs into a queue.
+flood of requests slows itself down. The deadline of the stop cuts such work together with its request, and the log says
+so. All of it lives in this process alone, so a crash or a second signal loses it too. What must not be lost belongs
+into a queue.
 
 ## The cache
 
@@ -519,8 +519,9 @@ started.stop().await?;
 - `sockets!(Listening, Stream)` stands once in the program, since the verified build of bell refuses a library that
   names a socket of `beasync`.
 - The line of a request is written when its handler has answered. A body that streams and breaks later cuts the
-  connection, and the line does not say so. A request that is cut, at the deadline of the stop or since its client left,
-  has no line. Its span ends all the same, after those of its services, with an error that says so.
+  connection, and the line does not say so. A client that leaves before the answer cuts nothing: the handler runs to its
+  end, and the line tells its answer. A request that is cut, such as by the deadline of the stop, has no line. Its span
+  ends all the same, after those of its services, with an error that says so.
 - `server(settings)` sets the deadlines and the number of connections. `limits.body` counts for nothing there: the
   limit of a body is that of `rattlevel_http`, with its middleware `BodyLimit`.
 - `Env` and `Words` have no `Debug`, since they hold secrets. `Secret` has one that shows none, and no comparison, and
