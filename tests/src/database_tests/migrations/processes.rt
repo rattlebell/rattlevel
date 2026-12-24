@@ -1,0 +1,116 @@
+//! Two processes that migrate one database at once. scripts/check-databases.sh starts them, twice: as two `twin`, and
+//! as a `dying` one beside its `heir`. Each waits for what the server shows of the other one, and never for a time.
+
+use std::process::exit;
+
+use rattlebell__rattlevel_database::migrations::MigrationCommand::Run;
+use rattlebell__rattlevel_database::migrations::{Migration, Steps};
+use rattlebell__rattlevel_database::Database;
+use rattlebell__rattlevel_http::{Error, Result};
+use rattlebell__rattlevel_query::schema::{big_integer, create, id};
+use rattlebell__rattlevel_query::{col, set, table};
+
+use crate::database_tests::bench::{on_bench_with, Bench};
+use crate::database_tests::migrations::support::{create_orders, migrator, tables, until_unlocked};
+use crate::database_tests::migrations::{Meeting, ServerMigrations};
+use crate::database_tests::server::{ConnectionNeeds, TestServer};
+use crate::database_tests::{create_users, raw, show};
+
+const TWINS: &str = "rattlevel_twins";
+const HEIRS: &str = "rattlevel_heirs";
+
+/// How the process that dies ends, which the script knows from a failed test by it.
+const DEATH: i32 = 3;
+
+/// How often a migration looks for the other process.
+const LOOKS: u32 = 2_000;
+
+/// Makes the databases of the processes anew.
+pub fn prepare(server: &TestServer) {
+    server.make_anew(HEIRS);
+    server.make_anew(TWINS);
+    on_bench_with(server, ConnectionNeeds::of(TWINS), |bench| async move {
+        bench.change(&create("arrivals").add(id("process")).add(big_integer("moved").nullable())).await;
+    });
+}
+
+/// Runs one of the processes.
+pub fn run_process(server: &TestServer, migrations: &ServerMigrations, part: &str) {
+    let meeting = &migrations.meeting;
+    let of = ConnectionNeeds::of;
+    match part {
+        "twin" => on_bench_with(server, of(TWINS), |bench| async move { twin(&bench, meeting).await }),
+        "dying" => on_bench_with(server, of(HEIRS), |bench| async move { run_to_death(&bench, meeting).await }),
+        "heir" => {
+            let mended = migrations.ended_orders.mended;
+            on_bench_with(server, of(HEIRS), |bench| async move { inherit(&bench, mended).await })
+        }
+        other => panic!("no process has the part {}", other),
+    }
+}
+
+/// Waits in a migration until the other process was told that this one has the lock, by the statement that answers
+/// whether it was. Before each look the statements `pause` run, which take some 10 ms.
+pub async fn meet(database: Database, pause: &'static [&'static str], is_refused: &'static str) -> Result<()> {
+    for _ in 0..LOOKS {
+        for text in pause {
+            database.run(&raw(text)).await?;
+        }
+        if database.value(&raw(is_refused)).await? == Some(true) {
+            return Ok(());
+        }
+    }
+    Err(Error::internal("the other process never asked for the lock"))
+}
+
+/// Ends the process as the script expects it of the one that dies.
+pub fn die() -> ! {
+    println!("this process ends in the middle of a migration");
+    exit(DEATH)
+}
+
+/// Both twins run the same list at the same time. One of them moves all of it, while the other one waits for the lock
+/// and then finds nothing to do.
+async fn twin(bench: &Bench, meeting: &Meeting) {
+    let database = bench.database();
+    let arrival = table("arrivals").insert([set! { moved: None::<i64> }]);
+    let process = database.insert_for_key(&arrival, "process").await.unwrap().unwrap();
+    bench.until("the other twin", "(select count(*) = 2 from arrivals)").await;
+    let list = vec![
+        Migration::one_way("users", meeting.create_users),
+        Migration::one_way("orders", create_orders),
+    ];
+    let moved = migrator(bench, list).run(Run).await.unwrap_or_else(|error| panic!("{}", error));
+    assert!(["", "up users 1, up orders 1"].contains(&show(&moved).as_str()), "{}", show(&moved));
+    let own = table("arrivals").filter(col("process").eq(process));
+    database.run(&own.update(set! { moved: moved.len() as i64 })).await.unwrap();
+    bench.until("the end of the other twin", "(select count(moved) = 2 from arrivals)").await;
+    let of_both: Vec<i64> = database.column(&table("arrivals").order_by("moved").select(["moved"])).await.unwrap();
+    assert_eq!(of_both, [0, 2]);
+    assert_eq!(database.count(&table("migrations")).await, Ok(2));
+    assert_eq!(tables(bench).await, "arrivals orders users");
+    println!("a process moved {} migrations", moved.len());
+}
+
+async fn run_to_death(bench: &Bench, meeting: &Meeting) {
+    let list = vec![
+        Migration::one_way("users", create_users),
+        Migration::one_way("orders", meeting.create_orders_and_die),
+    ];
+    match migrator(bench, list).run(Run).await {
+        Ok(moved) => panic!("the process lives, and moved {}", show(&moved)),
+        Err(error) => panic!("{}", error),
+    }
+}
+
+/// Goes on where the other process died: its lock is free, what it had done stays, and the migration it was in runs, as
+/// it is `mended` for what a dead process leaves.
+async fn inherit(bench: &Bench, mended: fn(&mut Steps)) {
+    bench.until("the lock of the other process", bench.server.is_locked).await;
+    let list = vec![Migration::one_way("users", create_users), Migration::one_way("orders", mended)];
+    let moved = migrator(bench, list).run(Run).await.unwrap_or_else(|error| panic!("{}", error));
+    assert_eq!(show(&moved), "up orders 2");
+    assert_eq!(tables(bench).await, "orders users");
+    until_unlocked(bench).await;
+    println!("a process went on where another one died");
+}
