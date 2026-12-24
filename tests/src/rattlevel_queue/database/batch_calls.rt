@@ -8,8 +8,8 @@ use rattlebell__serialize::json::to_string;
 
 use crate::database_tests::changed;
 use crate::rattlevel_queue::database::calls::{count_of, on_store, parameters_of};
-use crate::rattlevel_queue::database::support::{batch_row, ending_row};
-use crate::stores::queues::{at, batch_id, claim, counts, follower, job, push_of};
+use crate::rattlevel_queue::database::support::{batch_row, due_rows, ending_row, told};
+use crate::stores::queues::{at, batch_id, claim, counts, follower, id, ids_of, job, order, push_of};
 
 pub fn run() {
     chains_that_do_not_read();
@@ -17,6 +17,9 @@ pub fn run() {
     batches_that_do_not_read();
     counts_that_do_not_read();
     job_of_another_push();
+    next_job_that_is_there();
+    named_twice_in_a_retry();
+    locks_of_a_claim();
     large_followers();
 }
 
@@ -135,6 +138,109 @@ fn job_of_another_push() {
     let error = on_store(&fake, |store, _| async move { store.push(&push, at(0)).await.unwrap_err() });
     assert_eq!(error.log_text(), "a job for a batch was dispatched by somebody else at the same moment");
     assert_eq!((count_of(&fake, "update \"job_batches\""), count_of(&fake, "rollback")), (0, 1));
+}
+
+/// The followers of a batch that has none.
+fn nothing_behind() -> Result<Answer, DriverError> {
+    let row = vec![Value::Bool(false), Value::Null];
+    Ok(Answer::of_rows(&["follows", "followers"], vec![row]).unwrap())
+}
+
+/// The database has the next one of the chain already, so the rest of it leaves the batch, which has ended by that.
+fn next_job_that_is_there() {
+    let next = vec![follower(2), follower(3)];
+    let chain = to_string(&Followers { next, when_failed: Vec::new() }).unwrap();
+    let row = vec![
+        ("batch_id", Value::Uuid(batch_id(1).uuid())),
+        ("weight", Value::BigInt(3)),
+        ("follows", Value::Bool(true)),
+        ("followers", text(chain)),
+    ];
+    let behind = vec![batch_row(Vec::new()), changed(1), changed(0), nothing_behind(), changed(1)];
+    let (fake, ended) = finish(End::Done, row, behind);
+    assert_eq!(ended, Ended::AsTold);
+    let written = parameters_of(&fake, "update \"job_batches\"");
+    assert!(written[0][..2] == [PostgresParameter::Int8(1), PostgresParameter::Int8(0)]);
+}
+
+/// The two statements that look for the job lie within one transaction, so both find it as failed.
+fn named_twice_in_a_retry() {
+    let fake = FakeDriver::new(Dialect::Postgres);
+    let bound = || {
+        let columns = ["id", "frees_key", "unique_key", "batch_id", "weight"];
+        let batch = Value::Uuid(batch_id(1).uuid());
+        let row = vec![Value::Uuid(id(1).uuid()), Value::Bool(false), Value::Null, batch, Value::BigInt(1)];
+        Ok(Answer::of_rows(&columns, vec![row]).unwrap())
+    };
+    let batch = batch_row(vec![("total", Value::BigInt(2)), ("open", Value::BigInt(0)), ("failed", Value::BigInt(2))]);
+    let replies = [changed(0), bound(), changed(0), bound(), batch, changed(1), changed(0), changed(1)];
+    replies.into_iter().for_each(|reply| fake.reply(reply));
+    let mut ids = vec![id(9); 1_002];
+    (ids[0], ids[1_001]) = (id(1), id(1));
+    assert_eq!(on_store(&fake, |store, _| async move { store.retry(&ids, at(0)).await.unwrap() }), 1);
+    let written = parameters_of(&fake, "update \"job_batches\"");
+    assert!(written[0][1..3] == [PostgresParameter::Int8(1), PostgresParameter::Int8(1)]);
+}
+
+/// A claim that drops the jobs of two batches, meets two broken rows of a third one, and gives the job behind them. It
+/// has locked each job before a batch, and every batch in the order of the ids before a key, so that no two claims wait
+/// for each other.
+fn locks_of_a_claim() {
+    let fake = FakeDriver::new(Dialect::Postgres);
+    let batch = |number: u8| Value::Uuid(batch_id(number).uuid());
+    let nameless = |number: u8| (number, "name", Value::Null);
+    let whole = (5, "errors", Value::Int(0));
+    let due = vec![(1, "batch_id", batch(3)), nameless(2), (3, "batch_id", batch(2)), nameless(4), whole];
+    let cancelled = Ok(Answer::of_rows(&["id"], vec![vec![batch(3)], vec![batch(2)]]).unwrap());
+    let dropped = |number: u8| {
+        let columns = ["handle", "id", "unique_key", "weight"];
+        let row = vec![Value::BigInt(i64::from(number)), Value::Uuid(id(number).uuid()), text("ab"), Value::BigInt(1)];
+        Ok(Answer::of_rows(&columns, vec![row]).unwrap())
+    };
+    let is_cancelled = || batch_row(vec![("is_cancelled", Value::Bool(true))]);
+    let is_open = || batch_row(vec![("allows_failures", Value::Bool(true))]);
+    let broken = || ending_row(vec![("batch_id", batch(1)), ("frees_key", Value::Bool(true))]);
+    let looks = [told(Value::Bool(true)), due_rows(due), cancelled];
+    let jobs = [dropped(3), changed(1), dropped(1), changed(1), broken(), broken()];
+    let batches = [is_open(), is_cancelled(), is_cancelled()];
+    let counts = [changed(1), changed(1), changed(1), changed(1)];
+    let ends = || [is_open(), changed(1), changed(1), nothing_behind(), changed(1)];
+    let replies = looks.into_iter().chain(jobs).chain(batches).chain(counts).chain(ends()).chain(ends());
+    replies.chain([changed(1)]).for_each(|reply| fake.reply(reply));
+    let claimed = on_store(&fake, |store, _| async move { store.claim(&order(9), at(0)).await.unwrap() });
+    assert_eq!(ids_of(&claimed), [id(5)]);
+    let steps: Vec<&str> = fake.texts().iter().map(|text| step_of(text)).collect();
+    let within = [
+        "look", "begin", "lock jobs", "find batches", "lock jobs", "drop", "lock jobs", "drop", "lock job", "lock job",
+        "lock batch", "lock batch", "lock batch", "free", "free", "count", "count",
+    ];
+    let of_broken = ["lock batch", "free", "fail", "follow", "count"];
+    let after = ["lease", "end", "end"];
+    assert_eq!(steps, [&within[..], &of_broken, &of_broken, &after].concat());
+    let of_batches = parameters_of(&fake, "from \"job_batches\" where \"id\" = $2 for update");
+    let locked: Vec<&PostgresParameter> = of_batches.iter().map(|parameters| &parameters[1]).collect();
+    let id_of = |number: u8| PostgresParameter::Uuid(batch_id(number).uuid());
+    assert!(locked == [&id_of(1), &id_of(2), &id_of(3), &id_of(1), &id_of(1)]);
+}
+
+/// What the statement of a claim does, in a word.
+fn step_of(text: &str) -> &'static str {
+    let steps = [
+        ("select exists", "look"),
+        ("begin", "begin"),
+        ("limit", "lock jobs"),
+        ("and \"is_cancelled\" =", "find batches"),
+        ("delete from \"jobs\"", "drop"),
+        ("delete from \"job_keys\"", "free"),
+        ("from \"job_batches\" where \"id\" = $2 for update", "lock batch"),
+        ("from \"jobs\"", "lock job"),
+        ("update \"job_batches\"", "count"),
+        ("\"attempts\" = \"attempts\" +", "lease"),
+        ("update \"jobs\"", "fail"),
+        ("from \"job_batches\"", "follow"),
+        ("", "end"),
+    ];
+    steps.iter().find(|(part, _)| text.contains(part)).unwrap().1
 }
 
 /// The text of what follows counts in the size of a statement as a payload does.

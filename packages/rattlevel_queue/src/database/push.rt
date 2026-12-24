@@ -2,15 +2,14 @@
 
 //! The push of new jobs.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 
 use rattlebell__datetime::DateTime;
 use rattlebell__rattlevel_app::StoreFuture;
 use rattlebell__rattlevel_database::Database;
 use rattlebell__rattlevel_http::{Error, Result};
 
-use crate::batch::{check_open, Change, Tally};
-use crate::database::batches;
+use crate::database::batches::LockedBatches;
 use crate::database::insert::{insert_all, insert_jobs};
 use crate::database::keys::{take_key, KeyHolder};
 use crate::database::site::Site;
@@ -19,25 +18,9 @@ use crate::database::statements::{find_ids, insert_unique, withdraw};
 use crate::database::IDS_AT_ONCE;
 use crate::follow::to_count;
 use crate::id::{BatchId, JobId};
-use crate::store::{NewJob, Push, Pushed};
+use crate::store::{Kept, NewJob, Push, Pushed};
+use crate::tally::{check_open, Change, Tally};
 use crate::unique::UniqueKey;
-
-/// What became of a job with a key.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Kept {
-    /// It was written now.
-    New,
-    /// It was there, or is done and its key outlasts it.
-    There,
-    KeyHeld,
-}
-
-/// A batch that jobs of the push belong to.
-struct Joined {
-    tally: Tally,
-    /// How many jobs it gets.
-    weight: u64,
-}
 
 /// Writes the jobs, all or none.
 #[unconfined]
@@ -62,11 +45,7 @@ fn push_whole<'a>(database: Database, push: &'a Push, now: DateTime) -> StoreFut
         }
         let mut joined = join_batches(&database, push).await?;
         let there = find_there(&database, &push.jobs).await?;
-        for (id, weight) in insert_without_key(&database, &push.jobs, &there).await? {
-            if let Some(batch) = joined.get_mut(&id) {
-                batch.weight = weight;
-            }
-        }
+        insert_without_key(&database, &push.jobs, &there, &mut joined).await?;
         for (index, unique) in unique_among(&push.jobs) {
             let (Some(job), Some(told)) = (push.jobs.get(index), pushed.get_mut(index)) else {
                 continue;
@@ -76,37 +55,29 @@ fn push_whole<'a>(database: Database, push: &'a Push, now: DateTime) -> StoreFut
             } else {
                 push_unique(&database, job, unique, now).await?
             };
-            if kept == Kept::KeyHeld {
-                *told = Pushed::KeyHeld;
-            }
-            if let Some(batch) = job.batch.filter(|_| kept == Kept::New).and_then(|id| joined.get_mut(&id)) {
-                batch.weight = batch.weight.saturating_add(job.followers.weight());
+            *told = kept.told();
+            if let Some(id) = job.batch.filter(|_| kept == Kept::New) {
+                joined.add(id, job.followers.weight());
             }
         }
-        for (id, Joined { tally, weight }) in joined {
-            batches::change(&database, id, tally, Change::Added(weight), now).await?;
-        }
+        // Also one that got no job, since a batch that is opened without any ends by this.
+        joined.change(&database, Change::Added, now).await?;
         Ok(pushed)
     })
 }
 
 /// The batches of the push, the one that it opens among them, each locked and open.
 #[unconfined]
-async fn join_batches(database: &Database, push: &Push) -> Result<BTreeMap<BatchId, Joined>> {
-    let mut joined = BTreeMap::new();
-    if let Some(new) = &push.opens {
-        joined.insert(new.id, Joined { tally: Tally::new(new.allows_failures), weight: 0 });
-    }
-    let named: BTreeSet<BatchId> = push.jobs.iter().filter_map(|job| job.batch).collect();
+async fn join_batches(database: &Database, push: &Push) -> Result<LockedBatches> {
+    let opened = push.opens.as_ref().map(|new| new.id);
+    let of_jobs = push.jobs.iter().filter_map(|job| job.batch);
+    let named: BTreeSet<BatchId> = of_jobs.filter(|id| Some(*id) != opened).collect();
+    let mut joined = LockedBatches::lock(database, named.clone()).await?;
     for id in named {
-        if joined.contains_key(&id) {
-            continue;
-        }
-        let tally = batches::lock(database, id).await?;
-        check_open(id, tally)?;
-        if let Some(tally) = tally {
-            joined.insert(id, Joined { tally, weight: 0 });
-        }
+        check_open(id, joined.tally_of(id))?;
+    }
+    if let Some(new) = &push.opens {
+        joined.open(new.id, Tally::new(new.allows_failures));
     }
     Ok(joined)
 }
@@ -124,13 +95,14 @@ async fn find_there(database: &Database, jobs: &[NewJob]) -> Result<BTreeSet<Job
     Ok(there)
 }
 
-/// Writes the jobs without a key, and gives the weight of those that each batch gets.
+/// Writes the jobs without a key, and adds each one of a batch to that.
 #[unconfined]
 async fn insert_without_key(
     database: &Database,
     jobs: &[NewJob],
     there: &BTreeSet<JobId>,
-) -> Result<BTreeMap<BatchId, u64>> {
+    joined: &mut LockedBatches,
+) -> Result<()> {
     let without_key = jobs.iter().filter(|job| job.unique.is_none() && !there.contains(&job.id));
     let (of_batches, others): (Vec<&NewJob>, Vec<&NewJob>) = without_key.partition(|job| job.batch.is_some());
     insert_jobs(database, &others).await?;
@@ -139,14 +111,12 @@ async fn insert_without_key(
         // the batch would count it twice.
         return Err(Error::internal("a job for a batch was dispatched by somebody else at the same moment"));
     }
-    let mut weights = BTreeMap::new();
     for job in of_batches {
         if let Some(id) = job.batch {
-            let weight = weights.entry(id).or_insert(0u64);
-            *weight = weight.saturating_add(job.followers.weight());
+            joined.add(id, job.followers.weight());
         }
     }
-    Ok(weights)
+    Ok(())
 }
 
 /// Writes the job, and takes it back out where it does not get its key. That way round a push that comes again finds
