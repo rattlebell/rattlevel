@@ -737,7 +737,8 @@ impl ChildOf<Post> for Comment {
 async fn show_comment(FoundIn(post, comment): FoundIn<Post, Comment>) -> Json<CommentView> { … }
 ```
 
-A route without the parameter and an application without a `Service<Database>` are faults of the start.
+A route without the parameter, two models of a `FoundIn` with one parameter, and an application without a
+`Service<Database>` are faults of the start.
 
 ### Pages of models
 
@@ -1032,10 +1033,11 @@ Of the models, `Encrypted` has no comparison, since two texts of one value diffe
 construction, an `Edit` is a row under change, and a `Found` or a `FoundIn` is an argument of a handler, so they are no
 values and have neither. The same holds for what a relationship is made of: `Relation` and `BelongsToKind`, the marks
 `Many`, `One`, `Owner`, `Required`, and `Linked`, `Through`, `NumberOf`, `Condition`, `KnownOrNot`, and the `Ahead` of a
-query that loads. An enum of `kinds!` has what the application derives for it. `NotDeleted` only names a scope and has
-no value. Neither have the four types that a model written by hand names: a `ScopeEntry` holds a function, `Stamps`
-hold expressions, which have no comparison, a `KeyOrigin` can hold a `Value`, whose comparison is only loose, and the
-key of a row, and a `Moment` holds the random bytes of a key.
+query that loads. An enum of `kinds!` has what the application derives for it. `NotDeleted` only names a scope,
+and `NoKind` and `NextKind` are the list of models that `kinds!` writes, so none of them has a value. Neither have the
+four types that a model written by hand names: a `ScopeEntry` holds a function, `Stamps` hold expressions, which have no
+comparison, a `KeyOrigin` can hold a `Value`, whose comparison is only loose, and the key of a row, and a `Moment` holds
+the random bytes of a key.
 
 ## Not here
 
