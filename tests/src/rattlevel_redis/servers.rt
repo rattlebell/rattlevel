@@ -11,7 +11,8 @@ use std::time::Duration;
 
 use beasync::{block_on, join, race, Either, Handle, Runtime};
 use rattlebell__rattlevel_app::{
-    sockets, Background, Cache, Counters, EndedSpan, Held, Limit, Locks, RateLimiter, SpanKind, Stopper, Tracer, Value,
+    sockets, Background, Cache, Counters, EndedSpan, Held, Limit, Locks, RateLimiter, Retry, SpanKind, Stopper, Tracer,
+    Value,
 };
 use rattlebell__rattlevel_auth::{Record, RecordId, RecordStore, UnixMillis};
 use rattlebell__rattlevel_http::{Error, Result};
@@ -158,9 +159,11 @@ async fn check_addition(bench: &Bench, counters: &Counters, before: i64, outcome
     after
 }
 
-/// Holds the error of a store to its text: it names the connection, and nothing the store was asked with.
-fn check_detail(error: &Error, unwanted: &[&str]) {
+/// Holds the error of a store to what it says of another try, and to its text: it names the connection, and nothing the
+/// store was asked with.
+fn check_error(error: &Error, retry: Retry, unwanted: &[&str]) {
     let detail = error.detail().unwrap();
+    assert_eq!(error.extensions().get::<Retry>(), Some(&retry), "{}", detail);
     assert!(detail.contains("`default`"), "{}", detail);
     for text in unwanted {
         assert!(!detail.contains(text), "{}", detail);
@@ -271,7 +274,7 @@ async fn full(bench: Bench) {
         records.save(session(4, 1, 8, "secret-value")).await.err(),
     ];
     for error in refused {
-        check_detail(&error.unwrap(), &["secret", "4711", "full:", "visits", "users"]);
+        check_error(&error.unwrap(), Retry::Later, &["secret", "4711", "full:", "visits", "users"]);
     }
     // A refused write changed nothing, and what makes room goes on.
     assert_eq!(records.find(id(1)).await.unwrap(), Some(session(1, 1, 5, "kept")));
@@ -301,7 +304,7 @@ async fn too_long(bench: Bench) {
     let text = "x".repeat(2 * MOST_BYTES);
     // JSON adds two quotes.
     let refused = cache.put("secret-key", &text, hour()).await.unwrap_err();
-    check_detail(&refused, &["secret", "long:", "xx"]);
+    check_error(&refused, Retry::Never, &["secret", "long:", "xx"]);
     let (read, added) = join(cache.get::<String>("secret-key"), counters.add("k", 1, hour())).await;
     assert!(read.unwrap().is_none());
     assert_eq!(*added.unwrap().value(), 1);
@@ -310,7 +313,7 @@ async fn too_long(bench: Bench) {
     cache.put("longest", &longest, hour()).await.unwrap();
     assert!(cache.get::<String>("longest").await.unwrap().as_deref() == Some(longest));
     let refused = cache.put("longer", &&text[..MOST_BYTES - 1], hour()).await.unwrap_err();
-    check_detail(&refused, &["long", "xx"]);
+    check_error(&refused, Retry::Never, &["long", "xx"]);
 }
 
 /// The server holds its answers back for longer than `soon` waits, so each `Err` comes by the deadline alone.
@@ -324,9 +327,9 @@ async fn late(bench: Bench) {
 
     bench.hold_back().await;
     let writing = soon(&bench.handle, "the late write", cache.put("secret-key", &1u8, hour())).await;
-    check_detail(&writing.unwrap_err(), &["secret"]);
+    check_error(&writing.unwrap_err(), Retry::Later, &["secret"]);
     let reading = soon(&bench.handle, "the late read", cache.get::<u8>("secret-key")).await;
-    check_detail(&reading.unwrap_err(), &["secret"]);
+    check_error(&reading.unwrap_err(), Retry::Later, &["secret"]);
     bench.let_go().await;
 
     let is_read = || async { matches!(cache.get::<u8>("k").await, Ok(Some(1))) };
@@ -472,9 +475,9 @@ async fn broken_records(bench: Bench) {
     assert_eq!(bench.send::<u64>(&format!("DEL broken:record:{}", id(1))).await, 1);
     assert_eq!(ids_of_user(&records).await, [id(2)]);
     bench.send::<u64>(&format!("HSET broken:record:{} version secret", id(2))).await;
-    check_detail(&records.find(id(2)).await.unwrap_err(), &["secret", "users"]);
+    check_error(&records.find(id(2)).await.unwrap_err(), Retry::Never, &["secret", "users"]);
     bench.send::<u64>(&format!("HDEL broken:record:{} version", id(2))).await;
-    check_detail(&records.find(id(2)).await.unwrap_err(), &["secret", "users"]);
+    check_error(&records.find(id(2)).await.unwrap_err(), Retry::Never, &["secret", "users"]);
     // Both are over by now, so nothing of them stays.
     assert_eq!(records.remove_ended(time(1)).await.unwrap(), 2);
     assert!(ids_of_user(&records).await.is_empty());
@@ -614,7 +617,7 @@ async fn closed(bench: Bench) {
     assert_eq!(value.unwrap(), Some(1));
     assert_eq!(steps.text(), "answered closed");
 
-    check_detail(&cache.get::<u8>("k").await.unwrap_err(), &[]);
+    check_error(&cache.get::<u8>("k").await.unwrap_err(), Retry::Later, &[]);
     assert!(cache.put("k", &1u8, hour()).await.is_err());
     assert!(cache.remove("k").await.is_err());
     assert!(cache.clear().await.is_err());

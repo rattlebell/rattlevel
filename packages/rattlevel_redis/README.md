@@ -368,7 +368,18 @@ its own for tests.
 - `RedisFault` may hold an error of the client, which has no comparison and no hash, so it has none.
 - `Redis`, `RedisStore`, `RedisLocks`, and `RedisRecords` stand for connections and are no values, so they have neither.
   Their clones are cheap and name the same connections.
-- An `Err` of the stores becomes a 500, whose line in the log names the connection and the fault, and no key.
+- An `Err` of the stores becomes a 500, whose line in the log names the connection and the fault, and no key. Its
+  extensions hold a `Retry` of [`rattlevel_app`][rattlevel_app], by which the worker of a queue decides on another try:
+  `Never` where the command itself is at fault, such as one for a key of another type, and `Later` for all that can
+  pass, such as a lost connection or a server that is full. `retry_of` says the same of an error of the client, for a
+  command of your own:
+
+  ```rust
+  let outcome = redis.run("RPUSH", request).await;
+  let length: u64 = outcome.map_err(|error| retry_of(&error).into_error(&error.to_string(), error))?;
+  ```
+
+  `Later` does not say that nothing happened: after `Error::FateUnknown` the command may have run.
 - While `beasync` or a package of `rattlebell` is younger than 72 hours, bell installs it only for a project that says
   so in its own `rattlebell.json`: `"minimumReleaseAgeExclude": ["rattlebell__*", "beasync"]`.
 
@@ -377,6 +388,8 @@ its own for tests.
 - No Redis Cluster, no Sentinel, and no Unix socket.
 - No function for each command: the client has them.
 - No queue and no broadcast, which are the work of other packages.
+- No `Relay` of [`rattlevel_app`][rattlevel_app] over publish and subscribe yet. It needs a subscription, which works in
+  no library so far, as "For packages that build on this one" says.
 
 ## License
 
