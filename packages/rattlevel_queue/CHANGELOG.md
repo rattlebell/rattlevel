@@ -6,4 +6,4 @@ What changed for a user of `rattlebell__rattlevel_queue` in each release, the ne
 
 ### Features
 
-- add the package rattlebell__rattlevel_queue (#57)
+- add the package rattlebell__rattlevel_queue (#59)
