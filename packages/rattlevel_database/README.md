@@ -99,7 +99,8 @@ The pool is [`pool_async`][pool_async], one for each address, whose `Limits` and
 
 - **More than one database**: `connection_names!` declares the names of the others as types, so a misspelled one does
   not compile. `DatabaseSettings::names::<AppConnections>()` holds the settings to them: a declared name without a
-  connection is a fault of the start, and so is a connection that stands twice.
+  connection is a fault of the start, and so is a connection that stands twice. `database.on(Reports)` goes to another
+  one, and `database.connection()` tells the name of the one it is on.
 - **`Databases::open` gives every `SettingsFault` at once**: those of the names, an address that is only read and speaks
   another dialect than its writer, and limits with which no call would ever get a connection.
 - **Copies that are only read**: `ConnectionSettings::reader(driver)` adds an address. A `Query` goes to one of them in
