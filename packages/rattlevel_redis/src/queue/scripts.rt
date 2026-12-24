@@ -1,0 +1,252 @@
+#![dialect(Rust)]
+
+//! The scripts of the store of a queue, each one step for the server, and the names they read and write.
+//!
+//! The only key of each is the start that all names of the store have in common, since which names it reads beside that
+//! depends on what a job holds. Behind the start stand:
+//!
+//! - `job:<id>`, a hash: the `queue`, `name`, `payload`, `dispatched_at`, `attempts`, and `errors` of the job, the
+//!   `token` of the claim it belongs to, the `key` that its end frees, the `error` of its last attempt, and the
+//!   `failed_at` of a failed one.
+//! - `due:<queue>`, a sorted set: the ids of its jobs by the time at which they are due.
+//! - `failed`, a sorted set: the ids of the failed jobs, all with one score, so that they stand in their order.
+//! - `keys`, a hash: which job holds a key.
+//! - `key_ends`, a sorted set: the end of each key that is held for a time. One that is held until its job is over has
+//!   none.
+//! - `wake:<queue>`, a list with one element at most, by which a job that is due wakes a worker. No claim takes it,
+//!   since one judges by a time from before it ran, and so can miss a job that the element tells of.
+//!
+//! A time is a count of microseconds since 1970. A score is exact up to 2^53 of them, in the year 2255, and a later one
+//! is rounded by less than a millisecond.
+//!
+//! **A full server** refuses the first command of a script that could take memory, and none once the script has
+//! written. So a push begins with an addition, and is refused whole. Every other script begins with a removal, so a
+//! full server still gives out the jobs it has, ends them, and gets room by that.
+//!
+//! **An error ends a script where it stands**, and what it wrote stays. Somebody else may have written what a script
+//! reads, so each looks at the form of a value before it computes with it, and a job enters its new place before it
+//! leaves the old one, so that it is never in none. A push writes the hash of a job last, since that alone says that
+//! the job is there: one that is sent again after such an error meets the error again, and never takes half a job for
+//! a whole one.
+
+use rattlebell__redis_async::commands::script;
+use rattlebell__redis_async::Script;
+
+/// What the names of all keys of a store start with. The braces are a hash tag, which puts them all into one slot of a
+/// cluster, since a script takes the keys of one slot alone.
+pub(super) const START: &str = "{queue}:";
+
+/// What each script begins with.
+///
+/// `read` gives `false` for a field that is longer than it may be, and an empty text for one that is missing. `put`
+/// removes the id first, for a server that is full. A key that is held until its job is over is held by nobody once the
+/// job is gone, as after somebody deleted it.
+const SHARED: &[u8] = b"local start = KEYS[1] \
+    local failed, keys, key_ends = start .. 'failed', start .. 'keys', start .. 'key_ends' \
+    local hex = '[0-9a-f]' \
+    local id_form = '^' .. hex:rep(8) .. ('%-' .. hex:rep(4)):rep(3) .. '%-' .. hex:rep(12) .. '$' \
+    local function job_of(id) return start .. 'job:' .. id end \
+    local function due_in(queue) return start .. 'due:' .. queue end \
+    local function is_job(id) \
+        return id:find(id_form) ~= nil and redis.call('TYPE', job_of(id)).ok == 'hash' \
+    end \
+    local function read(id, field, most) \
+        if redis.call('HSTRLEN', job_of(id), field) > (most or 1024) then return false end \
+        return redis.call('HGET', job_of(id), field) or '' \
+    end \
+    local function put(id, queue, due_at) \
+        redis.call('ZREM', due_in(queue), id) \
+        redis.call('ZADD', due_in(queue), due_at, id) \
+    end \
+    local function wake(queue) \
+        local list = start .. 'wake:' .. queue \
+        if redis.call('EXISTS', list) == 0 then redis.call('RPUSH', list, 1) end \
+    end \
+    local function wake_if_due(queue, due_at, now) \
+        if tonumber(due_at) <= tonumber(now) then wake(queue) end \
+    end \
+    local function holder_of(key, now) \
+        local ends_at, id = redis.call('ZSCORE', key_ends, key), redis.call('HGET', keys, key) \
+        if ends_at and tonumber(ends_at) <= tonumber(now) then return false end \
+        if id and not ends_at and not is_job(id) then return false end \
+        return id \
+    end \
+    local function take_key(key, id, ends_at) \
+        redis.call('HSET', keys, key, id) \
+        redis.call('ZREM', key_ends, key) \
+        if ends_at ~= '' then redis.call('ZADD', key_ends, ends_at, key) end \
+    end ";
+
+/// Its arguments are the time, and for each job those that `JobTexts` gives. It tells of each whether it was written.
+///
+/// A job that holds its key but is not there is done, and does not come to life again. An id that stands among the
+/// failed ones without a job leaves them, or `forget` would delete the new one.
+const PUSH: &[u8] = b"local now, pushed = ARGV[1], {} \
+    for first = 2, #ARGV, 8 do \
+        local id, title, queue, payload, due_at, dispatched_at, key, key_ends_at = unpack(ARGV, first, first + 7) \
+        local holder = false \
+        if redis.call('EXISTS', job_of(id)) == 0 then \
+            holder = key ~= '' and holder_of(key, now) \
+            if not holder then \
+                redis.call('ZADD', due_in(queue), due_at, id) \
+                redis.call('ZREM', failed, id) \
+                if key ~= '' then take_key(key, id, key_ends_at) end \
+                if key ~= '' and key_ends_at == '' then redis.call('HSET', job_of(id), 'key', key) end \
+                redis.call('HSET', job_of(id), 'queue', queue, 'name', title, 'payload', payload, \
+                    'dispatched_at', dispatched_at, 'attempts', 0, 'errors', 0) \
+                wake_if_due(queue, due_at, now) \
+            end \
+        end \
+        pushed[#pushed + 1] = (not holder or holder == id) and 1 or 0 \
+    end \
+    return pushed";
+
+/// It first removes keys whose time is over, the oldest first and as many as it can take jobs, so that they never pile
+/// up while a worker looks. Then it gives how many ids it looked at, and the fields of each job among them in the order
+/// of `ClaimedFields`.
+///
+/// An id without a job goes, and so does one whose job stands in another queue. A job that stands nowhere else belongs
+/// to this queue from now on.
+const CLAIM: &[u8] = b"local queue, now, limit, lease_end, token, max_payload = unpack(ARGV) \
+    for _, key in ipairs(redis.call('ZRANGEBYSCORE', key_ends, '-inf', now, 'LIMIT', 0, 1000)) do \
+        redis.call('HDEL', keys, key) \
+        redis.call('ZREM', key_ends, key) \
+    end \
+    local function is_elsewhere(id) \
+        local own = redis.call('HGET', job_of(id), 'queue') \
+        return own and own ~= queue and type(redis.pcall('ZSCORE', due_in(own), id)) == 'string' \
+    end \
+    local ids = redis.call('ZRANGEBYSCORE', due_in(queue), '-inf', now, 'LIMIT', 0, limit + 1) \
+    local leaves_some = #ids > tonumber(limit) \
+    if leaves_some then table.remove(ids) end \
+    local claimed = {} \
+    for _, id in ipairs(ids) do \
+        if is_job(id) and not is_elsewhere(id) then \
+            local attempts = read(id, 'attempts') \
+            claimed[#claimed + 1] = {id, read(id, 'name'), attempts, read(id, 'errors'), read(id, 'dispatched_at'), \
+                read(id, 'payload', tonumber(max_payload))} \
+            put(id, queue, lease_end) \
+            redis.call('HSET', job_of(id), 'token', token, 'queue', queue) \
+            if attempts and attempts:find('^%d+$') then \
+                redis.call('HSET', job_of(id), 'attempts', math.min(attempts + 1, 4294967295)) \
+            end \
+        else \
+            redis.call('ZREM', due_in(queue), id) \
+        end \
+    end \
+    if leaves_some then wake(queue) end \
+    return {#ids, claimed}";
+
+/// Puts the end of the lease off while the job belongs to the token.
+const EXTEND: &[u8] = b"local id, token, lease_end = unpack(ARGV) \
+    local owner, queue = unpack(redis.call('HMGET', job_of(id), 'token', 'queue')) \
+    if owner ~= token or not queue then return 0 end \
+    put(id, queue, lease_end) \
+    return 1";
+
+/// Ends the claim while the job belongs to the token, by the arguments of `texts_of_end`.
+const FINISH: &[u8] = b"local id, token, now, how, due_at, attempts, errors, reason = unpack(ARGV) \
+    local job = job_of(id) \
+    local owner, queue, key = unpack(redis.call('HMGET', job, 'token', 'queue', 'key')) \
+    if owner ~= token or not queue then return 0 end \
+    local frees_key = how ~= 'later' and key and redis.call('HGET', keys, key) == id \
+    if how == 'done' then \
+        redis.call('ZREM', due_in(queue), id) \
+        redis.call('UNLINK', job) \
+    else \
+        redis.call('HDEL', job, 'token') \
+        if how == 'later' then \
+            put(id, queue, due_at) \
+            wake_if_due(queue, due_at, now) \
+        else \
+            redis.call('ZADD', failed, 0, id) \
+            redis.call('ZREM', due_in(queue), id) \
+            redis.call('HSET', job, 'failed_at', now) \
+        end \
+        redis.call('HSET', job, 'attempts', attempts, 'errors', errors, 'error', reason) \
+    end \
+    if frees_key then redis.call('HDEL', keys, key) end \
+    return 1";
+
+/// Gives the last id it looked at where more can stand behind it, and the fields of each job in the order of
+/// `FailedFields`, only the start of a long error among them.
+///
+/// Of a text that is longer than any id the start is enough: the next page passes over all that begin with it, and none
+/// of them is an id. An id without a job stands in the list, so that somebody can forget it.
+const FAILED: &[u8] = b"local below, limit = unpack(ARGV) \
+    local page, last = {}, false \
+    local ids = redis.call('ZREVRANGEBYLEX', failed, below, '-', 'LIMIT', 0, limit) \
+    if #ids == tonumber(limit) then last = ids[#ids]:sub(1, 64) end \
+    for _, id in ipairs(ids) do \
+        if is_job(id) then \
+            local reason = redis.call('HGET', job_of(id), 'error') or '' \
+            page[#page + 1] = {id, read(id, 'name'), read(id, 'attempts'), read(id, 'errors'), \
+                read(id, 'dispatched_at'), read(id, 'queue'), read(id, 'failed_at'), reason:sub(1, 8192)} \
+        elseif id:find(id_form) then \
+            page[#page + 1] = {id, false, false, false, false, false, false, false} \
+        end \
+    end \
+    return {last, page}";
+
+/// Its arguments are the time and the ids. It gives how many are due again.
+const RETRY: &[u8] = b"local now, count = ARGV[1], 0 \
+    for place = 2, #ARGV do \
+        local id = ARGV[place] \
+        if redis.call('ZSCORE', failed, id) and is_job(id) then \
+            local job = job_of(id) \
+            local queue, key = unpack(redis.call('HMGET', job, 'queue', 'key')) \
+            local holder = key and holder_of(key, now) \
+            if queue and (not holder or holder == id) then \
+                put(id, queue, now) \
+                redis.call('ZREM', failed, id) \
+                if key then take_key(key, id, '') end \
+                redis.call('HDEL', job, 'error', 'failed_at') \
+                redis.call('HSET', job, 'attempts', 0, 'errors', 0, 'dispatched_at', now) \
+                wake(queue) \
+                count = count + 1 \
+            end \
+        end \
+    end \
+    return count";
+
+/// Its arguments are the ids. It gives how many are gone.
+const FORGET: &[u8] = b"local count = 0 \
+    for _, id in ipairs(ARGV) do \
+        if redis.call('ZREM', failed, id) == 1 then \
+            redis.call('UNLINK', job_of(id)) \
+            count = count + 1 \
+        end \
+    end \
+    return count";
+
+/// The scripts of a store, made once.
+#[derive(Clone)]
+pub(super) struct Scripts {
+    pub push: Script,
+    pub claim: Script,
+    pub extend: Script,
+    pub finish: Script,
+    pub failed: Script,
+    pub retry: Script,
+    pub forget: Script,
+}
+
+impl Scripts {
+    pub fn new() -> Scripts {
+        let of = |body: &[u8]| script(&[SHARED, body].concat());
+        Scripts {
+            push: of(PUSH),
+            claim: of(CLAIM),
+            extend: of(EXTEND),
+            finish: of(FINISH),
+            failed: of(FAILED),
+            retry: of(RETRY),
+            forget: of(FORGET),
+        }
+    }
+}
+
+/// The name of the list that wakes a worker of the queue, behind the start with the prefix of the connection.
+pub(super) fn wake_key(start: &[u8], queue: &str) -> Vec<u8> {
+    [start, b"wake:", queue.as_bytes()].concat()
+}
