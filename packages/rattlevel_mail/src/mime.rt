@@ -2,12 +2,256 @@
 
 //! A mail as the bytes of RFC 5322 with MIME.
 
-use crate::email::Email;
+mod header;
+mod parameter;
+mod quoted_printable;
+mod word;
+
+use rattlebell__base64::encode;
+use rattlebell__datetime::{DateTime, Weekday};
+use rattlebell__rattlevel_http::Html;
+
+use crate::address::Address;
+use crate::attachment::Attachment;
+use crate::email::{Email, EmailBody};
 use crate::error::SendError;
+use crate::mime::header::{Header, LINE_MAX_BYTES};
+use crate::mime::parameter::push_file_name;
+use crate::mime::word::{push_encoded, push_phrase, push_text};
+
+const MONTHS: [&str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+
+/// The bytes of a file whose base64 fills a line of 76.
+const FILE_LINE_BYTES: usize = 57;
+
+/// How much of the id goes into a boundary, so that the parameter has room in one line.
+const BOUNDARY_ID_BYTES: usize = 56;
+
+/// About what the headers of a mail need, and those of each file.
+const HEADERS_BYTES: usize = 4096;
+const FILE_HEADERS_BYTES: usize = 512;
 
 impl Email {
-    /// The mail as the bytes of RFC 5322 with MIME, as a transport over SMTP hands them to its server.
+    /// The mail as the bytes of RFC 5322 with MIME, as a transport over SMTP hands them to its server. Two calls give
+    /// the same bytes, and so does an `Email` that a queue stored in between.
+    ///
+    /// They are ASCII in lines that end by CRLF, and a line break of any form in a body becomes one. No header names a
+    /// recipient of `bcc`, so a transport takes those from `recipients()`. A line may start with a dot or with `From `,
+    /// and stays so: a transport over SMTP doubles the dot itself, as RFC 5321 asks.
+    ///
+    /// An `Err` is a mail whose body the provider makes, since there is nothing to write.
     pub fn to_bytes(&self) -> Result<Vec<u8>, SendError> {
-        Err(SendError::Unsupported { reason: "the bytes of a mail are not written yet".to_string() })
+        let (html, text) = match self.body() {
+            EmailBody::Written { html, text } => (html.as_ref().map(|Html(html)| html.as_str()), text.as_str()),
+            EmailBody::ByTransport { option } => {
+                let reason = format!("the option `{}` of another transport brings its body", option);
+                return Err(SendError::Unsupported { reason });
+            }
+        };
+        let file_bytes: usize = self.attachments().iter().map(estimate_file).sum();
+        let body_bytes = estimate_text(text) + html.map_or(0, estimate_text);
+        let mut out = String::with_capacity(HEADERS_BYTES + body_bytes + file_bytes);
+        write_headers(&mut out, self);
+        let boundary_id: String = self.id().chars().take(BOUNDARY_ID_BYTES).collect();
+        write_part(&mut out, &arrange(html, text, self.attachments()), &boundary_id, 1);
+        out.push_str("\r\n");
+        Ok(out.into_bytes())
     }
+}
+
+/// Four symbols for three bytes, and a line break for each line of them.
+fn estimate_file(file: &Attachment) -> usize {
+    file.bytes().len() / FILE_LINE_BYTES * (LINE_MAX_BYTES + 2) + FILE_HEADERS_BYTES
+}
+
+/// Three bytes for each that is encoded, and a break in each line of 76.
+fn estimate_text(text: &str) -> usize {
+    let encoded = text.bytes().filter(|byte| !matches!(byte, b' '..=b'<' | b'>'..=b'~')).count();
+    let length = text.len() + 2 * encoded;
+    length + length / 24
+}
+
+fn write_headers(out: &mut String, email: &Email) {
+    write_header(out, "Date", |header| header.push_words(&format_date(email.date())));
+    write_addresses(out, "From", std::slice::from_ref(email.from()));
+    write_addresses(out, "Reply-To", email.reply_to());
+    write_addresses(out, "To", email.to());
+    if email.to().is_empty() && email.cc().is_empty() {
+        write_header(out, "To", |header| header.push(" ", "undisclosed-recipients:;"));
+    }
+    write_addresses(out, "Cc", email.cc());
+    let message_id = ["<", email.id(), "@", email.from().domain(), ">"].concat();
+    write_header(out, "Message-ID", |header| header.push(" ", &message_id));
+    write_header(out, "Subject", |header| push_text(header, email.subject()));
+    for (name, value) in email.headers() {
+        // An ASCII value stays as the application wrote it, which may have encoded it itself.
+        write_header(out, name, |header| match value.is_ascii() {
+            true => header.push_words(value),
+            false => push_encoded(header, value),
+        });
+    }
+    write_header(out, "MIME-Version", |header| header.push(" ", "1.0"));
+}
+
+fn write_header(out: &mut String, name: &str, write: impl FnOnce(&mut Header<'_>)) {
+    let mut header = Header::new(out, name);
+    write(&mut header);
+    header.end();
+}
+
+/// Writes the header with the addresses, or none where there are none.
+fn write_addresses(out: &mut String, name: &str, addresses: &[Address]) {
+    if addresses.is_empty() {
+        return;
+    }
+    write_header(out, name, |header| {
+        for (index, address) in addresses.iter().enumerate() {
+            let separator = if index + 1 == addresses.len() { "" } else { "," };
+            if let Some(name) = address.name() {
+                push_phrase(header, name);
+                header.push(" ", &["<", address.email(), ">", separator].concat());
+            } else {
+                header.push(" ", &[address.email(), separator].concat());
+            }
+        }
+    });
+}
+
+/// The date of RFC 5322, such as `Fri, 02 Jan 2026 03:04:05 +0000`.
+fn format_date(date: DateTime) -> String {
+    let weekday = match date.weekday() {
+        Weekday::Monday => "Mon",
+        Weekday::Tuesday => "Tue",
+        Weekday::Wednesday => "Wed",
+        Weekday::Thursday => "Thu",
+        Weekday::Friday => "Fri",
+        Weekday::Saturday => "Sat",
+        Weekday::Sunday => "Sun",
+    };
+    let month = MONTHS.get(usize::from(date.month()).saturating_sub(1)).copied().unwrap_or_default();
+    let day = format!("{}, {:02} {} {:04}", weekday, date.day(), month, date.year());
+    format!("{} {:02}:{:02}:{:02} +0000", day, date.hour(), date.minute(), date.second())
+}
+
+/// A part of the mail, or the whole of it.
+enum Part<'a> {
+    Text { media_type: &'static str, text: &'a str },
+    /// A file, with the id by which the HTML names it where it stands within the HTML.
+    File { file: &'a Attachment, content_id: Option<&'a str> },
+    Group { media_type: &'static str, parts: Vec<Part<'a>> },
+}
+
+/// Puts the parts where a reader looks for them: the files that the HTML names beside it, the text before both as the
+/// lesser choice, and every other file behind them.
+fn arrange<'a>(html: Option<&'a str>, text: &'a str, files: &'a [Attachment]) -> Part<'a> {
+    let text_part = Part::Text { media_type: "text/plain", text };
+    let Some(html) = html else {
+        let files = files.iter().map(|file| Part::File { file, content_id: None }).collect();
+        return group("multipart/mixed", text_part, files);
+    };
+    let (inline, others): (Vec<Part<'a>>, Vec<Part<'a>>) = files
+        .iter()
+        .map(|file| Part::File { file, content_id: file.content_id() })
+        .partition(|part| matches!(part, Part::File { content_id: Some(_), .. }));
+    let html_part = Part::Text { media_type: "text/html", text: html };
+    let related = group("multipart/related; type=\"text/html\"", html_part, inline);
+    let body = if text.trim().is_empty() {
+        related
+    } else {
+        group("multipart/alternative", text_part, vec![related])
+    };
+    group("multipart/mixed", body, others)
+}
+
+/// The first part with the others behind it, or alone where there are none.
+fn group<'a>(media_type: &'static str, first: Part<'a>, others: Vec<Part<'a>>) -> Part<'a> {
+    if others.is_empty() {
+        return first;
+    }
+    let mut parts = vec![first];
+    parts.extend(others);
+    Part::Group { media_type, parts }
+}
+
+/// Writes the headers of the part and its body, without a line break behind it, since that one belongs to the boundary.
+fn write_part(out: &mut String, part: &Part<'_>, boundary_id: &str, level: usize) {
+    match part {
+        Part::Text { media_type, text } => write_text(out, media_type, text),
+        Part::File { file, content_id } => write_file(out, file, *content_id),
+        Part::Group { media_type, parts } => {
+            // It stands in no body: `=_` is in no base64, in no quoted-printable, and in no text that `is_7bit` takes.
+            let boundary = format!("=_{}_{}", level, boundary_id);
+            write_header(out, "Content-Type", |header| {
+                header.push_words(&format!("{}; boundary=\"{}\"", media_type, boundary));
+            });
+            out.push_str("\r\n");
+            for part in parts {
+                out.push_str(&["--", &boundary, "\r\n"].concat());
+                write_part(out, part, boundary_id, level + 1);
+                out.push_str("\r\n");
+            }
+            out.push_str(&["--", &boundary, "--"].concat());
+        }
+    }
+}
+
+fn write_text(out: &mut String, media_type: &str, text: &str) {
+    let is_7bit = is_7bit(text);
+    let encoding = if is_7bit { "7bit" } else { "quoted-printable" };
+    write_header(out, "Content-Type", |header| header.push_words(&[media_type, "; charset=utf-8"].concat()));
+    write_header(out, "Content-Transfer-Encoding", |header| header.push(" ", encoding));
+    for line in lines(text) {
+        // The first one ends the headers.
+        out.push_str("\r\n");
+        if is_7bit {
+            out.push_str(line);
+        } else {
+            quoted_printable::push_line(out, line);
+        }
+    }
+}
+
+/// Whether the text can stand as it is: short lines of visible ASCII that no server changes, and no boundary.
+fn is_7bit(text: &str) -> bool {
+    !text.contains("=_")
+        && lines(text).all(|line| {
+            let is_visible = line.bytes().all(|byte| matches!(byte, b'\t' | b' '..=b'~'));
+            is_visible && line.len() <= LINE_MAX_BYTES && !line.ends_with([' ', '\t'])
+        })
+}
+
+/// The lines of a text without their ends, each of which is CRLF, LF, or a lone CR.
+fn lines(text: &str) -> impl Iterator<Item = &str> {
+    let mut rest = Some(text);
+    std::iter::from_fn(move || {
+        let text = rest?;
+        let (line, end) = text.split_at(text.find(['\r', '\n']).unwrap_or(text.len()));
+        rest = end.strip_prefix("\r\n").or_else(|| end.strip_prefix(['\r', '\n']));
+        Some(line)
+    })
+}
+
+fn write_file(out: &mut String, file: &Attachment, content_id: Option<&str>) {
+    write_header(out, "Content-Type", |header| push_media_type(header, file.media_type()));
+    write_header(out, "Content-Transfer-Encoding", |header| header.push(" ", "base64"));
+    write_header(out, "Content-Disposition", |header| {
+        header.push(" ", if content_id.is_some() { "inline;" } else { "attachment;" });
+        push_file_name(header, file.name());
+    });
+    if let Some(content_id) = content_id {
+        write_header(out, "Content-ID", |header| header.push(" ", &["<", content_id, ">"].concat()));
+    }
+    for line in file.bytes().chunks(FILE_LINE_BYTES) {
+        out.push_str("\r\n");
+        out.push_str(&encode(line));
+    }
+    if file.bytes().is_empty() {
+        out.push_str("\r\n");
+    }
+}
+
+/// Writes the content type with one blank before each parameter, where a line can break.
+fn push_media_type(header: &mut Header<'_>, media_type: &str) {
+    let parameters: Vec<&str> = media_type.split(';').map(|part| part.trim_matches(' ')).collect();
+    header.push_words(&parameters.join("; "));
 }
