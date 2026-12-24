@@ -1,0 +1,83 @@
+#![dialect(Rust)]
+
+//! The end of a job, with all that it brings: its key is free, what follows starts, and its batch counts it.
+
+use rattlebell__datetime::DateTime;
+use rattlebell__rattlevel_app::StoreFuture;
+use rattlebell__rattlevel_database::Database;
+use rattlebell__rattlevel_http::Result;
+use rattlebell__rattlevel_query::Value;
+
+use crate::database::batches;
+use crate::database::insert::insert_jobs;
+use crate::database::rows::{read_ending, EndingRow};
+use crate::database::site::{rows, Site};
+use crate::database::statements::{
+    at, end as end_statement, free_key, held, held_alone, held_without_batch, lock_ending,
+};
+use crate::settle::{settle, Ending, Settled};
+use crate::store::{Claim, End, NewJob};
+
+/// Ends the job by one statement where that changes nothing but its row, as for most.
+#[unconfined]
+pub(crate) async fn finish(site: &Site, claim: Claim, end: &End, now: DateTime) -> Result<bool> {
+    let database = &site.database;
+    let comes_again = matches!(end, End::Later { .. });
+    let job = if comes_again { held_without_batch(claim) } else { held_alone(claim) };
+    if database.run(&end_statement(job, end, None, now, database.dialect())?).await? > 0 {
+        return Ok(true);
+    }
+    site.whole(|database| finish_whole(database, claim, end, now)).await
+}
+
+#[unconfined]
+fn finish_whole<'a>(database: Database, claim: Claim, end: &'a End, now: DateTime) -> StoreFuture<'a, bool> {
+    Box::pin(async move {
+        let found = rows(&database, &lock_ending(held(claim), database.dialect())).await?;
+        let Some(row) = found.first() else {
+            return Ok(false);
+        };
+        end_row(&database, read_ending(row), end, now).await?;
+        Ok(true)
+    })
+}
+
+/// Lets the job in the row fail, which the transaction has locked, whatever the row holds.
+#[unconfined]
+pub(crate) async fn fail_row(database: &Database, handle: Value, reason: String, now: DateTime) -> Result<()> {
+    let dialect = database.dialect();
+    for row in rows(database, &lock_ending(at(vec![handle], dialect), dialect)).await? {
+        let row = read_ending(&row);
+        let end = End::Failed { counts: row.counts, error: reason.clone() };
+        end_row(database, row, &end, now).await?;
+    }
+    Ok(())
+}
+
+/// Ends the job in the row, which the transaction has locked.
+#[unconfined]
+async fn end_row(database: &Database, row: EndingRow, end: &End, now: DateTime) -> Result<()> {
+    let EndingRow { handle, counts, frees_key, batch, weight, followers } = row;
+    let dialect = database.dialect();
+    let tally = match batch {
+        Some(id) => batches::lock(database, id).await?,
+        None => None,
+    };
+    let ending = Ending {
+        counts,
+        weight,
+        followers,
+        batch: batch.filter(|_| tally.is_some()),
+        is_cancelled: tally.is_some_and(|tally| tally.is_cancelled),
+    };
+    let Settled { end, kept, change, starts } = settle(ending, end, now);
+    if frees_key && !matches!(end, End::Later { .. }) {
+        database.run(&free_key(&handle, dialect)).await?;
+    }
+    database.run(&end_statement(at(vec![handle], dialect), &end, kept.as_ref(), now, dialect)?).await?;
+    insert_jobs(database, &starts.iter().collect::<Vec<&NewJob>>()).await?;
+    if let (Some(id), Some(tally), Some(change)) = (batch, tally, change) {
+        batches::change(database, id, tally, change, now).await?;
+    }
+    Ok(())
+}
