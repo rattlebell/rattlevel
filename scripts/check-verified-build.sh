@@ -18,7 +18,7 @@ checker_image="ghcr.io/rattlebell/checker@sha256:9f3c6e2e066d06b8dfd6108c7b5e5af
 
 cd -- "$root"
 
-# Each program has a container of its own, which takes its build with it. One fills about 13 GB with the proof kit, and
+# Each program has a container of its own, which takes its build with it. One fills about 15 GB with the proof kit, and
 # in one container each example would add 7 GB.
 for program in tests examples/*/; do
   # TINI_KILL_PROCESS_GROUP makes the init of --init pass Ctrl-C on to bell below the shell, so it still reports what it
