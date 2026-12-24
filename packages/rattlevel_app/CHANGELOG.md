@@ -16,3 +16,7 @@ What changed for a user of `rattlebell__rattlevel_app` in each release, the newe
 - add a deadline for several futures, and the lottery (#31)
 - let a section written by hand tell every fault at once (#30)
 - read variables by their prefix, log an error of the program, and begin a new line after one that broke off (#34)
+
+### Fixes
+
+- declare a stream that a client takes too (#39)
