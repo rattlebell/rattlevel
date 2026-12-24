@@ -3,13 +3,13 @@
 //! The one place that writes a row with a key: it reads the moment, runs what `change` decides, and gives the row as it
 //! is stored.
 
-use rattlebell__rattlevel_http::{Error, Result as HttpResult, Status};
-use rattlebell__rattlevel_query::{Assignment, Dynamic, Operand, Value};
+use rattlebell__rattlevel_http::{Error, Result as HttpResult};
+use rattlebell__rattlevel_query::{Assignment, Dynamic, Operand, RowLock, Value};
 
-use crate::database::Database;
+use crate::database::{found_or_404, Database};
 use crate::driver::FailureKind;
 use crate::error::DatabaseError;
-use crate::models::model::change::{with_key, RowChange, Write, WriteError};
+use crate::models::model::change::{with_key, RowChange, Write};
 use crate::models::model::Model;
 use crate::models::moment::Moment;
 
@@ -29,13 +29,13 @@ pub(crate) async fn change_row<M: Model>(database: &Database, change: RowChange<
 /// The same for a change that needs the row: one that is gone is a 404 for the client.
 #[unconfined]
 pub(crate) async fn change_or_404<M: Model>(database: &Database, change: RowChange<M>) -> HttpResult<M> {
-    change_row(database, change).await?.ok_or_else(|| Error::of(Status::NOT_FOUND))
+    found_or_404(change_row(database, change).await?)
 }
 
 /// Inserts the row, and gives it as it is stored.
 #[unconfined]
 pub(crate) async fn create_row<M: Model>(database: &Database, row: Vec<Assignment>) -> HttpResult<M> {
-    Ok(change_row(database, RowChange::Create(row)).await?.ok_or(WriteError::NoRow(M::type_name()))?)
+    Ok(change_row(database, RowChange::Create(row)).await?.ok_or(DatabaseError::NoRow(M::type_name()))?)
 }
 
 /// What became of a row that another request may have inserted at the same time.
@@ -55,11 +55,9 @@ pub(crate) async fn create_unless_taken<M: Model>(
 ) -> HttpResult<Insertion<M>> {
     let write = RowChange::Create(row).into_write(&Moment::read()?, database.dialect())?;
     let transaction = database.begin().await?;
-    let outcome = run_write(&transaction, write).await.and_then(|row| row.ok_or(WriteError::NoRow(M::type_name())));
-    let is_taken = matches!(
-        &outcome,
-        Err(WriteError::Database(error)) if error.kind() == Some(FailureKind::UniqueViolation)
-    );
+    let outcome =
+        run_write(&transaction, write).await.and_then(|row| row.ok_or(DatabaseError::NoRow(M::type_name())));
+    let is_taken = matches!(&outcome, Err(error) if error.kind() == Some(FailureKind::UniqueViolation));
     match transaction.end_by(outcome.map_err(Error::from)).await {
         Err(violation) if is_taken => Ok(Insertion::Taken(violation)),
         ended => Ok(Insertion::Done(ended?)),
@@ -77,18 +75,23 @@ pub(crate) async fn read_row<M: Model>(
 }
 
 #[unconfined]
-async fn run_write<M: Model>(database: &Database, write: Write<M>) -> Result<Option<M>, WriteError> {
+async fn run_write<M: Model>(database: &Database, write: Write<M>) -> Result<Option<M>, DatabaseError> {
     let key = match write {
         Write::Unneeded(row) => return Ok(Some(row)),
         Write::Unread(statement) => {
             database.run(&statement).await?;
             return Ok(None);
         }
-        Write::Answered(statement) => return Ok(database.first(&statement).await?),
-        Write::UpdateAndRead { update, key } => {
-            // How many rows it changed says nothing of a row that had the values already, so the read tells.
-            database.run(&update).await?;
-            return Ok(read_row(database, key).await?);
+        Write::Answered(statement) => return database.first(&statement).await,
+        Write::UpdateAndRead { update, key, has_new_key } => {
+            // How many rows it changed says nothing of a row that had the values already, so the read tells. A row that
+            // is found always differs in a new key: without one, the row with that key is another one.
+            if database.run(&update).await? == 0 && has_new_key {
+                return Ok(None);
+            }
+            // The update saw the latest rows, and a plain read would see those of the snapshot of the transaction.
+            let latest = with_key::<M>(key).lock(RowLock::for_update());
+            return database.first(&latest.select(M::columns())).await;
         }
         Write::InsertAndRead { insert, key } => {
             database.run(&insert).await?;
@@ -96,11 +99,10 @@ async fn run_write<M: Model>(database: &Database, write: Write<M>) -> Result<Opt
         }
         Write::InsertForKey(insert) => {
             let column = M::key_column();
-            let name = column.as_column().map_err(DatabaseError::from)?.last();
-            let key = database.insert_for_key(&insert, name).await?;
-            Value::BigInt(key.ok_or(WriteError::UnknownKey(M::type_name()))?)
+            let key = database.insert_for_key(&insert, column.as_column()?.last()).await?;
+            Value::BigInt(key.ok_or(DatabaseError::UnknownKey(M::type_name()))?)
         }
     };
     // Without its row the insert is taken back, so this is an error of the transaction.
-    read_row(database, key).await?.map(Some).ok_or(WriteError::NoRow(M::type_name()))
+    read_row(database, key).await?.map(Some).ok_or(DatabaseError::NoRow(M::type_name()))
 }

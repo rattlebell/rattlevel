@@ -2,13 +2,16 @@
 
 use rattlebell__datetime::DateTime;
 use rattlebell__rattlevel_database::{
-    Carried, Database, DatabaseError, FakeCall, Model, ModelQuery, NotDeleted, Scope,
+    Carried, Database, DatabaseError, FakeCall, KeyOrigin, Model, ModelQuery, Moment, NotDeleted, Scope, ScopeEntry,
+    SoftDelete, Stamps, TableRow,
 };
 use rattlebell__rattlevel_http::{Result as HttpResult, Status};
-use rattlebell__rattlevel_query::{table, Dialect, Expr, Table};
+use rattlebell__rattlevel_query::{
+    table, BuildError, Dialect, Expr, FromRow, Name, Row, RowError, Table, ToValue, Value,
+};
 
 use crate::rattlevel_database::models::fixture::{at, rows, Note, OfTenant, Post, Tenant, User};
-use crate::rattlevel_database::support::{on_bench, Bench};
+use crate::rattlevel_database::support::{changed, on_bench, Bench};
 
 pub fn run() {
     of_the_tenant();
@@ -19,6 +22,7 @@ pub fn run() {
     around_a_choice();
     in_another_query();
     marks_in_one_attribute();
+    deletion_by_the_stamp_alone();
 }
 
 const OF_TENANT: &str = "\"notes\".\"tenant_id\" = $1";
@@ -175,4 +179,104 @@ fn marks_in_one_attribute() {
             ["select ", columns, " from `log`.`entries` where ", &conditions.join(" and "), " limit ?"].concat();
         assert_eq!(bench.fake.texts(), [text]);
     });
+}
+
+rattlebell__rattlevel_query::table! {
+    struct Files("files") { id: i64, gone_at: Option<DateTime> }
+}
+
+/// A model by hand, which names the column of the deletion among its stamps and nowhere else.
+#[derive(Debug, Clone, PartialEq)]
+struct File {
+    id: i64,
+    gone_at: Option<DateTime>,
+}
+
+impl Table for File {
+    fn table() -> Name {
+        Files::table()
+    }
+
+    fn columns() -> Vec<Expr> {
+        Files::columns()
+    }
+}
+
+impl FromRow for File {
+    fn from_row(row: &Row) -> Result<File, RowError> {
+        Ok(File { id: row.get("id")?, gone_at: row.get("gone_at")? })
+    }
+}
+
+impl TableRow for File {
+    fn value_of(&self, column: &str) -> Option<Result<Value, BuildError>> {
+        match column {
+            "id" => Some(self.id.to_value()),
+            "gone_at" => Some(self.gone_at.to_value()),
+            _ => None,
+        }
+    }
+
+    fn scopes() -> Vec<ScopeEntry> {
+        Vec::new()
+    }
+
+    fn stamps() -> Stamps {
+        Stamps { deleted: Some(Files::gone_at()), ..Stamps::default() }
+    }
+
+    fn new_key(_moment: &Moment) -> Option<(Expr, KeyOrigin)> {
+        Some((Files::id().as_type(), KeyOrigin::Server))
+    }
+
+    fn type_name() -> &'static str {
+        "File"
+    }
+}
+
+impl Model for File {
+    type Key = i64;
+
+    fn key_column() -> Expr<i64> {
+        Files::id()
+    }
+
+    fn key(&self) -> i64 {
+        self.id
+    }
+}
+
+impl SoftDelete for File {
+    fn deleted_at(&self) -> &Option<DateTime> {
+        &self.gone_at
+    }
+}
+
+fn is_deleted<M: SoftDelete>(row: &M) -> bool {
+    row.deleted_at().is_some()
+}
+
+fn deletion_by_the_stamp_alone() {
+    on_bench(Dialect::Postgres, |bench| async move {
+        let database = bench.database();
+        for _ in 0..2 {
+            bench.fake.reply(changed(1));
+        }
+        File::query().delete(&database).await.unwrap();
+        File { id: 1, gone_at: None }.delete(&database).await.unwrap();
+        for query in [File::query(), File::query().only_deleted(), File::query().with_deleted()] {
+            bench.fake.reply(rows::<File>(&[]));
+            query.all(&database).await.unwrap();
+        }
+        let read = "select \"files\".\"id\", \"files\".\"gone_at\" from \"files\"";
+        let due = [
+            "update \"files\" set \"gone_at\" = $1 where \"files\".\"gone_at\" is null",
+            "update \"files\" set \"gone_at\" = $1 where \"files\".\"id\" = $2",
+            &[read, " where \"files\".\"gone_at\" is null"].concat(),
+            &[read, " where \"files\".\"gone_at\" is not null"].concat(),
+            read,
+        ];
+        assert_eq!(bench.fake.texts(), due);
+    });
+    assert!(is_deleted(&File { id: 1, gone_at: Some(at(1)) }) && !is_deleted(&note()));
 }
