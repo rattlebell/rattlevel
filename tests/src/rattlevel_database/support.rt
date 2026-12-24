@@ -6,7 +6,8 @@ use std::future::Future;
 use std::ops::Range;
 use std::sync::{Arc, Mutex};
 
-use beasync::{race, Either, Handle};
+use beasync::{block_on, race, Either, Handle, Runtime};
+use rattlebell__rattlevel_app::Services;
 use rattlebell__rattlevel_database::driver::{
     Answer, Canceller, Connection, Driver, DriverError, DriverFuture, Portions,
 };
@@ -14,9 +15,10 @@ use rattlebell__rattlevel_database::{
     connection_names, ConnectionSettings, Database, DatabaseSettings, Databases, FailureKind, FakeCall, FakeDriver,
     Limits, RawConnection,
 };
+use rattlebell__rattlevel_http::{Client, Routes};
 use rattlebell__rattlevel_query::{table, Dialect, Query, Raw, Row, Statement, Value};
 
-use crate::support::{soon, until, with_runtime, Gate, Output, Steps};
+use crate::support::{application, client_of, soon, until, with_runtime, Gate, Output, Steps};
 
 pub const DIALECTS: [Dialect; 4] = [Dialect::Postgres, Dialect::MySql, Dialect::MariaDb, Dialect::Sqlite];
 
@@ -42,13 +44,33 @@ where
     S: FnOnce(ConnectionSettings) -> DatabaseSettings,
     T: FnOnce(Bench) -> F,
 {
-    with_runtime(|handle| {
-        let (fake, output) = (FakeDriver::new(dialect), Output::new());
-        let gated = GatedDriver::around(&fake);
-        let settings = settings(connection(gated.clone()));
-        let databases = Databases::open(&handle, &output.logger().log(), settings).unwrap();
-        test(Bench { handle, fake, gated, output, databases })
-    })
+    on_bench_of(FakeDriver::new(dialect), settings, test)
+}
+
+/// The same over a driver that the test gave its replies before.
+pub fn on_bench_of<F, S, T>(fake: FakeDriver, settings: S, test: T) -> F::Output
+where
+    F: Future,
+    S: FnOnce(ConnectionSettings) -> DatabaseSettings,
+    T: FnOnce(Bench) -> F,
+{
+    with_runtime(|handle| test(Bench::over(handle, fake, settings)))
+}
+
+/// What the work gives on a database over the driver, which has got every call of it then.
+///
+/// It awaits each part by itself in place of a test for `on_bench_of`, since the verified build proves no `async` block
+/// around a closure of the caller.
+pub fn on_database<T, F, W>(fake: &FakeDriver, work: W) -> T
+where
+    F: Future<Output = T>,
+    W: FnOnce(Database) -> F,
+{
+    let runtime = Runtime::new().unwrap();
+    let bench = Bench::over(runtime.handle().clone(), fake.clone(), DatabaseSettings::new);
+    let output = block_on(work(bench.database()));
+    block_on(bench.close());
+    output
 }
 
 connection_names! {
@@ -87,6 +109,17 @@ pub fn one_connection() -> Limits {
 }
 
 impl Bench {
+    fn over<S>(handle: Handle, fake: FakeDriver, settings: S) -> Bench
+    where
+        S: FnOnce(ConnectionSettings) -> DatabaseSettings,
+    {
+        let output = Output::new();
+        let gated = GatedDriver::around(&fake);
+        let settings = settings(connection(gated.clone()));
+        let databases = Databases::open(&handle, &output.logger().log(), settings).unwrap();
+        Bench { handle, fake, gated, output, databases }
+    }
+
     pub fn database(&self) -> Database {
         self.databases.database()
     }
@@ -95,6 +128,12 @@ impl Bench {
     pub async fn close(&self) -> Vec<String> {
         soon(&self.handle, "the close", self.databases.close()).await;
         calls(&self.fake)
+    }
+
+    /// A client of an application with the routes that `define` writes down, whose requests get a `Database`.
+    pub async fn client<F: FnOnce(&mut Routes)>(&self, define: F) -> Client {
+        let services = Services::new().value(self.databases.clone()).scoped(Database::for_request);
+        client_of(&application(&self.output, define).services(services).start(&self.handle).await.unwrap())
     }
 
     /// Runs the call up to the held one, and drops it there.

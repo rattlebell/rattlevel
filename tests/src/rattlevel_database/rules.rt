@@ -1,0 +1,392 @@
+//! The rules `unique` and `exists`: what they ask, what they tell, and what the start says of them.
+
+use rattlebell__rattlevel_app::Service;
+use rattlebell__rattlevel_database::driver::{Answer, DriverError};
+use rattlebell__rattlevel_database::rules::{exists, holds, taken, unique, unknown};
+use rattlebell__rattlevel_database::{ConnectionSettings, Database, DatabaseSettings, FailureKind, FakeCall, FakeDriver};
+use rattlebell__rattlevel_http::{
+    input, Anyone, Client, InputErrors, InputFault, Method, Reply, Request, Result as HttpResult, Valid,
+};
+use rattlebell__rattlevel_query::{col, set, table, Dialect, Expr, Value};
+
+use crate::rattlevel_database::support::{changed, failed, on_bench, on_bench_with, Bench};
+use crate::support::{application, refuse, Output};
+
+pub fn run() {
+    one_value();
+    absent_values();
+    lists();
+    long_lists();
+    rows_left_out();
+    rows_left_out_by_the_path();
+    conditions();
+    values_no_database_holds();
+    conditions_no_row_meets();
+    keys_no_database_holds();
+    lists_with_many_parameters();
+    failures();
+    the_writer_answers();
+    a_lost_race();
+    faults_of_the_start();
+}
+
+rattlebell__rattlevel_query::table! {
+    struct Users("users") { id: i64, email: String, is_deleted: bool }
+}
+
+rattlebell__rattlevel_query::table! {
+    struct Tags("shop.tags") { id: i64 }
+}
+
+input! {
+    struct SignUp by Anyone {
+        id: Option<i64>,
+        email: Option<String> = [] then [holds(unique(Users::email()).except(Users::id(), id.value()))],
+        name: Option<String> = [] then [holds(unique(col("users.name")).filter(Users::is_deleted().eq(false)))],
+        friend: Option<i64> = [] then [exists(Users::id()) => "Nobody has this number."],
+        tags: Option<Vec<i64>> = [] then [exists(Tags::id())],
+        aliases: Option<Vec<String>> = [] then [unique(Users::email())],
+    }
+}
+
+input! {
+    struct Edit by Anyone {
+        email: String = [] then [holds(unique(Users::email()).except_in_path(Users::id(), "id"))],
+    }
+}
+
+const TAKEN: &str = "This is already taken.";
+const UNKNOWN: &str = "This does not exist.";
+
+async fn client(bench: &Bench) -> Client {
+    bench
+        .client(|routes| {
+            routes.post("/", |_: Valid<SignUp>| async {});
+            routes.post("/users/{id}", |_: Valid<Edit>| async {});
+        })
+        .await
+}
+
+/// What the database answers to the questions of one statement.
+fn answers(found: &[bool]) -> Result<Answer, DriverError> {
+    let names: Vec<String> = (0..found.len()).map(|index| format!("answer_{}", index)).collect();
+    let names: Vec<&str> = names.iter().map(String::as_str).collect();
+    Ok(Answer::of_rows(&names, vec![found.iter().map(|found| Value::Bool(*found)).collect()]).unwrap())
+}
+
+async fn post(client: &Client, path: &str, body: &str) -> Reply {
+    let request = Request::builder(Method::Post, path);
+    client.send(request.header("content-type", "application/json").body(body).build().unwrap()).await
+}
+
+/// The faults of a reply, each as its path and its text.
+fn told(reply: &Reply) -> Vec<String> {
+    match reply.error() {
+        Some(error) => {
+            assert_eq!(error.status().code(), 422, "{:?}", error);
+            let errors = error.extensions().get::<InputErrors>().unwrap();
+            errors.faults().iter().map(|fault| format!("{}: {}", fault.path(), fault.kind().text())).collect()
+        }
+        None => Vec::new(),
+    }
+}
+
+fn one_value() {
+    on_bench(Dialect::Postgres, |bench| async move {
+        let client = client(&bench).await;
+        bench.fake.reply(answers(&[false]));
+        assert_eq!(post(&client, "/", r#"{"email":"ada@example.com"}"#).await.status().code(), 204);
+        bench.fake.reply(answers(&[true]));
+        assert_eq!(told(&post(&client, "/", r#"{"email":"ada@example.com"}"#).await), [format!("email: {}", TAKEN)]);
+        let due = "select exists (select * from \"users\" where \"users\".\"email\" = $1) as \"answer_0\"";
+        assert_eq!(bench.fake.texts(), [due, due]);
+
+        bench.fake.reply(answers(&[true]));
+        assert_eq!(post(&client, "/", r#"{"friend":7}"#).await.status().code(), 204);
+        bench.fake.reply(answers(&[false]));
+        assert_eq!(told(&post(&client, "/", r#"{"friend":7}"#).await), ["friend: Nobody has this number."]);
+    });
+    assert_eq!((taken().name(), unknown().name()), ("unique", "exists"));
+    assert!(taken().params().is_empty() && unknown().params().is_empty());
+}
+
+/// What is not there is not asked for, and neither is an empty list.
+fn absent_values() {
+    on_bench(Dialect::Postgres, |bench| async move {
+        let client = client(&bench).await;
+        for body in ["{}", r#"{"email":null,"friend":null}"#, r#"{"tags":[],"aliases":[]}"#] {
+            assert_eq!(post(&client, "/", body).await.status().code(), 204, "{}", body);
+        }
+        assert!(bench.fake.asked().is_empty());
+    });
+}
+
+/// One question for all items, whose faults name each of them.
+fn lists() {
+    on_bench(Dialect::MySql, |bench| async move {
+        let client = client(&bench).await;
+        bench.fake.reply(answers(&[true, false, false]));
+        let reply = post(&client, "/", r#"{"tags":[1,2,3]}"#).await;
+        assert_eq!(told(&reply), [format!("tags[1]: {}", UNKNOWN), format!("tags[2]: {}", UNKNOWN)]);
+        // MySQL answers with numbers.
+        let rows = vec![vec![Value::BigInt(0), Value::BigInt(1)]];
+        bench.fake.reply(Ok(Answer::of_rows(&["answer_0", "answer_1"], rows).unwrap()));
+        let reply = post(&client, "/", r#"{"aliases":["a","b"]}"#).await;
+        assert_eq!(told(&reply), [format!("aliases[1]: {}", TAKEN)]);
+        let question = |index: usize| {
+            format!("exists (select * from `shop`.`tags` where `shop`.`tags`.`id` = ?) as `answer_{}`", index)
+        };
+        assert_eq!(bench.fake.texts().len(), 2);
+        assert_eq!(bench.fake.texts()[0], format!("select {}, {}, {}", question(0), question(1), question(2)));
+    });
+}
+
+/// A list beyond the columns of one row takes more statements, in one go.
+fn long_lists() {
+    on_bench(Dialect::Postgres, |bench| async move {
+        let client = client(&bench).await;
+        let mut second = vec![true; 101];
+        second[100] = false;
+        bench.fake.reply(answers(&vec![true; 500]));
+        bench.fake.reply(answers(&second));
+        let items: Vec<String> = (0..601).map(|item| item.to_string()).collect();
+        let reply = post(&client, "/", &format!("{{\"tags\":[{}]}}", items.join(","))).await;
+        assert_eq!(told(&reply), [format!("tags[600]: {}", UNKNOWN)]);
+        let runs = bench.fake.asked().iter().filter(|asked| matches!(asked.call(), FakeCall::Run(_))).count();
+        assert_eq!((runs, bench.fake.texts().len()), (1, 2));
+    });
+}
+
+fn rows_left_out() {
+    on_bench(Dialect::Postgres, |bench| async move {
+        let client = client(&bench).await;
+        bench.fake.reply(answers(&[false]));
+        assert_eq!(post(&client, "/", r#"{"email":"a","id":7}"#).await.status().code(), 204);
+        // A row whose column is null is another one.
+        let due = "where \"users\".\"id\" is distinct from $1 and \"users\".\"email\" = $2) as \"answer_0\"";
+        assert!(bench.fake.texts()[0].ends_with(due), "{}", bench.fake.texts()[0]);
+    });
+}
+
+/// The key of the path is read as the type of its column, and one that is none leaves out no row.
+fn rows_left_out_by_the_path() {
+    on_bench(Dialect::Postgres, |bench| async move {
+        let client = client(&bench).await;
+        for path in ["/users/7", "/users/x"] {
+            bench.fake.reply(answers(&[true]));
+            assert_eq!(told(&post(&client, path, r#"{"email":"a"}"#).await), [format!("email: {}", TAKEN)]);
+        }
+        let texts = bench.fake.texts();
+        let due = "where \"users\".\"id\" is distinct from $1 and \"users\".\"email\" = $2";
+        assert!(texts[0].contains(due), "{}", texts[0]);
+        assert!(texts[1].contains("where \"users\".\"email\" = $1"), "{}", texts[1]);
+    });
+}
+
+fn conditions() {
+    on_bench(Dialect::Postgres, |bench| async move {
+        let client = client(&bench).await;
+        bench.fake.reply(answers(&[true]));
+        assert_eq!(told(&post(&client, "/", r#"{"name":"ada"}"#).await), [format!("name: {}", TAKEN)]);
+        let due = "where \"users\".\"is_deleted\" = $1 and \"users\".\"name\" = $2) as \"answer_0\"";
+        assert!(bench.fake.texts()[0].ends_with(due), "{}", bench.fake.texts()[0]);
+    });
+}
+
+/// PostgreSQL holds no text with a zero byte, so no row has one, and a client that sends one causes no 500.
+fn values_no_database_holds() {
+    on_bench(Dialect::Postgres, |bench| async move {
+        let client = client(&bench).await;
+        assert_eq!(post(&client, "/", r#"{"email":"a\u0000"}"#).await.status().code(), 204);
+        assert!(bench.fake.asked().is_empty());
+        // The others of the list keep their places.
+        bench.fake.reply(answers(&[false, true]));
+        let reply = post(&client, "/", r#"{"aliases":["a","b\u0000","c"]}"#).await;
+        assert_eq!(told(&reply), [format!("aliases[2]: {}", TAKEN)]);
+    });
+}
+
+rattlebell__rattlevel_query::table! {
+    struct Accounts("accounts") { id: u64, email: String, handle: String, team: i64 }
+}
+
+input! {
+    struct EditAccount by Anyone {
+        email: String = [] then [holds(unique(Accounts::email()).except_in_path(Accounts::id(), "id"))],
+    }
+}
+
+input! {
+    struct NewAccount by Anyone {
+        handle: Option<String>,
+        leader: Option<String>,
+        email: Option<String> = [] then [
+            holds(unique(Accounts::email()).except(Accounts::handle(), handle.value())),
+        ],
+        friend: Option<String> = [] then [
+            holds(exists(Accounts::email()).filter(has_handle(leader.value()))),
+        ],
+        rival: Option<String> = [] then [
+            holds(unique(Accounts::email()).filter(has_handle(leader.value()))),
+        ],
+    }
+}
+
+fn has_handle(handle: Option<&String>) -> Expr<bool> {
+    Accounts::handle().eq(handle.map_or("", String::as_str))
+}
+
+/// A key that the database cannot hold is that of no row, so it leaves out none, as one of the path that is no key.
+fn keys_no_database_holds() {
+    on_bench(Dialect::Sqlite, |bench| async move {
+        let client = bench
+            .client(|routes| {
+                routes.post("/accounts/{id}", |_: Valid<EditAccount>| async {});
+            })
+            .await;
+        // SQLite holds no integer beyond an `i64`.
+        for (id, due) in [("18446744073709551615", 1), ("7", 2)] {
+            bench.fake.reply(answers(&[true]));
+            let reply = post(&client, &format!("/accounts/{}", id), r#"{"email":"a"}"#).await;
+            assert_eq!(told(&reply), [format!("email: {}", TAKEN)]);
+            assert_eq!(bench.fake.texts().last().unwrap().matches('?').count(), due);
+        }
+    });
+    on_bench(Dialect::Postgres, |bench| async move {
+        let client = account_client(&bench).await;
+        bench.fake.reply(answers(&[true]));
+        let reply = post(&client, "/", r#"{"handle":"a\u0000","email":"a"}"#).await;
+        assert_eq!(told(&reply), [format!("email: {}", TAKEN)]);
+        assert!(bench.fake.texts()[0].contains("where \"accounts\".\"email\" = $1"), "{}", bench.fake.texts()[0]);
+    });
+}
+
+/// No row meets a condition with a value that the database cannot hold, and nobody has to ask for that.
+fn conditions_no_row_meets() {
+    on_bench(Dialect::Postgres, |bench| async move {
+        let client = account_client(&bench).await;
+        let reply = post(&client, "/", r#"{"leader":"a\u0000","friend":"a","rival":"a"}"#).await;
+        assert_eq!(told(&reply), [format!("friend: {}", UNKNOWN)]);
+        assert!(bench.fake.asked().is_empty());
+    });
+}
+
+async fn account_client(bench: &Bench) -> Client {
+    bench
+        .client(|routes| {
+            routes.post("/", |_: Valid<NewAccount>| async {});
+        })
+        .await
+}
+
+input! {
+    struct Invite by Anyone {
+        accounts: Vec<u64> = [] then [
+            holds(exists(Accounts::id()).filter(Accounts::team().is_in(0i64..100))),
+        ],
+    }
+}
+
+/// Each question has the parameters of the condition too, of which SQLite takes 32,766 in a statement.
+fn lists_with_many_parameters() {
+    on_bench(Dialect::Sqlite, |bench| async move {
+        let client = bench
+            .client(|routes| {
+                routes.post("/", |_: Valid<Invite>| async {});
+            })
+            .await;
+        let mut second = vec![true; 26];
+        second[25] = false;
+        bench.fake.reply(answers(&vec![true; 324]));
+        bench.fake.reply(answers(&second));
+        let items: Vec<String> = (0..350).map(|item| item.to_string()).collect();
+        let reply = post(&client, "/", &format!("{{\"accounts\":[{}]}}", items.join(","))).await;
+        assert_eq!(told(&reply), [format!("accounts[349]: {}", UNKNOWN)]);
+        let runs = bench.fake.asked().iter().filter(|asked| matches!(asked.call(), FakeCall::Run(_))).count();
+        assert_eq!((runs, bench.fake.texts().len()), (1, 2));
+    });
+}
+
+/// A database that fails is no fault of the client, who hears nothing of it.
+fn failures() {
+    on_bench(Dialect::Postgres, |bench| async move {
+        let client = client(&bench).await;
+        bench.fake.reply(failed(FailureKind::ConnectionLost));
+        let reply = post(&client, "/", r#"{"email":"hunter2"}"#).await;
+        assert_eq!((reply.status().code(), reply.text().unwrap()), (500, r#"{"message":"Internal Server Error"}"#));
+        let detail = reply.error().unwrap().detail().unwrap();
+        assert!(detail.contains("select exists (") && !detail.contains("hunter2"), "{}", detail);
+        // Nor does a server that answers less than it was asked let a value pass.
+        bench.fake.reply(answers(&[true]));
+        assert_eq!(post(&client, "/", r#"{"tags":[1,2]}"#).await.status().code(), 500);
+    });
+}
+
+fn the_writer_answers() {
+    let reader = FakeDriver::new(Dialect::Postgres);
+    let given = reader.clone();
+    let settings = |main: ConnectionSettings| DatabaseSettings::new(main.reader(given));
+    on_bench_with(Dialect::Postgres, settings, |bench| async move {
+        let client = client(&bench).await;
+        bench.fake.reply(answers(&[false]));
+        assert_eq!(post(&client, "/", r#"{"email":"a"}"#).await.status().code(), 204);
+        assert!(reader.asked().is_empty());
+    });
+}
+
+input! {
+    struct NewUser by Anyone {
+        email: String = [] then [unique(Users::email())],
+    }
+}
+
+async fn store(Service(database): Service<Database>, Valid(user): Valid<NewUser>) -> HttpResult<()> {
+    match database.run(&table("users").insert([set! { email: user.email }])).await {
+        Ok(_) => Ok(()),
+        Err(error) if error.constraint() == Some("users_email_unique") => {
+            Err(InputErrors::new(vec![InputFault::new(taken()).in_key("email")]).into_error())
+        }
+        Err(error) => Err(error.into()),
+    }
+}
+
+/// The insert that lost against another request gives the answer of the rule.
+fn a_lost_race() {
+    on_bench(Dialect::Postgres, |bench| async move {
+        let client = bench
+            .client(|routes| {
+                routes.post("/", store);
+            })
+            .await;
+        bench.fake.reply(answers(&[false]));
+        bench.fake.reply(changed(1));
+        assert_eq!(post(&client, "/", r#"{"email":"a"}"#).await.status().code(), 204);
+        bench.fake.reply(answers(&[true]));
+        let by_rule = post(&client, "/", r#"{"email":"a"}"#).await;
+        bench.fake.reply(answers(&[false]));
+        let violation = DriverError::new(FailureKind::UniqueViolation).with_constraint("users_email_unique");
+        bench.fake.reply(Err(violation));
+        let by_index = post(&client, "/", r#"{"email":"a"}"#).await;
+        assert_eq!(told(&by_index), [format!("email: {}", TAKEN)]);
+        assert_eq!(by_index.text().unwrap(), by_rule.text().unwrap());
+    });
+}
+
+input! {
+    struct Nameless by Anyone {
+        email: String = [] then [unique(col("email"))],
+    }
+}
+
+/// An application whose rules can never be asked does not start, and says each reason.
+fn faults_of_the_start() {
+    let fault = refuse(application(&Output::new(), |routes| {
+        routes.post("/", |_: Valid<Nameless>| async {});
+        routes.post("/edit", |_: Valid<Edit>| async {});
+    }));
+    let text = fault.to_string();
+    let service = "nobody registered the service rattlebell__rattlevel_database::database::Database";
+    assert_eq!(text.matches(service).count(), 2, "{}", text);
+    assert!(text.contains("the column of a rule names no table, as `users.email` does"), "{}", text);
+    assert!(text.contains("the path has no parameter \"id\", whose row a rule leaves out"), "{}", text);
+}

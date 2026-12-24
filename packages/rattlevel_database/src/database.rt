@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use rattlebell__rattlevel_app::{Log, SpanContext};
-use rattlebell__rattlevel_http::{Error, Result as HttpResult, Status};
+use rattlebell__rattlevel_http::{AsyncFunction, Error, Result as HttpResult, Status};
 use rattlebell__rattlevel_query::{
     col, BuildError, Dialect, FromRow, FromValue, Insert, Query, Row, RowError, Statement,
 };
@@ -37,6 +37,9 @@ pub struct Database {
     places: Vec<Place>,
     written: Written,
 }
+
+/// An async function of the application over a `Database`, as a seeder and a step of a migration keep it.
+pub(crate) type DatabaseWork = Box<dyn AsyncFunction<(Database,), Output = HttpResult<()>>>;
 
 /// A connection that is held, and the transaction in which the calls on it run.
 #[derive(Clone)]
@@ -202,10 +205,18 @@ impl Database {
     #[unconfined]
     pub(crate) async fn answer(&self, statement: Statement, is_query: bool) -> Result<Answer, DatabaseError> {
         let access = access_of(&statement, is_query);
-        let statements = [statement];
-        let answers = self.visit(access).await?.run(&self.caller, &statements).await?;
         // `Loan::run` gives one for each statement.
-        answers.into_iter().next().ok_or(DatabaseError::Ended)
+        self.answers(access, &[statement]).await?.into_iter().next().ok_or(DatabaseError::Ended)
+    }
+
+    /// The answers to statements that run in one go, one for each.
+    #[unconfined]
+    pub(crate) async fn answers(
+        &self,
+        access: Access,
+        statements: &[Statement],
+    ) -> Result<Vec<Answer>, DatabaseError> {
+        self.visit(access).await?.run(&self.caller, statements).await
     }
 
     /// A connection for one call.
@@ -270,6 +281,31 @@ impl Database {
         }
         if self.written.contains(name) { Access::Write } else { access }
     }
+
+    /// Ends the session of the connection that is held, whoever holds it with this one: each later call on it is
+    /// `DatabaseError::Ended`, and the connection is reset.
+    #[unconfined]
+    pub(crate) fn end_held(&self) {
+        let name = self.caller.connection.name;
+        if let Some(place) = self.places.iter().find(|place| place.name == name) {
+            place.session.end();
+        }
+    }
+
+    /// Refuses a database in a transaction, for work that begins and commits its own. That of a test is none here, as
+    /// everywhere: `is_on_test_ground` tells it.
+    #[unconfined]
+    pub(crate) fn check_outside_transaction(&self) -> Result<(), DatabaseError> {
+        let name = self.caller.connection.name;
+        let is_open = |place: &Place| place.transaction.is_some_and(|id| place.session.is_open(id));
+        let is_inside = self.places.iter().any(|place| place.name == name && is_open(place));
+        if is_inside { Err(DatabaseError::InTransaction) } else { Ok(()) }
+    }
+
+    /// Whether every call runs in the transaction of a test, so that no statement stands outside of one.
+    pub(crate) fn is_on_test_ground(&self) -> bool {
+        self.named.is_test_ground()
+    }
 }
 
 /// A server that is only read refuses a query that locks its rows.
@@ -277,7 +313,7 @@ pub(crate) fn access_of(statement: &Statement, is_query: bool) -> Access {
     if is_query && !statement.is_locking() { Access::Read } else { Access::Write }
 }
 
-fn read_first<T: FromRow>(answer: &Answer) -> Result<Option<T>, DatabaseError> {
+pub(crate) fn read_first<T: FromRow>(answer: &Answer) -> Result<Option<T>, DatabaseError> {
     Ok(answer.rows().first().map(T::from_row).transpose()?)
 }
 

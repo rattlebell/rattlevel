@@ -1,0 +1,253 @@
+#![dialect(Rust)]
+
+//! What runs the changes of the schema: one migration, or the plan of the migrator itself.
+
+use std::slice;
+
+use rattlebell__rattlevel_query::schema::{
+    drop_objects, objects, present_table, switch_foreign_keys, ObjectRow, Plan, PresentTable,
+};
+use rattlebell__rattlevel_query::{BuildError, Feature, Row, Statement};
+
+use crate::database::Database;
+use crate::error::DatabaseError;
+use crate::migrations::error::StepFault;
+use crate::migrations::migration::{SchemaChange, Step, Steps};
+use crate::migrations::plan::Move;
+use crate::transaction::Transaction;
+
+/// A migration that did not come to its end.
+pub(crate) struct Stopped {
+    /// Whether it stands nevertheless, with its row in the record: what set the connection back failed behind it.
+    pub(crate) is_moved: bool,
+    pub(crate) fault: StepFault,
+}
+
+/// Runs the steps of a migration, and the change `row` of the record with them.
+#[unconfined]
+pub(crate) async fn make_move(held: &Database, planned: &Move, row: &Statement) -> Result<(), Stopped> {
+    let steps = Steps::declared_by(planned.declare);
+    if planned.is_in_transaction {
+        return run_stretch(held, &steps, Some(row), true).await;
+    }
+    for step in &steps {
+        // A change of the schema is several statements that belong together.
+        let is_change = matches!(step, Step::Change(_));
+        run_stretch(held, slice::from_ref(step), None, is_change).await?;
+    }
+    run_stretch(held, &[], Some(row), false).await
+}
+
+/// Runs a plan that belongs to no migration.
+#[unconfined]
+pub(crate) async fn run_alone(held: &Database, plan: &Plan) -> Result<(), DatabaseError> {
+    let mut frame = Frame::open(held, !plan.before().is_empty(), true).await?;
+    let outcome = frame.run_plan(plan).await;
+    frame.finish(outcome).await
+}
+
+/// Drops the record by its plan, and then all else that the database holds: all of it or nothing where the database can
+/// change a schema in a transaction. Elsewhere, whatever stops the rest, no record says then that a migration ran whose
+/// tables are gone.
+#[unconfined]
+pub(crate) async fn drop_all(held: &Database, record: &Plan) -> Result<(), DatabaseError> {
+    // What has to be off for the one table has to be for the others.
+    let mut frame = Frame::open(held, !record.before().is_empty(), true).await?;
+    let outcome = frame.drop_all(record).await;
+    frame.finish(outcome).await
+}
+
+/// All that the database holds now and that has to be dropped by itself.
+#[unconfined]
+pub(crate) async fn read_objects(database: &Database) -> Result<Vec<ObjectRow>, DatabaseError> {
+    database.all(&objects(database.dialect())?).await
+}
+
+/// The present form of the table of the change, on which SQLite builds it anew.
+#[unconfined]
+async fn read_present_table(database: &Database, change: &SchemaChange) -> Result<PresentTable, StepFault> {
+    let rows: Vec<Row> = database.all(&present_table(change.table())?).await?;
+    let table = change.table().last();
+    PresentTable::from_rows(&rows).map_err(|error| StepFault::UnreadTable { table: table.to_string(), error })
+}
+
+/// Runs steps of a migration that belong together, and the change of the record behind them.
+#[unconfined]
+async fn run_stretch(
+    held: &Database,
+    steps: &[Step],
+    row: Option<&Statement>,
+    is_in_transaction: bool,
+) -> Result<(), Stopped> {
+    // Known before the transaction begins, since SQLite switches them outside of one alone.
+    let is_switching = steps.iter().any(|step| step.should_switch_foreign_keys(held.dialect()));
+    let opened = Frame::open(held, is_switching, is_in_transaction).await;
+    let mut frame = opened.map_err(|error| Stopped { is_moved: false, fault: error.into() })?;
+    let outcome = run_steps(&mut frame, steps, row).await;
+    let closed = frame.close(outcome.is_ok()).await;
+    outcome.map_err(|fault| Stopped { is_moved: false, fault })?;
+    closed.map_err(|failure| Stopped { is_moved: failure.is_kept && row.is_some(), fault: failure.error.into() })
+}
+
+#[unconfined]
+async fn run_steps(frame: &mut Frame<'_>, steps: &[Step], row: Option<&Statement>) -> Result<(), StepFault> {
+    for step in steps {
+        match step {
+            Step::Change(change) => {
+                let plan = plan_change(frame.database(), &**change).await?;
+                frame.run_plan(&plan).await?;
+            }
+            Step::Run(statement) => {
+                frame.database().run(&statement.to_statement(frame.held.dialect())?).await?;
+            }
+            Step::Work { work, .. } => {
+                work.run_with((frame.database().clone(),)).await.map_err(StepFault::Work)?;
+            }
+        }
+    }
+    if let Some((table, target)) = frame.find_broken_key().await? {
+        return Err(StepFault::BrokenForeignKey { table, target });
+    }
+    if let Some(row) = row {
+        frame.database().run(row).await?;
+    }
+    Ok(())
+}
+
+/// The statements of the change on the database as it stands now.
+#[unconfined]
+pub(crate) async fn plan_change(database: &Database, change: &SchemaChange) -> Result<Plan, StepFault> {
+    Ok(match change.build(database.dialect()) {
+        Err(BuildError::NeedsPresentTable) => change.build_with(&read_present_table(database, change).await?)?,
+        plan => plan?,
+    })
+}
+
+/// What stands around the changes: a transaction where the database can change a schema in one, and the settings of the
+/// connection that have to be set back.
+struct Frame<'a> {
+    held: &'a Database,
+    transaction: Option<Transaction>,
+    checks: Vec<Statement>,
+    after: Vec<Statement>,
+}
+
+/// Why a frame was not closed as it should be.
+struct CloseFailure {
+    /// Whether what ran in it stands.
+    is_kept: bool,
+    error: DatabaseError,
+}
+
+impl<'a> Frame<'a> {
+    #[unconfined]
+    async fn open(
+        held: &'a Database,
+        is_switching: bool,
+        is_in_transaction: bool,
+    ) -> Result<Frame<'a>, DatabaseError> {
+        let dialect = held.dialect();
+        let mut frame = Frame { held, transaction: None, checks: Vec::new(), after: Vec::new() };
+        if is_switching {
+            frame.after = switch_foreign_keys(dialect, true)?;
+        }
+        if let Err(error) = frame.begin(is_switching, is_in_transaction).await {
+            // What failed first tells more than what fails behind it.
+            let _ = frame.close(false).await;
+            return Err(error);
+        }
+        Ok(frame)
+    }
+
+    #[unconfined]
+    async fn begin(&mut self, is_switching: bool, is_in_transaction: bool) -> Result<(), DatabaseError> {
+        let dialect = self.held.dialect();
+        if is_switching {
+            for statement in switch_foreign_keys(dialect, false)? {
+                self.held.run(&statement).await?;
+            }
+        }
+        if is_in_transaction && dialect.supports(Feature::SchemaInTransaction) {
+            self.transaction = Some(self.held.begin().await?);
+        }
+        Ok(())
+    }
+
+    /// Where the changes run.
+    fn database(&self) -> &Database {
+        match &self.transaction {
+            Some(transaction) => transaction,
+            None => self.held,
+        }
+    }
+
+    /// Runs the statements of the plan. Its checks wait for `find_broken_key`, and what sets the connection back for
+    /// `close`, of which each runs once for all plans.
+    #[unconfined]
+    async fn run_plan(&mut self, plan: &Plan) -> Result<(), DatabaseError> {
+        add_new(&mut self.checks, plan.checks());
+        add_new(&mut self.after, plan.after());
+        for statement in plan.statements() {
+            self.database().run(statement).await?;
+        }
+        Ok(())
+    }
+
+    #[unconfined]
+    async fn drop_all(&mut self, record: &Plan) -> Result<(), DatabaseError> {
+        self.run_plan(record).await?;
+        let others = read_objects(self.database()).await?;
+        self.run_plan(&drop_objects(&others, self.held.dialect())?).await
+    }
+
+    /// The table of a row that points to none, and the table it points to.
+    #[unconfined]
+    async fn find_broken_key(&self) -> Result<Option<(String, String)>, DatabaseError> {
+        for check in &self.checks {
+            if let Some(row) = self.database().first::<Row>(check).await? {
+                return Ok(Some((row.get("table")?, row.get("parent")?)));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Closes it behind what ran, and gives the first error of the two.
+    #[unconfined]
+    async fn finish(self, outcome: Result<(), DatabaseError>) -> Result<(), DatabaseError> {
+        let closed = self.close(outcome.is_ok()).await;
+        outcome?;
+        closed.map_err(|failure| failure.error)
+    }
+
+    /// Keeps what ran, or takes it back where the database can, and sets the connection back in both cases.
+    #[unconfined]
+    async fn close(mut self, is_good: bool) -> Result<(), CloseFailure> {
+        let mut is_kept = is_good;
+        let mut first_error = None;
+        if let Some(transaction) = self.transaction.take() {
+            if !is_good {
+                // The caller has the error that led here. A connection that does not roll back is closed.
+                let _ = transaction.roll_back().await;
+            } else if let Err(error) = transaction.commit().await {
+                is_kept = false;
+                first_error = Some(error);
+            }
+        }
+        for statement in &self.after {
+            // Each runs, also behind one that failed.
+            if let Err(error) = self.held.run(statement).await {
+                first_error = first_error.or(Some(error));
+            }
+        }
+        first_error.map_or(Ok(()), |error| Err(CloseFailure { is_kept, error }))
+    }
+}
+
+/// Adds each statement that is not there yet.
+fn add_new(statements: &mut Vec<Statement>, others: &[Statement]) {
+    for other in others {
+        if !statements.contains(other) {
+            statements.push(other.clone());
+        }
+    }
+}

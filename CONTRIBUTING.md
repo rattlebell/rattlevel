@@ -209,7 +209,8 @@ leaves a crate undecided, and so fails, at forms that `bell build` takes. `rattl
   `<(Service<Store>, Log)>::check(facts)`: "the function around this uses" its `extract`, "which may do any IO". Mark
   the `check` of the middleware `#[unconfined]`, or ask the extractor itself, as `<Service<Store>>::check(facts)`.
 - **A generic function that hands another one a closure around its own**, such as a helper of tests over
-  `with_runtime`: "compiler bug: the proof generated for" it "doesn't check". Write out what the other one does.
+  `with_runtime`: "compiler bug: the proof generated for" it "doesn't check". Write out what the other one does. The
+  same holds for a closure with an `async` block that uses no type parameter: put it into a function without any.
 - **A `{:?}` of references inside of references in an `async` block**, such as a `&[(&str, &str)]`: "no proof can be
   generated yet for a call that needs a bound between lifetimes". Print a text.
 
