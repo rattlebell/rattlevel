@@ -17,7 +17,7 @@ use crate::records::Records;
 use crate::remember::{Remembering, Turn};
 use crate::session::Session;
 use crate::signed_session::{begin_session, find_session_user, SessionUser};
-use crate::users::{check_users, find_with_stamp, id_among, owner_of, replace_stamp, Users};
+use crate::users::{check_users, find_with_stamp, id_among, owner_of, replace_stamp, Account, Users};
 
 /// Finds out which of the users `U` sends each request behind it, for `SignedIn`, `Identity`, and `Authorize`.
 ///
@@ -72,14 +72,11 @@ impl<U: Users> Guard<U> {
         let token = bearer_token(&request).filter(|_| self.ways != Ways::Session).map(|token| token.to_vec());
         let takes_tokens = self.ways != Ways::Session;
         if let Some(token) = token {
-            let found = <ApiTokens<U>>::new(records)?.find_user(&users, &token).await?;
-            let Some((user, abilities)) = found else {
-                let error = Error::new(Status::UNAUTHORIZED, "The token is not good, or not any more.");
-                return Err(ask_for_token(error, "Bearer error=\"invalid_token\""));
-            };
-            put_identity::<U>(&mut request, Identity::by_token(owner_of::<U>(&user)?, abilities), Some(user));
+            let (id, abilities) = <ApiTokens<U::User>>::new(records)?.open(&token).await?.ok_or_else(refuse_token)?;
+            let user = users.find(&id).await?.ok_or_else(refuse_token)?;
+            put_identity(&mut request, Identity::by_token(owner_of(&user)?, abilities), Some(user));
         } else if self.ways == Ways::Token {
-            put_identity::<U>(&mut request, Identity::guest(takes_tokens), None);
+            put_identity::<U::User>(&mut request, Identity::guest(takes_tokens), None);
         } else {
             let session = Session::extract(&mut request).await?;
             let found = match find_session_user(&users, &session).await? {
@@ -88,14 +85,20 @@ impl<U: Users> Guard<U> {
             };
             let (identity, user) = match found {
                 Some(SessionUser { user, proven_at, .. }) => {
-                    (Identity::by_session(owner_of::<U>(&user)?, proven_at, takes_tokens), Some(user))
+                    (Identity::by_session(owner_of(&user)?, proven_at, takes_tokens), Some(user))
                 }
                 None => (Identity::guest(takes_tokens), None),
             };
-            put_identity::<U>(&mut request, identity, user);
+            put_identity(&mut request, identity, user);
         }
         Ok(next.run(request).await)
     }
+}
+
+/// The 401 for a token that no user has, whatever is wrong with it.
+fn refuse_token() -> Error {
+    let error = Error::new(Status::UNAUTHORIZED, "The token is not good, or not any more.");
+    ask_for_token(error, "Bearer error=\"invalid_token\"")
 }
 
 /// Signs in the user whom the browser remembers, where nobody else is signed in.
@@ -110,11 +113,11 @@ async fn recall<U: Users>(
         return Ok(None);
     }
     let (cookies, now) = (Cookies::extract(request).await?, now()?);
-    let remembering = Remembering::of::<U>(records, session.cookie_policy()?)?;
+    let remembering = Remembering::of::<U::User>(records, session.cookie_policy()?)?;
     let Some(remembered) = remembering.find(&cookies, now).await? else {
         return Ok(None);
     };
-    let Some(id) = id_among::<U>(remembered.owner()) else {
+    let Some(id) = id_among::<U::User>(remembered.owner()) else {
         return Ok(None);
     };
     let stamp = remembered.stamp().clone();
@@ -124,14 +127,14 @@ async fn recall<U: Users>(
     };
     match remembering.take_turn(remembered, now).await? {
         Turn::Next(cookie) => {
-            begin_session(session, owner_of::<U>(&user)?, stamp.clone(), None)?;
+            begin_session(session, owner_of(&user)?, stamp.clone(), None)?;
             session.set_cookie(cookie)?;
             Ok(Some(SessionUser { user, stamp, proven_at: None }))
         }
         Turn::Stolen => {
             replace_stamp(users, &id, &stamp, None).await?;
-            let log = Log::extract(request).await?;
-            log.with("users", U::NAME).warn("a remember token came back after its change, so its user is signed out");
+            let log = Log::extract(request).await?.with("users", <U::User>::NAME);
+            log.warn("a remember token came back after its change, so its user is signed out");
             Ok(None)
         }
         Turn::Gone => Ok(None),
@@ -148,7 +151,7 @@ impl<U: Users> Middleware for Guard<U> {
         if facts.is_given::<Identity>() {
             reasons.push("another `Guard` stands before it, and a request has one identity".to_string());
         }
-        give_identity::<U>(facts);
+        give_identity::<U::User>(facts);
         reasons
     }
 

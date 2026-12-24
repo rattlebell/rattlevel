@@ -159,6 +159,8 @@ struct Customer {
 }
 
 impl Account for Customer {
+    const NAME: &'static str = "customers";
+
     fn id(&self) -> String {
         self.id.to_string()
     }
@@ -172,8 +174,6 @@ impl Account for Customer {
 impl Users for Customers {
     type User = Customer;
 
-    const NAME: &'static str = "customers";
-
     async fn find(&self, id: &str) -> Result<Option<Customer>> { … }
 
     async fn find_by_name(&self, name: &str) -> Result<Option<Customer>> { … }
@@ -181,6 +181,9 @@ impl Users for Customers {
     async fn replace_credentials(&self, id: &str, old: &Credentials, new: &Credentials) -> Result<bool> { … }
 }
 ```
+
+What finds or changes users names the service, such as `Guard<Customers>` and `Auth<Customers>`, and what is about one
+of them names its type, such as `SignedIn<Customer>` and `ApiTokens<Customer>`.
 
 `Credentials` are two columns of text beside a user: the hash of the password, where there is one, and the **stamp**, a
 random text that `Credentials::begin` draws. Everything that rests on a user holds the stamp of the moment it was made
@@ -215,17 +218,17 @@ async fn sign_in(auth: Auth<Customers>, Form(form): Form<SignInForm>) -> Result<
     auth.intended_or("/orders")
 }
 
-async fn show_orders(SignedIn(customer): SignedIn<Customers>) -> Result<Html<String>> { … }
+async fn show_orders(SignedIn(customer): SignedIn<Customer>) -> Result<Html<String>> { … }
 ```
 
 `Guard` finds out who sends a request, and a handler takes that as an argument:
 
-| Argument                      | What it gives                                                              |
-| ----------------------------- | -------------------------------------------------------------------------- |
-| `SignedIn<Customers>`         | the user; a guest gets a 401                                               |
-| `Result<SignedIn<Customers>>` | the user, or an `Err` for a guest, for a page that has something for both  |
-| `Identity`                    | whether it is a guest, whose request it is, by which way, and what it may  |
-| `Auth<Customers>`             | the actions: sign in and out, `remember`, a new password, and `confirm`    |
+| Argument                     | What it gives                                                             |
+| ---------------------------- | ------------------------------------------------------------------------- |
+| `SignedIn<Customer>`         | the user; a guest gets a 401                                              |
+| `Result<SignedIn<Customer>>` | the user, or an `Err` for a guest, for a page that has something for both |
+| `Identity`                   | whether it is a guest, whose request it is, by which way, and what it may |
+| `Auth<Customers>`            | the actions: sign in and out, `remember`, a new password, and `confirm`   |
 
 - **`attempt` tells nobody who has an account.** A name that nobody has takes the time of a wrong password and fails
   alike. A handler that shows its form again matches on `SignInFailure`; `?` makes it a 422 or a 429.
@@ -241,8 +244,8 @@ async fn show_orders(SignedIn(customer): SignedIn<Customers>) -> Result<Html<Str
   new token and comes back later than that. It has proven nothing yet, so `confirmed_or_to` asks it for the password.
 - What an action does shows in `SignedIn` and `Identity` from the next request on.
 
-Two kinds of users, such as customers and staff, are two types with `Users`, each with a `Guard` and best with
-`Sessions` of its own, as above. A route has one guard.
+Two kinds of users, such as customers and staff, are two types with `Account`, each with its `Users`, a `Guard`, and best
+with `Sessions` of its own, as above. A route has one guard.
 
 A sign in by a passkey or by another site ends in `Auth::sign_in(&user)`, and a proof by one in `Auth::confirm`. A user
 who has no password has `Credentials` without a hash.
