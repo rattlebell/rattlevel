@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use beasync::{join, Handle};
+use beasync::{block_on, join, Handle, Runtime};
 use rattlebell__rattlevel_app::{
     Background, Cache, Counters, EndedSpan, Held, Limit, Locks, RateLimiter, SpanKind, Tracer, Value,
 };
@@ -24,20 +24,24 @@ use rattlebell__rattlevel_redis::{
     RedisStore,
 };
 
-use crate::stores::records::{holds_a_store, id, record, time};
-use crate::stores::{hold_cache_store, hold_lock_store};
+use crate::stores::records::{id, record, time};
+use crate::stores::{hold_cache_store, hold_lock_store, hold_record_store};
 use crate::support::{
-    application, hour, replies_of, soon, until_async, with_background, with_runtime, with_spans, Output, Steps,
+    bare_application, hour, soon, start_with_services, until_async, with_services, with_spans, Output, Steps,
 };
 
 beasync_sockets!(Stream);
 redis_connector!(Connecting, Stream);
+
+/// The most bytes of JSON that `RedisStore` writes, half of what the client takes as one answer.
+const MOST_BYTES: usize = 32 * 1024 * 1024;
 
 pub fn run() {
     shared_promises();
     with_server(cut_between_calls);
     with_server(cut_during_a_call);
     with_server(full);
+    with_server(too_long);
     with_server(late);
     with_server(beside_a_wait);
     with_server(two_applications);
@@ -60,38 +64,25 @@ fn config(prefix: &str) -> RedisConfig {
 
 type Spans = Arc<Mutex<Vec<EndedSpan>>>;
 
-/// The `Tracer` of an application, which outlives it, and the list its spans go to.
-fn take_tracer() -> (Tracer, Spans) {
-    let slot = Arc::new(Mutex::new(None));
-    let filled = slot.clone();
-    let (application, spans) = with_spans(application(&Output::new(), |_| {}));
-    let application = application.on_start(move |tracer: Tracer| {
-        *filled.lock().unwrap() = Some(tracer);
-        async { Ok(()) }
-    });
-    replies_of(application, Vec::new());
-    let tracer = slot.lock().unwrap().take().unwrap();
-    (tracer, spans)
-}
-
 /// What a case works with.
 struct Bench {
     handle: Handle,
     background: Background,
-    /// What the caches log.
+    /// What the application logs, the caches among it.
     output: Output,
     tracer: Tracer,
+    /// Those of the connections alone, since the application answers no request.
     spans: Spans,
     /// A client beside the connection under test, which changes the server.
     admin: Client,
 }
 
 fn with_server<F: Future<Output = ()>, T: FnOnce(Bench) -> F>(case: T) {
-    let (tracer, spans) = take_tracer();
     let output = Output::new();
-    with_background(&output, |handle, background| {
+    let (application, spans) = with_spans(bare_application(&output));
+    with_services(application, |handle, background, tracer| {
         let admin = Client::new(&handle, Connecting, settings());
-        case(Bench { handle, background, output: output.clone(), tracer, spans, admin })
+        case(Bench { handle, background, output, tracer, spans, admin })
     });
 }
 
@@ -186,13 +177,20 @@ async fn ids_of_user(records: &RedisRecords) -> Vec<RecordId> {
 }
 
 /// The promises that every store holds, each case behind a prefix of its own.
+///
+/// The application that gives the `Tracer` is at work beside them all, and in no `with_services`, since those who hold
+/// a store to its promises block this thread themselves.
 fn shared_promises() {
-    let (tracer, _) = take_tracer();
+    let runtime = Runtime::new().unwrap();
+    let handle = runtime.handle().clone();
+    let (application, _) = with_spans(bare_application(&Output::new()));
+    let (started, _, tracer) = block_on(start_with_services(handle.clone(), application));
     let count = AtomicUsize::new(0);
     let new_prefix = || format!("shared-{}:", count.fetch_add(1, Ordering::SeqCst));
     hold_cache_store(|handle| open_store(handle, tracer.clone(), new_prefix()));
     hold_lock_store(|handle| open_locks(handle, tracer.clone(), new_prefix()));
-    with_runtime(|handle| hold_records(handle, tracer, new_prefix()));
+    block_on(hold_records(handle, tracer.clone(), new_prefix()));
+    block_on(started.stop()).unwrap();
 }
 
 async fn open_store(handle: Handle, tracer: Tracer, prefix: String) -> RedisStore {
@@ -206,7 +204,7 @@ async fn open_locks(handle: Handle, tracer: Tracer, prefix: String) -> RedisLock
 /// Holds the store of the records to its trait, which leaves no key behind.
 async fn hold_records(handle: Handle, tracer: Tracer, prefix: String) {
     let redis = Redis::open(&handle, Connecting, &config(&prefix), tracer).await.unwrap();
-    holds_a_store(RedisRecords::open(redis.clone()).await.unwrap()).await;
+    hold_record_store(RedisRecords::open(redis.clone()).await.unwrap()).await;
     let pattern = redis.key("*");
     let left: Vec<String> = redis.client().run(Request::new(Command::new("KEYS").arg(&pattern))).await.unwrap();
     assert!(left.is_empty(), "{:?}", left);
@@ -292,6 +290,26 @@ async fn full(bench: Bench) {
     assert_eq!(*counters.add("k", 1, hour()).await.unwrap().value(), 42);
     assert!(!limiter.take(&limits).await.unwrap().is_exceeded());
     assert!(records.save(session(2, 2, 8, "newer")).await.unwrap());
+}
+
+/// A text that the client could not take back as one answer is not written, since its read would end the connection
+/// that every other command is under way on.
+async fn too_long(bench: Bench) {
+    let cache = bench.cache(&bench.open(config("long:")).await);
+    let counters = cache.counters("visits");
+    let text = "x".repeat(2 * MOST_BYTES);
+    // JSON adds two quotes.
+    let refused = cache.put("secret-key", &text, hour()).await.unwrap_err();
+    check_detail(&refused, &["secret", "long:", "xx"]);
+    let (read, added) = join(cache.get::<String>("secret-key"), counters.add("k", 1, hour())).await;
+    assert!(read.unwrap().is_none());
+    assert_eq!(*added.unwrap().value(), 1);
+
+    let longest = &text[..MOST_BYTES - 2];
+    cache.put("longest", &longest, hour()).await.unwrap();
+    assert!(cache.get::<String>("longest").await.unwrap().as_deref() == Some(longest));
+    let refused = cache.put("longer", &&text[..MOST_BYTES - 1], hour()).await.unwrap_err();
+    check_detail(&refused, &["long", "xx"]);
 }
 
 /// The server holds its answers back for longer than `soon` waits, so each `Err` comes by the deadline alone.
