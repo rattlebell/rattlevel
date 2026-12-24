@@ -5,9 +5,11 @@ import { connect, createServer } from 'node:net';
 import { dirname, resolve } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 
+import { drivePusher } from './drive-pusher.mjs';
+
 // How a process with an application starts and ends: the example hello, and the applications that the test program is
-// with an argument. No program of Rattle can hold it, since none can start a process, send a signal, or open a terminal.
-// It needs Linux, for /proc, and the program script of util-linux, for the terminal.
+// with an argument. No program of Rattle can hold it, since none can start a process, send a signal, or open a
+// terminal. It needs Linux, for /proc, and the program script of util-linux, for the terminal.
 
 const CASE_DEADLINE_MS = 10_000;
 const POLL_PAUSE_MS = 5;
@@ -42,24 +44,34 @@ const findFreePorts = async (count) =>
 
 const startProgram = (path, programArguments, variables) =>
 {
-  const child = spawn(path, programArguments, {
-    cwd: dirname(path),
-    env: variables,
-  });
-  const program = { child, output: '', ending: once(child, 'close') };
-
-  // The case awaits it later, or never where it fails before.
-  program.ending.catch(() => {});
-  // A program may end before it reads what is typed.
-  child.stdin.on('error', () => {});
-
-  for (const stream of [child.stdout, child.stderr])
-  {
-    stream.setEncoding('utf8').on('data', (text) =>
+  const program = {
+    output: '',
+    // Starts it once more, after it ended, and its output goes on.
+    start: () =>
     {
-      program.output += text;
-    });
-  }
+      const child = spawn(path, programArguments, {
+        cwd: dirname(path),
+        env: variables,
+      });
+
+      program.child = child;
+      program.ending = once(child, 'close');
+      // The case awaits it later, or never where it fails before.
+      program.ending.catch(() => {});
+      // A program may end before it reads what is typed.
+      child.stdin.on('error', () => {});
+
+      for (const stream of [child.stdout, child.stderr])
+      {
+        stream.setEncoding('utf8').on('data', (text) =>
+        {
+          program.output += text;
+        });
+      }
+    },
+  };
+
+  program.start();
 
   return program;
 };
@@ -254,6 +266,28 @@ const cutGreedyTask = async (program, _port, abortSignal) =>
   await expectEnd(program, 1, cutPattern);
 };
 
+// The open connections of the pages end with the program, within its deadline, and come back to the next one.
+const visitWithPusher = async (program, port, abortSignal) =>
+{
+  const stopProgram = async () =>
+  {
+    program.child.kill('SIGTERM');
+    await expectEnd(program, 0);
+  };
+
+  await waitForConnection(program, port, abortSignal);
+  await drivePusher(
+    port,
+    async () =>
+    {
+      await stopProgram();
+      program.start();
+    },
+    abortSignal,
+  );
+  await stopProgram();
+};
+
 // The program behind a pseudo terminal, which `script` of util-linux opens. It ends as the program does.
 const onTerminal = (path, word) => ({
   path: '/usr/bin/script',
@@ -375,6 +409,7 @@ const buildCases = (hello, tests) => [
     programArguments: ['ask', '--loud'],
     judge: endByItself(2, /^--loud: no such option\n/u),
   },
+  { name: 'the clients of the broadcasts', path: tests, programArguments: ['broadcast'], judge: visitWithPusher },
 ];
 
 const runCase = async ({ name, path, programArguments = [], judge }, port) =>

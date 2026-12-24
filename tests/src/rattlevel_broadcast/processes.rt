@@ -1,0 +1,100 @@
+//! The application that the published clients of the protocol visit. `scripts/drive-pusher.mjs` says what they do
+//! there.
+
+use std::error::Error;
+use std::net::{Ipv4Addr, SocketAddr};
+use std::process::ExitCode;
+
+use rattlebell__rattlevel_app::{sockets, Application, Events, Listeners, Service, Services};
+use rattlebell__rattlevel_auth::{session_keys, Records, Session, Sessions};
+use rattlebell__rattlevel_broadcast::{
+    broadcast, serve_sockets, sign_subscriptions, Broadcast, Broadcaster, CausingSocket, Channel, Channels, Member,
+    Payload, SocketId, SocketServer, Sockets,
+};
+use rattlebell__rattlevel_http::{Path, Result, Router, Status};
+
+use super::support::{app, pages};
+
+sockets!(Listening, Stream);
+
+session_keys! {
+    UserId: u32 = "user";
+}
+
+/// Runs the application at the port of `APP_PORT` until a signal ends it. Its sessions are gone with it.
+pub fn run_process() -> std::result::Result<ExitCode, Box<dyn Error>> {
+    let port: u16 = std::env::var("APP_PORT")?.parse()?;
+    let (app, pages) = (app(), pages());
+    let channels = Channels::new(|list| {
+        list.private("orders.{order}", may_hear_order);
+        list.presence("rooms.{room}", enter_room).allow_client_events();
+    })?;
+    let router = Router::new().routes(|routes| {
+        routes.group(|site| {
+            site.middleware(Sessions::in_records());
+            site.get("/login/{user}", log_in);
+            sign_subscriptions(site, &app, &channels, &pages);
+        });
+        routes.post("/orders/{order}/pay", pay);
+        serve_sockets(routes);
+    });
+    let services = Services::new()
+        .value(Records::in_memory())
+        .single(SocketServer::new(&app, &channels, &pages))
+        .single(open_broadcaster);
+    Application::new(router)
+        .services(services)
+        .listeners(Listeners::new().on(broadcast::<OrderPaid>))
+        .run::<Listening>(SocketAddr::from((Ipv4Addr::LOCALHOST, port)))?;
+    Ok(ExitCode::SUCCESS)
+}
+
+async fn open_broadcaster(sockets: Sockets) -> Result<Broadcaster> {
+    Ok(Broadcaster::new(sockets))
+}
+
+async fn log_in(session: Session, Path(user): Path<u32>) -> Result<Status> {
+    session.put(UserId, &user)?;
+    Ok(Status::NO_CONTENT)
+}
+
+/// An order belongs to the user with its number.
+async fn may_hear_order(session: Session, Path(order): Path<u32>) -> Result<bool> {
+    Ok(session.get(UserId) == Some(order))
+}
+
+async fn enter_room(session: Session, Path(_): Path<String>) -> Result<Option<Member>> {
+    Ok(session.get(UserId).map(|user| Member::new(user).with("name", &format!("user {}", user))))
+}
+
+#[derive(Clone)]
+struct OrderPaid {
+    order: u32,
+    page: Option<SocketId>,
+}
+
+/// Its owner hears it, and everybody who watches the sales.
+impl Broadcast for OrderPaid {
+    const NAME: &'static str = "order.paid";
+
+    fn channels(&self) -> Result<Vec<Channel>> {
+        Ok(vec![Channel::private(&format!("orders.{}", self.order))?, Channel::public("sales")?])
+    }
+
+    fn payload(&self) -> Payload {
+        Payload::new().with("order", &self.order)
+    }
+
+    fn left_out(&self) -> Option<SocketId> {
+        self.page
+    }
+}
+
+async fn pay(
+    Path(order): Path<u32>,
+    CausingSocket(page): CausingSocket,
+    Service(events): Service<Events>,
+) -> Result<Status> {
+    events.fire(OrderPaid { order, page }).await?;
+    Ok(Status::NO_CONTENT)
+}

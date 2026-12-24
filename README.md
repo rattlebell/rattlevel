@@ -32,7 +32,7 @@ What an application can do without is a package of its own, which it adds:
 | `rattlevel_redis`                                           | Redis                           |
 | [`rattlevel_mail`](packages/rattlevel_mail/README.md)       | mail                            |
 | `rattlevel_view`                                            | views, Vite, Inertia            |
-| `rattlevel_broadcast`                                       | broadcasts                      |
+| [`rattlevel_broadcast`](packages/rattlevel_broadcast/README.md) | broadcasts                  |
 
 bell has no features, so everything a package depends on is compiled and proven by everyone who installs it. That is why
 a core package takes no driver and nothing that only some applications need. The cut is complete: no further package is
@@ -95,9 +95,10 @@ hold applies to it here. What a package takes from the registry is held, which r
 | `scripts/check-verified-build.sh` | the verified build of each package, its tests, and each example, on a machine as in CI |
 | `scripts/check-modules.mjs`       | the check that refuses a circle of modules in a package, with its test                |
 | `scripts/check-processes.mjs`     | the check of how a process with an application starts, and ends by a signal           |
+| `scripts/drive-pusher.mjs`        | the part of that check which visits an application with the published Pusher clients   |
 | `scripts/shared.sh`               | what every shell script starts with: the folder of the repository, and how it fails    |
 | `scripts/release`                 | the changelog and the title check of a pull request, with their tests                  |
-| `package.json`                    | pins the bell that builds, tests, and publishes, on every machine and in CI            |
+| `package.json`                    | pins the bell that builds, tests, and publishes, and the clients of the broadcasts     |
 | `.tool-versions`                  | pins Node.js and pnpm                                                                  |
 
 `tests/rattlebell.json` pins the Rattle toolchain of the whole repository, and `tests/rattlebell.lock` its integrity.
@@ -113,7 +114,7 @@ pnpm install --frozen-lockfile
 pnpm run check
 ```
 
-`pnpm-lock.yaml` holds the integrity of bell.
+`pnpm-lock.yaml` holds the integrity of what `package.json` pins.
 
 `pnpm run check` is `scripts/check.sh`, whose header says what it holds. bell runs no `#[test]` functions, so the tests
 are a program: the first failed assertion ends it. It opens sockets on the loopback interface alone. On another machine
