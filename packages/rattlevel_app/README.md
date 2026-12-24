@@ -380,6 +380,8 @@ fn main() -> Result<ExitCode, Box<dyn Error>> {
 }
 ```
 
+- **A field says how its words are given**: an `option` takes one value and `options` any number of them, a `flag` says
+  whether it stands, an `argument` is a word by its place, and `rest` are the words behind the last one.
 - **`main` reads the words of the process.** `serve`, and no word at all, is the server as `run` serves it. `help` lists
   the commands, and `help guests:prune` or `guests:prune --help` shows what one takes, from the doc comments of its
   struct.
