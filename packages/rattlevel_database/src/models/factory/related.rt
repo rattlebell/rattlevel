@@ -1,0 +1,124 @@
+#![dialect(Rust)]
+
+//! What a factory writes beside its own rows: the parent in front of them, and the related rows behind each.
+
+use rattlebell__rattlevel_http::{AsyncFunction, BoxedIn, Result as HttpResult};
+use rattlebell__rattlevel_query::{Assignment, Expr};
+
+use crate::database::Database;
+use crate::models::factory::fake::Fake;
+use crate::models::factory::Factory;
+use crate::models::model::Model;
+use crate::models::relation::{BelongsTo, Children, ManyToMany, Relation};
+use crate::models::table_row::TableRow;
+
+/// The parent of the rows of a factory: a row that is there, or the factory that writes one. `Factory::parent` takes
+/// either as it is.
+#[derive(Clone)]
+pub enum ParentRow<P> {
+    /// A row that is there.
+    There(P),
+    /// The factory that writes it.
+    Written(Factory<P>),
+}
+
+impl<P: Model> From<P> for ParentRow<P> {
+    fn from(row: P) -> ParentRow<P> {
+        ParentRow::There(row)
+    }
+}
+
+impl<P: Model> From<Factory<P>> for ParentRow<P> {
+    fn from(factory: Factory<P>) -> ParentRow<P> {
+        ParentRow::Written(factory)
+    }
+}
+
+/// What a factory writes in front of its rows, and what they hold of it.
+pub(crate) trait InFront: Send + Sync {
+    /// The column of the rows that holds it.
+    fn column(&self) -> &Expr;
+
+    /// Writes it, and gives the value of that column.
+    #[unconfined]
+    fn write<'a>(&'a self, database: &'a Database, fake: &'a mut Fake) -> BoxedIn<'a, HttpResult<Assignment>>;
+}
+
+/// What a factory writes behind each of its rows.
+pub(crate) trait Behind<M>: Send + Sync {
+    #[unconfined]
+    fn write<'a>(&'a self, database: &'a Database, row: &'a M, fake: &'a mut Fake) -> BoxedIn<'a, HttpResult<()>>;
+}
+
+/// The one parent of all rows of a call.
+pub(crate) struct Parent<M, P> {
+    pub(crate) relation: BelongsTo<M, P>,
+    pub(crate) row: ParentRow<P>,
+}
+
+impl<M: Model, P: Model> InFront for Parent<M, P> {
+    fn column(&self) -> &Expr {
+        self.relation.column()
+    }
+
+    #[unconfined]
+    fn write<'a>(&'a self, database: &'a Database, fake: &'a mut Fake) -> BoxedIn<'a, HttpResult<Assignment>> {
+        Box::pin(async move {
+            match &self.row {
+                ParentRow::There(row) => Ok(self.relation.set_to(row)),
+                ParentRow::Written(factory) => {
+                    let row = factory.write_one(database, fake).await?;
+                    Ok(self.relation.set_to(&row))
+                }
+            }
+        })
+    }
+}
+
+/// So many rows that hold the key of the row.
+pub(crate) struct ChildRows<M, C, N> {
+    pub(crate) relation: Relation<M, C, N>,
+    pub(crate) count: usize,
+    pub(crate) factory: Factory<C>,
+}
+
+impl<M: Model, C: Model, N: Children> Behind<M> for ChildRows<M, C, N> {
+    #[unconfined]
+    fn write<'a>(&'a self, database: &'a Database, row: &'a M, fake: &'a mut Fake) -> BoxedIn<'a, HttpResult<()>> {
+        Box::pin(async move {
+            self.factory.write_many(database, fake, self.count, self.relation.columns_of_child(row)).await?;
+            Ok(())
+        })
+    }
+}
+
+/// So many rows that a table between links to the row.
+pub(crate) struct AttachedRows<M, C, T> {
+    pub(crate) relation: ManyToMany<M, C, T>,
+    pub(crate) count: usize,
+    pub(crate) factory: Factory<C>,
+}
+
+impl<M: Model, C: Model, T: TableRow> Behind<M> for AttachedRows<M, C, T> {
+    #[unconfined]
+    fn write<'a>(&'a self, database: &'a Database, row: &'a M, fake: &'a mut Fake) -> BoxedIn<'a, HttpResult<()>> {
+        Box::pin(async move {
+            let rows = self.factory.write_many(database, fake, self.count, Vec::new()).await?;
+            let keys: Vec<C::Key> = rows.iter().map(C::key).collect();
+            self.relation.attach(database, row, keys).await?;
+            Ok(())
+        })
+    }
+}
+
+/// A call of the application.
+pub(crate) struct Call<M> {
+    pub(crate) work: Box<dyn AsyncFunction<(Database, M), Output = HttpResult<()>>>,
+}
+
+impl<M: Model> Behind<M> for Call<M> {
+    #[unconfined]
+    fn write<'a>(&'a self, database: &'a Database, row: &'a M, _fake: &'a mut Fake) -> BoxedIn<'a, HttpResult<()>> {
+        self.work.run_with((database.clone(), row.clone()))
+    }
+}
