@@ -1,0 +1,177 @@
+//! The settings of a queue and what its start refuses, its connections, and the jobs that failed.
+
+use std::time::Duration;
+
+use rattlebell__datetime::DateTime;
+use rattlebell__rattlevel_database::{connection_names, DefaultConnection};
+use rattlebell__rattlevel_http::NameFaultKind;
+use rattlebell__rattlevel_queue::{
+    queue_names, Counts, Dispatch, Dispatched, End, JobId, MemoryQueue, Queue, QueueFault, QueueSettings, QueueStore,
+};
+
+use crate::rattlevel_queue::support::{claim_from, queued_id, AppQueues, Bench, Greet};
+use crate::support::with_runtime;
+
+pub fn run() {
+    right_settings();
+    every_fault_at_once();
+    names_that_no_store_keeps();
+    connections();
+    failed_jobs();
+    failed_jobs_page_by_page();
+}
+
+connection_names! {
+    names Connections {
+        Reports = "reports";
+        Archive = "archive";
+    }
+}
+
+queue_names! {
+    names Broken {
+        Shouted = "Emails";
+        Spaced = "two words";
+        Nameless = "";
+        Twin = "urgent";
+    }
+}
+
+queue_names! {
+    names Ordered {
+        Main = "default";
+        Slow = "slow";
+    }
+}
+
+/// Every fault of the settings, as text.
+fn faults_of(settings: QueueSettings) -> Vec<String> {
+    match Queue::open(settings) {
+        Ok(_) => Vec::new(),
+        Err(faults) => faults.faults().iter().map(QueueFault::to_string).collect(),
+    }
+}
+
+fn right_settings() {
+    assert!(faults_of(QueueSettings::new(MemoryQueue::new())).is_empty());
+    let named = QueueSettings::new(MemoryQueue::new()).names::<Ordered>().connection_names::<Connections>();
+    let all = named.connection(Archive, MemoryQueue::new()).connection(Reports, MemoryQueue::new());
+    assert!(faults_of(all).is_empty());
+}
+
+fn every_fault_at_once() {
+    let settings = QueueSettings::new(MemoryQueue::new())
+        .names::<AppQueues>()
+        .names::<Broken>()
+        .connection_names::<Connections>()
+        .connection(Reports, MemoryQueue::new())
+        .connection(Reports, MemoryQueue::new())
+        .connection(DefaultConnection, MemoryQueue::new())
+        .max_payload(0);
+    let Err(faults) = Queue::open(settings) else {
+        panic!("the queue opens");
+    };
+    let of_names = faults.faults().iter().filter_map(|fault| match fault {
+        QueueFault::Name(fault) => Some((fault.entry(), fault.name(), fault.kind())),
+        _ => None,
+    });
+    let of_names: Vec<(&str, &str, NameFaultKind)> = of_names.collect();
+    let due = [
+        ("connection", "reports", NameFaultKind::TakenTwice),
+        ("connection", "default", NameFaultKind::TakenTwice),
+        ("connection", "archive", NameFaultKind::Unused),
+        ("queue", "", NameFaultKind::Empty),
+        ("queue", "urgent", NameFaultKind::TakenTwice),
+    ];
+    assert_eq!(of_names.len(), due.len(), "{:?}", of_names);
+    assert!(due.iter().all(|fault| of_names.contains(fault)), "{:?}", of_names);
+    assert!(faults.faults().contains(&QueueFault::NoPayload));
+
+    // A connection that nobody declared is one that nobody can name.
+    let undeclared = faults_of(QueueSettings::new(MemoryQueue::new()).connection(Archive, MemoryQueue::new()));
+    assert_eq!(undeclared.len(), 1);
+}
+
+fn names_that_no_store_keeps() {
+    let found = faults_of(QueueSettings::new(MemoryQueue::new()).names::<Broken>());
+    let rule = "is not 1 to 100 lower-case letters, digits, dots, hyphens, and underscores";
+    assert!(found.contains(&format!("the name \"Emails\" of a queue {}", rule)), "{:?}", found);
+    assert!(found.contains(&format!("the name \"two words\" of a queue {}", rule)), "{:?}", found);
+    // The empty one is told once.
+    assert_eq!(found.len(), 3);
+}
+
+/// Each connection has jobs and keys of its own.
+fn connections() {
+    with_runtime(|_| async {
+        let (main, reports) = (MemoryQueue::new(), MemoryQueue::new());
+        let settings = QueueSettings::new(main.clone()).connection_names::<Connections>();
+        let settings = settings.connection(Reports, reports.clone()).connection(Archive, MemoryQueue::new());
+        let queue = Queue::open(settings).unwrap();
+        let greet = |guest: u64| Dispatch::of(Greet { guest }).unique("the same");
+        queue.dispatch(greet(1)).await.unwrap();
+        let there = queue.on(Reports).unwrap();
+        assert!(matches!(there.dispatch(greet(2)).await.unwrap(), Dispatched::Queued(_)));
+        // The way back.
+        there.on(DefaultConnection).unwrap().dispatch(Greet { guest: 3 }).await.unwrap();
+        assert_eq!(main.dispatched::<Greet>(), [Greet { guest: 1 }, Greet { guest: 3 }]);
+        assert_eq!(reports.dispatched::<Greet>(), [Greet { guest: 2 }]);
+
+        let error = Bench::new().queue.on(Reports).err().unwrap();
+        assert_eq!(error.log_text(), "no queue has a connection \"reports\"");
+    });
+}
+
+/// Dispatches the jobs and has each of them fail.
+async fn fail_jobs(bench: &Bench, count: u64) -> Vec<JobId> {
+    let jobs = (0..count).map(|guest| Dispatch::of(Greet { guest }).unique(guest)).collect();
+    let ids = bench.queue.dispatch_all(jobs).await.unwrap().into_iter().map(queued_id).collect();
+    for job in bench.claim("default").await {
+        let end = End::Failed { counts: Counts { attempts: 3, errors: 3 }, error: String::from("the guest is away") };
+        assert!(bench.store.finish(job.claim, &end, bench.clock.now()).await.unwrap());
+    }
+    ids
+}
+
+fn failed_jobs() {
+    with_runtime(|_| async {
+        let bench = Bench::new();
+        let ids = fail_jobs(&bench, 3).await;
+        let failed = bench.queue.failed(None, 10).await.unwrap();
+        assert_eq!(failed.iter().map(|job| job.id).collect::<Vec<_>>(), [ids[2], ids[1], ids[0]]);
+        assert_eq!((failed[0].name.as_str(), failed[0].error.as_str()), ("greet", "the guest is away"));
+        assert_eq!(failed[0].counts, Counts { attempts: 3, errors: 3 });
+
+        // Somebody asked for the second one again, so it runs already.
+        let again = bench.queue.dispatch(Dispatch::of(Greet { guest: 1 }).unique(1)).await.unwrap();
+        assert!(matches!(again, Dispatched::Queued(_)));
+        bench.clock.move_by(Duration::from_secs(3600));
+        assert_eq!(bench.queue.retry(&ids[..2]).await.unwrap(), 1);
+        let due = bench.claim("default").await;
+        assert_eq!(due.iter().map(|job| job.claim.id).collect::<Vec<_>>(), [queued_id(again), ids[0]]);
+        assert_eq!((due[1].counts.attempts, due[1].dispatched_at), (1, bench.clock.now()));
+
+        // What is not failed is not forgotten.
+        assert_eq!(bench.queue.forget(&ids).await.unwrap(), 2);
+        assert!(bench.queue.failed(None, 10).await.unwrap().is_empty());
+    });
+}
+
+fn failed_jobs_page_by_page() {
+    with_runtime(|_| async {
+        let bench = Bench::new();
+        let ids = fail_jobs(&bench, 5).await;
+        let (mut before, mut pages) = (None, Vec::new());
+        loop {
+            let page = bench.queue.failed(before, 2).await.unwrap();
+            let Some(last) = page.last() else {
+                break;
+            };
+            before = Some(last.id);
+            pages.push(page.iter().map(|job| job.id).collect::<Vec<JobId>>());
+        }
+        assert_eq!(pages, [vec![ids[4], ids[3]], vec![ids[2], ids[1]], vec![ids[0]]]);
+        // Those that failed are due at no time.
+        assert!(claim_from(&bench.store, "default", DateTime::from_unix(4_000_000_000, 0).unwrap()).await.is_empty());
+    });
+}
