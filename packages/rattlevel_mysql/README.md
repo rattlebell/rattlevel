@@ -65,7 +65,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 `mysql_connector!` stands in the place that `beasync_connector!` has with other drivers. It writes the same connector,
 and beside it the calls of the client that the driver makes, since the verified build refuses a library that awaits
 them. The connector serves every other client too. A program without `sockets!` declares the `Stream` by
-`beasync_sockets!(Stream)` of this package.
+`beasync_sockets!(Stream)` of this package. One with sockets of another kind implements `MySqlConnector` for their
+connector and gives `Connecting::calls()` there, since the calls are the same over each socket.
 
 ## Configuration
 
