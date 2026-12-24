@@ -134,8 +134,9 @@ scripts/check-databases.sh
 It needs Docker on every machine, for the servers, and on the PATH a `sqlite3` of a version the
 [package](packages/rattlevel_query/README.md) builds for. Its header says what it runs.
 
-A change of `rattlevel_redis` takes one too, and so does one of what `rattlevel_app` or `rattlevel_auth` promises of a
-store, since the same tests hold the stores in memory and those on a server:
+A change of `rattlevel_redis` takes one too, and so does one of what `rattlevel_app`, `rattlevel_auth`, or
+`rattlevel_queue` promises of a store or a relay, or of how `rattlevel_broadcast` uses one, since the same tests hold
+those in memory and those on a server:
 
 ```sh
 scripts/check-redis.sh
