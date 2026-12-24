@@ -187,7 +187,8 @@ leaves a crate undecided, and so fails, at forms that `bell build` takes. `rattl
 - **A function that makes a trait object of what does IO** and has no mark itself, be it a type with an
   `#[unconfined]` method or a closure that calls one, such as a `Box<dyn FnOnce(&mut Request)>` that asks a database:
   "the function around this uses" it, "which may do any IO". Making the object counts as its IO, though nothing is
-  called, so mark the function and what calls it.
+  called, so mark the function and what calls it. The same holds for a method that gives `&mut dyn Any` of a type whose
+  `Drop` does IO, such as a connection: mark it in the trait and in each impl.
 - **The future of a method of `Socket` in a `Box` for a `dyn`**, as `Box::pin(Socket::read(self, buffer))`: "no proof can
   be generated yet for a `dyn` that hides a generic associated type with a lifetime". Await it in an `async` block, and
   box that: `Box::pin(async move { Socket::read(self, buffer).await })`.

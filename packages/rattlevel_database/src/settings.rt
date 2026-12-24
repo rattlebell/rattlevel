@@ -1,0 +1,248 @@
+#![dialect(Rust)]
+
+//! The connections of an application, as it writes them down before the start.
+
+use std::lang::rust::native::{Eq, Hash, Ord, PartialEq, PartialOrd};
+use std::sync::Arc;
+use std::time::Duration;
+
+use rattlebell__pool_async::Limits;
+use rattlebell__rattlevel_app::{config, ConfigErrors, Env, FromEnv};
+use rattlebell__rattlevel_http::{check_names, impl_display, Faults, NameFault};
+use rattlebell__rattlevel_query::Dialect;
+use rattlebell__serialize::{Deserialize, Error, Source};
+
+use crate::driver::Driver;
+use crate::event::{CallEvent, Listeners};
+use crate::names::{ConnectionName, ConnectionNames, DefaultConnection};
+
+/// How long a call may take unless the settings say more.
+const DEADLINE_SECS: u64 = 30;
+
+/// What is wrong with limits that let no call have a connection, in the settings and in a variable alike.
+const NO_CONNECTIONS: &str = "a pool without a connection";
+const NO_WAIT: &str = "a pool for whose connections nobody waits";
+
+/// One connection of the settings: the address that is written to, those that are only read, the pool each of them
+/// has, and how long a call may take.
+pub struct ConnectionSettings {
+    pub(crate) writer: Arc<dyn Driver>,
+    pub(crate) readers: Vec<Arc<dyn Driver>>,
+    pub(crate) limits: Limits,
+    pub(crate) deadline: Option<Duration>,
+}
+
+impl ConnectionSettings {
+    /// The connection to the address of the driver, which is written to and read, with a pool of the default `Limits`
+    /// and a deadline of 30 seconds.
+    #[unconfined]
+    pub fn new(driver: impl Driver) -> ConnectionSettings {
+        ConnectionSettings {
+            writer: Arc::new(driver),
+            readers: Vec::new(),
+            limits: Limits::default(),
+            deadline: Some(Duration::from_secs(DEADLINE_SECS)),
+        }
+    }
+
+    /// Adds an address that is only read, such as a replica, of the same dialect. A query goes to one of them in turn,
+    /// unless the request has written before.
+    #[unconfined]
+    pub fn reader(mut self, driver: impl Driver) -> ConnectionSettings {
+        self.readers.push(Arc::new(driver));
+        self
+    }
+
+    /// What keeps the connection of this name from any use.
+    #[unconfined]
+    fn check(&self, connection: &'static str) -> Vec<SettingsFault> {
+        let dialect = self.writer.dialect();
+        let others = self.readers.iter().map(|reader| reader.dialect()).filter(|reader| *reader != dialect);
+        let mut faults: Vec<SettingsFault> =
+            others.map(|reader| SettingsFault::OtherDialect { connection, dialect, reader }).collect();
+        if self.limits.connections == 0 {
+            faults.push(SettingsFault::NoConnections { connection });
+        }
+        if self.limits.wait.is_zero() {
+            faults.push(SettingsFault::NoWait { connection });
+        }
+        faults
+    }
+
+    /// How many connections the pool of each address keeps, and for how long. It needs one at least, and a wait in
+    /// which one can open.
+    pub fn limits(mut self, limits: Limits) -> ConnectionSettings {
+        self.limits = limits;
+        self
+    }
+
+    /// How long a call may take, from the time it has its connection to its answer. A call beyond it is cancelled.
+    /// With `None` it may take for ever.
+    pub fn deadline(mut self, deadline: impl Into<Option<Duration>>) -> ConnectionSettings {
+        self.deadline = deadline.into();
+        self
+    }
+}
+
+/// The connections of an application, and who hears of the calls on them. `Databases::open` takes it.
+///
+/// ```
+/// let settings = DatabaseSettings::new(ConnectionSettings::new(main))
+///     .names::<AppConnections>()
+///     .connection(Reports, ConnectionSettings::new(reports))
+///     .slow_after(Duration::from_millis(500));
+/// ```
+pub struct DatabaseSettings {
+    /// That of the name `DefaultConnection`.
+    pub(crate) default: ConnectionSettings,
+    pub(crate) others: Vec<(&'static str, ConnectionSettings)>,
+    /// The names that `others` have to have.
+    declared: Vec<&'static str>,
+    pub(crate) listeners: Listeners,
+}
+
+/// What `Databases::open` refuses of the settings.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum SettingsFault {
+    /// The name of a connection is wrong.
+    Name(NameFault),
+    /// An address that is only read speaks another dialect than the one that is written to, for which the statements
+    /// are built.
+    OtherDialect {
+        /// The name of the connection.
+        connection: &'static str,
+        /// That of the address that is written to.
+        dialect: Dialect,
+        /// That of the address that is only read.
+        reader: Dialect,
+    },
+    /// The pools of the connection may keep none, so no call would ever get one.
+    NoConnections {
+        /// The name of the connection.
+        connection: &'static str,
+    },
+    /// Nobody waits for a connection of the pools, so none would ever open.
+    NoWait {
+        /// The name of the connection.
+        connection: &'static str,
+    },
+}
+
+impl_display!(SettingsFault {
+    Name(fault) => "{}", fault;
+    OtherDialect { connection, dialect, reader } =>
+        "the connection {:?} writes to {} and has a reader of {}", connection, dialect, reader;
+    NoConnections { connection } => "{:?} has {}", connection, NO_CONNECTIONS;
+    NoWait { connection } => "{:?} has {}", connection, NO_WAIT;
+});
+
+impl std::error::Error for SettingsFault {}
+
+impl DatabaseSettings {
+    /// The settings with the connection of the name `DefaultConnection`, which every `Database` is on first.
+    pub fn new(connection: ConnectionSettings) -> DatabaseSettings {
+        DatabaseSettings {
+            default: connection,
+            others: Vec::new(),
+            declared: Vec::new(),
+            listeners: Listeners { hooks: Vec::new(), slow_after: None },
+        }
+    }
+
+    /// Every fault that a start can see.
+    #[unconfined]
+    pub(crate) fn check(&self) -> Result<(), Faults<SettingsFault>> {
+        let default = (DefaultConnection::TEXT, &self.default);
+        let others = self.others.iter().map(|(name, connection)| (*name, connection));
+        let connections: Vec<(&'static str, &ConnectionSettings)> = [default].into_iter().chain(others).collect();
+        let declared: Vec<&str> = [default.0].into_iter().chain(self.declared.iter().copied()).collect();
+        let taken: Vec<&str> = connections.iter().map(|(name, _)| *name).collect();
+        let names = check_names("connection", Some(&declared), &taken).into_iter().map(SettingsFault::Name);
+        let own = connections.iter().flat_map(|(name, connection)| connection.check(name));
+        Faults::check(names.chain(own).collect())
+    }
+
+    /// Declares the names of `N`, which `connection_names!` wrote. Each has to have a connection, and a connection can
+    /// take no other.
+    pub fn names<N: ConnectionNames>(mut self) -> DatabaseSettings {
+        self.declared.extend(N::all());
+        self
+    }
+
+    /// Adds a connection under a name.
+    pub fn connection<N: ConnectionName>(mut self, _name: N, connection: ConnectionSettings) -> DatabaseSettings {
+        self.others.push((N::TEXT, connection));
+        self
+    }
+
+    /// Writes a warning into the log for each call that takes longer. None is written unless it is set.
+    pub fn slow_after(mut self, duration: Duration) -> DatabaseSettings {
+        self.listeners.slow_after = Some(duration);
+        self
+    }
+
+    /// Tells `hear` of each call that went to a server, once it is over, such as for a span or a metric. It runs within
+    /// the request, so it does not wait. Of several each is told, in their order.
+    pub fn on_call(mut self, hear: impl Fn(&CallEvent<'_>) + Send + Sync + 'static) -> DatabaseSettings {
+        self.listeners.hooks.push(Arc::new(hear));
+        self
+    }
+}
+
+config! {
+    /// The variables of a pool. What is a time counts seconds.
+    struct LimitVariables {
+        connections: ConnectionCount = "CONNECTIONS" or ConnectionCount(Limits::default().connections),
+        idle: Option<usize> = "IDLE",
+        wait: Option<WaitSeconds> = "WAIT",
+        life: Option<u64> = "LIFE",
+        idle_time: Option<u64> = "IDLE_TIME",
+    }
+}
+
+/// The most connections of a pool, at least one.
+struct ConnectionCount(usize);
+
+impl Deserialize for ConnectionCount {
+    fn deserialize<S: Source>(source: S) -> Result<ConnectionCount, Error> {
+        match usize::deserialize(source)? {
+            0 => Err(Error::custom(NO_CONNECTIONS)),
+            count => Ok(ConnectionCount(count)),
+        }
+    }
+}
+
+/// How long a request waits for a connection, at least a second.
+struct WaitSeconds(u64);
+
+impl Deserialize for WaitSeconds {
+    fn deserialize<S: Source>(source: S) -> Result<WaitSeconds, Error> {
+        match u64::deserialize(source)? {
+            0 => Err(Error::custom(NO_WAIT)),
+            seconds => Ok(WaitSeconds(seconds)),
+        }
+    }
+}
+
+/// The limits of a pool from its variables, or every fault of them. For the drivers, which hand on the variables of
+/// their own configuration, such as those of `env.prefixed("DATABASE")`:
+///
+/// - `DATABASE_POOL_CONNECTIONS`: the most connections at one time, at least one.
+/// - `DATABASE_POOL_IDLE`: the most that lie idle, all of them unless it is set.
+/// - `DATABASE_POOL_WAIT`: how many seconds a request waits for one, at least one.
+/// - `DATABASE_POOL_LIFE`: after how many seconds one is replaced.
+/// - `DATABASE_POOL_IDLE_TIME`: after how many seconds an idle one is closed.
+///
+/// Each that is not set is that of `Limits::default`.
+pub fn read_limits(env: &Env) -> Result<Limits, ConfigErrors> {
+    let variables = LimitVariables::from_env(&env.prefixed("POOL"))?;
+    let ConnectionCount(connections) = variables.connections;
+    let default = Limits::default();
+    Ok(Limits {
+        connections,
+        idle: variables.idle.unwrap_or(connections),
+        wait: variables.wait.map_or(default.wait, |WaitSeconds(seconds)| Duration::from_secs(seconds)),
+        life: variables.life.map_or(default.life, Duration::from_secs),
+        idle_time: variables.idle_time.map_or(default.idle_time, Duration::from_secs),
+    })
+}

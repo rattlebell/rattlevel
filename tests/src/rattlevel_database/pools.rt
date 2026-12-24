@@ -1,0 +1,258 @@
+//! The connections of a pool: when they open, whom they serve, how they come back, and the limits from the variables.
+
+use std::time::Duration;
+
+use beasync::time::sleep;
+use beasync::join;
+use rattlebell__rattlevel_app::Env;
+use rattlebell__rattlevel_database::driver::DriverError;
+use rattlebell__rattlevel_database::{
+    read_limits, ConnectionSettings, DatabaseError, DatabaseSettings, DefaultConnection, FailureKind, FakeCall,
+    FakeDriver, Limits, TakeError,
+};
+use rattlebell__rattlevel_query::Dialect;
+
+use crate::rattlevel_database::support::{
+    calls, changed, connection, on_bench, on_bench_with, on_bench_with_reports, one_connection, raw,
+    two_connections, with_reports, Reports,
+};
+
+pub fn run() {
+    nothing_before_the_first_call();
+    each_address();
+    wait_that_ends();
+    as_many_as_the_limit();
+    idle_ones();
+    new_after_every_use();
+    cut_calls();
+    deadlines();
+    after_the_close();
+    limits_of_the_variables();
+    faults_of_the_variables();
+}
+
+fn nothing_before_the_first_call() {
+    on_bench(Dialect::Postgres, |bench| async move {
+        let database = bench.database();
+        assert!(bench.fake.asked().is_empty());
+        bench.fake.reply(changed(1));
+        database.run(&raw("a")).await.unwrap();
+        assert_eq!(bench.close().await, ["connect", "a", "reset", "close"]);
+    });
+}
+
+fn each_address() {
+    let drivers = [Dialect::Postgres, Dialect::MySql].map(FakeDriver::new);
+    let [copy, reports] = drivers.clone();
+    let settings = |main: ConnectionSettings| with_reports(main.reader(copy), connection(reports));
+    on_bench_with(Dialect::Postgres, settings, |bench| async move {
+        let unreachable = |detail| DriverError::new(FailureKind::Unreachable).with_detail(detail);
+        for (driver, detail) in drivers.iter().zip(["the copy", "the reports"]) {
+            driver.fail_next(FakeCall::Connect, unreachable(detail));
+        }
+        let faults = bench.databases.check().await.unwrap_err();
+        let due = [("default", "the copy"), ("reports", "the reports")].map(|(connection, detail)| {
+            DatabaseError::NoConnection { connection, cause: TakeError::Open(unreachable(detail)) }
+        });
+        assert_eq!(faults.faults(), due);
+        assert!(bench.databases.check().await.is_ok());
+        assert!(bench.fake.texts().is_empty());
+    });
+}
+
+fn wait_that_ends() {
+    let settings = |main: ConnectionSettings| {
+        DatabaseSettings::new(main.limits(Limits { wait: Duration::from_millis(10), ..one_connection() }))
+    };
+    on_bench_with(Dialect::Postgres, settings, |bench| async move {
+        let held = bench.database().hold().await.unwrap();
+        let due = DatabaseError::NoConnection { connection: "default", cause: TakeError::TimedOut };
+        assert_eq!(bench.database().run(&raw("a")).await, Err(due.clone()));
+        assert_eq!(due.kind(), None);
+        drop(held);
+    });
+    // All of them are free here, and the server is what does not answer.
+    on_bench_with(Dialect::Postgres, settings, |bench| async move {
+        let _never_ready = bench.gated.hold("connect");
+        let error = bench.database().run(&raw("a")).await.unwrap_err();
+        assert_eq!(error.kind(), Some(FailureKind::Unreachable));
+        assert!(error.to_string().contains("the server did not answer in time"));
+    });
+}
+
+fn as_many_as_the_limit() {
+    on_bench_with(Dialect::Postgres, two_connections, |bench| async move {
+        let (first, second) = (bench.database().hold().await.unwrap(), bench.database().hold().await.unwrap());
+        for _ in 0..3 {
+            bench.fake.reply(changed(1));
+        }
+        // The third waits for one that comes back, and `join` asks for it before the drop.
+        let third = async { bench.database().run(&raw("a")).await };
+        join(third, async { drop(first) }).await.0.unwrap();
+        drop(second);
+        let calls = bench.close().await;
+        assert_eq!(calls.iter().filter(|call| *call == "connect").count(), 2);
+        assert_eq!(calls[..4], ["connect", "connect", "reset", "a"]);
+    });
+}
+
+/// One second has to pass here, so the two cases share it.
+fn idle_ones() {
+    let other = FakeDriver::new(Dialect::Postgres);
+    on_bench_with_reports(Dialect::Postgres, &other.clone(), |bench| async move {
+        let run = async |text: &str| {
+            let reports = bench.database().on(Reports).unwrap();
+            for driver in [&bench.fake, &other] {
+                driver.reply(changed(1));
+            }
+            bench.database().run(&raw(text)).await.unwrap();
+            reports.run(&raw(text)).await.unwrap();
+        };
+        run("a").await;
+        // It lay idle for less.
+        run("b").await;
+        sleep(&bench.handle, Duration::from_millis(1_050)).await;
+        other.fail_next(FakeCall::Check, DriverError::new(FailureKind::ConnectionLost));
+        run("c").await;
+        let calls_of_main = bench.close().await;
+        assert_eq!(calls_of_main, ["connect", "a", "reset", "b", "reset", "check", "c", "reset", "close"]);
+        let due = ["connect", "a", "reset", "b", "reset", "check", "close", "connect", "c", "reset", "close"];
+        assert_eq!(calls(&other), due);
+    });
+}
+
+fn new_after_every_use() {
+    on_bench(Dialect::Postgres, |bench| async move {
+        for _ in 0..2 {
+            bench.fake.reply(changed(1));
+        }
+        bench.fake.fail_next(FakeCall::Reset, DriverError::new(FailureKind::ConnectionLost));
+        bench.database().run(&raw("a")).await.unwrap();
+        // Nobody gets the one that could not be reset.
+        bench.database().run(&raw("b")).await.unwrap();
+        assert_eq!(bench.close().await, ["connect", "a", "reset", "close", "connect", "b", "reset", "close"]);
+    });
+    // Nobody waits for the way back but who needs the connection.
+    on_bench(Dialect::Postgres, |bench| async move {
+        bench.fake.reply(changed(1));
+        let held = bench.gated.hold("reset");
+        bench.database().run(&raw("a")).await.unwrap();
+        held.reached(&bench.handle).await;
+        assert_eq!(calls(&bench.fake), ["connect", "a"]);
+        held.release();
+    });
+}
+
+fn cut_calls() {
+    // Most end by themselves within the grace, which is a reset that comes through.
+    on_bench(Dialect::Postgres, |bench| async move {
+        let held = bench.gated.hold("a");
+        bench.cut(&held, bench.database().run(&raw("a"))).await;
+        assert_eq!(bench.close().await, ["connect", "reset", "close"]);
+    });
+    // One that goes on after it is cancelled.
+    on_bench(Dialect::Postgres, |bench| async move {
+        let (held, _never_ready) = (bench.gated.hold("a"), bench.gated.hold("reset"));
+        bench.cut(&held, bench.database().run(&raw("a"))).await;
+        bench.fake.reply(changed(1));
+        bench.database().run(&raw("b")).await.unwrap();
+        assert_eq!(bench.close().await, ["connect", "cancel", "reset", "b", "reset", "close"]);
+    });
+    // Where the cancel does not go through, nobody knows what still runs.
+    on_bench(Dialect::Postgres, |bench| async move {
+        let (held, _never_ready) = (bench.gated.hold("a"), bench.gated.hold("reset"));
+        bench.fake.fail_next(FakeCall::Cancel, DriverError::new(FailureKind::Unreachable));
+        bench.cut(&held, bench.database().run(&raw("a"))).await;
+        assert_eq!(bench.close().await, ["connect", "cancel", "close"]);
+    });
+    // A caller that leaves while its connection opens leaves nothing behind.
+    on_bench(Dialect::Postgres, |bench| async move {
+        let held = bench.gated.hold("connect");
+        bench.cut(&held, bench.database().run(&raw("a"))).await;
+        assert!(bench.close().await.is_empty());
+    });
+}
+
+fn deadlines() {
+    let short = Duration::from_millis(20);
+    let settings = |main: ConnectionSettings| DatabaseSettings::new(main.deadline(short));
+    on_bench_with(Dialect::Postgres, settings, |bench| async move {
+        let _never_ready = bench.gated.hold("a");
+        let error = bench.database().run(&raw("a")).await.unwrap_err();
+        assert_eq!(error.kind(), Some(FailureKind::TimedOut));
+        // The one of `with_deadline` goes before, and along to a transaction and another connection.
+        let patient = bench.database().with_deadline(None);
+        let transaction = patient.begin().await.unwrap();
+        let held = bench.gated.hold("b");
+        bench.fake.reply(changed(1));
+        let inside = transaction.on(DefaultConnection).unwrap();
+        let running = bench.handle.spawn(async move { inside.run(&raw("b")).await });
+        held.reached(&bench.handle).await;
+        sleep(&bench.handle, short * 2).await;
+        held.release();
+        assert_eq!(running.await.unwrap(), Ok(1));
+        transaction.roll_back().await.unwrap();
+        assert_eq!(bench.close().await, ["connect", "reset", "begin", "b", "rollback", "reset", "close"]);
+    });
+    // The wait for a connection does not count.
+    on_bench_with(Dialect::Postgres, settings, |bench| async move {
+        let held = bench.gated.hold("connect");
+        bench.fake.reply(changed(1));
+        let database = bench.database();
+        let running = bench.handle.spawn(async move { database.run(&raw("a")).await });
+        held.reached(&bench.handle).await;
+        sleep(&bench.handle, short * 2).await;
+        held.release();
+        assert_eq!(running.await.unwrap(), Ok(1));
+    });
+}
+
+fn after_the_close() {
+    on_bench(Dialect::Postgres, |bench| async move {
+        let database = bench.database();
+        assert!(bench.close().await.is_empty());
+        let due = DatabaseError::NoConnection { connection: "default", cause: TakeError::Closed };
+        assert_eq!(database.run(&raw("a")).await, Err(due.clone()));
+        assert_eq!(database.begin().await.err(), Some(due.clone()));
+        assert_eq!(bench.databases.check().await.unwrap_err().faults(), [due]);
+        assert!(bench.fake.asked().is_empty());
+    });
+}
+
+fn limits_of_the_variables() {
+    let default = Limits::default();
+    let seconds = Duration::from_secs;
+    // What lies idle is all of them unless it is set.
+    let cases = [
+        ("OTHER_POOL_CONNECTIONS", "3", default),
+        ("DATABASE_POOL_CONNECTIONS", "3", Limits { connections: 3, idle: 3, ..default }),
+        ("DATABASE_POOL_IDLE", "0", Limits { idle: 0, ..default }),
+        ("DATABASE_POOL_WAIT", "4", Limits { wait: seconds(4), ..default }),
+        ("DATABASE_POOL_LIFE", "5", Limits { life: seconds(5), ..default }),
+        ("DATABASE_POOL_IDLE_TIME", "6", Limits { idle_time: seconds(6), ..default }),
+        // An empty one is not set.
+        ("DATABASE_POOL_WAIT", "", default),
+    ];
+    for (key, value, due) in cases {
+        assert_eq!(read_limits(&Env::of([(key, value)]).prefixed("DATABASE")).unwrap(), due, "{}", key);
+    }
+    let env = Env::of([("A_POOL_CONNECTIONS", "20"), ("A_POOL_IDLE", "5"), ("A_POOL_LIFE", "60")]);
+    let due = Limits { connections: 20, idle: 5, life: seconds(60), ..default };
+    assert_eq!(read_limits(&env.prefixed("A")).unwrap(), due);
+}
+
+fn faults_of_the_variables() {
+    let names = ["CONNECTIONS", "IDLE", "WAIT", "LIFE", "IDLE_TIME"];
+    let keys = names.map(|name| ["DATABASE_POOL_", name].concat());
+    let env = Env::of(keys.iter().map(|key| (key.as_str(), "hunter2")));
+    let errors = read_limits(&env.prefixed("DATABASE")).unwrap_err();
+    let shown = errors.to_string();
+    assert!(keys.iter().all(|key| shown.contains(&format!("{}: ", key))));
+    assert!(!shown.contains("hunter2"));
+    // With either of them no call would ever get a connection.
+    let none = [("DATABASE_POOL_CONNECTIONS", "0"), ("DATABASE_POOL_WAIT", "0"), ("DATABASE_POOL_LIFE", "marmalade")];
+    let shown = read_limits(&Env::of(none).prefixed("DATABASE")).unwrap_err().to_string();
+    assert_eq!(shown.lines().count(), 3);
+    assert!(shown.contains("DATABASE_POOL_CONNECTIONS: a pool without a connection"));
+    assert!(shown.contains("DATABASE_POOL_WAIT: a pool for whose connections nobody waits"));
+}

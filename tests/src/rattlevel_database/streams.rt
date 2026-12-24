@@ -1,0 +1,365 @@
+//! What has a connection for more than one call: the rows of a stream and the connection of the driver. And the
+//! portions of `chunks`, which have none in between.
+
+use std::time::Duration;
+
+use beasync::time::sleep;
+use rattlebell__rattlevel_database::driver::Answer;
+use rattlebell__rattlevel_database::{Database, DatabaseError, FailureKind, FakeCall, RowStream};
+use rattlebell__rattlevel_query::{col, Dialect, Keyset, PageError, RowError, Value};
+
+use crate::rattlevel_database::support::{
+    calls, changed, failed, ids, on_bench, raw, run_beneath, things, Things,
+};
+
+pub fn run() {
+    many_rows();
+    portions_in_memory();
+    errors_of_a_stream();
+    rows_of_another_type();
+    readers_that_leave();
+    readers_that_leave_a_call();
+    busy_connections();
+    deadline_of_a_portion();
+    portions_by_keys();
+    portions_asked_again();
+    refused_portions();
+    raw_connections();
+    raw_connections_in_a_transaction();
+    calls_on_the_ground();
+}
+
+async fn open(database: &Database) -> RowStream<(i64,)> {
+    database.rows::<(i64,)>(&things()).await.unwrap()
+}
+
+/// The rest of the rows.
+async fn drain(rows: &mut RowStream<(i64,)>) -> Vec<i64> {
+    let mut found = Vec::new();
+    while let Some((id,)) = rows.next().await.unwrap() {
+        found.push(id);
+    }
+    found
+}
+
+fn many_rows() {
+    // Below, at, and beyond what comes at once, which are 500.
+    for count in [0, 1, 499, 500, 501, 1_200] {
+        on_bench(Dialect::Postgres, |bench| async move {
+            bench.fake.reply(ids(0..count));
+            let mut rows = open(&bench.database()).await;
+            assert_eq!(drain(&mut rows).await, (0..count).collect::<Vec<i64>>());
+            // The end stays the end, and the connection is back before the stream is dropped.
+            assert_eq!(rows.next().await, Ok(None));
+            bench.fake.reply(changed(1));
+            bench.database().run(&raw("a")).await.unwrap();
+            let due = ["connect", "stream select \"id\" from \"things\"", "reset", "a"];
+            assert_eq!(calls(&bench.fake)[..4], due);
+        });
+    }
+}
+
+/// The one that is read and the one behind it.
+fn portions_in_memory() {
+    on_bench(Dialect::Postgres, |bench| async move {
+        bench.fake.reply(ids(0..2_000));
+        for _ in 0..2 {
+            bench.gated.hold("portion").release();
+        }
+        let third = bench.gated.hold("portion");
+        let mut rows = open(&bench.database()).await;
+        assert_eq!(rows.next().await, Ok(Some((0,))));
+        // Long enough for one that did not wait for the reader.
+        sleep(&bench.handle, Duration::from_millis(20)).await;
+        assert!(!third.is_reached());
+        for id in 1..=500 {
+            assert_eq!(rows.next().await, Ok(Some((id,))));
+        }
+        third.reached(&bench.handle).await;
+        third.release();
+        assert_eq!(drain(&mut rows).await, (501..2_000).collect::<Vec<i64>>());
+    });
+}
+
+fn errors_of_a_stream() {
+    // One of the statement comes with the first row.
+    on_bench(Dialect::Postgres, |bench| async move {
+        bench.fake.reply(failed(FailureKind::Other));
+        let mut rows = open(&bench.database()).await;
+        let error = rows.next().await.unwrap_err();
+        assert_eq!(error.kind(), Some(FailureKind::Other));
+        assert!(error.to_string().ends_with("in the statement \"select \\\"id\\\" from \\\"things\\\"\""));
+        assert_eq!(rows.next().await, Ok(None));
+        // One of the way there comes at once.
+        bench.databases.close().await;
+        assert!(matches!(
+            bench.database().rows::<(i64,)>(&things()).await.err(),
+            Some(DatabaseError::NoConnection { .. })
+        ));
+    });
+    // In the middle, here at the third portion, those before it have come.
+    on_bench(Dialect::Postgres, |bench| async move {
+        bench.fake.reply(ids(0..1_200));
+        for _ in 0..2 {
+            bench.gated.hold("portion").release();
+        }
+        let _never_ready = bench.gated.hold("portion");
+        let mut rows = open(&bench.database().with_deadline(Duration::from_millis(20))).await;
+        for id in 0..1_000 {
+            assert_eq!(rows.next().await, Ok(Some((id,))));
+        }
+        assert_eq!(rows.next().await.unwrap_err().kind(), Some(FailureKind::TimedOut));
+        assert_eq!(rows.next().await, Ok(None));
+    });
+}
+
+fn rows_of_another_type() {
+    on_bench(Dialect::Postgres, |bench| async move {
+        let values = [Value::BigInt(1), Value::Null, Value::BigInt(3)];
+        let answer = Answer::of_rows(&["id"], values.into_iter().map(|value| vec![value]).collect());
+        bench.fake.reply(Ok(answer.unwrap()));
+        let mut rows = open(&bench.database()).await;
+        assert_eq!(rows.next().await, Ok(Some((1,))));
+        assert!(matches!(rows.next().await, Err(DatabaseError::Row(RowError::Value { .. }))));
+        // The next one comes behind it.
+        assert_eq!(drain(&mut rows).await, [3]);
+    });
+}
+
+fn readers_that_leave() {
+    on_bench(Dialect::Postgres, |bench| async move {
+        // One leaves before the first row, one within a portion.
+        for read in [0, 3] {
+            bench.fake.reply(ids(0..2_000));
+            let mut rows = open(&bench.database()).await;
+            for _ in 0..read {
+                rows.next().await.unwrap();
+            }
+            drop(rows);
+            bench.fake.reply(changed(1));
+            bench.database().run(&raw("a")).await.unwrap();
+        }
+        // The server is between two portions, so nothing is there to cancel.
+        assert!(!calls(&bench.fake).contains(&"cancel".to_string()));
+    });
+    // A transaction goes on behind it.
+    on_bench(Dialect::Postgres, |bench| async move {
+        let transaction = bench.database().begin().await.unwrap();
+        bench.fake.reply(ids(0..2_000));
+        let mut rows = open(&transaction).await;
+        assert_eq!(rows.next().await, Ok(Some((0,))));
+        drop(rows);
+        bench.fake.reply(changed(1));
+        transaction.run(&raw("a")).await.unwrap();
+        transaction.commit().await.unwrap();
+    });
+}
+
+/// The server works on a portion when the reader leaves, and does not come to its end within the grace.
+fn readers_that_leave_a_call() {
+    on_bench(Dialect::Postgres, |bench| async move {
+        let transaction = bench.database().begin().await.unwrap();
+        bench.fake.reply(ids(0..2_000));
+        bench.gated.hold("portion").release();
+        let held = bench.gated.hold("portion");
+        let mut rows = open(&transaction).await;
+        assert_eq!(rows.next().await, Ok(Some((0,))));
+        held.reached(&bench.handle).await;
+        drop(rows);
+        // It waits for the connection, with which the transaction ends.
+        assert_eq!(transaction.run(&raw("a")).await, Err(DatabaseError::Ended));
+    });
+    // Within the grace it comes to its end, and all goes on.
+    on_bench(Dialect::Postgres, |bench| async move {
+        let transaction = bench.database().begin().await.unwrap();
+        bench.fake.reply(ids(0..2_000));
+        let held = bench.gated.hold("portion");
+        let rows = open(&transaction).await;
+        held.reached(&bench.handle).await;
+        drop(rows);
+        held.release();
+        bench.fake.reply(changed(1));
+        assert_eq!(transaction.run(&raw("a")).await, Ok(1));
+    });
+}
+
+fn busy_connections() {
+    on_bench(Dialect::Postgres, |bench| async move {
+        let transaction = bench.database().begin().await.unwrap();
+        bench.fake.reply(ids(0..3));
+        let mut rows = open(&transaction).await;
+        let busy = DatabaseError::ConnectionBusy;
+        assert_eq!(transaction.run(&raw("a")).await, Err(busy.clone()));
+        assert_eq!(transaction.all::<(i64,)>(&things()).await, Err(busy.clone()));
+        assert_eq!(transaction.rows::<(i64,)>(&things()).await.err(), Some(busy.clone()));
+        assert_eq!(transaction.raw().await.err(), Some(busy.clone()));
+        assert_eq!(transaction.begin().await.err(), Some(busy.clone()));
+        // One that asks for no connection is none of them.
+        assert_eq!(transaction.after_commit(async { Ok(()) }).await, Ok(()));
+        assert_eq!(drain(&mut rows).await, [0, 1, 2]);
+        bench.fake.reply(changed(1));
+        assert_eq!(transaction.run(&raw("a")).await, Ok(1));
+        // A commit is one too, and then the transaction is over.
+        bench.fake.reply(ids(0..3));
+        let rows = open(&transaction).await;
+        assert_eq!(transaction.commit().await, Err(busy));
+        drop(rows);
+        assert!(!bench.close().await.contains(&"select 1; commit".to_string()));
+    });
+    // A connection that is held is as busy, and one of the pool is nobody else's.
+    on_bench(Dialect::Postgres, |bench| async move {
+        let held = bench.database().hold().await.unwrap();
+        let raw_connection = held.raw().await.unwrap();
+        assert_eq!(held.run(&raw("a")).await, Err(DatabaseError::ConnectionBusy));
+        assert_eq!(raw_connection.finish().await, Ok(()));
+        bench.fake.reply(changed(1));
+        assert_eq!(held.run(&raw("a")).await, Ok(1));
+    });
+}
+
+/// It holds for each portion, and not for the time in which the reader works on one.
+fn deadline_of_a_portion() {
+    on_bench(Dialect::Postgres, |bench| async move {
+        let deadline = Duration::from_millis(40);
+        bench.fake.reply(ids(0..1_200));
+        let mut rows = open(&bench.database().with_deadline(deadline)).await;
+        assert_eq!(rows.next().await, Ok(Some((0,))));
+        sleep(&bench.handle, deadline * 2).await;
+        assert_eq!(drain(&mut rows).await.len(), 1_199);
+        bench.fake.reply(ids(0..3));
+        let _never_ready = bench.gated.hold("select \"id\" from \"things\"");
+        let mut rows = open(&bench.database().with_deadline(deadline)).await;
+        assert_eq!(rows.next().await.unwrap_err().kind(), Some(FailureKind::TimedOut));
+    });
+}
+
+fn portions_by_keys() {
+    let keyset = Keyset::new().ascending(Things::id());
+    on_bench(Dialect::Postgres, |bench| async move {
+        let database = bench.database();
+        let mut chunks = database.chunks::<(i64,)>(things(), &keyset, 2);
+        // The server answers one row more than a portion has where there is another one.
+        for (from, to, due) in [(1, 4, vec![(1,), (2,)]), (3, 6, vec![(3,), (4,)]), (5, 6, vec![(5,)])] {
+            bench.fake.reply(ids(from..to));
+            assert_eq!(chunks.next().await, Ok(Some(due)));
+            // None is held in between, though the pool has but one.
+            bench.fake.reply(changed(1));
+            bench.database().run(&raw("work")).await.unwrap();
+        }
+        assert_eq!(chunks.next().await, Ok(None));
+        assert_eq!(chunks.next().await, Ok(None));
+        let (first, next) = ("select \"id\" from \"things\"", "where \"things\".\"id\" > $1 order by");
+        let texts = bench.fake.texts();
+        assert!(texts[0].starts_with(first) && !texts[0].contains("where"));
+        assert!(texts[2].contains(next) && texts[2] == texts[4]);
+        assert_eq!(texts.len(), 6);
+        // A last portion that is full is the last one all the same, and an empty table has none.
+        for (count, due) in [(2, Some(vec![(0,), (1,)])), (0, None)] {
+            let mut chunks = database.chunks::<(i64,)>(things(), &keyset, 2);
+            bench.fake.reply(ids(0..count));
+            assert_eq!(chunks.next().await, Ok(due));
+            assert_eq!(chunks.next().await, Ok(None));
+        }
+    });
+}
+
+fn portions_asked_again() {
+    let keyset = Keyset::new().ascending(Things::id());
+    on_bench(Dialect::Postgres, |bench| async move {
+        let mut chunks = bench.database().chunks::<(i64,)>(things(), &keyset, 2);
+        bench.fake.reply(ids(1..4));
+        assert_eq!(chunks.next().await, Ok(Some(vec![(1,), (2,)])));
+        bench.fake.reply(failed(FailureKind::ConnectionLost));
+        assert_eq!(chunks.next().await.unwrap_err().kind(), Some(FailureKind::ConnectionLost));
+        bench.fake.reply(ids(3..4));
+        assert_eq!(chunks.next().await, Ok(Some(vec![(3,)])));
+        let asked = bench.fake.asked();
+        let ran: Vec<&FakeCall> =
+            asked.iter().map(|asked| asked.call()).filter(|call| matches!(call, FakeCall::Run(_))).collect();
+        // With the values of the key too.
+        assert_eq!(ran[1], ran[2]);
+        assert_ne!(ran[0], ran[1]);
+    });
+}
+
+fn refused_portions() {
+    let keyset = Keyset::new().ascending(Things::id());
+    let cases = [
+        (things().limit(9), 2, PageError::OwnLimit),
+        (things().order_by("id"), 2, PageError::OwnOrder),
+        (things().filter(col("id").gt(1)), 0, PageError::EmptyPage),
+    ];
+    on_bench(Dialect::Postgres, |bench| async move {
+        for (query, size, due) in cases {
+            let mut chunks = bench.database().chunks::<(i64,)>(query, &keyset, size);
+            assert_eq!(chunks.next().await, Err(DatabaseError::Page(due)));
+        }
+        assert!(bench.fake.asked().is_empty());
+    });
+}
+
+fn raw_connections() {
+    on_bench(Dialect::Postgres, |bench| async move {
+        let mut connection = bench.database().raw().await.unwrap();
+        bench.fake.reply(changed(1));
+        assert!(run_beneath(&mut connection, "a").await.is_ok());
+        assert_eq!(connection.finish().await, Ok(()));
+        assert_eq!(calls(&bench.fake)[..2], ["connect", "a"]);
+        // Dropped before `finish`, something may still run on it, so it goes the way of a call that was cut.
+        let _never_ready = {
+            let connection = bench.database().raw().await.unwrap();
+            let held = bench.gated.hold("reset");
+            drop(connection);
+            held
+        };
+        assert_eq!(bench.close().await, ["connect", "a", "reset", "cancel", "reset", "close"]);
+    });
+}
+
+fn raw_connections_in_a_transaction() {
+    on_bench(Dialect::Postgres, |bench| async move {
+        let transaction = bench.database().begin().await.unwrap();
+        let connection = transaction.raw().await.unwrap();
+        assert_eq!(transaction.run(&raw("a")).await, Err(DatabaseError::ConnectionBusy));
+        assert_eq!(connection.finish().await, Ok(()));
+        bench.fake.reply(changed(1));
+        assert_eq!(transaction.run(&raw("a")).await, Ok(1));
+        drop(transaction.raw().await.unwrap());
+        assert_eq!(transaction.run(&raw("b")).await, Err(DatabaseError::Ended));
+        assert_eq!(transaction.commit().await, Err(DatabaseError::Ended));
+        assert_eq!(bench.close().await, ["connect", "begin", "a", "reset", "close"]);
+    });
+}
+
+/// On the ground of a test every call has the one connection.
+fn calls_on_the_ground() {
+    let keyset = Keyset::new().ascending(Things::id());
+    on_bench(Dialect::Postgres, |bench| async move {
+        let database = bench.databases.in_test_transaction().database();
+        bench.fake.reply(ids(0..3));
+        let mut rows = open(&database).await;
+        assert_eq!(rows.next().await, Ok(Some((0,))));
+        assert_eq!(database.run(&raw("a")).await, Err(DatabaseError::ConnectionBusy));
+        assert_eq!(drain(&mut rows).await, [1, 2]);
+        let mut chunks = database.chunks::<(i64,)>(things(), &keyset, 2);
+        for (from, to) in [(0, 3), (2, 3)] {
+            bench.fake.reply(ids(from..to));
+            assert!(chunks.next().await.unwrap().is_some());
+            bench.fake.reply(changed(1));
+            assert_eq!(database.run(&raw("a")).await, Ok(1));
+        }
+    });
+    // A statement that fails on the connection of the driver leaves nothing behind either, though nobody told of it.
+    on_bench(Dialect::Postgres, |bench| async move {
+        let database = bench.databases.in_test_transaction().database();
+        let mut connection = database.raw().await.unwrap();
+        bench.fake.reply(failed(FailureKind::UniqueViolation));
+        assert!(run_beneath(&mut connection, "a").await.is_err());
+        assert_eq!(connection.finish().await, Ok(()));
+        bench.fake.reply(changed(1));
+        assert_eq!(database.run(&raw("b")).await, Ok(1));
+        let (guard, release) = ("savepoint rattlevel_1", "release savepoint rattlevel_1");
+        let back = "rollback to savepoint rattlevel_1; release savepoint rattlevel_1";
+        assert_eq!(calls(&bench.fake)[2..], [guard, "a", release, back, guard, "b", release]);
+    });
+}

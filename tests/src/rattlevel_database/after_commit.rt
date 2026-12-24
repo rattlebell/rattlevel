@@ -1,0 +1,256 @@
+//! `after_commit`: when the work runs, when it never does, and that a caller who leaves loses neither the commit nor
+//! the work.
+
+use std::time::Duration;
+
+use beasync::join;
+use beasync::time::sleep;
+use rattlebell__rattlevel_database::{Database, DatabaseError, FailureKind};
+use rattlebell__rattlevel_http::{Error, Result as HttpResult};
+use rattlebell__rattlevel_query::Dialect;
+
+use crate::rattlevel_database::support::{calls, changed, failed, on_bench, raw, DIALECTS};
+use crate::support::{until, Gate, Mark, Steps};
+
+pub fn run() {
+    outside_of_a_transaction();
+    behind_the_outermost_commit();
+    with_the_connection_back();
+    errors();
+    dropped_with_a_rollback();
+    dropped_with_a_savepoint();
+    dropped_with_a_failed_commit();
+    caller_that_leaves();
+    close_that_waits();
+    close_beside_a_transaction();
+    in_a_test();
+}
+
+/// Lets a work that adds the step `ran` wait, and `dropped` once it goes, run or not.
+async fn add_work(database: &Database, steps: &Steps) {
+    let (mark, ran) = (Mark::new(steps, "dropped"), steps.clone());
+    let work = async move {
+        let _mark = mark;
+        ran.add("ran");
+        Ok(())
+    };
+    database.after_commit(work).await.unwrap();
+}
+
+/// Lets a work wait that adds the step alone.
+async fn add_step(database: &Database, steps: &Steps, step: &'static str) {
+    let steps = steps.clone();
+    let work = async move {
+        steps.add(step);
+        Ok(())
+    };
+    database.after_commit(work).await.unwrap();
+}
+
+fn outside_of_a_transaction() {
+    on_bench(Dialect::Postgres, |bench| async move {
+        let steps = Steps::new();
+        add_work(&bench.database(), &steps).await;
+        assert_eq!(steps.text(), "ran dropped");
+        // Not even a connection is asked for.
+        assert!(bench.fake.asked().is_empty());
+        let held = bench.database().hold().await.unwrap();
+        add_step(&held, &steps, "held").await;
+        assert_eq!(steps.text(), "ran dropped held");
+    });
+}
+
+fn behind_the_outermost_commit() {
+    for dialect in DIALECTS {
+        on_bench(dialect, |bench| async move {
+            let steps = Steps::new();
+            let outer = bench.database().begin().await.unwrap();
+            add_step(&outer, &steps, "1").await;
+            let inner = outer.begin().await.unwrap();
+            add_step(&inner, &steps, "2").await;
+            let innermost = inner.begin().await.unwrap();
+            add_step(&innermost, &steps, "3").await;
+            innermost.commit().await.unwrap();
+            add_step(&inner, &steps, "4").await;
+            inner.commit().await.unwrap();
+            add_step(&outer, &steps, "5").await;
+            assert_eq!(steps.text(), "");
+            outer.commit().await.unwrap();
+            assert_eq!(steps.text(), "1 2 3 4 5");
+        });
+    }
+}
+
+/// The pool has one connection, which the work asks for.
+fn with_the_connection_back() {
+    on_bench(Dialect::Postgres, |bench| async move {
+        let database = bench.database();
+        bench.fake.reply(changed(1));
+        let work = |inside: Database| async move {
+            inside.after_commit(async move { Ok(database.run(&raw("a")).await.map(|_| ())?) }).await?;
+            Ok(())
+        };
+        bench.database().transaction(work).await.unwrap();
+        assert_eq!(bench.close().await[2..], ["select 1; commit", "reset", "a", "reset", "close"]);
+    });
+}
+
+/// The commit stands, so the error goes into the log, and the next work runs.
+fn errors() {
+    on_bench(Dialect::Postgres, |bench| async move {
+        let steps = Steps::new();
+        let due = "ERROR database: the work after a commit failed";
+        bench.database().after_commit(async { Err(Error::internal("no queue")) }).await.unwrap();
+        assert_eq!(bench.output.lines(), [format!("{} {{error=\"no queue\"}}", due)]);
+        let transaction = bench.database().begin().await.unwrap();
+        transaction.after_commit(async { Err(Error::internal("lost")) }).await.unwrap();
+        add_step(&transaction, &steps, "next").await;
+        transaction.commit().await.unwrap();
+        assert_eq!(steps.text(), "next");
+        assert_eq!(bench.output.lines()[1..], [format!("{} {{error=lost}}", due)]);
+    });
+}
+
+fn dropped_with_a_rollback() {
+    on_bench(Dialect::Postgres, |bench| async move {
+        let steps = Steps::new();
+        let transaction = bench.database().begin().await.unwrap();
+        add_work(&transaction, &steps).await;
+        transaction.roll_back().await.unwrap();
+        assert_eq!(steps.text(), "dropped");
+        let transaction = bench.database().begin().await.unwrap();
+        add_work(&transaction, &steps).await;
+        drop(transaction);
+        assert_eq!(steps.text(), "dropped dropped");
+        let given = steps.clone();
+        let work = |database: Database| async move {
+            add_work(&database, &given).await;
+            Err(Error::internal("no"))
+        };
+        let failed: HttpResult<()> = bench.database().transaction(work).await;
+        assert!(failed.is_err());
+        assert_eq!(steps.text(), "dropped dropped dropped");
+    });
+}
+
+fn dropped_with_a_savepoint() {
+    on_bench(Dialect::Postgres, |bench| async move {
+        let steps = Steps::new();
+        let outer = bench.database().begin().await.unwrap();
+        add_step(&outer, &steps, "outer").await;
+        let inner = outer.begin().await.unwrap();
+        add_work(&inner, &steps).await;
+        // That of a savepoint that was kept goes with the one around it.
+        let innermost = inner.begin().await.unwrap();
+        add_work(&innermost, &steps).await;
+        innermost.commit().await.unwrap();
+        inner.roll_back().await.unwrap();
+        assert_eq!(steps.text(), "dropped dropped");
+        outer.commit().await.unwrap();
+        assert_eq!(steps.text(), "dropped dropped outer");
+    });
+}
+
+fn dropped_with_a_failed_commit() {
+    on_bench(Dialect::MySql, |bench| async move {
+        let steps = Steps::new();
+        let transaction = bench.database().begin().await.unwrap();
+        add_work(&transaction, &steps).await;
+        bench.fake.reply_to("commit", failed(FailureKind::ConnectionLost));
+        assert_eq!(transaction.commit().await.unwrap_err().kind(), Some(FailureKind::ConnectionLost));
+        assert_eq!(steps.text(), "dropped");
+        // A schema change ended this one, and what it kept is not what the work is for.
+        let transaction = bench.database().begin().await.unwrap();
+        add_work(&transaction, &steps).await;
+        bench.fake.reply(changed(0));
+        transaction.run(&raw("drop table a")).await.unwrap();
+        assert_eq!(transaction.commit().await, Err(DatabaseError::Ended));
+        assert_eq!(steps.text(), "dropped dropped");
+    });
+}
+
+fn caller_that_leaves() {
+    on_bench(Dialect::Postgres, |bench| async move {
+        let steps = Steps::new();
+        let transaction = bench.database().begin().await.unwrap();
+        add_step(&transaction, &steps, "ran").await;
+        let held = bench.gated.hold("select 1; commit");
+        bench.cut(&held, transaction.commit()).await;
+        assert_eq!(steps.text(), "");
+        held.release();
+        until(&bench.handle, "the work", || steps.text() == "ran").await;
+        assert_eq!(bench.close().await, ["connect", "begin", "select 1; commit", "reset", "close"]);
+    });
+}
+
+fn close_that_waits() {
+    for is_in_transaction in [true, false] {
+        on_bench(Dialect::Postgres, |bench| async move {
+            let (steps, gate) = (Steps::new(), Gate::new());
+            let (passing, passed) = (gate.clone(), steps.clone());
+            let work = async move { passing.pass(&passed).await };
+            let caller = async {
+                if !is_in_transaction {
+                    return bench.database().after_commit(work).await;
+                }
+                let transaction = bench.database().begin().await?;
+                transaction.after_commit(work).await?;
+                transaction.commit().await
+            };
+            // The caller leaves while the work waits at the gate.
+            let left = beasync::race(caller, until(&bench.handle, "the work", || steps.count() == 1)).await;
+            assert!(matches!(left, beasync::Either::Second(())));
+            let close = async {
+                bench.databases.close().await;
+                steps.add("closed");
+            };
+            join(close, async { gate.open(1) }).await;
+            assert_eq!(steps.text(), "begin end closed");
+        });
+    }
+}
+
+/// The close waits for the connection of an open transaction, and then for the work of its commit too.
+fn close_beside_a_transaction() {
+    on_bench(Dialect::Postgres, |bench| async move {
+        let (steps, gate) = (Steps::new(), Gate::new());
+        let (passing, passed) = (gate.clone(), steps.clone());
+        let transaction = bench.database().begin().await.unwrap();
+        transaction.after_commit(async move { passing.pass(&passed).await }).await.unwrap();
+        let close = async {
+            bench.databases.close().await;
+            steps.add("closed");
+        };
+        // `close` is polled first, so no commit runs yet as it begins.
+        let open = async {
+            until(&bench.handle, "the last connection", || calls(&bench.fake).contains(&"close".to_string())).await;
+            // Long enough for a close that did not wait for the work.
+            sleep(&bench.handle, Duration::from_millis(20)).await;
+            gate.open(1);
+        };
+        assert_eq!(join(close, join(transaction.commit(), open)).await.1.0, Ok(()));
+        assert_eq!(steps.text(), "begin end closed");
+    });
+}
+
+/// The transaction of a test is none of the application, so all is as it is without one.
+fn in_a_test() {
+    on_bench(Dialect::Postgres, |bench| async move {
+        let steps = Steps::new();
+        let database = bench.databases.in_test_transaction().database();
+        add_step(&database, &steps, "at_once").await;
+        assert_eq!(steps.text(), "at_once");
+        let outer = database.begin().await.unwrap();
+        add_step(&outer, &steps, "kept").await;
+        let inner = outer.begin().await.unwrap();
+        add_work(&inner, &steps).await;
+        inner.roll_back().await.unwrap();
+        // One that began beside it runs its own at its own commit.
+        let beside = database.begin().await.unwrap();
+        add_step(&beside, &steps, "beside").await;
+        beside.commit().await.unwrap();
+        assert_eq!(steps.text(), "at_once dropped beside");
+        outer.commit().await.unwrap();
+        assert_eq!(steps.text(), "at_once dropped beside kept");
+    });
+}

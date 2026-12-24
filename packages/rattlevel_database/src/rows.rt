@@ -1,0 +1,232 @@
+#![dialect(Rust)]
+
+//! The rows of a statement one after the other, of which no more than two portions are in memory: the one that is read,
+//! and the one behind it.
+//!
+//! A task reads the portions and hands them over, since the connection has to outlive the reader: the task alone can
+//! wait until the server has let go of a statement whose reader is gone.
+
+use std::marker::PhantomData;
+use std::time::Duration;
+
+use beasync::sync::channel::{channel, Receiver, Sender};
+use beasync::sync::oneshot;
+use beasync::{race, Either, Handle};
+use rattlebell__rattlevel_app::{Seat, Seats, Stopwatch};
+use rattlebell__rattlevel_query::{FromRow, Row, Statement};
+
+use crate::caller::Caller;
+use crate::database::{access_of, Database};
+use crate::driver::{DriverError, DriverFuture, FailureKind};
+use crate::error::DatabaseError;
+use crate::loan::{within, within_grace, Loan};
+use crate::session::{Occupied, Visit};
+use crate::to_statement::ToStatement;
+
+/// How many rows come from the server at once.
+const PORTION: usize = 500;
+
+/// A portion, `None` behind the last of them, or why no more come.
+type Message = Result<Option<Waiting>, DatabaseError>;
+
+/// A portion that waits for its reader, and has the place of the one that waits until then.
+struct Waiting {
+    rows: Vec<Row>,
+    _seat: Seat,
+}
+
+/// The rows of a statement, each read as a `T`. `Database::rows` gives it.
+///
+/// It has a connection for itself until its last row or its drop. A transaction it runs in refuses every other call
+/// until then, with `DatabaseError::ConnectionBusy`.
+pub struct RowStream<T> {
+    /// What keeps the task and the connection. `None` once the end is reached. It is dropped before the `receiver`,
+    /// whose seat would have the task ask for one more portion.
+    running: Option<Running>,
+    receiver: Receiver<Message>,
+    portion: std::vec::IntoIter<Row>,
+    item: PhantomData<fn() -> T>,
+}
+
+struct Running {
+    /// Its drop tells the task that nobody reads any more.
+    _reader: oneshot::Sender<()>,
+    _occupied: Option<Occupied>,
+}
+
+impl Database {
+    /// The rows of a statement as they come from the server, for more of them than belong in memory.
+    ///
+    /// ```
+    /// let mut orders = database.rows::<Order>(&table("orders")).await?;
+    /// while let Some(order) = orders.next().await? {
+    ///     write_line(&mut file, &order)?;
+    /// }
+    /// ```
+    ///
+    /// The deadline of a call holds for each portion of the rows. An error of the statement comes with the first row.
+    #[unconfined]
+    pub async fn rows<T: FromRow>(&self, statement: &impl ToStatement) -> Result<RowStream<T>, DatabaseError> {
+        let is_query = statement.is_query();
+        let statement = statement.to_statement(self.dialect())?;
+        self.caller.check_dialect(std::slice::from_ref(&statement))?;
+        let (visit, occupied) = self.occupy(access_of(&statement, is_query)).await?;
+        let (sender, receiver) = channel(1);
+        let (reader, reader_gone) = oneshot::channel();
+        let handle = self.registry.handle.clone();
+        let patience =
+            Patience { handle: handle.clone(), deadline: self.caller.deadline(), room: Seats::new(1), reader_gone };
+        handle.spawn(run_pump(Pump { patience, caller: self.caller.clone(), statement, sender }, visit));
+        let running = Some(Running { _reader: reader, _occupied: occupied });
+        Ok(RowStream { running, receiver, portion: Vec::new().into_iter(), item: PhantomData })
+    }
+}
+
+impl<T: FromRow> RowStream<T> {
+    /// The next row, or `None` behind the last one. A row that is no `T` is an `Err`, behind which the next one comes.
+    #[unconfined]
+    pub async fn next(&mut self) -> Result<Option<T>, DatabaseError> {
+        loop {
+            if let Some(row) = self.portion.next() {
+                return Ok(Some(T::from_row(&row)?));
+            }
+            if self.running.is_none() {
+                return Ok(None);
+            }
+            // The channel closes without a word only where the runtime ends.
+            match self.receiver.recv().await.unwrap_or(Err(DatabaseError::Ended)) {
+                Ok(Some(waiting)) => self.portion = waiting.rows.into_iter(),
+                Ok(None) => self.running = None,
+                Err(error) => {
+                    self.running = None;
+                    return Err(error);
+                }
+            }
+        }
+    }
+}
+
+/// What reads the portions of a statement and hands them over.
+struct Pump {
+    patience: Patience,
+    caller: Caller,
+    statement: Statement,
+    sender: Sender<Message>,
+}
+
+/// For how long the pump waits: for a call of the driver up to the deadline, and only while somebody reads.
+struct Patience {
+    handle: Handle,
+    deadline: Option<Duration>,
+    /// Has a seat for the one portion that waits for the reader.
+    room: Seats,
+    /// Ready once the reader is gone.
+    reader_gone: oneshot::Receiver<()>,
+}
+
+/// What a stream has read so far.
+struct Progress {
+    /// The time that the server and the way to it took.
+    elapsed: Duration,
+    rows: u64,
+}
+
+/// Why no more portions come.
+enum Halt {
+    /// The reader left between two calls.
+    ReaderGone,
+    /// The driver gave an error.
+    Failed(DriverError),
+    /// A call was cut, so nobody knows what became of it.
+    Cut(DriverError),
+}
+
+#[unconfined]
+async fn run_pump(mut pump: Pump, mut visit: Visit) {
+    let outcome = pump.read_guarded(&mut visit).await;
+    // The connection is free before the reader hears of the end, who may ask for one then.
+    drop(visit);
+    let _ = pump.sender.send(outcome.map(|()| None)).await;
+}
+
+impl Pump {
+    #[unconfined]
+    async fn read_guarded(&mut self, visit: &mut Visit) -> Result<(), DatabaseError> {
+        visit.begin_use(&self.caller).await?;
+        let mut progress = Progress { elapsed: Duration::ZERO, rows: 0 };
+        let outcome = self.read(visit.loan(), &mut progress).await;
+        let failure = outcome.as_ref().err().and_then(|error| error.kind());
+        self.caller.tell(std::slice::from_ref(&self.statement), progress.elapsed, progress.rows, failure);
+        visit.end_use(&self.caller, outcome.as_ref().err()).await?;
+        outcome
+    }
+
+    /// Reads to the last row, or until the reader is gone.
+    #[unconfined]
+    async fn read(&mut self, loan: &mut Loan, progress: &mut Progress) -> Result<(), DatabaseError> {
+        loan.begin_call();
+        let halt = self.read_portions(loan, progress).await.err();
+        if !matches!(halt, Some(Halt::Cut(_))) {
+            loan.end_call();
+        }
+        match halt {
+            None | Some(Halt::ReaderGone) => Ok(()),
+            Some(Halt::Failed(error) | Halt::Cut(error)) => {
+                Err(DatabaseError::of_statements(std::slice::from_ref(&self.statement), error))
+            }
+        }
+    }
+
+    #[unconfined]
+    async fn read_portions(&mut self, loan: &mut Loan, progress: &mut Progress) -> Result<(), Halt> {
+        let Pump { patience, statement, sender, .. } = self;
+        let Ok(connection) = loan.connection() else {
+            return Err(Halt::Failed(DriverError::new(FailureKind::ConnectionLost)));
+        };
+        let stopwatch = Stopwatch::start();
+        let opened = patience.wait_for(connection.stream(statement, PORTION)).await;
+        progress.elapsed = stopwatch.elapsed();
+        let mut portions = opened?;
+        loop {
+            // Asked for before it has a place, a portion would be a third one in memory.
+            let seat = patience.wait_for_room().await?;
+            let stopwatch = Stopwatch::start();
+            let rows = patience.wait_for(portions.next()).await;
+            progress.elapsed = progress.elapsed.saturating_add(stopwatch.elapsed());
+            let rows = rows?;
+            if rows.is_empty() {
+                return Ok(());
+            }
+            progress.rows = progress.rows.saturating_add(rows.len() as u64);
+            if sender.send(Ok(Some(Waiting { rows, _seat: seat }))).await.is_err() {
+                return Err(Halt::ReaderGone);
+            }
+        }
+    }
+}
+
+impl Patience {
+    /// What the call gives. Where the reader leaves, it gets a moment more to come to its end by itself.
+    #[unconfined]
+    async fn wait_for<T>(&mut self, mut call: DriverFuture<'_, T>) -> Result<T, Halt> {
+        let waiting = within(&self.handle, self.deadline, &mut call);
+        match race(waiting, &mut self.reader_gone).await {
+            Either::First(Ok(outcome)) => outcome.map_err(Halt::Failed),
+            Either::First(Err(error)) => Err(Halt::Cut(error)),
+            Either::Second(_) => Err(match within_grace(&self.handle, call).await {
+                Some(Ok(_)) => Halt::ReaderGone,
+                Some(Err(error)) => Halt::Failed(error),
+                None => Halt::Cut(DriverError::new(FailureKind::Cancelled)),
+            }),
+        }
+    }
+
+    /// The place for another portion, once the reader took the one before.
+    #[unconfined]
+    async fn wait_for_room(&mut self) -> Result<Seat, Halt> {
+        match race(&mut self.reader_gone, self.room.take()).await {
+            Either::First(_) => Err(Halt::ReaderGone),
+            Either::Second(seat) => Ok(seat),
+        }
+    }
+}

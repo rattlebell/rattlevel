@@ -1,0 +1,95 @@
+#![dialect(Rust)]
+
+//! The service that holds the connections of an application, and what a request, a tick, and a test get from it.
+
+use std::sync::Arc;
+
+use beasync::Handle;
+use rattlebell__rattlevel_app::{Context, Log};
+use rattlebell__rattlevel_http::{Faults, Result as HttpResult};
+
+use crate::database::Database;
+use crate::error::DatabaseError;
+use crate::registry::Registry;
+use crate::settings::{DatabaseSettings, SettingsFault};
+
+/// The connections of an application. It is a service, and a clone names the same connections.
+///
+/// ```
+/// let databases = Databases::open(&handle, &log, settings)?;
+/// let services = Services::new().value(databases).scoped(Database::for_request);
+/// ```
+///
+/// Its `close` belongs to the hooks of the stop.
+#[derive(Clone)]
+pub struct Databases {
+    registry: Arc<Registry>,
+    log: Log,
+}
+
+impl Databases {
+    /// Takes the settings, or gives every fault of them. It connects to nothing: a connection opens once a call needs
+    /// it, and `check` asks for one at once.
+    #[unconfined]
+    pub fn open(
+        handle: &Handle,
+        log: &Log,
+        settings: DatabaseSettings,
+    ) -> Result<Databases, Faults<SettingsFault>> {
+        settings.check()?;
+        Ok(Databases { registry: Arc::new(Registry::open(handle, settings)), log: log.clone() })
+    }
+
+    /// The database outside of a request, for a hook, a tick, or a job. What it logs belongs to no request.
+    ///
+    /// Each call gives one that has written nothing yet, so its reads go to the addresses that are only read. A service
+    /// that keeps one for good reads from the writer after its first write.
+    #[unconfined]
+    pub fn database(&self) -> Database {
+        self.database_for(self.log.clone(), None)
+    }
+
+    /// Whether each address gives a connection, and every one that does not. For a start that is to fail without its
+    /// database.
+    #[unconfined]
+    pub async fn check(&self) -> Result<(), Faults<DatabaseError>> {
+        Faults::check(self.registry.check().await)
+    }
+
+    /// Closes the connections, once each commit that runs has come to its end, with the work behind it, and once each
+    /// connection is back. From then on every call is an `Err`.
+    #[unconfined]
+    pub async fn close(&self) {
+        self.registry.close().await;
+    }
+
+    /// The connections for a test: under each name one connection runs every call, in a transaction that is never
+    /// committed. So a test leaves nothing behind, and many of them run beside each other on one database.
+    ///
+    /// What the application calls a transaction is a savepoint there, with these differences: a level of isolation and
+    /// `read_only` are without effect, two that are open at the same time stand within each other, so the one that
+    /// began last has to end first, and calls at the same time run one after the other. While a stream of `rows` or a
+    /// raw connection is open, every other call is a `DatabaseError::ConnectionBusy`, since there is no second
+    /// connection for it; `chunks` leaves room for one here too. A call that is cut in the middle ends the transaction
+    /// of the test.
+    ///
+    /// The transactions end with the last clone, or with `close`, which leaves the connections of this one open.
+    #[unconfined]
+    pub fn in_test_transaction(&self) -> Databases {
+        Databases { registry: Arc::new(self.registry.on_test_ground()), log: self.log.clone() }
+    }
+
+    #[unconfined]
+    fn database_for(&self, log: Log, context: Option<&Context>) -> Database {
+        Database::new(&self.registry, log, context.map(|context| context.span().clone()))
+    }
+}
+
+impl Database {
+    /// The database of a request, on the `DefaultConnection`: its log and its events belong to the request, and once
+    /// the request wrote, it reads from where it wrote. The factory for `Services::scoped`.
+    #[unconfined]
+    pub async fn for_request(databases: Databases, log: Log, context: Context) -> HttpResult<Database> {
+        Ok(databases.database_for(log, Some(&context)))
+    }
+}

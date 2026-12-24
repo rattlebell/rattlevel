@@ -1,0 +1,148 @@
+#![dialect(Rust)]
+
+//! The steps of a transaction, and the SQL of each in every dialect.
+
+use std::lang::rust::native::{Eq, Hash, Ord, PartialEq, PartialOrd};
+
+use rattlebell__rattlevel_query::{BuildError, Dialect, Raw, Statement};
+
+use crate::driver::TransactionEffect;
+
+/// How much a transaction sees of those that run at the same time.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum IsolationLevel {
+    /// Each statement sees what was committed before it.
+    ReadCommitted,
+    /// All statements see what was committed before the first of them.
+    RepeatableRead,
+    /// The transactions act as if one ran after the other. One that cannot is ended with a
+    /// `FailureKind::SerializationFailure`, so it belongs into `Database::retry_transaction`.
+    Serializable,
+}
+
+/// How a transaction runs. By default it writes too, at the level that the server is set to.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct TransactionOptions {
+    isolation: Option<IsolationLevel>,
+    is_read_only: bool,
+}
+
+impl TransactionOptions {
+    /// A transaction that writes too, at the level that the server is set to.
+    pub fn new() -> TransactionOptions {
+        TransactionOptions::default()
+    }
+
+    /// The options with a level of isolation. On SQLite each transaction is serializable, whatever stands here.
+    pub fn isolation(mut self, level: IsolationLevel) -> TransactionOptions {
+        self.isolation = Some(level);
+        self
+    }
+
+    /// The options of a transaction that only reads: the server refuses a change in it. SQLite refuses none, and there
+    /// such a transaction does not wait for one that writes.
+    pub fn read_only(mut self) -> TransactionOptions {
+        self.is_read_only = true;
+        self
+    }
+
+    pub(crate) fn is_read_only(&self) -> bool {
+        self.is_read_only
+    }
+
+    /// Whether they ask for nothing, as those of a savepoint have to.
+    pub(crate) fn is_default(&self) -> bool {
+        *self == TransactionOptions::default()
+    }
+}
+
+/// A step of a transaction. A savepoint goes by its depth, the number of transactions that are open with it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub(crate) enum TransactionStep {
+    Begin(TransactionOptions),
+    Commit,
+    RollBack,
+    Savepoint(usize),
+    Release(usize),
+    /// Back to the savepoint, which goes too.
+    RollBackTo(usize),
+}
+
+impl TransactionStep {
+    /// The statements of the step, to be run in their order.
+    pub(crate) fn statements(self, dialect: Dialect) -> Result<Vec<Statement>, BuildError> {
+        self.texts(dialect).into_iter().map(|text| Raw::from_trusted(text).build(dialect)).collect()
+    }
+
+    fn texts(self, dialect: Dialect) -> Vec<String> {
+        let is_postgres = matches!(dialect, Dialect::Postgres);
+        match self {
+            TransactionStep::Begin(options) => begin(options, dialect),
+            // PostgreSQL answers a commit of a transaction that failed as if all were well, and rolls it back. The
+            // statement before it fails there, and so does the commit then.
+            TransactionStep::Commit if is_postgres => vec!["select 1".to_string(), "commit".to_string()],
+            TransactionStep::Commit => vec!["commit".to_string()],
+            TransactionStep::RollBack => vec!["rollback".to_string()],
+            TransactionStep::Savepoint(depth) => vec![format!("savepoint {}", savepoint(depth))],
+            TransactionStep::Release(depth) => vec![format!("release savepoint {}", savepoint(depth))],
+            TransactionStep::RollBackTo(depth) => vec![
+                format!("rollback to savepoint {}", savepoint(depth)),
+                format!("release savepoint {}", savepoint(depth)),
+            ],
+        }
+    }
+}
+
+/// How the name of each savepoint starts, so that none of the application has the same.
+const SAVEPOINT: &str = "rattlevel_";
+
+fn savepoint(depth: usize) -> String {
+    format!("{}{}", SAVEPOINT, depth)
+}
+
+fn begin(options: TransactionOptions, dialect: Dialect) -> Vec<String> {
+    let level = options.isolation.map(|level| match level {
+        IsolationLevel::ReadCommitted => "read committed",
+        IsolationLevel::RepeatableRead => "repeatable read",
+        IsolationLevel::Serializable => "serializable",
+    });
+    let read_only = if options.is_read_only { " read only" } else { "" };
+    match dialect {
+        Dialect::Postgres => {
+            let level = level.map_or(String::new(), |level| format!(" isolation level {}", level));
+            vec![["begin", &level, read_only].concat()]
+        }
+        Dialect::MySql | Dialect::MariaDb => {
+            let level = level.map(|level| format!("set transaction isolation level {}", level));
+            let begin = ["start transaction", read_only].concat();
+            level.into_iter().chain([begin]).collect()
+        }
+        // It takes the lock of the one writer here, where a second one waits. Taken at the first change, a transaction
+        // that has read before could not wait and would fail.
+        Dialect::Sqlite => {
+            vec![if options.is_read_only { "begin".to_string() } else { "begin immediate".to_string() }]
+        }
+    }
+}
+
+/// Whether the text can be one of a `TransactionStep`. A savepoint with a name of the application is none.
+pub(crate) fn is_step(text: &str) -> bool {
+    match TransactionEffect::of(text) {
+        Some(TransactionEffect::Savepoint | TransactionEffect::Release | TransactionEffect::RollBackTo) => {
+            text.split_whitespace().last().is_some_and(|name| name.starts_with(SAVEPOINT))
+        }
+        Some(TransactionEffect::Unclear) | None => false,
+        Some(_) => true,
+    }
+}
+
+/// Whether a statement that fails takes the whole transaction with it, so that only a rollback, to a savepoint too, is
+/// left.
+pub(crate) fn fails_whole(dialect: Dialect) -> bool {
+    matches!(dialect, Dialect::Postgres)
+}
+
+/// Whether the server ends the whole transaction where it breaks a deadlock, so that not even a rollback is left.
+pub(crate) fn ends_at_deadlock(dialect: Dialect) -> bool {
+    matches!(dialect, Dialect::MySql | Dialect::MariaDb)
+}
