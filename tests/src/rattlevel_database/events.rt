@@ -1,9 +1,9 @@
 //! What the hook and the log hear of the calls.
 
 use std::future::Future;
-use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use beasync::time::sleep;
 use rattlebell__rattlevel_app::{Context, Service, Services};
 use rattlebell__rattlevel_database::driver::DriverError;
 use rattlebell__rattlevel_database::{
@@ -29,45 +29,27 @@ pub fn run() {
     laws_and_no_value();
 }
 
-/// What was heard, a line for each call. A clone is the same.
-#[derive(Clone)]
-struct Heard {
-    lines: Arc<Mutex<Vec<String>>>,
-}
-
-impl Heard {
-    fn new() -> Heard {
-        Heard { lines: Arc::new(Mutex::new(Vec::new())) }
-    }
-
-    /// The hook, which writes the name of the connection, the texts, the rows, the failure, and the span.
-    fn hook(&self) -> impl Fn(&CallEvent<'_>) + Send + Sync + 'static {
-        let lines = self.lines.clone();
-        move |event| {
-            let failure = event.failure().map_or(String::new(), |kind| format!(" {:?}", kind));
-            let span = event.span().map_or(String::new(), |span| format!(" in {}", span.traceparent()));
-            let texts = event.texts().join("; ");
-            let line = format!("{}: {} = {}{}{}", event.connection(), texts, event.rows(), failure, span);
-            lines.lock().unwrap().push(line);
-        }
-    }
-
-    /// The lines since the last time.
-    fn take(&self) -> Vec<String> {
-        std::mem::take(&mut *self.lines.lock().unwrap())
+/// A hook that adds a line for each call: the name of the connection, the texts, the rows, the failure, and the span.
+fn hook_into(heard: &Steps) -> impl Fn(&CallEvent<'_>) + Send + Sync + 'static {
+    let heard = heard.clone();
+    move |event| {
+        let failure = event.failure().map_or(String::new(), |kind| format!(" {:?}", kind));
+        let span = event.span().map_or(String::new(), |span| format!(" in {}", span.traceparent()));
+        let texts = event.texts().join("; ");
+        heard.add(&format!("{}: {} = {}{}{}", event.connection(), texts, event.rows(), failure, span));
     }
 }
 
 /// Runs the test over a connection of PostgreSQL whose calls it hears.
-fn on_heard_bench<F: Future<Output = ()>>(test: impl FnOnce(Bench, Heard) -> F) {
-    let heard = Heard::new();
-    let hook = heard.hook();
+fn on_heard_bench<F: Future<Output = ()>>(test: impl FnOnce(Bench, Steps) -> F) {
+    let heard = Steps::new();
+    let hook = hook_into(&heard);
     on_bench_with(Dialect::Postgres, |main| DatabaseSettings::new(main).on_call(hook), |bench| test(bench, heard));
 }
 
 fn each_call_once() {
-    let (heard, reports) = (Heard::new(), FakeDriver::new(Dialect::MySql));
-    let (hook, other) = (heard.hook(), reports.clone());
+    let (heard, reports) = (Steps::new(), FakeDriver::new(Dialect::MySql));
+    let (hook, other) = (hook_into(&heard), reports.clone());
     let settings = |main| with_reports(main, connection(other)).on_call(hook);
     on_bench_with(Dialect::Postgres, settings, |bench| async move {
         let database = bench.database();
@@ -138,6 +120,22 @@ fn streams() {
         bench.close().await;
         assert_eq!(heard.take(), ["default: c = 0 Cancelled"]);
     });
+    // One that fails within the grace has failed, though nobody reads any more, and the ground of a test goes back
+    // behind it.
+    on_heard_bench(|bench, heard| async move {
+        let database = bench.databases.in_test_transaction().database();
+        let held = bench.gated.hold("a");
+        bench.fake.reply(failed(FailureKind::Deadlock));
+        let rows = database.rows::<(i64,)>(&raw("a")).await.unwrap();
+        held.reached(&bench.handle).await;
+        drop(rows);
+        // The task that reads has to miss its reader first, and has 100 ms more from then on.
+        sleep(&bench.handle, Duration::from_millis(5)).await;
+        held.release();
+        bench.fake.reply(changed(1));
+        assert_eq!(database.run(&raw("b")).await, Ok(1));
+        assert!(heard.take().contains(&"default: a = 0 Deadlock".to_string()));
+    });
 }
 
 fn several_hooks() {
@@ -186,11 +184,11 @@ async fn place_order(Service(database): Service<Database>, context: Context) -> 
 
 /// A request hands its span to the hook, and its trace to each line of the log.
 fn slow_calls_of_a_request() {
-    let (output, heard) = (Output::new(), Heard::new());
+    let (output, heard) = (Output::new(), Steps::new());
     with_runtime(|handle| async move {
         let fake = FakeDriver::new(Dialect::Postgres);
         let settings = DatabaseSettings::new(ConnectionSettings::new(fake.clone()));
-        let settings = settings.slow_after(Duration::ZERO).on_call(heard.hook());
+        let settings = settings.slow_after(Duration::ZERO).on_call(hook_into(&heard));
         let databases = Databases::open(&handle, &output.logger().log(), settings).unwrap();
         let services = Services::new().value(databases.clone()).scoped(Database::for_request);
         let application = application(&output, |routes| {
