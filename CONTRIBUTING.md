@@ -22,8 +22,7 @@ does not compile, write text that a database reads, and have so many modules tha
 
    A function that does IO, or calls one that does, is marked `#[unconfined]`, and no other is. The plain root keeps the
    rest of the crate confined, so the compiler itself holds a module without the mark to no IO. Every function of
-   `beasync` counts as IO, a clone of a `Handle` too. The compiler takes the mark from a macro in the crate of that macro
-   alone, so a macro that another package calls writes no function that does IO.
+   `beasync` counts as IO, a clone of a `Handle` too.
 2. **What needs no IO stands in modules of its own.** A match, a limit, or the decision of a middleware takes values and
    gives values, and touches no socket, no clock, and no kernel. The part that does IO reads, asks them, and writes.
 
@@ -181,9 +180,9 @@ leaves a crate undecided, and so fails, at forms that `bell build` takes. `rattl
   `#[unconfined]` method or a closure that calls one, such as a `Box<dyn FnOnce(&mut Request)>` that asks a database:
   "the function around this uses" it, "which may do any IO". Making the object counts as its IO, though nothing is
   called, so mark the function and what calls it.
-- **A macro of a package that writes a function with IO, called in a library**: it can neither write the mark
-  `#[unconfined]` nor take it from its caller. So `input!` works in a program, which needs no mark, and in no library.
-  Say so in the doc of such a macro.
+- **A macro of a package that writes a function with IO, called in a library**: outside its own crate it can neither
+  write the mark `#[unconfined]` nor take it from its caller. So `input!` works in a program, which needs no mark, and
+  in no library. Say so in the doc of such a macro.
 - **A closure for `'static` in a function that takes a reference or has type parameters**, such as a factory of services
   in a helper of the tests: "no proof can be generated yet for a closure or a future that outlives a borrow in its
   type", or "for a call that needs a bound between lifetimes which the function's trait doesn't have". Make the closure
