@@ -1,9 +1,10 @@
 //! `Sessions` and `Session`, one request after the other: the cookie, the values, and every end of a session.
 
+use std::future::Future;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use beasync::time::sleep;
+use beasync::time::{sleep, timeout};
 use rattlebell__rattlevel_app::{Application, Service, Services};
 use rattlebell__rattlevel_auth::{
     session_keys, AppKey, AppKeys, CookiePolicy, Csrf, Records, Session, SessionFault, Sessions,
@@ -13,7 +14,7 @@ use rattlebell__rattlevel_http::{Error, IntoResponse, Path, Reply, Response, Res
 use super::encryption::new_keys;
 use super::support::{changes_of, is_success, on_site, Browser, Site, Spy};
 use crate::lawful::holds_laws;
-use crate::support::{application, refuse, Output};
+use crate::support::{application, refuse, until, wait_for_ever, Output, Steps};
 
 pub fn run() {
     nothing_kept_nothing_set();
@@ -31,11 +32,13 @@ pub fn run() {
     types_of_values();
     bounds();
     updates_that_use_the_session();
+    updates_that_hold_the_session();
     errors_keep_the_changes();
     closed();
     caches();
     secrets_in_the_store();
     broken_store();
+    full_store();
     changed_cookies();
     copies_of_a_cookie();
     older_keys();
@@ -153,12 +156,39 @@ async fn update_of_two(session: Session) -> Result<String> {
     Ok(session.get(Count).unwrap().to_string())
 }
 
+/// A value of which a test counts who has it.
+#[derive(Clone)]
+struct Kept {
+    value: Arc<()>,
+}
+
+/// Changes the session by a function that holds the session and the value, and then waits for ever if it is to.
+async fn hold(
+    session: Session,
+    Service(kept): Service<Kept>,
+    Service(steps): Service<Steps>,
+    Path(end): Path<String>,
+) -> Result<()> {
+    let other = session.clone();
+    session.update(Count, move |count| {
+        let _held = (&other, &kept);
+        count.unwrap_or(0) + 1
+    })?;
+    if end == "wait" {
+        wait_for_ever(&steps, "end").await;
+    }
+    Ok(())
+}
+
 /// A page with the header `cache-control` that the path names.
 async fn page(session: Session, Path((change, control)): Path<(String, String)>) -> Result<Response> {
-    if change == "renew" {
-        session.renew()?;
+    let response = "page".into_response().with_header("cache-control", control.replace('_', " "))?;
+    match change.as_str() {
+        "renew" => session.renew()?,
+        "cookie" => return Ok(response.with_header("set-cookie", "seen=1")?),
+        _ => {}
     }
-    Ok("page".into_response().with_header("cache-control", control.replace('_', " "))?)
+    Ok(response)
 }
 
 fn define(routes: &mut Routes) {
@@ -197,8 +227,13 @@ fn in_cookie(sessions: Sessions, keys: &AppKeys) -> Application {
     routes.services(Services::new().value(keys.clone()))
 }
 
-/// Runs the test with the sessions in either place, each set up by `settle`.
-fn in_both<F: std::future::Future<Output = ()>>(settle: fn(Sessions) -> Sessions, test: impl Fn(Site) -> F) {
+/// Runs the test with the sessions in either place.
+fn in_both<F: Future<Output = ()>>(test: impl Fn(Site) -> F) {
+    in_both_with(|sessions| sessions, test);
+}
+
+/// The same with the sessions that `settle` sets up.
+fn in_both_with<F: Future<Output = ()>>(settle: fn(Sessions) -> Sessions, test: impl Fn(Site) -> F) {
     on_site(in_records(settle(Sessions::in_records()), &Spy::new(), &Output::new()), &test);
     on_site(in_cookie(settle(Sessions::in_cookie()), &new_keys()), &test);
 }
@@ -214,19 +249,16 @@ fn cache_control(reply: &Reply) -> Vec<String> {
 }
 
 fn nothing_kept_nothing_set() {
-    in_both(
-        |sessions| sessions,
-        |site| async move {
-            let browser = site.browser();
-            // Pages that only look, and one that takes away what is not there.
-            for path in ["/", "/show", "/text", "/take", "/forget", "/end", "/renew"] {
-                let reply = browser.get(path).await;
-                assert!(is_success(&reply), "{}", path);
-                assert_eq!(changes_of(&reply), Vec::<String>::new(), "{}", path);
-                assert_eq!(cache_control(&reply), ["private, no-cache"]);
-            }
-        },
-    );
+    in_both(|site| async move {
+        let browser = site.browser();
+        // Pages that only look, and one that takes away what is not there.
+        for path in ["/", "/show", "/text", "/take", "/forget", "/end", "/renew"] {
+            let reply = browser.get(path).await;
+            assert!(is_success(&reply), "{}", path);
+            assert_eq!(changes_of(&reply), Vec::<String>::new(), "{}", path);
+            assert_eq!(cache_control(&reply), ["private, no-cache"]);
+        }
+    });
     let spy = Spy::new();
     on_site(in_records(Sessions::in_records(), &spy, &Output::new()), |site| async move {
         site.browser().read("/end").await;
@@ -256,35 +288,29 @@ fn attributes() {
 }
 
 fn values_stay() {
-    in_both(
-        |sessions| sessions,
-        |site| async move {
-            let (browser, other) = (site.browser(), site.browser());
-            for count in ["1", "2", "3"] {
-                assert_eq!(browser.read("/count").await, count);
-            }
-            assert_eq!(browser.read("/show").await, "3");
-            assert_eq!(other.read("/show").await, "none");
-            assert_eq!(other.read("/count").await, "1");
-        },
-    );
+    in_both(|site| async move {
+        let (browser, other) = (site.browser(), site.browser());
+        for count in ["1", "2", "3"] {
+            assert_eq!(browser.read("/count").await, count);
+        }
+        assert_eq!(browser.read("/show").await, "3");
+        assert_eq!(other.read("/show").await, "none");
+        assert_eq!(other.read("/count").await, "1");
+    });
 }
 
 /// Nobody chooses the id of a session, so none is fixed on a visitor from outside.
 fn unknown_cookies() {
-    in_both(
-        |sessions| sessions,
-        |site| async move {
-            for chosen in ["", "a", &"A".repeat(43), &"A".repeat(4000), "%00"] {
-                let browser = site.browser();
-                browser.set_cookie("__Host-session", chosen);
-                assert_eq!(browser.read("/show").await, "none");
-                assert_eq!(browser.read("/count").await, "1");
-                assert!(cookie_of(&browser).unwrap() != chosen);
-                assert_eq!(browser.read("/count").await, "2");
-            }
-        },
-    );
+    in_both(|site| async move {
+        for chosen in ["", "a", &"A".repeat(43), &"A".repeat(4000), "%00"] {
+            let browser = site.browser();
+            browser.set_cookie("__Host-session", chosen);
+            assert_eq!(browser.read("/show").await, "none");
+            assert_eq!(browser.read("/count").await, "1");
+            assert!(cookie_of(&browser).unwrap() != chosen);
+            assert_eq!(browser.read("/count").await, "2");
+        }
+    });
 }
 
 fn new_ids() {
@@ -323,22 +349,19 @@ fn ends() {
 }
 
 fn ends_and_begins() {
-    in_both(
-        |sessions| sessions,
-        |site| async move {
-            let browser = site.browser();
-            browser.read("/count").await;
-            let before = cookie_of(&browser);
-            assert_eq!(browser.read("/end-and-begin").await, "new");
-            assert!(cookie_of(&browser).is_some() && cookie_of(&browser) != before);
-            assert_eq!(browser.read("/show").await, "none");
-            assert_eq!(browser.read("/text").await, "new");
-        },
-    );
+    in_both(|site| async move {
+        let browser = site.browser();
+        browser.read("/count").await;
+        let before = cookie_of(&browser);
+        assert_eq!(browser.read("/end-and-begin").await, "new");
+        assert!(cookie_of(&browser).is_some() && cookie_of(&browser) != before);
+        assert_eq!(browser.read("/show").await, "none");
+        assert_eq!(browser.read("/text").await, "new");
+    });
 }
 
 fn idle_time() {
-    in_both(
+    in_both_with(
         |sessions| sessions.idle_time(Duration::from_millis(20)),
         |site| async move {
             let browser = site.browser();
@@ -351,7 +374,7 @@ fn idle_time() {
 }
 
 fn lifetime() {
-    in_both(
+    in_both_with(
         |sessions| sessions.lifetime(Duration::from_millis(20)),
         |site| async move {
             let browser = site.browser();
@@ -396,42 +419,33 @@ fn refreshes() {
 }
 
 fn values_go() {
-    in_both(
-        |sessions| sessions,
-        |site| async move {
-            let browser = site.browser();
-            browser.read("/fill/3").await;
-            browser.read("/count").await;
-            assert_eq!(browser.read("/take").await, "aaa");
-            assert_eq!(browser.read("/take").await, "none");
-            browser.read("/fill/3").await;
-            browser.read("/forget").await;
-            assert_eq!((browser.read("/text").await, browser.read("/show").await), ("none".into(), "1".into()));
-        },
-    );
+    in_both(|site| async move {
+        let browser = site.browser();
+        browser.read("/fill/3").await;
+        browser.read("/count").await;
+        assert_eq!(browser.read("/take").await, "aaa");
+        assert_eq!(browser.read("/take").await, "none");
+        browser.read("/fill/3").await;
+        browser.read("/forget").await;
+        assert_eq!((browser.read("/text").await, browser.read("/show").await), ("none".into(), "1".into()));
+    });
 }
 
 fn times_of_values() {
-    in_both(
-        |sessions| sessions,
-        |site| async move {
-            let browser = site.browser();
-            browser.get("/moment").await;
-            browser.read("/count").await;
-            sleep(&site.handle, Duration::from_millis(40)).await;
-            assert_eq!(browser.read("/text").await, "none");
-            assert_eq!(browser.read("/show").await, "1");
-        },
-    );
+    in_both(|site| async move {
+        let browser = site.browser();
+        browser.get("/moment").await;
+        browser.read("/count").await;
+        sleep(&site.handle, Duration::from_millis(40)).await;
+        assert_eq!(browser.read("/text").await, "none");
+        assert_eq!(browser.read("/show").await, "1");
+    });
 }
 
 fn types_of_values() {
-    in_both(
-        |sessions| sessions,
-        |site| async move {
-            site.browser().read("/types").await;
-        },
-    );
+    in_both(|site| async move {
+        site.browser().read("/types").await;
+    });
 }
 
 fn bounds() {
@@ -453,23 +467,37 @@ fn bounds() {
 }
 
 fn updates_that_use_the_session() {
-    in_both(
-        |sessions| sessions,
-        |site| async move {
-            assert_eq!(site.browser().read("/two").await, "11");
-        },
-    );
+    in_both(|site| async move {
+        assert_eq!(site.browser().read("/two").await, "11");
+    });
+}
+
+/// The function of an update may hold the session itself, and lets go of it with the request, also where nobody waits
+/// for the response any more.
+fn updates_that_hold_the_session() {
+    let (kept, steps) = (Kept { value: Arc::new(()) }, Steps::new());
+    let routes = application(&Output::new(), |routes| {
+        routes.middleware(Sessions::in_records());
+        routes.get("/{end}", hold);
+    });
+    let services = Services::new().value(Records::in_memory()).value(kept.clone()).value(steps.clone());
+    on_site(routes.services(services), |site| async move {
+        let before = Arc::strong_count(&kept.value);
+        site.browser().read("/return").await;
+        assert_eq!(Arc::strong_count(&kept.value), before);
+
+        assert!(timeout(&site.handle, Duration::from_millis(20), site.browser().get("/wait")).await.is_err());
+        until(&site.handle, "the end of the request", move || steps.text() == "begin end").await;
+        assert_eq!(Arc::strong_count(&kept.value), before);
+    });
 }
 
 fn errors_keep_the_changes() {
-    in_both(
-        |sessions| sessions,
-        |site| async move {
-            let browser = site.browser();
-            assert_eq!(browser.get("/fail").await.status().code(), 409);
-            assert_eq!(browser.read("/text").await, "kept");
-        },
-    );
+    in_both(|site| async move {
+        let browser = site.browser();
+        assert_eq!(browser.get("/fail").await.status().code(), 409);
+        assert_eq!(browser.read("/text").await, "kept");
+    });
 }
 
 fn closed() {
@@ -499,6 +527,7 @@ fn caches() {
         for (path, control) in [
             // Without a new cookie the page says what it likes.
             ("/page/keep/public,_max-age=60", "public, max-age=60"),
+            ("/page/cookie/public,_max-age=60", "private, no-cache"),
             ("/page/renew/public,_max-age=60", "private, no-cache"),
             ("/page/renew/max-age=60", "private, no-cache"),
             ("/page/renew/Private,_max-age=60", "Private, max-age=60"),
@@ -547,6 +576,23 @@ fn broken_store() {
         // Nobody loses the cookie of a session that still stands.
         assert!(cookie_of(&browser).is_some());
         assert_eq!(output.text().matches("the store is down").count(), 2, "{}", output.text());
+    });
+}
+
+/// A session whose new record is not written goes on under the id before.
+fn full_store() {
+    let spy = Spy::new();
+    let store = spy.clone();
+    on_site(in_records(Sessions::in_records(), &spy, &Output::new()), |site| async move {
+        let browser = site.browser();
+        browser.read("/count").await;
+        store.fill_up(true);
+        for path in ["/renew", "/end-and-begin"] {
+            let reply = browser.get(path).await;
+            assert_eq!((reply.status().code(), changes_of(&reply)), (500, Vec::new()), "{}", path);
+        }
+        store.fill_up(false);
+        assert_eq!(browser.read("/show").await, "1");
     });
 }
 
@@ -655,4 +701,7 @@ fn laws() {
     assert!(holds_laws(&large(1), &large(1), &large(2)));
     assert!(holds_laws(&large(1), &large(1), &SessionFault::Unwritable));
     assert!(holds_laws(&SessionFault::Unwritable, &SessionFault::Unwritable, &SessionFault::Closed));
+    let named = |name: &str| Sessions::in_records().cookie_name(name);
+    assert!(holds_laws(&named("a"), &named("a"), &named("b")));
+    assert!(holds_laws(&Sessions::in_records(), &Sessions::in_records(), &Sessions::in_cookie()));
 }

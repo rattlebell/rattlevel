@@ -3,221 +3,262 @@
 //! How a session comes with a request and leaves with its response: under its id in the records, or whole in a cookie.
 
 use rattlebell__cookie::SetCookie;
-use rattlebell__rattlevel_app::rattlebell__tracing::Timestamp;
 use rattlebell__rattlevel_app::Log;
-use rattlebell__rattlevel_http::{Cookies, Error, Result, Status};
+use rattlebell__rattlevel_http::{Cookies, Result};
 use rattlebell__serialize::{Deserialize, Serialize};
 
-use crate::clock::{after, from_millis, seconds_until, to_millis};
+use crate::busy::busy;
+use crate::clock::UnixMillis;
 use crate::cookies::ProtectedCookie;
 use crate::keys::AppKeys;
-use crate::records::ledger::{Held, Ledger, RecordSecret};
+use crate::records::ledger::{Held, Ledger};
+use crate::records::Records;
+use crate::secret::SecretBytes;
+use crate::session::draft::{Draft, Rules, Snapshot, Standing};
+use crate::session::fault::SessionFault;
+use crate::session::step::{decide, Step, Tie};
 use crate::session::values::SessionValues;
-use crate::session::{Course, Draft, Rules, Standing};
+
+/// The kind of the records of sessions.
+const KIND: &str = "session";
 
 /// How often a request tries to write a session that others write too.
 const MAX_TRIES: usize = 8;
 
-/// The part of the idle time that has to pass before a request writes a session for its new end alone.
-const REFRESH_PART: u32 = 10;
-
-/// Where the sessions of a middleware stand.
+/// Where the session of a request stands, and what the request brought of it.
 pub(crate) enum Carrier {
-    /// Under their id in the records. The cookie of the name holds the id.
-    Records { ledger: Ledger<StoredSession>, cookie: String },
-    /// In the cookie itself.
-    Cookie { cookie: ProtectedCookie<CookieSession>, keys: AppKeys },
+    /// Under its id in the records. The cookie holds the id.
+    Records { ledger: Ledger<StoredSession>, brought: Option<Held<StoredSession>> },
+    /// In the cookie itself, which ends at that time.
+    Cookie { cookie: ProtectedCookie<Snapshot>, keys: AppKeys, ends_at: Option<UnixMillis> },
 }
 
-/// What is kept of a session beside its id and its owner.
+/// What a record holds of a session, beside its id and its owner.
 #[derive(Clone, Serialize, Deserialize)]
 pub(crate) struct StoredSession {
     values: SessionValues,
-    /// In milliseconds since 1970.
-    lifetime_ends_at: u64,
+    lifetime_ends_at: UnixMillis,
 }
 
-/// A whole session, as its cookie holds it.
-#[derive(Serialize, Deserialize)]
-pub(crate) struct CookieSession {
-    id: String,
-    owner: Option<String>,
-    session: StoredSession,
+/// What came of a draft.
+pub(crate) struct Saved {
+    /// The change of the cookie of the session, where there is one.
+    pub cookie: Option<SetCookie>,
+    /// Whether the visitor has the session of the draft from now on.
+    pub stands: bool,
 }
 
-/// A session that came with a request.
-pub(crate) struct Loaded {
-    pub(super) standing: Standing,
-    pub(super) values: SessionValues,
-    ends_at: Timestamp,
-    /// Its record, where it has one.
-    held: Option<Held<StoredSession>>,
+/// What follows a record that a request brought.
+enum Target {
+    /// The record itself, with other values.
+    Same,
+    /// A new record.
+    New { record: Held<StoredSession>, tie: Tie },
+    /// Nothing.
+    None,
 }
 
 impl Carrier {
-    /// The session that the cookie of the request names, or `None` where it names none that still stands.
+    /// The carrier of a request whose cookie names a record, and the session, where that still stands.
     #[unconfined]
-    pub(crate) async fn load(&self, cookies: &Cookies, now: Timestamp, rules: &Rules) -> Result<Option<Loaded>> {
-        match self {
-            Carrier::Records { ledger, cookie } => {
-                let text = cookies.get(&rules.policy.full_name(cookie));
-                let Some(secret) = text.and_then(RecordSecret::parse) else {
-                    return Ok(None);
-                };
-                let found = ledger.find(&secret, now).await?;
-                Ok(found.map(|held| {
-                    let mut loaded = Loaded::new(secret, held.owner().cloned(), held.data.clone(), held.ends_at, now);
-                    loaded.held = Some(held);
-                    loaded
-                }))
-            }
-            Carrier::Cookie { cookie, keys } => {
-                let Some((CookieSession { id, owner, session }, ends_at)) = cookie.read_at(keys, cookies, now)? else {
-                    return Ok(None);
-                };
-                let owner = match owner.map(|owner| owner.parse()) {
-                    Some(Ok(owner)) => Some(owner),
-                    Some(Err(_)) => return Ok(None),
-                    None => None,
-                };
-                Ok(RecordSecret::parse(&id).map(|secret| Loaded::new(secret, owner, session, ends_at, now)))
-            }
-        }
+    pub(crate) async fn from_records(
+        records: Records,
+        cookies: &Cookies,
+        now: UnixMillis,
+        rules: &Rules,
+    ) -> Result<(Carrier, Option<Snapshot>)> {
+        let ledger = Ledger::new(records, KIND.parse()?);
+        let secret = cookies.get(&rules.policy.full_name(&rules.cookie)).and_then(SecretBytes::parse);
+        let Some(secret) = secret else {
+            return Ok((Carrier::Records { ledger, brought: None }, None));
+        };
+        let brought: Option<Held<StoredSession>> = ledger.find(&secret, now).await?;
+        let snapshot = brought.as_ref().map(|held| {
+            let StoredSession { values, lifetime_ends_at } = held.data().clone();
+            let standing = Standing { secret, owner: held.owner().cloned(), lifetime_ends_at };
+            Snapshot { standing, values: values.without_ended(now) }
+        });
+        Ok((Carrier::Records { ledger, brought }, snapshot))
     }
 
-    /// Writes what the request left of its session, and gives the change of the cookie where there is one.
+    /// The carrier of a request whose cookie holds the session, and the session, where it is not over.
     #[unconfined]
-    pub(crate) async fn save(&self, loaded: Option<Loaded>, draft: &Draft, log: &Log) -> Result<Option<SetCookie>> {
-        let ends_at = draft.standing.lifetime_ends_at.min(after(draft.now, draft.rules.idle));
-        let had_session = loaded.is_some();
-        let is_kept = had_session && draft.course == Course::Kept;
-        if let Some(loaded) = &loaded {
-            let is_refresh_due = ends_at > after(loaded.ends_at, draft.rules.idle / REFRESH_PART);
-            if is_kept && draft.changes.is_empty() && !is_refresh_due {
-                return Ok(None);
-            }
+    pub(crate) fn from_cookie(
+        keys: AppKeys,
+        cookies: &Cookies,
+        now: UnixMillis,
+        rules: &Rules,
+    ) -> Result<(Carrier, Option<Snapshot>)> {
+        let cookie: ProtectedCookie<Snapshot> =
+            ProtectedCookie::encrypted(&rules.cookie, rules.lifetime, rules.policy.clone())?;
+        let (snapshot, ends_at) = cookie.read_at(&keys, cookies, now)?.unzip();
+        let snapshot = snapshot.map(|Snapshot { standing, values }: Snapshot| {
+            Snapshot { standing, values: values.without_ended(now) }
+        });
+        Ok((Carrier::Cookie { cookie, keys, ends_at }, snapshot))
+    }
+
+    /// Writes what the request left of its session at the time `now`.
+    #[unconfined]
+    pub(crate) async fn save(self, draft: &Draft, now: UnixMillis, log: &Log) -> Result<Saved> {
+        match self {
+            Carrier::Records { ledger, brought } => save_in_records(&ledger, brought, draft, now, log).await,
+            Carrier::Cookie { cookie, keys, ends_at } => save_in_cookie(&cookie, &keys, ends_at, draft, now),
         }
-        let values = match (self, loaded) {
-            (Carrier::Records { ledger, .. }, Some(Loaded { values, held: Some(held), .. })) => {
-                match settle(ledger, held, values, draft, ends_at, log).await? {
-                    Some(values) => values,
-                    None => return Ok(None),
+    }
+}
+
+#[unconfined]
+fn save_in_cookie(
+    cookie: &ProtectedCookie<Snapshot>,
+    keys: &AppKeys,
+    ends_at: Option<UnixMillis>,
+    draft: &Draft,
+    now: UnixMillis,
+) -> Result<Saved> {
+    Ok(match decide(draft, ends_at.map(|ends_at| ((), ends_at)), now) {
+        Step::Nothing => Saved { cookie: None, stands: false },
+        Step::Keep => Saved { cookie: None, stands: true },
+        Step::Begin | Step::Replace(()) | Step::Move { .. } => {
+            let snapshot = Snapshot { standing: draft.standing.clone(), values: draft.values.clone() };
+            Saved { cookie: Some(cookie.write_until(keys, &snapshot, now, draft.ends_at(now))?), stands: true }
+        }
+        Step::End(()) => Saved { cookie: Some(cookie.removal()?), stands: false },
+    })
+}
+
+#[unconfined]
+async fn save_in_records(
+    ledger: &Ledger<StoredSession>,
+    brought: Option<Held<StoredSession>>,
+    draft: &Draft,
+    now: UnixMillis,
+    log: &Log,
+) -> Result<Saved> {
+    let brought = brought.map(|held| {
+        let ends_at = held.ends_at();
+        (held, ends_at)
+    });
+    Ok(match decide(draft, brought, now) {
+        Step::Nothing => Saved { cookie: None, stands: false },
+        Step::Keep => Saved { cookie: None, stands: true },
+        Step::Begin => {
+            insert(ledger, draft, now).await?;
+            Saved { cookie: Some(cookie_of(draft, now)?), stands: true }
+        }
+        Step::Replace(held) => Saved { cookie: None, stands: settle(held, &mut Target::Same, draft, now, log).await? },
+        Step::Move { brought, tie } => {
+            // The new record comes first, so that the visitor has one of the two wherever a write fails.
+            let mut target = Target::New { record: insert(ledger, draft, now).await?, tie };
+            let settled = settle(brought, &mut target, draft, now, log).await;
+            if !matches!(settled, Ok(true)) {
+                if let Target::New { record, .. } = &target {
+                    // Nobody has its secret, so one that stays opens nothing until it ends.
+                    let _ = record.remove().await;
                 }
             }
-            _ => draft.values.clone(),
-        };
-        let goes_on = had_session && draft.course != Course::Ended;
-        if !goes_on && !draft.is_id_used && draft.standing.owner.is_none() && values.is_empty() {
-            return if had_session { self.removal(&draft.rules).map(Some) } else { Ok(None) };
+            let stands = settled?;
+            Saved { cookie: if stands { Some(cookie_of(draft, now)?) } else { None }, stands }
         }
-        self.write(values, draft, is_kept, ends_at).await
-    }
-
-    /// Writes a session under its new id, or whole into its cookie.
-    #[unconfined]
-    async fn write(
-        &self,
-        values: SessionValues,
-        draft: &Draft,
-        is_kept: bool,
-        ends_at: Timestamp,
-    ) -> Result<Option<SetCookie>> {
-        let Standing { secret, owner, lifetime_ends_at } = &draft.standing;
-        let session = StoredSession { values, lifetime_ends_at: to_millis(*lifetime_ends_at) };
-        match self {
-            // The record was replaced, and the cookie names it as before.
-            Carrier::Records { .. } if is_kept => Ok(None),
-            Carrier::Records { ledger, cookie } => {
-                ledger.insert(secret, owner.clone(), &session, ends_at).await?;
-                let seconds = seconds_until(draft.now, *lifetime_ends_at).unwrap_or(1);
-                Ok(Some(draft.rules.policy.set(cookie, &secret.to_text(), seconds)?))
-            }
-            Carrier::Cookie { cookie, keys } => {
-                let owner = owner.as_ref().map(|owner| owner.to_string());
-                let content = CookieSession { id: secret.to_text(), owner, session };
-                Ok(Some(cookie.write_until(keys, &content, draft.now, ends_at)?))
-            }
+        Step::End(held) => {
+            settle(held, &mut Target::None, draft, now, log).await?;
+            Saved { cookie: Some(draft.rules.policy.remove(&draft.rules.cookie)?), stands: false }
         }
-    }
-
-    fn removal(&self, rules: &Rules) -> Result<SetCookie> {
-        Ok(match self {
-            Carrier::Records { cookie, .. } => rules.policy.remove(cookie)?,
-            Carrier::Cookie { cookie, .. } => cookie.removal()?,
-        })
-    }
+    })
 }
 
-impl Loaded {
-    fn new(
-        secret: RecordSecret,
-        owner: Option<crate::records::Owner>,
-        session: StoredSession,
-        ends_at: Timestamp,
-        now: Timestamp,
-    ) -> Loaded {
-        let standing = Standing { secret, owner, lifetime_ends_at: from_millis(session.lifetime_ends_at) };
-        Loaded { standing, values: session.values.without_ended(now), ends_at, held: None }
-    }
+/// Writes the session of the draft under its id, which is new.
+#[unconfined]
+async fn insert(ledger: &Ledger<StoredSession>, draft: &Draft, now: UnixMillis) -> Result<Held<StoredSession>> {
+    let Standing { secret, owner, .. } = &draft.standing;
+    ledger.insert(secret, owner.clone(), stored(draft, draft.values.clone()), draft.ends_at(now)).await
 }
 
-/// Brings the record that a session came from to where the request left it: it holds the new values, or is gone where
-/// the session goes on under another id or ends. Where another request wrote first, the changes run again on what that
-/// one left. It gives the values that stand then, or `None` where the session ended in the meantime and the changes
-/// with it.
+/// Brings the record that the request brought to where the draft left it: it holds the new values, or it is gone. Where
+/// another request wrote it first, the changes run again on what that one left. `false` says that the session has ended
+/// in the meantime, and the changes with it.
 #[unconfined]
 async fn settle(
-    ledger: &Ledger<StoredSession>,
     mut held: Held<StoredSession>,
-    mut known: SessionValues,
+    target: &mut Target,
     draft: &Draft,
-    ends_at: Timestamp,
+    now: UnixMillis,
     log: &Log,
-) -> Result<Option<SessionValues>> {
+) -> Result<bool> {
+    let ends_at = draft.ends_at(now);
     let mut values = draft.values.clone();
     for _ in 0..MAX_TRIES {
-        let is_settled = if draft.course == Course::Kept {
-            let lifetime_ends_at = to_millis(draft.standing.lifetime_ends_at);
-            let session = StoredSession { values: values.clone(), lifetime_ends_at };
-            // Whoever wrote first has moved the end too, so nothing is left to do for one without a change.
-            ledger.replace(&held, &session, ends_at).await? || draft.changes.is_empty()
-        } else {
-            ledger.remove(&held).await?
+        let is_settled = match target {
+            Target::Same => held.replace(stored(draft, values.clone()), ends_at).await?,
+            Target::New { .. } | Target::None => held.remove().await?,
         };
         if is_settled {
-            return Ok(Some(values));
+            return Ok(true);
         }
-        let Some(newer) = ledger.find_again(&held, draft.now).await? else {
-            return settle_ended(values, draft, log);
-        };
-        if draft.course != Course::Ended {
-            let newer_values = newer.data.values.clone().without_ended(draft.now);
-            let merged = SessionValues::merge(&known, &newer_values, &draft.changes, draft.rules.bound)?;
-            for name in merged.overwritten {
-                log.with("key", name).warn("two requests changed one value of a session, and the later one stands");
+        let newer: Option<Held<StoredSession>> = held.find_again(now).await?;
+        match (&mut *target, newer) {
+            // Whoever wrote first has moved the end too.
+            (Target::Same, Some(_)) if draft.changes.is_empty() => return Ok(true),
+            (Target::Same, Some(newer)) => {
+                values = merge(&held, &newer, draft, now, log)?;
+                held = newer;
             }
-            values = merged.values;
-            known = newer_values;
+            (Target::New { record, tie: Tie::Same | Tie::Values }, Some(newer)) => {
+                let merged = merge(&held, &newer, draft, now, log)?;
+                if !record.replace(stored(draft, merged), ends_at).await? {
+                    return Ok(drop_changes(draft, log));
+                }
+                held = newer;
+            }
+            (Target::New { tie: Tie::None, .. } | Target::None, Some(newer)) => held = newer,
+            (Target::Same | Target::New { tie: Tie::Same, .. }, None) => return Ok(drop_changes(draft, log)),
+            (Target::New { record, tie: Tie::Values }, None) => {
+                let own = SessionValues::default().merge(&SessionValues::default(), &draft.changes, draft.rules.bound)?;
+                if !record.replace(stored(draft, own.values), ends_at).await? {
+                    return Ok(drop_changes(draft, log));
+                }
+                return Ok(true);
+            }
+            (Target::New { tie: Tie::None, .. } | Target::None, None) => return Ok(true),
         }
-        held = newer;
     }
-    let error = Error::new(Status::SERVICE_UNAVAILABLE, "Too many requests at once. Try again.");
-    Err(error.with_detail("other requests of the session wrote it each time this one tried"))
+    Err(busy("other requests of the session wrote it each time this one tried"))
 }
 
-/// The values of a request whose session is gone by now.
+/// The values that `newer` holds with the changes of the draft on them, where `known` is the record from before both.
 #[unconfined]
-fn settle_ended(values: SessionValues, draft: &Draft, log: &Log) -> Result<Option<SessionValues>> {
-    match draft.course {
-        Course::Kept | Course::Renewed => {
-            log.warn("a session ended while a request changed it, so the changes are dropped");
-            Ok(None)
-        }
-        Course::Begun => {
-            let none = SessionValues::default();
-            let merged = SessionValues::merge(&none, &none, &draft.changes, draft.rules.bound)?;
-            Ok(Some(merged.values))
-        }
-        Course::Ended => Ok(Some(values)),
+fn merge(
+    known: &Held<StoredSession>,
+    newer: &Held<StoredSession>,
+    draft: &Draft,
+    now: UnixMillis,
+    log: &Log,
+) -> Result<SessionValues, SessionFault> {
+    let newer = newer.data().values.clone().without_ended(now);
+    let merged = newer.merge(&known.data().values, &draft.changes, draft.rules.bound)?;
+    for name in merged.overwritten {
+        log.with("key", name).warn("two requests changed one value of a session, and the later one stands");
     }
+    Ok(merged.values)
+}
+
+/// Says in the log that the changes have no session any more, and gives that it does not stand.
+#[unconfined]
+fn drop_changes(draft: &Draft, log: &Log) -> bool {
+    if !draft.changes.is_empty() {
+        log.warn("a session ended while a request changed it, so the changes are dropped");
+    }
+    false
+}
+
+fn stored(draft: &Draft, values: SessionValues) -> StoredSession {
+    StoredSession { values, lifetime_ends_at: draft.standing.lifetime_ends_at }
+}
+
+/// The cookie that holds the id, for as long as the session can live.
+fn cookie_of(draft: &Draft, now: UnixMillis) -> Result<SetCookie> {
+    let (rules, standing) = (&draft.rules, &draft.standing);
+    // A draft whose lifetime is over is never written.
+    let seconds = now.seconds_until(standing.lifetime_ends_at).unwrap_or(1);
+    Ok(rules.policy.set(&rules.cookie, &standing.secret.to_text(), seconds)?)
 }

@@ -3,23 +3,25 @@
 //! What a visitor has across requests, as a handler sees it.
 
 pub(crate) mod carrier;
+pub(crate) mod draft;
+mod fault;
+mod step;
 mod values;
 
-use std::fmt;
-use std::lang::rust::native::{Eq, Hash, Ord, PartialEq, PartialOrd};
+pub use fault::SessionFault;
+
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
-use rattlebell__rattlevel_app::rattlebell__tracing::Timestamp;
-use rattlebell__rattlevel_http::{impl_fault, Error, Extract, Request, Result, RouteFacts};
+use rattlebell__rattlevel_http::{Error, Extract, Request, Result, RouteFacts};
 use rattlebell__serialize::{json, Deserialize, Serialize};
 
-use crate::clock::after;
-use crate::cookies::CookiePolicy;
-use crate::records::ledger::RecordSecret;
+use crate::clock::UnixMillis;
+use crate::csrf_token::TokenCookie;
 use crate::records::Owner;
-use crate::session::carrier::Loaded;
-use crate::session::values::{Change, Rewrite, SessionValues};
+use crate::secret::SecretBytes;
+use crate::session::draft::{Draft, Rules, Snapshot};
+use crate::session::values::{Change, Rewrite};
 
 /// The name of a value in a session, and its type. `session_keys!` declares one.
 pub trait SessionKey {
@@ -55,32 +57,6 @@ macro_rules! session_keys {
     };
 }
 
-/// Why a session does not take a change.
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub enum SessionFault {
-    /// Its values would take more bytes of JSON than a session may have.
-    TooLarge {
-        /// The most bytes it may have.
-        bound: usize,
-    },
-    /// The value has no form in JSON, such as a number that is not finite.
-    Unwritable,
-    /// The response is on its way, so nothing is kept any more.
-    Closed,
-}
-
-impl fmt::Display for SessionFault {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            SessionFault::TooLarge { bound } => write!(f, "the values of a session take more than {} bytes", bound),
-            SessionFault::Unwritable => write!(f, "a value of a session has no form in JSON"),
-            SessionFault::Closed => write!(f, "a session was changed after its response was made"),
-        }
-    }
-}
-
-impl_fault!(SessionFault);
-
 /// The session of the visitor: values that stay from one request to the next.
 ///
 /// ```
@@ -114,68 +90,46 @@ struct State {
     is_closed: bool,
 }
 
-/// What a request leaves of its session so far.
-#[derive(Clone)]
-pub(crate) struct Draft {
-    standing: Standing,
-    course: Course,
-    values: SessionValues,
-    /// What made the values out of those that were loaded.
-    changes: Vec<Change>,
-    /// Whether something outside of the session rests on its id, so that it has to be kept without a value too.
-    is_id_used: bool,
-    now: Timestamp,
-    rules: Rules,
+/// The time in which a session takes changes. It is over with `close`, and at the latest when this is dropped, as where
+/// the client goes away before the response is made. So no function of an `update` that holds the session itself keeps
+/// it alive.
+pub(crate) struct OpenSession {
+    session: Session,
 }
 
-/// Who a session is, beside its values.
-#[derive(Clone)]
-struct Standing {
-    /// The id, which the cookie of the visitor holds.
-    secret: RecordSecret,
-    /// Who is signed in. A new one always comes with a new id.
-    owner: Option<Owner>,
-    /// No use of the session moves this end.
-    lifetime_ends_at: Timestamp,
+impl OpenSession {
+    /// Opens the session that the request brought, or a new one, which nobody sees until something is put into it.
+    #[unconfined]
+    pub(crate) fn new(brought: Option<Snapshot>, now: UnixMillis, rules: Rules) -> Result<OpenSession> {
+        let draft = Draft::new(brought, SecretBytes::draw()?, now, rules);
+        let state = Arc::new(Mutex::new(State { draft, is_closed: false }));
+        Ok(OpenSession { session: Session { state } })
+    }
+
+    /// The session, for whoever changes it.
+    #[unconfined]
+    pub(crate) fn session(&self) -> Session {
+        self.session.clone()
+    }
+
+    /// Ends the time of changes, and gives what they left.
+    #[unconfined]
+    pub(crate) fn close(&self) -> Result<Draft, SessionFault> {
+        let mut state = self.session.open_state()?;
+        state.is_closed = true;
+        Ok(state.draft.finish())
+    }
 }
 
-/// What becomes of the session that the request came with.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Course {
-    /// It goes on under its id.
-    Kept,
-    /// It goes on under a new id.
-    Renewed,
-    /// Its values go on under a new id with whoever signed in. That rests on a fresh proof, so it also stands where the
-    /// session has ended in the meantime.
-    Begun,
-    /// It ends, and what the request puts after that belongs to a new one.
-    Ended,
-}
-
-/// What the middleware sets for each session.
-#[derive(Clone)]
-pub(crate) struct Rules {
-    pub idle: Duration,
-    pub lifetime: Duration,
-    /// The most bytes of JSON of the values.
-    pub bound: usize,
-    pub policy: CookiePolicy,
+impl Drop for OpenSession {
+    #[unconfined]
+    fn drop(&mut self) {
+        // It is an `Err` where the session is closed already.
+        let _ = self.close();
+    }
 }
 
 impl Session {
-    /// The session that was loaded, or a new one, which nobody sees until something is put into it.
-    #[unconfined]
-    pub(crate) fn open(loaded: Option<&Loaded>, now: Timestamp, rules: Rules) -> Result<Session> {
-        let (standing, values) = match loaded {
-            Some(loaded) => (loaded.standing.clone(), loaded.values.clone()),
-            None => (Standing::new(RecordSecret::draw()?, None, now, &rules), SessionValues::default()),
-        };
-        let course = Course::Kept;
-        let draft = Draft { standing, course, values, changes: Vec::new(), is_id_used: false, now, rules };
-        Ok(Session { state: Arc::new(Mutex::new(State { draft, is_closed: false })) })
-    }
-
     /// The value under the key, or `None` where there is none, where it is over, and where it does not read as its type
     /// any more, as after a new version of the application.
     #[unconfined]
@@ -194,7 +148,7 @@ impl Session {
     pub fn put_for<K: SessionKey>(&self, _key: K, value: &K::Value, time: Duration) -> Result<(), SessionFault> {
         let json = write_value(value)?;
         let mut state = self.open_state()?;
-        let ends_at = Some(after(state.draft.now, time));
+        let ends_at = Some(state.draft.now.after(time));
         state.draft.apply(Change::Put { name: K::NAME, json, ends_at })
     }
 
@@ -231,11 +185,7 @@ impl Session {
             // The lock is open while the function runs, since it may use this session itself.
             let before = self.json_of(K::NAME);
             let json = rewrite(before.as_deref())?;
-            let mut state = self.open_state()?;
-            let draft = &mut state.draft;
-            if draft.values.get(K::NAME) == before.as_deref() {
-                draft.values = draft.values.with_json(K::NAME, json, draft.rules.bound)?;
-                draft.changes.push(Change::Update { name: K::NAME, rewrite });
+            if self.open_state()?.draft.update(K::NAME, before.as_deref(), json, &rewrite)? {
                 return Ok(());
             }
         }
@@ -245,12 +195,8 @@ impl Session {
     /// sign out do it by themselves.
     #[unconfined]
     pub fn renew(&self) -> Result<()> {
-        let secret = RecordSecret::draw()?;
-        let mut state = self.open_state()?;
-        state.draft.standing.secret = secret;
-        if state.draft.course == Course::Kept {
-            state.draft.course = Course::Renewed;
-        }
+        let secret = SecretBytes::draw()?;
+        self.open_state()?.draft.renew(secret);
         Ok(())
     }
 
@@ -258,7 +204,7 @@ impl Session {
     /// one.
     #[unconfined]
     pub fn end(&self) -> Result<()> {
-        let secret = RecordSecret::draw()?;
+        let secret = SecretBytes::draw()?;
         self.open_state()?.draft.begin(secret, None);
         Ok(())
     }
@@ -267,37 +213,31 @@ impl Session {
     /// owner do not.
     #[unconfined]
     pub(crate) fn begin_for(&self, owner: Owner) -> Result<()> {
-        let secret = RecordSecret::draw()?;
+        let secret = SecretBytes::draw()?;
         self.open_state()?.draft.begin(secret, Some(owner));
         Ok(())
     }
 
     /// The id, for a value that is bound to it.
     #[unconfined]
-    pub(crate) fn secret(&self) -> Result<RecordSecret, SessionFault> {
+    pub(crate) fn secret(&self) -> Result<SecretBytes, SessionFault> {
         self.open_state().map(|state| state.draft.standing.secret.clone())
     }
 
     /// The same for a value that leaves the server, so that the session has to stay.
     #[unconfined]
-    pub(crate) fn use_secret(&self) -> Result<RecordSecret, SessionFault> {
+    pub(crate) fn use_secret(&self) -> Result<SecretBytes, SessionFault> {
         let mut state = self.open_state()?;
         state.draft.is_id_used = true;
         Ok(state.draft.standing.secret.clone())
     }
 
-    /// The policy of its cookie, for another one that belongs to it.
+    /// Lets the visitor have the token of the session in its cookie, under the id that the session has in the end. The
+    /// request brought `cookie`, which stays where its token is still good.
     #[unconfined]
-    pub(crate) fn policy(&self) -> Result<CookiePolicy, SessionFault> {
-        self.open_state().map(|state| state.draft.rules.policy.clone())
-    }
-
-    /// Ends the time of changes, and gives what they left.
-    #[unconfined]
-    pub(crate) fn close(&self) -> Result<Draft, SessionFault> {
-        let mut state = self.open_state()?;
-        state.is_closed = true;
-        Ok(state.draft.clone())
+    pub(crate) fn give_token_cookie(&self, cookie: TokenCookie) -> Result<(), SessionFault> {
+        self.open_state()?.draft.token_cookie = Some(cookie);
+        Ok(())
     }
 
     #[unconfined]
@@ -318,35 +258,6 @@ impl Session {
     fn json_of(&self, name: &str) -> Option<String> {
         let state = self.state.lock().ok()?;
         state.draft.values.get(name).map(|json| json.to_string())
-    }
-}
-
-impl Draft {
-    fn apply(&mut self, change: Change) -> Result<(), SessionFault> {
-        self.values = self.values.with(&change, self.rules.bound)?;
-        self.changes.push(change);
-        Ok(())
-    }
-
-    /// Goes on under a new id with a new lifetime. The values come along only where a guest signs in, or the owner does
-    /// so again.
-    fn begin(&mut self, secret: RecordSecret, owner: Option<Owner>) {
-        let is_same_visitor = owner.is_some() && (self.standing.owner.is_none() || self.standing.owner == owner);
-        if !is_same_visitor {
-            self.values = SessionValues::default();
-            self.changes.clear();
-            self.course = Course::Ended;
-        } else if self.course != Course::Ended {
-            self.course = Course::Begun;
-        }
-        self.is_id_used = false;
-        self.standing = Standing::new(secret, owner, self.now, &self.rules);
-    }
-}
-
-impl Standing {
-    fn new(secret: RecordSecret, owner: Option<Owner>, now: Timestamp, rules: &Rules) -> Standing {
-        Standing { secret, owner, lifetime_ends_at: after(now, rules.lifetime) }
     }
 }
 

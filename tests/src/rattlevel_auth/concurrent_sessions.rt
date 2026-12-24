@@ -1,9 +1,12 @@
 //! Two requests of one session at once: what each of them leaves, and what the log says of it.
 
+use std::time::Duration;
+
 use beasync::join;
+use beasync::time::sleep;
 use rattlebell__rattlevel_app::{Application, Service, Services};
-use rattlebell__rattlevel_auth::{session_keys, Records, Session, Sessions};
-use rattlebell__rattlevel_http::{Path, Reply, Result};
+use rattlebell__rattlevel_auth::{session_keys, Csrf, Records, Session, Sessions};
+use rattlebell__rattlevel_http::{Method, Path, Reply, Request, Result};
 
 use super::encryption::new_keys;
 use super::support::{changes_of, is_success, on_site, Browser, Site, Spy};
@@ -22,6 +25,8 @@ pub fn run() {
     too_large_together();
     only_reads();
     many_writers();
+    ends_only_move_on();
+    tokens_of_the_session_that_stands();
     sessions_in_a_cookie();
 }
 
@@ -88,10 +93,15 @@ impl Stage {
     }
 
     fn application(&self, sessions: Sessions) -> Application {
+        self.guarded_application(sessions, Csrf::new())
+    }
+
+    fn guarded_application(&self, sessions: Sessions, csrf: Csrf) -> Application {
         let routes = application(&self.output, move |routes| {
-            routes.middleware(sessions);
+            routes.middleware(sessions).middleware(csrf);
             routes.get("/", show);
             routes.get("/act/{steps}", act);
+            routes.post("/act/{steps}", act);
             routes.get("/slow/{what}", act_and_wait);
         });
         let services = Services::new().value(Records::new(self.spy.clone())).value(new_keys());
@@ -101,10 +111,23 @@ impl Stage {
     /// The replies to a request that does `slow` and waits, and to one that does `quick` in the meantime. The first
     /// ends last.
     async fn overtake(&self, site: &Site, browser: &Browser, slow: &str, quick: &str) -> (Reply, Reply) {
+        self.overtake_after(Duration::ZERO, site, browser, slow, quick).await
+    }
+
+    /// The same, where the quick request begins so long after the slow one.
+    async fn overtake_after(
+        &self,
+        pause: Duration,
+        site: &Site,
+        browser: &Browser,
+        slow: &str,
+        quick: &str,
+    ) -> (Reply, Reply) {
         let begun = self.steps.count() + 1;
         let overtaking = async {
             let steps = self.steps.clone();
             until(&site.handle, "the slow request", move || steps.count() == begun).await;
+            sleep(&site.handle, pause).await;
             let reply = browser.get(&format!("/act/{}", quick)).await;
             self.gate.open(1);
             reply
@@ -183,7 +206,9 @@ fn ended_meanwhile() {
         // Nobody gets a cookie for a session that is over.
         assert_eq!(changes_of(&slow), Vec::<String>::new());
         assert_eq!(browser.cookie("__Host-session"), None);
-        assert_eq!(stage.spy.count(), 1);
+        // The record of the new id was written first, and goes with the session.
+        assert_eq!(stage.spy.count(), 2);
+        assert!(!stage.spy.holds(stage.spy.last().id()).await);
     });
 }
 
@@ -233,11 +258,49 @@ fn many_writers() {
         stage.spy.conflict(7);
         browser.read("/act/count").await;
         stage.spy.conflict(8);
-        assert_eq!(browser.get("/act/count").await.status().code(), 503);
+        let reply = browser.get("/act/count").await;
+        assert_eq!((reply.status().code(), reply.headers().text("retry-after")), (503, Some("1")));
         // Nobody else wrote in truth, so the next request goes on from there.
         assert_eq!(browser.read("/").await, "- - 2");
         assert_eq!(stage.warnings(), Vec::<String>::new());
     });
+}
+
+/// A response that comes late does not take back the time that a quicker request gave the session.
+fn ends_only_move_on() {
+    let stage = Stage::new();
+    let sessions = Sessions::in_records().idle_time(Duration::from_secs(3));
+    on_site(stage.application(sessions), |site| async move {
+        let browser = site.browser();
+        browser.read("/act/count").await;
+        stage.overtake_after(Duration::from_millis(400), &site, &browser, "first=a", "look").await;
+        let ends = stage.spy.ends();
+        assert!(ends.len() == 3 && ends.is_sorted(), "{:?}", ends);
+        assert_eq!(browser.read("/").await, "a - 1");
+    });
+}
+
+/// Whichever of two responses comes last, the browser then holds a token of the session whose cookie it holds.
+fn tokens_of_the_session_that_stands() {
+    for before in ["none", "same-origin"] {
+        for slow in ["look", "first=a", "renew"] {
+            let stage = Stage::new();
+            let application = stage.guarded_application(Sessions::in_records(), Csrf::new().with_cookie());
+            on_site(application, |site| async move {
+                let browser = site.browser();
+                let first = Request::builder(Method::Get, "/act/count");
+                // A browser that names its page gets no token, so that the two requests come without one.
+                browser.send(if before == "none" { first } else { first.header("sec-fetch-site", before) }).await;
+                assert_eq!(browser.cookie("XSRF-TOKEN").is_some(), before == "none");
+                stage.overtake(&site, &browser, slow, "renew").await;
+                let token = browser.cookie("XSRF-TOKEN").unwrap();
+                let post = Request::builder(Method::Post, "/act/count").header("x-xsrf-token", &token);
+                let reply = browser.send(post).await;
+                assert!(is_success(&reply), "{} after {}: {}", slow, before, reply.status().code());
+                assert_eq!(browser.read("/").await, "- - 2");
+            });
+        }
+    }
 }
 
 /// The last response wins with all of its values, as the documentation says.
