@@ -6,7 +6,6 @@
 //! kind and owner one of its ids, for `list`. A script changes the three in one step.
 
 use std::str::FromStr;
-use std::sync::Arc;
 
 use rattlebell__rattlevel_auth::{Owner, Record, RecordId, RecordKind, RecordStore, UnixMillis};
 use rattlebell__rattlevel_http::Result;
@@ -17,6 +16,9 @@ use rattlebell__redis_async::{FromReply, Reply, ReplyError, Request, Script};
 use crate::fault::RedisFault;
 use crate::policy::check_policy;
 use crate::redis::Redis;
+
+// The names below stand behind the same prefix as the keys of a cache and of locks, whose starts the enum `Kind` in
+// `store/key.rt` of `rattlevel_app` sets. All of these start with `record`, and no kind there does.
 
 /// The name of a record up to its id.
 const RECORD: &str = "record:";
@@ -73,7 +75,8 @@ const REMOVE_ENDED: &[u8] = b"local now, count = unpack(ARGV, 3) \
     return #ids";
 
 /// How many records a page of `list` has at most, so that others go on between two pages, and no answer is too large
-/// for the client.
+/// for the client, which takes 64 MiB: `rattlevel_auth` writes sessions alone, and bounds the values of each at 64 KiB
+/// of JSON. A kind of records with a higher bound, or with none, needs a look at this number.
 const LIST_COUNT: usize = 100;
 
 /// How many records one step of `remove_ended` removes at most, so that others go on between two steps.
@@ -96,11 +99,6 @@ const ENDED_COUNT: u64 = 500;
 #[derive(Clone)]
 pub struct RedisRecords {
     redis: Redis,
-    scripts: Arc<Scripts>,
-}
-
-/// The scripts with their digests, which are made once.
-struct Scripts {
     save: Script,
     remove: Script,
     list: Script,
@@ -121,8 +119,7 @@ impl RedisRecords {
     #[unconfined]
     pub fn unchecked(redis: Redis) -> RedisRecords {
         let of = |body: &[u8]| script(&[SHARED, body].concat());
-        let scripts = Scripts { save: of(SAVE), remove: of(REMOVE), list: of(LIST), remove_ended: of(REMOVE_ENDED) };
-        RedisRecords { redis, scripts: Arc::new(scripts) }
+        RedisRecords { redis, save: of(SAVE), remove: of(REMOVE), list: of(LIST), remove_ended: of(REMOVE_ENDED) }
     }
 
     /// The request that runs the script with the arguments behind those that each has.
@@ -156,13 +153,13 @@ impl RecordStore for RedisRecords {
             &*record.ends_at().as_u64().to_string(),
             record.data(),
         ];
-        self.redis.ask("EVALSHA save", self.request(&self.scripts.save, &arguments)).await
+        self.redis.ask("EVALSHA save", self.request(&self.save, &arguments)).await
     }
 
     /// It never goes out twice: the second one would find no record, and say that there was none.
     #[unconfined]
     async fn remove(&self, id: RecordId, version: u64) -> Result<bool> {
-        let request = self.request(&self.scripts.remove, &[&id.to_string(), &version.to_string()]);
+        let request = self.request(&self.remove, &[&id.to_string(), &version.to_string()]);
         self.redis.ask("EVALSHA remove", request).await
     }
 
@@ -174,7 +171,7 @@ impl RecordStore for RedisRecords {
         let mut records = Vec::new();
         let mut after = "-".to_string();
         loop {
-            let request = self.request(&self.scripts.list, &[kind.as_str(), owner.as_str(), &after, &count]);
+            let request = self.request(&self.list, &[kind.as_str(), owner.as_str(), &after, &count]);
             let page: Vec<(Id, Found)> = self.redis.ask("EVALSHA list", request.repeatable()).await?;
             let is_last = page.len() < LIST_COUNT;
             if let Some((Id(id), _)) = page.last() {
@@ -192,7 +189,7 @@ impl RecordStore for RedisRecords {
         let (now, count) = (now.as_u64().to_string(), ENDED_COUNT.to_string());
         let mut sum: u64 = 0;
         loop {
-            let request = self.request(&self.scripts.remove_ended, &[&now, &count]);
+            let request = self.request(&self.remove_ended, &[&now, &count]);
             let removed: u64 = self.redis.ask("EVALSHA remove_ended", request).await?;
             sum = sum.saturating_add(removed);
             if removed < ENDED_COUNT {
