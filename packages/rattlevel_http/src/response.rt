@@ -7,9 +7,10 @@ mod disposition;
 use std::lang::rust::native::{Eq, Hash, Ord, PartialEq, PartialOrd};
 
 use rattlebell__cookie::SetCookie;
-use rattlebell__http_async::{self as http_async, Headers, MessageError, Method, Status};
+use rattlebell__http_async::{self as http_async, Answer, Headers, MessageError, Method, Status, Upgrade};
 use rattlebell__url as url;
 
+use crate::any_socket::AnySocket;
 use crate::body::Body;
 use crate::error::Error;
 use crate::faults::{impl_display, impl_fault};
@@ -33,6 +34,8 @@ pub struct Response {
     error: Option<Error>,
     /// Whether the body is what the client gets, as it is not for an error nobody rendered yet.
     has_final_body: bool,
+    /// Who takes the connection over, which only a response with a 101 has.
+    upgrade: Option<Upgrade<AnySocket>>,
     extensions: TypeMap,
 }
 
@@ -45,6 +48,7 @@ impl Response {
             body: body.into(),
             error: None,
             has_final_body: true,
+            upgrade: None,
             extensions: TypeMap::new(),
         }
     }
@@ -79,10 +83,12 @@ impl Response {
         &mut self.extensions
     }
 
-    /// The same response with another status, which its error has from then on too.
+    /// The same response with another status, which its error has from then on too. One that takes the connection over
+    /// does so no more, unless the status is the 101 it has.
     pub fn with_status(mut self, status: Status) -> Response {
         self.status = status;
         self.error = self.error.map(|error| error.with_status(status));
+        self.upgrade = self.upgrade.filter(|_| status == Status::SWITCHING_PROTOCOLS);
         self
     }
 
@@ -98,10 +104,12 @@ impl Response {
         Ok(self)
     }
 
-    /// The same response with another body. The response of an error is then not rendered any more.
+    /// The same response with another body. The response of an error is then not rendered any more, and one that takes
+    /// the connection over does so no more.
     pub fn with_body(mut self, body: impl Into<Body>) -> Response {
         self.body = body.into();
         self.has_final_body = true;
+        self.upgrade = None;
         self
     }
 
@@ -116,15 +124,26 @@ impl Response {
         self
     }
 
-    /// The response as a server of `http_async` takes it.
+    /// The response as a server of `http_async` takes it whose connections run over an `AnySocket`.
     #[unconfined]
-    pub fn into_wire(self) -> http_async::Response<http_async::Body> {
-        http_async::Response { status: self.status, headers: self.headers, body: self.body.into_wire() }
+    pub fn into_wire(self) -> Answer<AnySocket> {
+        match self.upgrade {
+            Some(upgrade) => Answer::Upgrade(upgrade),
+            None => {
+                let body = self.body.into_wire();
+                Answer::Reply(http_async::Response { status: self.status, headers: self.headers, body })
+            }
+        }
     }
 
     /// Takes the body, and leaves an empty one.
     pub(crate) fn take_body(&mut self) -> Body {
         std::mem::replace(&mut self.body, Body::empty())
+    }
+
+    /// Whether the response ends its request: a 1xx alone does so only where it hands the connection over.
+    pub(crate) fn ends_request(&self) -> bool {
+        !self.status.is_informational() || self.upgrade.is_some()
     }
 
     /// The error nobody rendered yet.
@@ -149,6 +168,7 @@ impl Response {
         self.headers = headers;
         self.body = page.body;
         self.has_final_body = true;
+        self.upgrade = page.upgrade;
     }
 }
 
@@ -235,6 +255,19 @@ impl IntoResponse for Error {
         response.extensions = self.extensions().clone();
         response.error = Some(self);
         response.has_final_body = false;
+        response
+    }
+}
+
+/// A 101, behind which the connection belongs to whoever takes it. `Answer::upgrade` of `http_async` makes the upgrade,
+/// or a package that speaks the other protocol, such as `websocket_async`.
+///
+/// The client gets the headers the upgrade was made with, and none that a middleware adds to the response.
+impl IntoResponse for Upgrade<AnySocket> {
+    #[unconfined]
+    fn into_response(self) -> Response {
+        let mut response = Response::new(Status::SWITCHING_PROTOCOLS, Body::empty());
+        response.upgrade = Some(self);
         response
     }
 }
