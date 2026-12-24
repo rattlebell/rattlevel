@@ -1,0 +1,193 @@
+//! A server of MySQL or MariaDB that scripts/check-databases.sh hands to the test program: the wait until it stands,
+//! the login to it, and what the tests that every driver passes know of it.
+
+use std::fs;
+use std::path::PathBuf;
+use std::time::Duration;
+
+use beasync::time::sleep;
+use beasync::Handle;
+use rattlebell__rattlevel_database::ConnectionSettings;
+use rattlebell__rattlevel_mysql::rattlebell__mysql_async::{Client, Password, ServerKey, Settings, SslMode};
+use rattlebell__rattlevel_mysql::{ClientConnection, MySqlConfig, ServerKind};
+use rattlebell__rattlevel_query::{col, table, Query};
+
+use crate::database_tests::failures::{ServerFailures, Unreachable};
+use crate::database_tests::server::{ConnectionNeeds, TestServer};
+use crate::database_tests::streams::ServerStreams;
+use crate::rattlevel_mysql::connector::Connecting;
+use crate::support::with_runtime;
+
+/// The password that .github/workflows/ci.yml gives its servers.
+const PASSWORD: &str = "rattlevel";
+
+/// A statement that ends only by a cut or by the server. A bare `select sleep(600)` answers 1 where it is ended.
+pub const SLEEP: &str = "select 1 from (select 1 as one) as once where sleep(600)";
+
+/// How often a server that starts is asked whether it stands, a second apart.
+const ATTEMPTS: u32 = 90;
+
+/// Waits until the server at the host takes a login, and gives its kind.
+///
+/// MySQL takes a password without TLS only under its key, which the driver never asks a server on another machine for.
+/// So the key goes into a file here, as an operator hands it to an application.
+pub fn await_server(host: &str) -> ServerKind {
+    with_runtime(|handle| async move {
+        let mut settings = Settings::new(host, "root");
+        settings.password = Password::from(PASSWORD);
+        settings.ssl_mode = SslMode::Disabled;
+        settings.server_key = ServerKey::Asked;
+        let client = Client::new(&handle, Connecting, settings).unwrap();
+        let mut attempts = 0;
+        let mut connection = loop {
+            match client.connect().await {
+                Ok(connection) => break connection,
+                Err(error) => {
+                    attempts += 1;
+                    assert!(attempts < ATTEMPTS, "the server does not answer: {}", error);
+                    sleep(&handle, Duration::from_secs(1)).await;
+                }
+            }
+        };
+        let is_mariadb = connection.server_version().contains("MariaDB");
+        if !is_mariadb {
+            let status = "show status like 'Caching_sha2_password_rsa_public_key'";
+            let row = connection.fetch_first(status, &[]).await.unwrap().unwrap();
+            fs::write(key_file(host), row.get::<String>(1).unwrap()).unwrap();
+        }
+        connection.close().await;
+        if is_mariadb { ServerKind::MariaDb } else { ServerKind::MySql }
+    })
+}
+
+/// Takes away what `await_server` wrote.
+pub fn forget_server(host: &str, kind: ServerKind) {
+    if kind == ServerKind::MySql {
+        fs::remove_file(key_file(host)).unwrap();
+    }
+}
+
+/// The file with the key of the server, which is of this process alone.
+fn key_file(host: &str) -> PathBuf {
+    std::env::temp_dir().join(format!("rattlevel-{}-{}.pem", std::process::id(), host.replace(':', "-")))
+}
+
+/// The login to a database of the server, without TLS: the certificate that an image makes for itself is of no
+/// authority.
+pub fn login(host: &str, kind: ServerKind, database: &str) -> Settings {
+    let mut login = Settings::new(host, "root");
+    login.password = Password::from(PASSWORD);
+    login.database = Some(database.to_string());
+    login.ssl_mode = SslMode::Disabled;
+    login.server_key = match kind {
+        ServerKind::MySql => ServerKey::File(key_file(host)),
+        // Its image logs root in by a method that sends no password.
+        ServerKind::MariaDb => ServerKey::Unused,
+    };
+    login
+}
+
+/// The server at the host, at its usual port. Each test makes the database it needs.
+pub fn server_at(host: &str, kind: ServerKind) -> TestServer {
+    TestServer {
+        host: host.to_string(),
+        connect: match kind {
+            ServerKind::MySql => connect_to_mysql,
+            ServerKind::MariaDb => connect_to_mariadb,
+        },
+        home: "mysql",
+        new_database: &["drop database if exists {}", "create database {}"],
+        sleep: SLEEP,
+        running,
+        own_number: "select connection_id()",
+        end_statement: "kill query {}",
+        end_connection: "kill {}",
+        is_gone: "not exists (select 1 from information_schema.processlist where id = {})",
+        // A transaction shows in `innodb_trx` once it has read or written a row. The server looks anew only where
+        // nobody has read that table for 100 ms, so without the pause a test that asks again and again sees the same
+        // for ever.
+        has_open_transaction: "exists (select 1 from (select sleep(0.15) as slept limit 1) as pause \
+            where exists (select 1 from information_schema.innodb_trx \
+            join information_schema.processlist on id = trx_mysql_thread_id where command = 'Sleep' and slept = 0))",
+        holds_no_lock: "not exists (select 1 from (select sleep(0.15) as slept limit 1) as pause \
+            where exists (select 1 from information_schema.innodb_trx where trx_mysql_thread_id = {} and slept = 0))",
+        numbers: "json_table(concat('[', repeat('1,', {} - 1), '1]'), '$[*]' columns (n for ordinality)) as numbers",
+        is_locked: "(is_free_lock(concat('rattlevel ', sha1(concat(database(), ' ', 'migrations')))) = 0)",
+        is_unlocked: "(is_free_lock(concat('rattlevel ', sha1(concat(database(), ' ', 'migrations')))) = 1)",
+    }
+}
+
+fn connect_to_mysql(handle: &Handle, host: &str, needs: &ConnectionNeeds) -> ConnectionSettings {
+    connect(handle, host, ServerKind::MySql, needs)
+}
+
+fn connect_to_mariadb(handle: &Handle, host: &str, needs: &ConnectionNeeds) -> ConnectionSettings {
+    connect(handle, host, ServerKind::MariaDb, needs)
+}
+
+fn connect(handle: &Handle, host: &str, kind: ServerKind, needs: &ConnectionNeeds) -> ConnectionSettings {
+    let mut login = login(host, kind, &needs.database);
+    if let Some(port) = needs.port {
+        login.port = port;
+    }
+    if let Some(password) = needs.password {
+        login.password = Password::from(password);
+    }
+    if let Some(limit) = needs.answer_limit {
+        login.max_result_bytes = limit;
+    }
+    if !needs.keeps_statements {
+        // The client keeps one all the same.
+        login.statement_cache = 0;
+    }
+    let port = login.port;
+    let mut config = MySqlConfig::new(kind, login).limits(needs.limits);
+    if needs.reads_apart {
+        config = config.reader(host, port);
+    }
+    config.connection(handle, Connecting)
+}
+
+/// The statements that run now, among which an idle connection has none.
+fn running(text: &str) -> Query {
+    table("information_schema.processlist").filter(col("info").eq(text)).select(["id"])
+}
+
+/// The first text that a connection of the client answers.
+pub async fn ask_beneath(connection: &mut ClientConnection, text: &str) -> String {
+    connection.fetch_first(text, &[]).await.unwrap().unwrap().get(0).unwrap()
+}
+
+pub fn failures(kind: ServerKind) -> ServerFailures {
+    let (check, locked) = match kind {
+        ServerKind::MySql => ("3819", "3572"),
+        // It has no code of its own for a row that nobody waits for.
+        ServerKind::MariaDb => ("4025", "1205"),
+    };
+    ServerFailures {
+        unique: "1062",
+        foreign_key: "1452",
+        check,
+        not_null: "1364",
+        missing_table: "1146",
+        misspelled: "1064",
+        misfit: "1366",
+        locked,
+        cancelled: "1317",
+        primary_key: "PRIMARY",
+        no_server: Unreachable { detail: "nothing answers at the host and the port", code: None },
+        wrong_password: Unreachable { detail: "the server refused the login", code: Some("1045") },
+        missing_database: Unreachable { detail: "the server refused the login", code: Some("1049") },
+    }
+}
+
+pub fn streams() -> ServerStreams {
+    ServerStreams {
+        // The row in which the inner query gives two rows fails.
+        broken: "select (select 1 union all select 1 from dual where n = 2000) from \
+            json_table(concat('[', repeat('1,', 2999), '1]'), '$[*]' columns (n for ordinality)) as numbers",
+        // A reader gets whole portions, and none of the one in which the statement fails.
+        rows: 1500,
+        code: "1242",
+    }
+}
