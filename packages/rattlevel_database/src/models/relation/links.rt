@@ -60,13 +60,15 @@ impl<K> Synced<K> {
 /// and MariaDB a foreign key locks the rows it names too, so two calls from both sides can still end in a deadlock,
 /// after which `Database::retry_transaction` calls anew.
 ///
-/// Within a transaction of the caller at repeatable read, the default of MySQL and MariaDB, `attach` sees the links as
-/// they were at the first read of that transaction. A pair that another one linked since then is an error, that of the
-/// unique index. `sync`, `detach`, and `toggle` see the latest links on MySQL and on MariaDB before 11.6. They lock them
-/// for it, and so may end in a deadlock too. A later MariaDB refuses the lock on a link that changed since the first
-/// read, and ends the transaction with that error. On PostgreSQL they miss a link that was made since the first read,
-/// and say nothing of it, so a transaction with one of them belongs at `IsolationLevel::ReadCommitted` there, which is
-/// its default.
+/// Within a transaction of the caller at repeatable read, the default of MySQL and MariaDB, `sync`, `detach`, and
+/// `toggle` see the latest links there. `attach` sees that a link is gone, but misses a pair that another one linked
+/// since the first read of that transaction. That is an error, the one of the unique index. All of them lock the links
+/// that they find, and so may end in a deadlock too. MariaDB from 11.6 on refuses the lock on a link that changed since
+/// the first read, and ends the transaction with that error.
+///
+/// On PostgreSQL at repeatable read each call works on the links of the first read. `attach` can take a link that is
+/// gone for one that is there, the others miss one that was made since, and none says so. Such a transaction belongs at
+/// `IsolationLevel::ReadCommitted`, the default there.
 ///
 /// The scopes of `T` hold, and those of `C` do not: a link to a deleted row is a link still. A key that is named twice
 /// counts once.
@@ -283,13 +285,13 @@ impl<T: TableRow> LinksOfParent<T> {
         wanted: Vec<(K, Vec<Assignment>)>,
     ) -> HttpResult<Insertion<(Synced<K>, u64)>> {
         // Behind `begin` every call stands in a transaction.
-        let lock = lock_of_links(database, change);
+        let lock = lock_of_links(database);
         let transaction = database.begin().await?;
         let outcome = self.change_within(&transaction, change, wanted, lock).await;
         end_insertion(transaction, outcome).await
     }
 
-    /// The same in the transaction of `database`, with the lock that the read of the links takes.
+    /// The same in the transaction of `database`, with the lock that shows the latest links.
     #[unconfined]
     async fn change_within<K: ModelKey>(
         &self,
@@ -329,6 +331,10 @@ impl<T: TableRow> LinksOfParent<T> {
     ///
     /// Without a `lock` they are those of the snapshot of the transaction, and the lock of the parent alone holds other
     /// calls back. With one they are the latest, as `lock_of_links` says.
+    ///
+    /// `Attach` reads without the lock first, and then with it the links that it found, since one of them may be gone.
+    /// It needs no lock for a link that it did not find: the unique index refuses a pair that is there. And the lock
+    /// would hold the gap where no link is, so two transactions that each link a new parent would end in a deadlock.
     #[unconfined]
     async fn read<K: ModelKey>(
         &self,
@@ -337,15 +343,38 @@ impl<T: TableRow> LinksOfParent<T> {
         wanted: &[(K, Vec<Assignment>)],
         lock: Option<RowLock>,
     ) -> HttpResult<BTreeMap<K, Vec<T>>> {
-        let mut rows: Vec<T> = Vec::new();
-        if matches!(change, LinkChange::Sync) {
-            rows = locked_by(self.query(), lock).all(database).await?;
-        } else {
-            let keys: Vec<K> = wanted.iter().map(|(key, _)| key.clone()).collect();
-            for part in split_keys(&keys, &self.query().to_query(database)?, database.dialect())? {
-                rows.extend(locked_by(self.to(part), lock).all(database).await?);
+        let keys: Vec<K> = wanted.iter().map(|(key, _)| key.clone()).collect();
+        match change {
+            LinkChange::Sync => self.by_key(locked_by(self.query(), lock).all(database).await?),
+            LinkChange::Detach | LinkChange::Toggle => self.by_key(self.read_to(database, &keys, lock).await?),
+            LinkChange::Attach => {
+                let found = self.by_key(self.read_to(database, &keys, None).await?)?;
+                if lock.is_none() {
+                    return Ok(found);
+                }
+                let keys: Vec<K> = found.into_keys().collect();
+                self.by_key(self.read_to(database, &keys, lock).await?)
             }
         }
+    }
+
+    /// The links to the keys, in as many statements as they need, which is none without a key.
+    #[unconfined]
+    async fn read_to<K: ModelKey>(
+        &self,
+        database: &Database,
+        keys: &[K],
+        lock: Option<RowLock>,
+    ) -> HttpResult<Vec<T>> {
+        let mut rows: Vec<T> = Vec::new();
+        for part in split_keys(keys, &self.query().to_query(database)?, database.dialect())? {
+            rows.extend(locked_by(self.to(part), lock).all(database).await?);
+        }
+        Ok(rows)
+    }
+
+    /// The links by the keys of the related rows.
+    fn by_key<K: ModelKey>(&self, rows: Vec<T>) -> HttpResult<BTreeMap<K, Vec<T>>> {
         let mut present: BTreeMap<K, Vec<T>> = BTreeMap::new();
         for row in rows {
             let value = Held::of(&row, &self.other).to_value()?;
@@ -399,22 +428,20 @@ impl<T: TableRow> LinksOfParent<T> {
     }
 }
 
-/// The lock by which the change reads the links in a transaction that it begins on `database`, or `None` for a plain
-/// read.
+/// The lock by which the latest links are read in a transaction that a change begins on `database`, or `None` where a
+/// plain read has to do.
 ///
 /// In a transaction of the caller at repeatable read a plain read answers from the snapshot of the first read there,
-/// also behind the lock of the parent. So a change that takes links away would miss those that another one made since,
-/// and nobody would hear of it. On MySQL and MariaDB a read with a lock answers the latest rows, or is an error where
-/// `innodb_snapshot_isolation` is on, as it is from MariaDB 11.6 on.
-///
-/// `Attach` needs none: the unique index refuses a pair that it did not see. And where there is no link yet the lock
-/// would hold the gap, so two transactions that each link a new parent would end in a deadlock.
+/// also behind the lock of the parent. So a change would miss the links that another one made since, and count on those
+/// that it took away, and nobody would hear of it. On MySQL and MariaDB a read with a lock answers the latest rows, or
+/// is an error where `innodb_snapshot_isolation` is on, as it is from MariaDB 11.6 on. On PostgreSQL no lock shows a
+/// link that was made since, so the caller has to choose `IsolationLevel::ReadCommitted`.
 #[unconfined]
-fn lock_of_links(database: &Database, change: LinkChange) -> Option<RowLock> {
+fn lock_of_links(database: &Database) -> Option<RowLock> {
     // No `Feature` says it: PostgreSQL has the lock, but at repeatable read it shows no newer row there. SQLite lets
     // one transaction write at a time.
     let shows_latest = matches!(database.dialect(), Dialect::MySql | Dialect::MariaDb);
-    if matches!(change, LinkChange::Attach) || !shows_latest || !database.is_in_transaction() {
+    if !shows_latest || !database.is_in_transaction() {
         return None;
     }
     // The links that are found are deleted or updated next. Two transactions could share a lock on them, and each would
