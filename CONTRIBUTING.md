@@ -38,7 +38,8 @@ stores on a server to the promises of those in memory, and have so many modules 
    secret; the package README names which and why. A type that holds a secret derives no `Debug` either.
 
    **Differs:** it may have a `Debug` written by hand that shows nothing of the secret, so that a struct which holds it
-   among other settings can still derive its own.
+   among other settings can still derive its own. The macro `impl_debug!` of `rattlevel_http` writes the one that shows
+   some fields of a struct and hides every other.
 
    A type that holds a socket, a task, a body, or a closure is no value, so it derives none of them.
 4. **Bad input is an `Err`** of an error type of the package, never a panic: an enum, or a struct where every fault has
