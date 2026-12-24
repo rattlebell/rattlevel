@@ -13,7 +13,8 @@ use rattlebell__rattlevel_app::StoreFuture;
 use rattlebell__rattlevel_database::Database;
 use rattlebell__rattlevel_http::BoxedIn;
 
-use crate::id::{ClaimToken, JobId};
+use crate::follow::{BatchFollowers, Followers};
+use crate::id::{BatchId, ClaimToken, JobId};
 use crate::tries::Counts;
 use crate::unique::UniqueKey;
 
@@ -38,12 +39,19 @@ pub trait QueueStore: Send + Sync + 'static {
     ///
     /// One whose id is there already is written and stays as it is. One with a unique key is left out where a job with
     /// another id holds the key, one of the same call among them. A key whose time is over at `now` is held by nobody.
+    ///
+    /// A batch that the push opens is opened first. Where it is there already, all of the push was done, so nothing
+    /// happens and each job counts as written. A job counts in the batch that it names, with each `next` behind it, but
+    /// for one that is left out or whose id is there. The push is an `Err` that writes nothing where a batch that it
+    /// names is not there, has ended, or is cancelled. A batch that is opened without a job ends at once.
     #[unconfined]
-    fn push<'a>(&'a self, jobs: &'a [NewJob], now: DateTime) -> StoreFuture<'a, Vec<Pushed>>;
+    fn push<'a>(&'a self, push: &'a Push, now: DateTime) -> StoreFuture<'a, Vec<Pushed>>;
 
     /// Gives a worker the jobs of the queue that are due at `now`, those due first first, and of these the one of the
     /// lower id. Each is due again at the end of the lease, counts one attempt more, and belongs to the token of the
     /// order.
+    ///
+    /// A job of a cancelled batch is given to nobody. It leaves the store in this step, and its batch.
     ///
     /// It may give fewer than the limit while more are due, such as for the size of its answer. None at all says that
     /// none is due.
@@ -56,6 +64,12 @@ pub trait QueueStore: Send + Sync + 'static {
 
     /// Ends the claim as told, and gives `false`, and changes nothing, where the job no longer belongs to it. A key that
     /// a job holds until it is over is free once it is done or has failed.
+    ///
+    /// What follows starts in the same step. Behind a job that is done that is the first `next` of its `Followers`,
+    /// which takes the others, `when_failed`, and the batch along. Behind one that has failed it is each of
+    /// `when_failed`, without the batch, and the job keeps `next` alone. The end counts in the batch of the job, and
+    /// starts what follows that one by then. The first failure cancels a batch that does not allow any, and a job of a
+    /// cancelled one that is to come again leaves the store in place of that.
     #[unconfined]
     fn finish<'a>(&'a self, claim: Claim, end: &'a End, now: DateTime) -> StoreFuture<'a, bool>;
 
@@ -65,12 +79,28 @@ pub trait QueueStore: Send + Sync + 'static {
 
     /// Makes failed jobs due at `now`, as if they were dispatched then, and tells how many. One that held its key until
     /// it was over takes that again, and stays failed where another job has it.
+    ///
+    /// One of a batch is open there again, also where the batch had ended. Where the batch is cancelled or gone, the
+    /// job leaves it, with all that follows the job.
     #[unconfined]
     fn retry<'a>(&'a self, ids: &'a [JobId], now: DateTime) -> StoreFuture<'a, u64>;
 
-    /// Deletes failed jobs, and tells how many. One that has not failed stays.
+    /// Deletes failed jobs, and tells how many. One that has not failed stays. A batch goes on counting them as failed.
     #[unconfined]
     fn forget<'a>(&'a self, ids: &'a [JobId]) -> StoreFuture<'a, u64>;
+
+    /// How far the batch is, or `None` where it is not there.
+    #[unconfined]
+    fn batch<'a>(&'a self, id: BatchId) -> StoreFuture<'a, Option<BatchState>>;
+
+    /// Cancels the batch, and tells whether it was open until then. Its jobs that wait are due at `now`, whatever their
+    /// time was, so that a claim meets them soon. One that runs goes on.
+    #[unconfined]
+    fn cancel_batch<'a>(&'a self, id: BatchId, now: DateTime) -> StoreFuture<'a, bool>;
+
+    /// Deletes the batches that ended before the time, and tells how many. Their failed jobs stay.
+    #[unconfined]
+    fn prune_batches<'a>(&'a self, before: DateTime) -> StoreFuture<'a, u64>;
 
     /// Waits until a job may have come into one of the queues, for `longest` at most. It may always be ready earlier.
     /// Unless a store knows better, it is a pause.
@@ -97,6 +127,50 @@ pub struct NewJob {
     pub dispatched_at: DateTime,
     /// The key it takes, where it is unique.
     pub unique: Option<UniqueKey>,
+    /// The batch it belongs to, with each `next` of its followers.
+    pub batch: Option<BatchId>,
+    /// What starts once it is over.
+    pub followers: Followers,
+}
+
+/// A batch as it is dispatched.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct NewBatch {
+    /// Its id, drawn before the push, so that a push that is sent again opens it once.
+    pub id: BatchId,
+    /// What a person knows it by, at most 100 bytes.
+    pub name: String,
+    /// Whether it goes on where one of its jobs has failed.
+    pub allows_failures: bool,
+    /// What starts once it is over, or a job of it has failed.
+    pub followers: BatchFollowers,
+}
+
+/// What one call of `QueueStore::push` keeps.
+#[derive(Debug, Clone, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Push {
+    /// The jobs, in their order.
+    pub jobs: Vec<NewJob>,
+    /// A batch that begins with it.
+    pub opens: Option<NewBatch>,
+}
+
+/// How far a batch is. Those that are neither open nor failed are done.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct BatchState {
+    /// What a person knows it by.
+    pub name: String,
+    /// How many jobs it has, each one of a chain among them. Those that were dropped once it was cancelled do not
+    /// count.
+    pub total: u64,
+    /// How many of them are not over.
+    pub open: u64,
+    /// How many of them have failed, or will not run since the one before them in their chain has failed.
+    pub failed: u64,
+    /// Whether somebody cancelled it, or the failure of a job did.
+    pub is_cancelled: bool,
+    /// Whether none of its jobs is open any more.
+    pub is_ended: bool,
 }
 
 /// What became of a job of a push.
@@ -147,6 +221,8 @@ pub struct ClaimedJob {
     pub counts: Counts,
     /// When it was dispatched, or run again by hand.
     pub dispatched_at: DateTime,
+    /// The batch it belongs to.
+    pub batch: Option<BatchId>,
 }
 
 /// How a claim ends.

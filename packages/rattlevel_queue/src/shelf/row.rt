@@ -1,0 +1,95 @@
+#![dialect(Rust)]
+
+//! A job in memory.
+
+use rattlebell__datetime::DateTime;
+
+use crate::follow::Followers;
+use crate::id::{BatchId, ClaimToken, JobId};
+use crate::store::{Claim, ClaimOrder, ClaimedJob, FailedJob, NewJob};
+use crate::tries::Counts;
+use crate::unique::UniqueKey;
+
+pub(crate) struct Row {
+    name: String,
+    pub queue: String,
+    payload: String,
+    pub dispatched_at: DateTime,
+    pub unique: Option<UniqueKey>,
+    pub batch: Option<BatchId>,
+    pub followers: Followers,
+    pub counts: Counts,
+    pub place: Place,
+}
+
+pub(crate) enum Place {
+    /// It is due at the time, which is the end of the lease while a worker holds it.
+    Due { at: DateTime, claimed_by: Option<ClaimToken> },
+    Failed { at: DateTime, error: String },
+}
+
+impl From<NewJob> for Row {
+    fn from(job: NewJob) -> Row {
+        let NewJob { id: _, name, queue, payload, due_at, dispatched_at, unique, batch, followers } = job;
+        let place = Place::Due { at: due_at, claimed_by: None };
+        Row { name, queue, payload, dispatched_at, unique, batch, followers, counts: Counts::default(), place }
+    }
+}
+
+impl Row {
+    pub fn is_due(&self, now: DateTime) -> Option<DateTime> {
+        match &self.place {
+            Place::Due { at, .. } if *at <= now => Some(*at),
+            _ => None,
+        }
+    }
+
+    pub fn is_held_by(&self, token: ClaimToken) -> bool {
+        matches!(&self.place, Place::Due { claimed_by: Some(holder), .. } if *holder == token)
+    }
+
+    pub fn has_failed(&self) -> bool {
+        matches!(&self.place, Place::Failed { .. })
+    }
+
+    /// Makes a job due that waits for a later time.
+    pub fn hurry(&mut self, now: DateTime) {
+        if let Place::Due { at, claimed_by: None } = &mut self.place {
+            *at = now.min(*at);
+        }
+    }
+
+    /// Has the worker of the order hold it.
+    pub fn give_to(&mut self, id: JobId, order: &ClaimOrder) -> ClaimedJob {
+        self.counts.attempts = self.counts.attempts.saturating_add(1);
+        self.place = Place::Due { at: order.lease_end, claimed_by: Some(order.token) };
+        ClaimedJob {
+            claim: Claim { id, token: order.token },
+            name: self.name.clone(),
+            queue: self.queue.clone(),
+            payload: (self.payload.len() <= to_len(order.max_payload)).then(|| self.payload.clone()),
+            counts: self.counts,
+            dispatched_at: self.dispatched_at,
+            batch: self.batch,
+        }
+    }
+
+    pub fn failure(&self, id: JobId) -> Option<FailedJob> {
+        match &self.place {
+            Place::Due { .. } => None,
+            Place::Failed { at, error } => Some(FailedJob {
+                id,
+                name: self.name.clone(),
+                queue: self.queue.clone(),
+                counts: self.counts,
+                error: error.clone(),
+                dispatched_at: self.dispatched_at,
+                failed_at: *at,
+            }),
+        }
+    }
+}
+
+pub(crate) fn to_len(limit: u32) -> usize {
+    usize::try_from(limit).unwrap_or(usize::MAX)
+}
