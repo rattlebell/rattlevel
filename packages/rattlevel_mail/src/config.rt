@@ -4,10 +4,8 @@
 
 use std::fmt;
 
-use rattlebell__http_client_async::Client;
-use rattlebell__rattlevel_app::{ConfigErrors, Env, Environment, FromEnv, Log, Secret, VariableFault};
-use rattlebell__rattlevel_http::Faults;
-use rattlebell__serialize::{Deserialize, ErrorKind};
+use rattlebell__http_client_async::{Authorization, Client};
+use rattlebell__rattlevel_app::{ConfigErrors, Env, Environment, FieldReader, FromEnv, Log, Secret};
 
 use crate::address::Address;
 use crate::aws::credentials::{AwsCredentials, AwsCredentialsSource, ContainerEndpoint};
@@ -153,14 +151,14 @@ impl fmt::Debug for MailConfig {
 /// Reads every variable first and judges them together afterwards, so that all faults come at once.
 impl FromEnv for MailConfig {
     fn from_env(env: &Env) -> Result<MailConfig, ConfigErrors> {
-        let mut reader = Reader { env, faults: Vec::new() };
+        let mut reader = FieldReader::new(env);
         let environment = reader.keep(Environment::from_env(env));
-        let mailer: Option<String> = reader.read(MAILER);
+        let mailer: Option<String> = reader.read_optional(MAILER);
         let sender = reader.keep(env.read::<Address>(SENDER));
-        let failover = reader.read_failover();
-        let resend_key = reader.read(RESEND_KEY);
-        let ses = reader.read_ses();
-        let brand = reader.read_brand(sender.as_ref());
+        let failover = read_failover(&mut reader);
+        let resend_key = read_resend_key(&mut reader);
+        let ses = read_ses(&mut reader);
+        let brand = read_brand(&mut reader, sender.as_ref());
 
         let is_production = environment == Some(Environment::Production);
         if mailer.is_none() && is_production {
@@ -173,145 +171,112 @@ impl FromEnv for MailConfig {
                 // A fault of the other variable says why there is no region.
                 SES_MAILER if ses.is_none() && !reader.has_fault(DEFAULT_REGION) => reader.miss(REGION),
                 FAILOVER_MAILER if failover.is_empty() => reader.miss(FAILOVER),
-                LOG_MAILER if is_production => reader.refuse(key, &MailerFault::LogInProduction.to_string()),
+                LOG_MAILER if is_production => reader.refuse(key, MailerFault::LogInProduction),
                 _ => {}
             }
         }
         let mailer = mailer.unwrap_or_else(|| LOG_MAILER.to_string());
 
-        Faults::check(reader.faults)?;
-        // Each of both is there, or it has a fault.
-        let (Some(environment), Some(sender)) = (environment, sender) else {
-            return Err(VariableFault::Missing { key: SENDER.to_string() }.into());
-        };
-        Ok(MailConfig { environment, mailer, sender, failover, resend_key, ses, brand })
+        reader.finish(environment.and_then(|environment| {
+            Some(MailConfig { environment, mailer, sender: sender?, failover, resend_key, ses, brand })
+        }))
     }
 }
 
-/// Reads the variables and keeps what is wrong with them.
-struct Reader<'a> {
-    env: &'a Env,
-    faults: Vec<VariableFault>,
+fn read_failover(reader: &mut FieldReader<'_>) -> Vec<String> {
+    let Some(text) = reader.read_optional::<String>(FAILOVER) else {
+        return Vec::new();
+    };
+    let names: Vec<String> = text.split(',').map(|name| name.trim().to_string()).collect();
+    if names.iter().any(|name| name.is_empty()) {
+        reader.refuse(FAILOVER, "a name between the commas is empty");
+    }
+    names
 }
 
-impl Reader<'_> {
-    /// The value of the variable, or `None` where it is not set or has a fault.
-    fn read<T: Deserialize>(&mut self, key: &str) -> Option<T> {
-        self.keep(self.env.read::<Option<T>>(key)).flatten()
-    }
+/// The key of Resend, which goes out as a bearer token. One that is none would pass the start and fail each mail.
+fn read_resend_key(reader: &mut FieldReader<'_>) -> Option<Secret<String>> {
+    let key: Secret<String> = reader.read_optional(RESEND_KEY)?;
+    reader.accept(RESEND_KEY, Authorization::bearer(key.expose()))?;
+    Some(key)
+}
 
-    /// The value, or `None` where its faults are kept.
-    fn keep<T>(&mut self, outcome: Result<T, impl Into<ConfigErrors>>) -> Option<T> {
-        match outcome {
-            Ok(value) => Some(value),
-            Err(fault) => {
-                let errors: ConfigErrors = fault.into();
-                self.faults.extend_from_slice(errors.faults());
-                None
-            }
+/// What `ses` is set up with, or `None` without a region. Half a pair of keys is a fault without one too, since it is
+/// a mistake whoever reads the pair. The variables of a container count with a region alone, since AWS sets them for
+/// every program there, also for one that has no `ses`.
+fn read_ses(reader: &mut FieldReader<'_>) -> Option<SesConfig> {
+    // The first of both that is set.
+    let region =
+        [REGION, DEFAULT_REGION].into_iter().find_map(|key| Some((key, reader.read_optional::<String>(key)?)));
+    let configuration_set = reader.read_optional("SES_CONFIGURATION_SET");
+    let fixed = read_fixed_credentials(reader);
+    let (key, name) = region?;
+    let region = reader.accept(key, Region::parse(&name));
+    let credentials = match fixed {
+        Some(credentials) => CredentialsConfig::Fixed(credentials),
+        None => read_container(reader).map_or(CredentialsConfig::Machine, CredentialsConfig::Container),
+    };
+    Some(SesConfig { region: region?, configuration_set, credentials })
+}
+
+fn read_fixed_credentials(reader: &mut FieldReader<'_>) -> Option<AwsCredentials> {
+    let id = read_aws_secret(reader, ACCESS_KEY_ID);
+    let secret = read_aws_secret(reader, SECRET_ACCESS_KEY);
+    let token = read_aws_secret(reader, "AWS_SESSION_TOKEN");
+    match (id, secret) {
+        (Some(id), Some(secret)) => {
+            let credentials = AwsCredentials::new(id.expose(), secret);
+            return Some(match token {
+                Some(token) => credentials.with_token(token),
+                None => credentials,
+            });
         }
+        (Some(_), None) => reader.miss(SECRET_ACCESS_KEY),
+        (None, Some(_)) => reader.miss(ACCESS_KEY_ID),
+        (None, None) => {}
     }
+    None
+}
 
-    /// Keeps that the variable is missing, unless it has a fault already, which then says why it has no value.
-    fn miss(&mut self, key: &str) {
-        if !self.has_fault(key) {
-            self.faults.push(VariableFault::Missing { key: key.to_string() });
-        }
+/// Where a container asks for its role, or `None` outside of one. The order of the variables is that of the tools of
+/// AWS.
+fn read_container(reader: &mut FieldReader<'_>) -> Option<ContainerEndpoint> {
+    if let Some(path) = reader.read_optional::<String>(RELATIVE_URI) {
+        return reader.accept(RELATIVE_URI, ContainerEndpoint::new(&[CONTAINER_HOST, &path].concat()));
     }
+    let url: String = reader.read_optional(FULL_URI)?;
+    let endpoint = reader.accept(FULL_URI, ContainerEndpoint::new(&url));
+    let file: Option<String> = reader.read_optional("AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE");
+    let token = read_aws_secret(reader, "AWS_CONTAINER_AUTHORIZATION_TOKEN");
+    endpoint.map(|endpoint| match (file, token) {
+        (Some(file), _) => endpoint.with_token_file(file),
+        (None, Some(token)) => endpoint.with_token(token),
+        (None, None) => endpoint,
+    })
+}
 
-    fn has_fault(&self, key: &str) -> bool {
-        self.faults.iter().any(|fault| fault.key() == key)
+/// A key or a token of AWS. One with a line break behind it, as a file of secrets leaves it, would pass the start and
+/// fail each mail, since no header takes it and no signature with it holds.
+fn read_aws_secret(reader: &mut FieldReader<'_>, key: &str) -> Option<Secret<String>> {
+    let secret: Secret<String> = reader.read_optional(key)?;
+    let text = secret.expose();
+    if text.trim().len() != text.len() || text.chars().any(char::is_control) {
+        reader.refuse(key, "it has a blank at an end, or a control character");
+        return None;
     }
+    Some(secret)
+}
 
-    /// What the value of the variable makes, or `None` where the fault is kept that it does not.
-    fn accept<T>(&mut self, key: &str, outcome: Result<T, MailerFault>) -> Option<T> {
-        outcome.map_err(|fault| self.refuse(key, &fault.to_string())).ok()
+fn read_brand(reader: &mut FieldReader<'_>, sender: Option<&Address>) -> Brand {
+    let name: Option<String> = reader.read_optional("APP_NAME");
+    let url: Option<String> = reader.read_optional("APP_URL");
+    let logo_url: Option<String> = reader.read_optional("MAIL_LOGO_URL");
+    let mut brand = name.map_or_else(|| plain_brand(sender), |name| Brand::new(&name));
+    if let Some(url) = url {
+        brand = brand.with_url(&url);
     }
-
-    /// Keeps that the value does not do, once for each reason.
-    fn refuse(&mut self, key: &str, reason: &str) {
-        let reason = ErrorKind::Custom(reason.to_string());
-        let fault = VariableFault::Misfit { key: key.to_string(), reason };
-        if !self.faults.contains(&fault) {
-            self.faults.push(fault);
-        }
+    if let Some(logo_url) = logo_url {
+        brand = brand.with_logo_url(&logo_url);
     }
-
-    fn read_failover(&mut self) -> Vec<String> {
-        let Some(text) = self.read::<String>(FAILOVER) else {
-            return Vec::new();
-        };
-        let names: Vec<String> = text.split(',').map(|name| name.trim().to_string()).collect();
-        if names.iter().any(|name| name.is_empty()) {
-            self.refuse(FAILOVER, "a name between the commas is empty");
-        }
-        names
-    }
-
-    /// What `ses` is set up with, or `None` without a region. Half a pair of keys is a fault without one too, since it
-    /// is a mistake whoever reads the pair. The variables of a container count with a region alone, since AWS sets them
-    /// for every program there, also for one that has no `ses`.
-    fn read_ses(&mut self) -> Option<SesConfig> {
-        // The first of both that is set.
-        let region = [REGION, DEFAULT_REGION].into_iter().find_map(|key| Some((key, self.read::<String>(key)?)));
-        let configuration_set = self.read("SES_CONFIGURATION_SET");
-        let fixed = self.read_fixed_credentials();
-        let (key, name) = region?;
-        let region = self.accept(key, Region::parse(&name));
-        let credentials = match fixed {
-            Some(credentials) => CredentialsConfig::Fixed(credentials),
-            None => self.read_container().map_or(CredentialsConfig::Machine, CredentialsConfig::Container),
-        };
-        Some(SesConfig { region: region?, configuration_set, credentials })
-    }
-
-    fn read_fixed_credentials(&mut self) -> Option<AwsCredentials> {
-        let id: Option<Secret<String>> = self.read(ACCESS_KEY_ID);
-        let secret: Option<Secret<String>> = self.read(SECRET_ACCESS_KEY);
-        let token = self.read("AWS_SESSION_TOKEN");
-        match (id, secret) {
-            (Some(id), Some(secret)) => {
-                let credentials = AwsCredentials::new(id.expose(), secret);
-                return Some(match token {
-                    Some(token) => credentials.with_token(token),
-                    None => credentials,
-                });
-            }
-            (Some(_), None) => self.miss(SECRET_ACCESS_KEY),
-            (None, Some(_)) => self.miss(ACCESS_KEY_ID),
-            (None, None) => {}
-        }
-        None
-    }
-
-    /// Where a container asks for its role, or `None` outside of one. The order of the variables is that of the tools
-    /// of AWS.
-    fn read_container(&mut self) -> Option<ContainerEndpoint> {
-        if let Some(path) = self.read::<String>(RELATIVE_URI) {
-            return self.accept(RELATIVE_URI, ContainerEndpoint::new(&[CONTAINER_HOST, &path].concat()));
-        }
-        let url: String = self.read(FULL_URI)?;
-        let endpoint = self.accept(FULL_URI, ContainerEndpoint::new(&url));
-        let file: Option<String> = self.read("AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE");
-        let token = self.read("AWS_CONTAINER_AUTHORIZATION_TOKEN");
-        endpoint.map(|endpoint| match (file, token) {
-            (Some(file), _) => endpoint.with_token_file(file),
-            (None, Some(token)) => endpoint.with_token(token),
-            (None, None) => endpoint,
-        })
-    }
-
-    fn read_brand(&mut self, sender: Option<&Address>) -> Brand {
-        let name: Option<String> = self.read("APP_NAME");
-        let url: Option<String> = self.read("APP_URL");
-        let logo_url: Option<String> = self.read("MAIL_LOGO_URL");
-        let mut brand = name.map_or_else(|| plain_brand(sender), |name| Brand::new(&name));
-        if let Some(url) = url {
-            brand = brand.with_url(&url);
-        }
-        if let Some(logo_url) = logo_url {
-            brand = brand.with_logo_url(&logo_url);
-        }
-        brand
-    }
+    brand
 }
