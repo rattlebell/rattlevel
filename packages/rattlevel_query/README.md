@@ -100,7 +100,7 @@ assert_eq!(raw.build(Dialect::Postgres).unwrap().text(), "votes * $1 > 10 and se
   `FromValue`, and `Statement`, `Parameters`, `Row`, `Columns`, and `Value`: see "For `rattlevel_database`".
 - The module `schema`: see "The schema".
 - `Date`, `Time`, `Decimal`, `Uuid`, `Ulid`, and `Json<T>`, the values neither std nor `@rattlebell/datetime` and
-  `@rattlebell/timezone` have. `Uuid` and `Ulid` go into a document as their text, and `FromStr` reads it. The package
+  `@rattlebell/timezone` have. `Uuid` and `Ulid` go into a document as their text, and `parse` reads it. The package
   makes no random one.
 - `BuildError`, `PageError`, `RowError`, `ValueError`, `DecimalError`, `UuidError`, `UlidError`, and
   `schema::PresentTableError`, each a `std::error::Error`. They name tables, columns, features, and types, never a
@@ -180,7 +180,8 @@ and no `Z`.
 
 `FromValue` reads each type back from every form its databases give: a boolean from 0 or 1, an integer from a whole
 decimal, which is what a sum is, a UUID from its text or its 16 bytes, a date from a text. A value out of range is an
-`Err`.
+`Err`. A column holds a `Ulid` in upper case, and a text in lower case there is an `Err`, since no comparison with the
+key would find it.
 
 ## Databases
 
@@ -464,7 +465,9 @@ What the package that runs the statements and holds the models can rest on, and 
   database computes it.
 - `#[database(rename = "..")]` stands on a field of a row, on a column of `table!`, and on a variant of a
   `DatabaseEnum`; `#[database(columns = ..)]` on a struct with `#[derive(IntoAssignments)]`, and `#[database(optional)]`
-  on a field of it. Any other word there does not compile.
+  on a field of it. Any other word there does not compile. The hidden macro `__database_words!` reads the attribute for
+  each of them, and for the macro of a model too. A field `r#type` stands for the column `type`; a variant with such a
+  name takes a `rename`.
 - `ToValue` and `FromValue` are the two ways of a type of the application. `Numeric`, `Textual`, `Dated`, `Timed`,
   and `Document` give its columns the operators of numbers, texts, dates, times, and JSON documents.
 - A panic in a trait of the application ends the process, and with it every request it answers. So an implementation
