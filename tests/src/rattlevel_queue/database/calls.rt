@@ -11,8 +11,8 @@ use rattlebell__rattlevel_query::{Dialect, Parameters, PostgresParameter, Value}
 use rattlebell__rattlevel_queue::{ClaimOrder, DatabaseQueue, KeyLife, NewJob, Pushed, QueueStore};
 
 use crate::database_tests::{changed, connection, open, with_reports, Reports, DIALECTS};
-use crate::rattlevel_queue::database::support::{due_rows, in_backticks, told};
-use crate::stores::queues::{at, id, ids_of, job, order, unique_job};
+use crate::rattlevel_queue::database::support::{due_rows, ending_row, in_backticks, told};
+use crate::stores::queues::{at, id, ids_of, job, order, push_of, unique_job};
 use crate::support::{with_runtime, Output};
 
 const LOOK: &str = "select exists (select * from \"jobs\" where \"queue\" = $1 and \"due_at\" <= $2) as \"exists\"";
@@ -39,7 +39,7 @@ pub fn run() {
 }
 
 /// Runs the test on a store over the driver.
-fn on_store<F, T>(fake: &FakeDriver, test: T) -> F::Output
+pub fn on_store<F, T>(fake: &FakeDriver, test: T) -> F::Output
 where
     F: Future,
     T: FnOnce(DatabaseQueue, Databases) -> F,
@@ -51,7 +51,7 @@ where
 }
 
 /// The parameters of each statement for PostgreSQL that has the text in it.
-fn parameters_of(fake: &FakeDriver, text: &str) -> Vec<Vec<PostgresParameter>> {
+pub fn parameters_of(fake: &FakeDriver, text: &str) -> Vec<Vec<PostgresParameter>> {
     let mut found = Vec::new();
     for asked in fake.asked() {
         let FakeCall::Run(statements) = asked.call() else {
@@ -67,7 +67,7 @@ fn parameters_of(fake: &FakeDriver, text: &str) -> Vec<Vec<PostgresParameter>> {
     found
 }
 
-fn count_of(fake: &FakeDriver, text: &str) -> usize {
+pub fn count_of(fake: &FakeDriver, text: &str) -> usize {
     fake.texts().iter().filter(|other| other.contains(text)).count()
 }
 
@@ -90,17 +90,22 @@ fn broken_rows() {
         ("errors", Value::BigInt(1 << 32), "\"errors\": an integer does not fit a u32"),
         ("errors", text("secret"), "\"errors\": expected a u32, found a text"),
         ("dispatched_at", text("infinity"), "\"dispatched_at\": a text does not fit an instant"),
+        ("batch_id", text("secret"), "\"batch_id\": a text does not fit a UUID"),
+        ("batch_id", text(shouted), "\"batch_id\": a text does not fit the id of a batch"),
     ];
     for (column, value, reason) in cases {
         let fake = FakeDriver::new(Dialect::Postgres);
-        let rows = due_rows(vec![(1, column, value), (2, "errors", Value::Int(0))]);
-        [told_due(), rows, changed(1), changed(0), changed(1)].into_iter().for_each(|reply| fake.reply(reply));
+        let rows = due_rows(vec![(1, column, value.clone()), (2, "errors", Value::Int(0))]);
+        // The end of the row reads three of these columns again, and takes what stands there for nothing.
+        let read_again = ["attempts", "errors", "batch_id"].contains(&column);
+        let ending = ending_row(if read_again { vec![(column, value)] } else { Vec::new() });
+        [told_due(), rows, ending, changed(1), changed(1)].into_iter().for_each(|reply| fake.reply(reply));
         let claimed = on_store(&fake, |store, _| async move { store.claim(&order(9), at(0)).await.unwrap() });
         assert_eq!(ids_of(&claimed), [id(2)], "{}", reason);
-        let failed = parameters_of(&fake, "\"failed_at\" = $3");
+        let failed = parameters_of(&fake, "\"failed_at\" = $5");
         let due = format!("the row of the job cannot be read: the column {}", reason);
-        assert!(failed[0][3] == PostgresParameter::Text(due), "{}", reason);
-        assert!(failed[0][4] == PostgresParameter::Int8(1), "{}", reason);
+        assert!(failed[0][5] == PostgresParameter::Text(due), "{}", reason);
+        assert!(failed[0][6] == PostgresParameter::Int8(1), "{}", reason);
     }
 }
 
@@ -109,7 +114,7 @@ fn only_broken_rows() {
     let fake = FakeDriver::new(Dialect::Postgres);
     let broken = || due_rows(vec![(1, "name", Value::Null)]);
     let whole = due_rows(vec![(2, "errors", Value::Int(0))]);
-    let replies = [told_due(), broken(), changed(1), changed(0), told_due(), whole, changed(1)];
+    let replies = [told_due(), broken(), ending_row(Vec::new()), changed(1), told_due(), whole, changed(1)];
     replies.into_iter().for_each(|reply| fake.reply(reply));
     let claimed = on_store(&fake, |store, _| async move { store.claim(&order(9), at(0)).await.unwrap() });
     assert_eq!(claimed.len(), 1);
@@ -140,11 +145,13 @@ fn large_pushes() {
     [changed(2), changed(1)].into_iter().for_each(|reply| fake.reply(reply));
     let large = |number: u8| NewJob { payload: "x".repeat(4 << 20), ..job(number) };
     on_store(&fake, |store, _| async move {
-        assert_eq!(store.push(&[large(1), large(2), large(3)], at(0)).await.unwrap(), [Pushed::Written; 3]);
-        assert_eq!(store.push(&[], at(0)).await.unwrap(), []);
+        let push = push_of([large(1), large(2), large(3)]);
+        assert_eq!(store.push(&push, at(0)).await.unwrap(), [Pushed::Written; 3]);
+        assert_eq!(store.push(&push_of([]), at(0)).await.unwrap(), []);
     });
+    // Nine for each job.
     let sizes: Vec<usize> = parameters_of(&fake, "insert into").iter().map(Vec::len).collect();
-    assert_eq!(sizes, [12, 6]);
+    assert_eq!(sizes, [18, 9]);
     assert_eq!(fake.texts().first().map(String::as_str), Some("begin"));
 }
 
@@ -168,9 +175,9 @@ async fn ask_each_connection(databases: &Databases) {
     let store = store.on(Reports);
     assert!(store.within(&database).is_none());
     assert!(store.within(&on_reports).is_some());
-    assert_eq!(store.push(&[job(1)], at(0)).await.unwrap(), [Pushed::Written]);
+    assert_eq!(store.push(&push_of([job(1)]), at(0)).await.unwrap(), [Pushed::Written]);
 
-    let error = store.on(Unknown).push(&[job(1)], at(0)).await.unwrap_err();
+    let error = store.on(Unknown).push(&push_of([job(1)]), at(0)).await.unwrap_err();
     assert_eq!(error.log_text(), "no database is named \"unknown\"");
 }
 
@@ -192,8 +199,8 @@ fn within_a_transaction() {
 
 async fn push_twice(store: &DatabaseQueue, transaction: &Database) {
     let within = store.within(transaction).unwrap();
-    assert!(within.push(&[unique_job(1, "a", KeyLife::UntilOver)], at(0)).await.is_err());
-    assert_eq!(within.push(&[job(2)], at(0)).await.unwrap(), [Pushed::Written]);
+    assert!(within.push(&push_of([unique_job(1, "a", KeyLife::UntilOver)]), at(0)).await.is_err());
+    assert_eq!(within.push(&push_of([job(2)]), at(0)).await.unwrap(), [Pushed::Written]);
 }
 
 fn after_a_deadlock() {
@@ -205,7 +212,7 @@ fn after_a_deadlock() {
         let claimed = [told_due(), rows(), deadlock(), rows(), changed(1)];
         pushed.into_iter().chain(claimed).for_each(|reply| fake.reply(reply));
         on_store(&fake, |store, _| async move {
-            let unique = [unique_job(1, "a", KeyLife::UntilOver)];
+            let unique = push_of([unique_job(1, "a", KeyLife::UntilOver)]);
             assert_eq!(store.push(&unique, at(0)).await.unwrap(), [Pushed::Written]);
             assert_eq!(store.claim(&order(9), at(0)).await.unwrap().len(), 1);
         });

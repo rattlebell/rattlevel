@@ -1,0 +1,147 @@
+//! What the store does with the rows of chains and batches that somebody else wrote, and with a push that met another.
+
+use rattlebell__rattlevel_database::driver::{Answer, DriverError};
+use rattlebell__rattlevel_database::FakeDriver;
+use rattlebell__rattlevel_query::{Dialect, PostgresParameter, Value};
+use rattlebell__rattlevel_queue::{End, Follower, Followers, NewJob, QueueStore};
+use rattlebell__serialize::json::to_string;
+
+use crate::database_tests::changed;
+use crate::rattlevel_queue::database::calls::{count_of, on_store, parameters_of};
+use crate::rattlevel_queue::database::support::{batch_row, ending_row};
+use crate::stores::queues::{at, batch_id, claim, counts, follower, job, push_of};
+
+pub fn run() {
+    chains_that_do_not_read();
+    followers_of_a_failed_job();
+    batches_that_do_not_read();
+    counts_that_do_not_read();
+    job_of_another_push();
+    large_followers();
+}
+
+/// The text that no error may show.
+const SECRET: &str = "hunter2";
+
+fn text(text: impl Into<String>) -> Value {
+    Value::Text(text.into())
+}
+
+/// Values in place of the text of followers, each with what is wrong about it.
+fn hostile_texts() -> Vec<(Value, &'static str)> {
+    let chain = |next: Follower| to_string(&Followers { next: vec![next], when_failed: Vec::new() }).unwrap();
+    let named = |name: String| text(chain(Follower { name, ..follower(2) }));
+    let wrong_id = chain(follower(2)).replace("02020202-", "hunter2-");
+    vec![
+        (Value::Null, "it is too large"),
+        (Value::Bytes(vec![1]), "it is no text"),
+        (text(""), "it is no list of jobs"),
+        (text("null"), "it is no list of jobs"),
+        (text(format!("{{\"next\":\"{}\"}}", SECRET)), "it is no list of jobs"),
+        (text("[".repeat(100_000)), "it is no list of jobs"),
+        (text(format!("{{\"next\":{}{}}}", "[".repeat(9), "]".repeat(9))), "it is no list of jobs"),
+        (text(wrong_id), "it is no list of jobs"),
+        (named("n".repeat(101)), "it holds a job that no store takes"),
+        (named(String::from("hunter2\0")), "it holds a job that no store takes"),
+    ]
+}
+
+/// Ends the job 1, whose row has the changes, and gives what the driver was asked.
+fn finish(end: End, row: Vec<(&str, Value)>, behind: Vec<Result<Answer, DriverError>>) -> FakeDriver {
+    let fake = FakeDriver::new(Dialect::Postgres);
+    [changed(0), ending_row(row)].into_iter().chain(behind).for_each(|reply| fake.reply(reply));
+    on_store(&fake, |store, _| async move { assert!(store.finish(claim(1), &end, at(1)).await.unwrap()) });
+    fake
+}
+
+fn failed() -> End {
+    End::Failed { counts: counts(1, 1), error: String::from("away") }
+}
+
+/// The error that the row of the job got at its end.
+fn error_of(fake: &FakeDriver) -> PostgresParameter {
+    parameters_of(fake, "where \"id\" in").into_iter().find(|parameters| parameters.len() > 5).unwrap().remove(5)
+}
+
+/// The job is done, and stands among the failed ones, since else its chain would be gone without a word.
+fn chains_that_do_not_read() {
+    for (value, reason) in hostile_texts() {
+        let row = vec![("follows", Value::Bool(true)), ("followers", value)];
+        let fake = finish(End::Done, row, vec![changed(1)]);
+        let due = format!("it is done, but what follows it cannot be read: {}", reason);
+        assert!(error_of(&fake) == PostgresParameter::Text(due), "{}", reason);
+        assert_eq!((count_of(&fake, "insert into"), count_of(&fake, "delete from \"jobs\"")), (0, 1), "{}", reason);
+    }
+}
+
+fn followers_of_a_failed_job() {
+    for (value, reason) in hostile_texts() {
+        let row = vec![("follows", Value::Bool(true)), ("followers", value)];
+        let fake = finish(failed(), row, vec![changed(1)]);
+        assert!(error_of(&fake) == PostgresParameter::Text(String::from("away")), "{}", reason);
+        // The text stays as it is.
+        assert_eq!((count_of(&fake, "insert into"), count_of(&fake, "\"followers\" = ")), (0, 0), "{}", reason);
+    }
+}
+
+/// The last job of the batch is done, the batch ends, and nothing starts.
+fn batches_that_do_not_read() {
+    for (value, reason) in hostile_texts() {
+        let row = vec![Value::Bool(true), value];
+        let of_batch = Ok(Answer::of_rows(&["follows", "followers"], vec![row]).unwrap());
+        let batch = batch_row(vec![("open", Value::BigInt(1))]);
+        let in_batch = vec![("batch_id", Value::Uuid(batch_id(1).uuid()))];
+        let fake = finish(End::Done, in_batch, vec![batch, changed(1), of_batch, changed(1)]);
+        assert_eq!((count_of(&fake, "insert into"), count_of(&fake, "delete from \"jobs\"")), (0, 2), "{}", reason);
+        let written = parameters_of(&fake, "update \"job_batches\"");
+        assert!(written[0][1] == PostgresParameter::Int8(0), "{}", reason);
+    }
+}
+
+/// Nobody can count with such a row, so it is no batch, and holds up none of its jobs.
+fn counts_that_do_not_read() {
+    let cases = [
+        ("total", Value::BigInt(-1)),
+        ("open", Value::Null),
+        ("failed", text(SECRET)),
+        ("allows_failures", text(SECRET)),
+        ("is_cancelled", Value::Bytes(vec![1])),
+        ("ended_at", text(SECRET)),
+    ];
+    for (column, value) in cases {
+        for (end, is_kept) in [(End::Done, false), (failed(), true)] {
+            let in_batch = vec![("batch_id", Value::Uuid(batch_id(1).uuid()))];
+            let fake = finish(end, in_batch, vec![batch_row(vec![(column, value.clone())]), changed(1)]);
+            assert_eq!(count_of(&fake, "update \"job_batches\""), 0, "{}", column);
+            assert_eq!(count_of(&fake, "\"failed_at\" = $5, \"error\" = $6 where \"id\" in"), usize::from(is_kept));
+        }
+        let fake = FakeDriver::new(Dialect::Postgres);
+        fake.reply(batch_row(vec![(column, value)]));
+        let state = on_store(&fake, |store, _| async move { store.batch(batch_id(1)).await.unwrap() });
+        assert_eq!(state, None, "{}", column);
+    }
+}
+
+/// The batch would count such a job twice, and nobody knows which one it is.
+fn job_of_another_push() {
+    let fake = FakeDriver::new(Dialect::Postgres);
+    [batch_row(Vec::new()), changed(0), changed(1)].into_iter().for_each(|reply| fake.reply(reply));
+    let member = |number: u8| NewJob { batch: Some(batch_id(1)), ..job(number) };
+    let push = push_of([member(1), member(2)]);
+    let error = on_store(&fake, |store, _| async move { store.push(&push, at(0)).await.unwrap_err() });
+    assert_eq!(error.log_text(), "a job for a batch was dispatched by somebody else at the same moment");
+    assert_eq!((count_of(&fake, "update \"job_batches\""), count_of(&fake, "rollback")), (0, 1));
+}
+
+/// The text of what follows counts in the size of a statement as a payload does.
+fn large_followers() {
+    let fake = FakeDriver::new(Dialect::Postgres);
+    (0..3).for_each(|_| fake.reply(changed(1)));
+    let large = |number: u8| {
+        let next = Follower { payload: "x".repeat(4 << 20), ..follower(number + 100) };
+        NewJob { followers: Followers { next: vec![next], when_failed: Vec::new() }, ..job(number) }
+    };
+    let push = push_of([large(1), large(2), large(3)]);
+    on_store(&fake, |store, _| async move { store.push(&push, at(0)).await.unwrap() });
+    assert_eq!(count_of(&fake, "insert into"), 3);
+}
