@@ -1,4 +1,467 @@
-//! The stores and the connections against a real server, which `scripts/check-redis.sh` starts and gives the program the
-//! network of, so that it listens on the loopback interface at the port 6379.
+//! The stores and the connections against a real server, which `scripts/check-redis.sh` starts. The program runs in the
+//! network of that server, so it finds it on the loopback interface at the port 6379.
+//!
+//! The program has the server alone. The cases run one after the other, each behind a prefix of its own, and one that
+//! changes the server for all sets it back.
 
-pub fn run() {}
+use std::future::Future;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use beasync::{join, Handle};
+use rattlebell__rattlevel_app::{
+    Background, Cache, Counters, EndedSpan, Held, Limit, Locks, RateLimiter, SpanKind, Tracer, Value,
+};
+use rattlebell__rattlevel_http::{Error, Result};
+use rattlebell__rattlevel_redis::rattlebell__redis_async::commands::{blpop, exists, get, publish, rpush, set, Wait};
+use rattlebell__rattlevel_redis::rattlebell__redis_async::{
+    Client, Command, Deadlines, FromReply, Request, Settings, SubscriberEvent,
+};
+use rattlebell__rattlevel_redis::{
+    beasync_connector, beasync_sockets, ConnectionConfig, Redis, RedisConfig, RedisFault, RedisLocks, RedisStore,
+};
+
+use crate::stores::{hold_cache_store, hold_lock_store};
+use crate::support::{
+    application, hour, replies_of, soon, until_async, with_background, with_spans, Output, Steps,
+};
+
+beasync_sockets!(Stream);
+beasync_connector!(Connecting, Stream);
+
+pub fn run() {
+    shared_promises();
+    with_server(cut_between_calls);
+    with_server(cut_during_a_call);
+    with_server(full);
+    with_server(late);
+    with_server(beside_a_wait);
+    with_server(two_applications);
+    with_server(throws_out_keys);
+    with_server(users);
+    with_server(database);
+    with_server(spans);
+    with_server(closed);
+}
+
+fn settings() -> Settings {
+    Settings::new("127.0.0.1", 6379)
+}
+
+fn config(prefix: &str) -> RedisConfig {
+    RedisConfig::new(ConnectionConfig::new(settings()).with_prefix(prefix))
+}
+
+type Spans = Arc<Mutex<Vec<EndedSpan>>>;
+
+/// The `Tracer` of an application, which outlives it, and the list its spans go to.
+fn take_tracer() -> (Tracer, Spans) {
+    let slot = Arc::new(Mutex::new(None));
+    let filled = slot.clone();
+    let (application, spans) = with_spans(application(&Output::new(), |_| {}));
+    let application = application.on_start(move |tracer: Tracer| {
+        *filled.lock().unwrap() = Some(tracer);
+        async { Ok(()) }
+    });
+    replies_of(application, Vec::new());
+    let tracer = slot.lock().unwrap().take().unwrap();
+    (tracer, spans)
+}
+
+/// What a case works with.
+struct Bench {
+    handle: Handle,
+    background: Background,
+    /// What the caches log.
+    output: Output,
+    tracer: Tracer,
+    spans: Spans,
+    /// A client beside the connection under test, which changes the server.
+    admin: Client,
+}
+
+fn with_server<F: Future<Output = ()>, T: FnOnce(Bench) -> F>(case: T) {
+    let (tracer, spans) = take_tracer();
+    let output = Output::new();
+    with_background(&output, |handle, background| {
+        let admin = Client::new(&handle, Connecting, settings());
+        case(Bench { handle, background, output: output.clone(), tracer, spans, admin })
+    });
+}
+
+impl Bench {
+    async fn open(&self, config: RedisConfig) -> Redis {
+        let opening = Redis::open(&self.handle, Connecting, &config, self.tracer.clone());
+        soon(&self.handle, "the connections", opening).await.unwrap()
+    }
+
+    fn cache(&self, redis: &Redis) -> Cache {
+        Cache::new(RedisStore::new(redis.clone()), self.background.clone())
+    }
+
+    async fn locks(&self, redis: &Redis) -> Locks {
+        Locks::new(RedisLocks::open(redis.clone()).await.unwrap(), self.handle.clone())
+    }
+
+    /// Sends the words of the line to the server as one command.
+    async fn send<T: FromReply>(&self, line: &str) -> T {
+        let mut words = line.split(' ');
+        let command = Command::new(words.next().unwrap());
+        let command = words.fold(command, |command, word| command.arg(word.as_bytes()));
+        self.admin.run(Request::new(command)).await.unwrap()
+    }
+
+    /// Ends every connection but the one that asks for it.
+    async fn cut(&self) {
+        self.send::<u64>("CLIENT KILL TYPE normal").await;
+    }
+
+    /// Has the server hold back each write and each script for longer than any test waits. It holds back nothing that
+    /// `admin` sends.
+    async fn hold_back(&self) {
+        self.send::<()>("CLIENT PAUSE 60000 WRITE").await;
+    }
+
+    async fn let_go(&self) {
+        self.send::<()>("CLIENT UNPAUSE").await;
+    }
+
+    /// Waits until the server has a call that it holds back, or one that waits by itself.
+    async fn wait_for_a_held_call(&self) {
+        let is_held = || async { self.send::<String>("CLIENT LIST").await.contains(" flags=b") };
+        until_async(&self.handle, "a call that the server holds back", is_held).await;
+    }
+
+    /// Ends the connection of the call that the server holds back, and lets the next ones through.
+    async fn cut_the_held_call(&self) {
+        self.wait_for_a_held_call().await;
+        self.cut().await;
+        self.let_go().await;
+    }
+}
+
+async fn number_of(counters: &Counters, key: &str) -> i64 {
+    counters.look(key).await.unwrap().map_or(0, Held::into_value)
+}
+
+/// Holds one addition of 1 to its outcome: an answer stands for exactly one, and an `Err` for one at most.
+async fn check_addition(bench: &Bench, counters: &Counters, before: i64, outcome: Result<Held<i64>>) -> i64 {
+    // The cut may meet a connection that is about to open, and the client then pauses before it opens the next one.
+    until_async(&bench.handle, "the next connection", || async { counters.look("k").await.is_ok() }).await;
+    let after = number_of(counters, "k").await;
+    match outcome {
+        Ok(sum) => assert_eq!((*sum.value(), after), (before + 1, before + 1)),
+        Err(_) => assert!(after == before || after == before + 1, "{} after {}", after, before),
+    }
+    after
+}
+
+/// Holds the error of a store to its text: it names the connection, and nothing the store was asked with.
+fn check_detail(error: &Error, unwanted: &[&str]) {
+    let detail = error.detail().unwrap();
+    assert!(detail.contains("`default`"), "{}", detail);
+    for text in unwanted {
+        assert!(!detail.contains(text), "{}", detail);
+    }
+}
+
+/// The promises that every store holds, each case behind a prefix of its own.
+fn shared_promises() {
+    let (tracer, _) = take_tracer();
+    let count = AtomicUsize::new(0);
+    let new_prefix = || format!("shared-{}:", count.fetch_add(1, Ordering::SeqCst));
+    hold_cache_store(|handle| open_store(handle, tracer.clone(), new_prefix()));
+    hold_lock_store(|handle| open_locks(handle, tracer.clone(), new_prefix()));
+}
+
+async fn open_store(handle: Handle, tracer: Tracer, prefix: String) -> RedisStore {
+    RedisStore::new(Redis::open(&handle, Connecting, &config(&prefix), tracer).await.unwrap())
+}
+
+async fn open_locks(handle: Handle, tracer: Tracer, prefix: String) -> RedisLocks {
+    RedisLocks::open(Redis::open(&handle, Connecting, &config(&prefix), tracer).await.unwrap()).await.unwrap()
+}
+
+async fn cut_between_calls(bench: Bench) {
+    let cache = bench.cache(&bench.open(config("cut:")).await);
+    for number in 0..20u8 {
+        cache.put("k", &number, hour()).await.unwrap();
+        bench.cut().await;
+        assert_eq!(cache.get::<u8>("k").await.unwrap(), Some(number));
+        bench.cut().await;
+        // A write that goes out before the client has seen the end is an `Err`, since it never goes out twice.
+        if cache.put("k", &number, hour()).await.is_err() {
+            cache.put("k", &number, hour()).await.unwrap();
+        }
+    }
+    let counters = cache.counters("visits");
+    let mut number = 0;
+    for _ in 0..20 {
+        let (outcome, _) = join(counters.add("k", 1, hour()), bench.cut()).await;
+        number = check_addition(&bench, &counters, number, outcome).await;
+    }
+    // The connection is whole again, so the next one counts.
+    assert_eq!(*counters.add("k", 1, hour()).await.unwrap().value(), number + 1);
+}
+
+/// A read goes out again, and an addition, which may have run, does not.
+async fn cut_during_a_call(bench: Bench) {
+    let cache = bench.cache(&bench.open(config("held:")).await);
+    let counters = cache.counters("visits");
+    cache.put("k", &7u8, hour()).await.unwrap();
+    bench.hold_back().await;
+    let reading = join(cache.get::<u8>("k"), bench.cut_the_held_call());
+    let (value, _) = soon(&bench.handle, "the read", reading).await;
+    assert_eq!(value.unwrap(), Some(7));
+
+    bench.hold_back().await;
+    let adding = join(counters.add("k", 1, hour()), bench.cut_the_held_call());
+    let (outcome, _) = soon(&bench.handle, "the addition", adding).await;
+    check_addition(&bench, &counters, 0, outcome).await;
+}
+
+/// A server without room for one more byte still reads, and an application over it goes on where it can.
+async fn full(bench: Bench) {
+    let cache = bench.cache(&bench.open(config("full:")).await);
+    let (counters, limiter) = (cache.counters("visits"), RateLimiter::new(cache.clone()));
+    let limits = [Limit::new("login", 5, hour()).by("secret-client")];
+    cache.put("kept", &1u8, hour()).await.unwrap();
+    counters.add("k", 41, hour()).await.unwrap();
+
+    bench.send::<()>("CONFIG SET maxmemory 1").await;
+    let refused = [
+        cache.put("secret-key", &"secret-value", hour()).await.err(),
+        counters.add("k", 4711, hour()).await.err(),
+        counters.add("secret-key", 4711, hour()).await.err(),
+        limiter.take(&limits).await.err(),
+    ];
+    for error in refused {
+        check_detail(&error.unwrap(), &["secret", "4711", "full:", "visits"]);
+    }
+    assert_eq!(cache.get::<u8>("kept").await.unwrap(), Some(1));
+    assert_eq!(number_of(&counters, "k").await, 41);
+    let made = cache.get_or_make("secret-key", hour(), async { Ok("secret-value".to_string()) }).await;
+    assert_eq!(made.unwrap(), "secret-value");
+    let log = bench.output.text();
+    assert!(log.contains("the cache cannot be written") && !log.contains("secret"), "{}", log);
+
+    bench.send::<()>("CONFIG SET maxmemory 0").await;
+    cache.put("kept", &2u8, hour()).await.unwrap();
+    assert_eq!(*counters.add("k", 1, hour()).await.unwrap().value(), 42);
+    assert!(!limiter.take(&limits).await.unwrap().is_exceeded());
+}
+
+/// The server holds its answers back for longer than `soon` waits, so each `Err` comes by the deadline alone.
+async fn late(bench: Bench) {
+    let deadlines = Deadlines { answer: Duration::from_millis(200), ..Deadlines::default() };
+    let config = config("late:").with_settings(move |_, settings| settings.with_deadlines(deadlines));
+    let cache = bench.cache(&bench.open(config).await);
+    // The short deadline holds here too, and a machine may stand still for as long.
+    let is_kept = || async { cache.put("k", &1u8, hour()).await.is_ok() };
+    until_async(&bench.handle, "a write in time", is_kept).await;
+
+    bench.hold_back().await;
+    let writing = soon(&bench.handle, "the late write", cache.put("secret-key", &1u8, hour())).await;
+    check_detail(&writing.unwrap_err(), &["secret"]);
+    let reading = soon(&bench.handle, "the late read", cache.get::<u8>("secret-key")).await;
+    check_detail(&reading.unwrap_err(), &["secret"]);
+    bench.let_go().await;
+
+    let is_read = || async { matches!(cache.get::<u8>("k").await, Ok(Some(1))) };
+    until_async(&bench.handle, "a read after the pause", is_read).await;
+    until_async(&bench.handle, "a write after the pause", is_kept).await;
+}
+
+/// The wait ends by what comes after the work of the store alone, so a store that it held up would never get there.
+async fn beside_a_wait(bench: Bench) {
+    let redis = bench.open(config("wait:")).await;
+    let (cache, client, steps) = (bench.cache(&redis), redis.client(), Steps::new());
+    let (queue, channel) = (redis.key("jobs"), redis.key("news"));
+    let subscriber = client.subscriber();
+    soon(&bench.handle, "the subscription", subscriber.subscribe(&[&channel])).await.unwrap();
+
+    let popping = async {
+        let popped = client.run(blpop(&[&queue], Wait::Milliseconds(60_000))).await;
+        steps.add("popped");
+        popped
+    };
+    let listening = async {
+        let event = subscriber.next().await;
+        steps.add("heard");
+        event
+    };
+    let working = async {
+        bench.wait_for_a_held_call().await;
+        for number in 0..20u8 {
+            cache.put("k", &number, hour()).await.unwrap();
+            assert_eq!(cache.get::<u8>("k").await.unwrap(), Some(number));
+        }
+        steps.add("stored");
+        client.run(publish(&channel, b"some news")).await.unwrap();
+        client.run(rpush(&queue, &[b"a job"])).await.unwrap();
+    };
+    let all = join(join(popping, listening), working);
+    let ((popped, event), _) = soon(&bench.handle, "the job and the message", all).await;
+    assert_eq!(popped.unwrap().unwrap().value, b"a job");
+    match event {
+        Some(SubscriberEvent::Message(message)) => assert_eq!(message.payload, b"some news"),
+        _ => panic!("the subscriber hears no message"),
+    }
+    assert!(steps.text().starts_with("stored "), "{}", steps.text());
+}
+
+async fn two_applications(bench: Bench) {
+    keep_apart(&bench, "one:", "two:").await;
+    // Read as a pattern, the first prefix would match each key of the second application.
+    keep_apart(&bench, "a*?[b]\\:", "axyb:").await;
+}
+
+/// Holds what the first of two applications in one database clears to its own values.
+async fn keep_apart(bench: &Bench, prefix: &str, other_prefix: &str) {
+    let applications = [bench.open(config(prefix)).await, bench.open(config(other_prefix)).await];
+    let caches = applications.each_ref().map(|redis| bench.cache(redis));
+    let locks = [bench.locks(&applications[0]).await, bench.locks(&applications[1]).await];
+    // The key of a value, had it no prefix.
+    bench.admin.run(set(b"value:k", b"bare")).await.unwrap();
+    for (number, (cache, locks)) in (1i64..).zip(caches.iter().zip(&locks)) {
+        assert_eq!(cache.get::<i64>("k").await.unwrap(), None);
+        cache.put("k", &number, hour()).await.unwrap();
+        assert_eq!(*cache.counters("visits").add("k", number, hour()).await.unwrap().value(), number);
+        assert!(locks.take("report", hour()).await.unwrap().is_some());
+    }
+    caches[0].clear().await.unwrap();
+    assert_eq!(caches[0].get::<i64>("k").await.unwrap(), None);
+    assert_eq!(caches[1].get::<i64>("k").await.unwrap(), Some(2));
+    for (number, (cache, locks)) in (1i64..).zip(caches.iter().zip(&locks)) {
+        assert_eq!(number_of(&cache.counters("visits"), "k").await, number);
+        assert!(locks.take("report", hour()).await.unwrap().is_none());
+    }
+    let bare: Option<String> = bench.admin.run(get(b"value:k")).await.unwrap();
+    assert_eq!(bare.as_deref(), Some("bare"));
+}
+
+async fn throws_out_keys(bench: Bench) {
+    let redis = bench.open(config("evicts:")).await;
+    bench.send::<()>("CONFIG SET maxmemory-policy allkeys-lru").await;
+    let fault = RedisLocks::open(redis.clone()).await.err().unwrap();
+    let text = fault.to_string();
+    assert!(text.contains("`default`") && text.contains("allkeys-lru"), "{}", text);
+    match fault {
+        RedisFault::Evicts { name, policy } => assert_eq!((&*name, &*policy), ("default", "allkeys-lru")),
+        _ => panic!("another fault: {}", text),
+    }
+    let unchecked = Locks::new(RedisLocks::unchecked(redis.clone()), bench.handle.clone());
+    assert!(unchecked.take("report", hour()).await.unwrap().is_some());
+    bench.send::<()>("CONFIG SET maxmemory-policy noeviction").await;
+    assert!(RedisLocks::open(redis).await.is_ok());
+}
+
+/// A user without the right to `INFO`, and one whom the server does not know.
+async fn users(bench: Bench) {
+    bench.send::<()>("ACL SETUSER limited on >limited-password ~* &* +@all -info").await;
+    let limited = settings().with_user("limited", "limited-password");
+    let redis = bench.open(RedisConfig::new(ConnectionConfig::new(limited))).await;
+    match RedisLocks::open(redis).await.err().unwrap() {
+        RedisFault::Untold { name, .. } => assert_eq!(name, "default"),
+        fault => panic!("another fault: {}", fault),
+    }
+    assert_eq!(bench.send::<u64>("ACL DELUSER limited").await, 1);
+
+    let unknown = settings().with_user("secret-user", "secret-password");
+    let config = RedisConfig::new(ConnectionConfig::new(unknown));
+    let opening = Redis::open(&bench.handle, Connecting, &config, bench.tracer.clone());
+    let faults = soon(&bench.handle, "the refusal", opening).await.err().unwrap();
+    assert!(matches!(faults.faults(), [RedisFault::Unopened { name, .. }] if name == "default"));
+    for text in [faults.to_string(), format!("{:?}", faults)] {
+        assert!(text.contains("`default`") && !text.contains("secret"), "{}", text);
+    }
+}
+
+async fn database(bench: Bench) {
+    let third = ConnectionConfig::new(settings().with_database(3)).with_prefix("database:");
+    let redis = bench.open(RedisConfig::new(third)).await;
+    bench.cache(&redis).put("k", &1u8, hour()).await.unwrap();
+    let key = redis.key("value:k");
+    let beside = Client::new(&bench.handle, Connecting, settings().with_database(3));
+    assert_eq!(beside.run(exists(&[&key])).await.unwrap(), 1);
+    assert_eq!(bench.admin.run(exists(&[&key])).await.unwrap(), 0);
+}
+
+/// Holds the spans since the last look to the names, in the order of the alphabet and each once, and to what they tell.
+fn check_spans(bench: &Bench, connection: &str, expected: &[&str]) {
+    let spans = std::mem::take(&mut *bench.spans.lock().unwrap());
+    let mut names: Vec<&str> = spans.iter().map(|span| span.span().name()).collect();
+    names.sort();
+    names.dedup();
+    assert_eq!(names, expected);
+    for ended in &spans {
+        let span = ended.span();
+        assert_eq!(span.kind(), SpanKind::Client);
+        assert_eq!(span.attributes().get("db.system.name"), Some(&Value::from("redis")));
+        assert_eq!(span.attributes().get("db.client.connection.pool.name"), Some(&Value::from(connection)));
+        assert!(!format!("{:?}", ended).contains("secret"));
+    }
+}
+
+async fn spans(bench: Bench) {
+    let further = ConnectionConfig::new(settings()).with_prefix("secret-locks:");
+    let redis = bench.open(config("secret-cache:").with("further", further)).await;
+    let (cache, locks) = (bench.cache(&redis), bench.locks(&redis.connection("further").unwrap()).await);
+    bench.spans.lock().unwrap().clear();
+
+    for is_cleared in [false, true] {
+        cache.put("secret-key", &"secret-value", hour()).await.unwrap();
+        check_spans(&bench, "default", &["SET"]);
+        if is_cleared {
+            cache.clear().await.unwrap();
+            check_spans(&bench, "default", &["SCAN", "UNLINK"]);
+        } else {
+            assert!(cache.remove("secret-key").await.unwrap());
+            check_spans(&bench, "default", &["UNLINK"]);
+        }
+        assert_eq!(cache.get::<String>("secret-key").await.unwrap(), None);
+        check_spans(&bench, "default", &["EVALSHA read"]);
+    }
+    cache.counters("secret-name").add("secret-key", 1, hour()).await.unwrap();
+    check_spans(&bench, "default", &["EVALSHA count"]);
+
+    let mut lock = locks.take("secret-lock", hour()).await.unwrap().unwrap();
+    check_spans(&bench, "further", &["SET"]);
+    assert!(lock.extend(hour()).await.unwrap());
+    check_spans(&bench, "further", &["EVALSHA extend"]);
+    assert!(lock.release().await.unwrap());
+    check_spans(&bench, "further", &["EVALSHA unlock"]);
+}
+
+async fn closed(bench: Bench) {
+    let redis = bench.open(config("closed:")).await;
+    let (cache, locks, steps) = (bench.cache(&redis), bench.locks(&redis).await, Steps::new());
+    cache.put("k", &1u8, hour()).await.unwrap();
+
+    bench.hold_back().await;
+    let calling = async {
+        let value = cache.get::<u8>("k").await;
+        steps.add("answered");
+        value
+    };
+    let closing = async {
+        redis.close().await.unwrap();
+        steps.add("closed");
+    };
+    // The close has begun when the server lets the call go, since `join` polls it first.
+    let ending = async {
+        bench.wait_for_a_held_call().await;
+        join(closing, bench.let_go()).await;
+    };
+    let (value, _) = soon(&bench.handle, "the end of the connection", join(calling, ending)).await;
+    assert_eq!(value.unwrap(), Some(1));
+    assert_eq!(steps.text(), "answered closed");
+
+    check_detail(&cache.get::<u8>("k").await.unwrap_err(), &[]);
+    assert!(cache.put("k", &1u8, hour()).await.is_err());
+    assert!(cache.remove("k").await.is_err());
+    assert!(cache.clear().await.is_err());
+    assert!(cache.counters("visits").add("k", 1, hour()).await.is_err());
+    assert!(locks.take("report", hour()).await.is_err());
+}
