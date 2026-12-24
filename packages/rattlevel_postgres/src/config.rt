@@ -3,9 +3,9 @@
 //! Which server an application speaks to and as whom, read from its variables.
 
 use rattlebell__postgres_async::{Config, RootsSource, TlsMode};
-use rattlebell__rattlevel_app::{config, ConfigErrors, Env, FieldReader, FromEnv, VariableFault};
+use rattlebell__rattlevel_app::{config, ConfigErrors, Env, FieldReader, FromEnv, Secret, VariableFault};
 use rattlebell__rattlevel_database::server::{
-    has_parameter, LoginParts, ServerAddress, ServerLogin, ServerVariables, TlsChoice,
+    has_parameter, LoginParts, ServerAddress, ServerLogin, Servers, TlsChoice,
 };
 use rattlebell__rattlevel_database::Limits;
 
@@ -31,9 +31,7 @@ const OPTIONS: &str = "options";
 /// It holds the password, so it has no `Debug` and no comparison.
 #[derive(Clone)]
 pub struct PostgresConfig {
-    pub(crate) server: Config,
-    pub(crate) readers: Vec<ServerAddress>,
-    pub(crate) limits: Limits,
+    pub(crate) servers: Servers<Login>,
 }
 
 impl PostgresConfig {
@@ -44,25 +42,24 @@ impl PostgresConfig {
     /// - A time zone goes among its parameters as `TimeZone`. One within its `options` counts for nothing.
     /// - Its `Deadlines::call` counts for nothing, since `ConnectionSettings::deadline` holds in its place.
     pub fn new(server: Config) -> PostgresConfig {
-        PostgresConfig { server, readers: Vec::new(), limits: Limits::default() }
+        PostgresConfig { servers: Servers::new(Login(server)) }
     }
 
     /// Adds a server that is only read, such as a replica. The login and all else are those of the first one.
-    pub fn reader(mut self, host: impl Into<String>, port: u16) -> PostgresConfig {
-        self.readers.push(ServerAddress::new(host, port));
-        self
+    pub fn reader(self, host: impl Into<String>, port: u16) -> PostgresConfig {
+        PostgresConfig { servers: self.servers.reader(host, port) }
     }
 
     /// How many connections the pool of each server keeps, and for how long.
-    pub fn limits(mut self, limits: Limits) -> PostgresConfig {
-        self.limits = limits;
-        self
+    pub fn limits(self, limits: Limits) -> PostgresConfig {
+        PostgresConfig { servers: self.servers.limits(limits) }
     }
 
     /// The configuration of the client for the server that is written to, such as for a connection of its own that
     /// listens to NOTIFY. It asks for TLS and for UTC wherever the connections of `rattlevel_database` do.
     pub fn server(&self) -> Config {
-        complete(self.server.clone())
+        let Login(server) = self.servers.login();
+        complete(server.clone())
     }
 }
 
@@ -70,86 +67,89 @@ impl FromEnv for PostgresConfig {
     fn from_env(env: &Env) -> Result<PostgresConfig, ConfigErrors> {
         let env = env.prefixed(PREFIX);
         let mut reader = FieldReader::new(&env);
-        let shared = reader.keep(ServerVariables::<Login>::from_env(&env));
+        let servers = reader.keep(Servers::<Login>::from_env(&env));
         let mut session = Vec::new();
         for (setting, key) in session_settings() {
             session.extend(reader.read_optional(key).map(|text: String| (setting.to_string(), text)));
         }
-        reader.finish(shared.map(|shared| PostgresConfig::from_variables(&shared, session)))
-    }
-}
-
-impl PostgresConfig {
-    /// The configuration of the variables, with the settings of a session that they say.
-    fn from_variables(shared: &ServerVariables<Login>, session: Vec<(String, String)>) -> PostgresConfig {
-        let mut server = shared.login().server.clone();
-        if let Some(password) = shared.password() {
-            server.password = Some(password.expose().as_bytes().to_vec());
-        }
-        if let Some(choice) = shared.tls() {
-            server.tls_mode = match choice {
-                TlsChoice::Require => TlsMode::Require,
-                TlsChoice::Disable => TlsMode::Disable,
-            };
-        }
-        if let Some(path) = shared.roots() {
-            server.roots = RootsSource::File(path.to_string());
-        }
-        server.parameters.extend(session);
-        if let Some(count) = shared.prepared_statements() {
-            server.cached_statements = count;
-        }
-        PostgresConfig { server, readers: shared.readers().to_vec(), limits: shared.limits() }
+        reader.finish(servers.map(|mut servers| {
+            servers.login_mut().0.parameters.extend(session);
+            PostgresConfig { servers }
+        }))
     }
 }
 
 config! {
     /// A login by its parts needs nothing more.
-    struct NothingBeside {}
+    pub(crate) struct NothingBeside {}
 }
 
-/// The server and the login.
-struct Login {
-    server: Config,
-    /// Whether the URL names the authorities to trust. `server` does not tell it of those of the system, its default.
-    has_roots: bool,
-}
+/// The server and the login, as the client takes them.
+#[derive(Clone)]
+pub(crate) struct Login(pub(crate) Config);
 
 impl ServerLogin for Login {
     type Beside = NothingBeside;
 
     fn from_url(url: &str) -> Result<Login, String> {
-        let server = Config::from_url(url).map_err(|error| error.to_string())?;
-        Ok(Login { server, has_roots: has_parameter(url, "sslrootcert") })
+        Config::from_url(url).map(Login).map_err(|error| error.to_string())
     }
 
     fn from_parts(parts: LoginParts, _beside: NothingBeside) -> Login {
         let mut server = Config::new(parts.host(), parts.user());
         server.port = parts.port().unwrap_or(server.port);
         server.database = Some(parts.name().to_string());
-        Login { server, has_roots: false }
+        Login(server)
     }
 
-    fn said(&self) -> Vec<&'static str> {
-        let said = [
-            ("PASSWORD", self.server.password.is_some()),
-            ("TLS", !is_left_open(self.server.tls_mode)),
-            ("TLS_ROOTS", self.has_roots),
-            ("APPLICATION_NAME", self.server.parameters.iter().any(|(name, _)| name == APPLICATION_NAME)),
-        ];
-        said.into_iter().filter(|(_, is_said)| *is_said).map(|(key, _)| key).collect()
+    fn said(&self, url: &str) -> Vec<(&'static str, bool)> {
+        let Login(server) = self;
+        vec![
+            ("PASSWORD", server.password.is_some()),
+            ("TLS", !is_left_open(server.tls_mode)),
+            // The client does not tell a file of the URL from the authorities of the system, its default.
+            ("TLS_ROOTS", has_parameter(url, "sslrootcert")),
+            ("APPLICATION_NAME", server.parameters.iter().any(|(name, _)| name == APPLICATION_NAME)),
+        ]
     }
 
     /// Each setting that hides in its `options` though a variable is there for it.
-    fn find_faults(&self, env: &Env) -> Vec<VariableFault> {
+    fn find_faults(&self, _url: &str, env: &Env) -> Vec<VariableFault> {
         let hidden = session_settings().into_iter().filter(|(setting, _)| {
-            self.server.parameters.iter().any(|(name, text)| name == OPTIONS && names_setting(text, setting))
+            self.0.parameters.iter().any(|(name, text)| name == OPTIONS && names_setting(text, setting))
         });
         hidden
             .map(|(setting, key)| {
                 env.misfit("URL", format!("its options name {}, which {} sets", setting, env.name(key)))
             })
             .collect()
+    }
+
+    fn set_password(&mut self, password: &Secret<String>) {
+        self.0.password = Some(password.expose().as_bytes().to_vec());
+    }
+
+    fn set_tls(&mut self, choice: TlsChoice) {
+        self.0.tls_mode = match choice {
+            TlsChoice::Require => TlsMode::Require,
+            TlsChoice::Disable => TlsMode::Disable,
+        };
+    }
+
+    fn set_roots(&mut self, path: String) {
+        self.0.roots = RootsSource::File(path);
+    }
+
+    fn set_prepared_statements(&mut self, count: usize) {
+        self.0.cached_statements = count;
+    }
+
+    fn set_address(&mut self, address: &ServerAddress) {
+        let Login(server) = self;
+        server.host = address.host().to_string();
+        // It would go before the host.
+        server.address = None;
+        server.port = address.port().unwrap_or(server.port);
     }
 }
 

@@ -1,12 +1,20 @@
-//! `ServerVariables`: what the variables say of a server, and every fault of them at once, over a login of the test.
+//! `Servers`: what the variables say of them, every fault of the variables at once, and the login by which each server
+//! is opened, over a login of the test.
 
-use rattlebell__rattlevel_app::{config, Env, FromEnv, VariableFault};
+use std::sync::Mutex;
+
+use beasync::join;
+use rattlebell__rattlevel_app::{config, Env, FromEnv, Secret, VariableFault};
 use rattlebell__rattlevel_database::server::{
-    has_parameter, is_own_machine, LoginParts, ServerAddress, ServerLogin, ServerVariables, TlsChoice,
+    has_parameter, is_own_machine, LoginParts, ServerAddress, ServerLogin, Servers, TlsChoice,
 };
-use rattlebell__rattlevel_database::Limits;
+use rattlebell__rattlevel_database::{DatabaseSettings, Databases, FakeDriver, Limits};
+use rattlebell__rattlevel_query::Dialect;
 
+use crate::database_tests::raw;
 use crate::lawful::holds_laws;
+use crate::rattlevel_database::support::{calls, changed};
+use crate::support::{with_runtime, Output};
 
 const URL: (&str, &str) = ("DATABASE_URL", "test://db?user=shop");
 
@@ -24,6 +32,8 @@ pub fn run() {
     faults_at_once();
     names_of_hosts();
     addresses_of_readers();
+    without_variables();
+    limits_of_the_pool();
     own_machine();
     names_of_parameters();
     laws();
@@ -35,11 +45,29 @@ config! {
     }
 }
 
-/// The login of a server that there is none of.
-enum TestLogin {
+/// The login of a server that there is none of, with what was set on it.
+#[derive(Clone)]
+struct TestLogin {
+    origin: Origin,
+    password: Option<String>,
+    tls: Option<TlsChoice>,
+    roots: Option<String>,
+    prepared_statements: Option<usize>,
+    /// Where another server than that of the origin listens.
+    address: Option<ServerAddress>,
+}
+
+#[derive(Clone)]
+enum Origin {
     /// `test://` and anything behind it.
     Url(String),
     Parts(LoginParts, String),
+}
+
+impl TestLogin {
+    fn new(origin: Origin) -> TestLogin {
+        TestLogin { origin, password: None, tls: None, roots: None, prepared_statements: None, address: None }
+    }
 }
 
 impl ServerLogin for TestLogin {
@@ -49,60 +77,82 @@ impl ServerLogin for TestLogin {
         if !url.starts_with("test://") {
             return Err("no URL of a test".to_string());
         }
-        Ok(TestLogin::Url(url.to_string()))
+        Ok(TestLogin::new(Origin::Url(url.to_string())))
     }
 
     fn from_parts(parts: LoginParts, beside: Region) -> TestLogin {
-        TestLogin::Parts(parts, beside.region)
+        TestLogin::new(Origin::Parts(parts, beside.region))
     }
 
-    fn said(&self) -> Vec<&'static str> {
+    fn said(&self, url: &str) -> Vec<(&'static str, bool)> {
         let keys = [("PASSWORD", "password"), ("TLS", "tls"), ("REGION", "region")];
-        keys.into_iter().filter(|(_, name)| self.names(name)).map(|(key, _)| key).collect()
+        keys.into_iter().map(|(key, name)| (key, has_parameter(url, name))).collect()
     }
 
-    fn find_faults(&self, env: &Env) -> Vec<VariableFault> {
-        if self.names("zone") { vec![env.misfit("URL", "it names a zone")] } else { Vec::new() }
+    fn find_faults(&self, url: &str, env: &Env) -> Vec<VariableFault> {
+        if has_parameter(url, "zone") { vec![env.misfit("URL", "it names a zone")] } else { Vec::new() }
+    }
+
+    fn set_password(&mut self, password: &Secret<String>) {
+        self.password = Some(password.expose().clone());
+    }
+
+    fn set_tls(&mut self, choice: TlsChoice) {
+        self.tls = Some(choice);
+    }
+
+    fn set_roots(&mut self, path: String) {
+        self.roots = Some(path);
+    }
+
+    fn set_prepared_statements(&mut self, count: usize) {
+        self.prepared_statements = Some(count);
+    }
+
+    fn set_address(&mut self, address: &ServerAddress) {
+        self.address = Some(address.clone());
     }
 }
 
-impl TestLogin {
-    fn names(&self, name: &str) -> bool {
-        matches!(self, TestLogin::Url(url) if has_parameter(url, name))
-    }
-}
-
-fn read(pairs: &[(&str, &str)]) -> ServerVariables<TestLogin> {
-    match ServerVariables::from_env(&Env::of(pairs.to_vec()).prefixed("DATABASE")) {
-        Ok(variables) => variables,
+fn read(pairs: &[(&str, &str)]) -> Servers<TestLogin> {
+    match Servers::from_env(&Env::of(pairs.to_vec()).prefixed("DATABASE")) {
+        Ok(servers) => servers,
         Err(errors) => panic!("{}", errors),
     }
+}
+
+/// The logins by which the servers are opened, in their order.
+fn opened(servers: &Servers<TestLogin>) -> Vec<TestLogin> {
+    let logins = Mutex::new(Vec::new());
+    servers.connection(|login| {
+        logins.lock().unwrap().push(login);
+        FakeDriver::new(Dialect::Postgres)
+    });
+    logins.into_inner().unwrap()
 }
 
 /// The faults, one on each line. None of them holds a value.
 fn faults(pairs: &[(&str, &str)]) -> Vec<String> {
     let env = Env::of(pairs.to_vec()).prefixed("DATABASE");
-    let text = ServerVariables::<TestLogin>::from_env(&env).err().unwrap().to_string();
+    let text = Servers::<TestLogin>::from_env(&env).err().unwrap().to_string();
     assert!(!text.contains("secret"), "{}", text);
     text.lines().map(str::to_string).collect()
 }
 
 fn by_url() {
-    let variables = read(&[URL]);
-    assert!(matches!(variables.login(), TestLogin::Url(url) if url == URL.1));
-    assert!(variables.password().is_none());
-    assert_eq!((variables.tls(), variables.roots()), (None, None));
-    assert_eq!(variables.prepared_statements(), None);
-    assert_eq!(variables.readers(), []);
-    assert_eq!(variables.limits().connections, Limits::default().connections);
+    let servers = read(&[URL]);
+    let login = servers.login();
+    assert!(matches!(&login.origin, Origin::Url(url) if url == URL.1));
+    assert_eq!((&login.password, login.tls, &login.roots, login.prepared_statements), (&None, None, &None, None));
+    assert_eq!(opened(&servers).len(), 1);
 }
 
 fn by_parts() {
-    let login = |pairs: &[(&str, &str)]| match read(pairs).login() {
-        TestLogin::Parts(parts, region) => {
+    let login = |pairs: &[(&str, &str)]| match &read(pairs).login().origin {
+        Origin::Parts(parts, region) => {
             format!("{} {:?} {} {} {}", parts.host(), parts.port(), parts.user(), parts.name(), region)
         }
-        TestLogin::Url(_) => panic!("a login by its parts"),
+        Origin::Url(_) => panic!("a login by its parts"),
     };
     assert_eq!(login(&PARTS), "db None shop orders north");
     assert_eq!(login(&[PARTS.as_slice(), &[("DATABASE_PORT", "6432")]].concat()), "db Some(6432) shop orders north");
@@ -110,6 +160,7 @@ fn by_parts() {
     assert_eq!(login(&[PARTS.as_slice(), &[("DATABASE_URL", "")]].concat()), "db None shop orders north");
 }
 
+/// Each server is opened with all that the variables say of a login, and each that is only read with its own address.
 fn beside_either() {
     let others = [
         ("DATABASE_PASSWORD", "p@:/ss"),
@@ -117,18 +168,20 @@ fn beside_either() {
         ("DATABASE_TLS_ROOTS", "/etc/roots.pem"),
         ("DATABASE_PREPARED_STATEMENTS", "0"),
         ("DATABASE_READ_HOSTS", "db-2"),
-        ("DATABASE_POOL_CONNECTIONS", "3"),
     ];
     for login in [[URL].as_slice(), &PARTS] {
-        let variables = read(&[login, &others].concat());
-        assert_eq!(variables.password().map(|password| password.expose().as_str()), Some("p@:/ss"));
-        assert_eq!(variables.tls(), Some(TlsChoice::Require));
-        assert_eq!(variables.roots(), Some("/etc/roots.pem"));
-        assert_eq!(variables.prepared_statements(), Some(0));
-        assert_eq!(variables.readers().len(), 1);
-        assert_eq!(variables.limits().connections, 3);
+        let logins = opened(&read(&[login, &others].concat()));
+        for login in &logins {
+            assert_eq!(login.password.as_deref(), Some("p@:/ss"));
+            assert_eq!(login.tls, Some(TlsChoice::Require));
+            assert_eq!(login.roots.as_deref(), Some("/etc/roots.pem"));
+            assert_eq!(login.prepared_statements, Some(0));
+        }
+        let hosts: Vec<Option<&str>> =
+            logins.iter().map(|login| login.address.as_ref().map(ServerAddress::host)).collect();
+        assert_eq!(hosts, [None, Some("db-2")]);
     }
-    assert_eq!(read(&[URL, ("DATABASE_TLS", "disable")]).tls(), Some(TlsChoice::Disable));
+    assert_eq!(read(&[URL, ("DATABASE_TLS", "disable")]).login().tls, Some(TlsChoice::Disable));
 }
 
 /// The one variable that is enough, and not each part of it.
@@ -204,10 +257,10 @@ fn faults_at_once() {
 }
 
 /// The variables with one of them changed or added.
-fn read_with(key: &str, text: &str) -> Option<ServerVariables<TestLogin>> {
+fn read_with(key: &str, text: &str) -> Option<Servers<TestLogin>> {
     let others = PARTS.into_iter().filter(|(other, _)| *other != key);
     let pairs: Vec<(&str, &str)> = others.chain([(key, text)]).collect();
-    ServerVariables::from_env(&Env::of(pairs).prefixed("DATABASE")).ok()
+    Servers::from_env(&Env::of(pairs).prefixed("DATABASE")).ok()
 }
 
 /// The folder of a Unix socket is no host, and neither is one with its port behind it.
@@ -229,13 +282,48 @@ fn addresses_of_readers() {
         ("10.0.0.1:1", &[("10.0.0.1", Some(1))]),
     ];
     for (hosts, due) in cases {
-        let variables = read_with("DATABASE_READ_HOSTS", hosts).unwrap();
-        let readers: Vec<(&str, Option<u16>)> =
-            variables.readers().iter().map(|reader| (reader.host(), reader.port())).collect();
-        assert_eq!(readers, due, "{}", hosts);
+        let logins = opened(&read_with("DATABASE_READ_HOSTS", hosts).unwrap());
+        assert_eq!(addresses(&logins), due, "{}", hosts);
     }
     for hosts in [",", "db-2:", "db-2:0x1", "db-2:65536", ":5432", "[::1", "/run:1"] {
         assert!(read_with("DATABASE_READ_HOSTS", hosts).is_none(), "{}", hosts);
+    }
+}
+
+/// Where the servers listen that are only read.
+fn addresses(logins: &[TestLogin]) -> Vec<(&str, Option<u16>)> {
+    logins.iter().filter_map(|login| login.address.as_ref()).map(|address| (address.host(), address.port())).collect()
+}
+
+/// A program adds to what the variables say, or says all of it by itself.
+fn without_variables() {
+    let own = || Servers::new(TestLogin::new(Origin::Url("test://own".to_string())));
+    let logins = opened(&own().reader("db-2", 1).reader("db-3", 2));
+    assert_eq!(addresses(&logins), [("db-2", Some(1)), ("db-3", Some(2))]);
+    let mut servers = read(&[URL, ("DATABASE_READ_HOSTS", "db-2")]).reader("db-3", 1);
+    servers.login_mut().roots = Some("/etc/own.pem".to_string());
+    let logins = opened(&servers);
+    assert_eq!(addresses(&logins), [("db-2", None), ("db-3", Some(1))]);
+    assert!(logins.iter().all(|login| login.roots.as_deref() == Some("/etc/own.pem")));
+}
+
+/// A pool of one lets the second call wait for the first connection, where the default would open another one.
+fn limits_of_the_pool() {
+    let by_variable = read(&[URL, ("DATABASE_POOL_CONNECTIONS", "1")]);
+    let by_program = read(&[URL]).limits(Limits { connections: 1, ..Limits::default() });
+    for (servers, due) in [(by_variable, 1), (by_program, 1), (read(&[URL]), 2)] {
+        let driver = FakeDriver::new(Dialect::Postgres);
+        let settings = DatabaseSettings::new(servers.connection(|_| driver.clone()));
+        with_runtime(|handle| async move {
+            let databases = Databases::open(&handle, &Output::new().logger().log(), settings).unwrap();
+            let held = databases.database().hold().await.unwrap();
+            driver.reply(changed(1));
+            let second = databases.database();
+            // `join` asks for the second one before the drop.
+            join(second.run(&raw("a")), async { drop(held) }).await.0.unwrap();
+            databases.close().await;
+            assert_eq!(calls(&driver).iter().filter(|call| *call == "connect").count(), due);
+        });
     }
 }
 
@@ -270,9 +358,9 @@ fn laws() {
     let address = |host: &str| ServerAddress::new(host, 5432);
     assert!(holds_laws(&address("db-1"), &address("db-1"), &address("db-2")));
     assert!(holds_laws(&TlsChoice::Require, &TlsChoice::Require, &TlsChoice::Disable));
-    let parts = |host: &str| match read_with("DATABASE_HOST", host).unwrap().login() {
-        TestLogin::Parts(parts, _) => parts.clone(),
-        TestLogin::Url(_) => panic!("a login by its parts"),
+    let parts = |host: &str| match &read_with("DATABASE_HOST", host).unwrap().login().origin {
+        Origin::Parts(parts, _) => parts.clone(),
+        Origin::Url(_) => panic!("a login by its parts"),
     };
     assert!(holds_laws(&parts("db-1"), &parts("db-1"), &parts("db-2")));
 }
