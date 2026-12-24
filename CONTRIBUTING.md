@@ -238,6 +238,18 @@ leaves a crate undecided, and so fails, at forms that `bell build` takes. `rattl
   `SignedIn<Customer>` of `rattlevel_auth` does, and not the service that finds it.
 - **`include_str!` of a file that is no `.rt`**, such as a template beside the module: it "needs a UTF-8 file inside the
   folder of the crate's root", also where it stands there. Write the text into the module, or read the file at the start.
+- **A method without IO that carries a bound whose trait has an impl with IO**, such as a `filter` of a query beside a
+  bound on what the query loads: "the function around this uses" the method of that impl, "which may do any IO", though
+  `filter` calls none. Put such methods into an `impl` block without the bound, as the methods of `ModelQuery` in
+  `rattlevel_database` that only build stand apart from those that ask.
+- **A closure handed to `transaction` inside a provided generic method of a trait**: "compiler bug: the proof generated
+  for" the method "doesn't check, unless it needs a larger `--max-type-depth`". Let the method call a free `async fn`
+  that takes `begin`, and then `commit` or `roll_back`, as `models/model/write.rt` of `rattlevel_database` does with
+  `end_by`, which chooses between the two.
+- **An `async fn extract` in an impl over two type parameters that each name a model by an associated type**, such as
+  `P: PathModel` and `C: PathModel`: it stays undecided, and its log begins "compared part by part, the two types first
+  differ where one has `RattleDescriptions.Function.lasts_the_call`". Bound the parameters by the models themselves, as
+  `P: Model` and `C: Model`.
 
 Where the verified build takes a part in no form, leave the part out and say so in the README of the package. No rule is
 loosened for it.
