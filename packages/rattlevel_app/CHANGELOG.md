@@ -12,5 +12,5 @@ What changed for a user of `rattlebell__rattlevel_app` in each release, the newe
 - add the cache, locks, and work that goes on after the response (#14)
 - add the rate limit (#22)
 - add events and their listeners (#24)
-- let a section written by hand tell every fault at once
+- let a section written by hand tell every fault at once (#30)
 - let a service write spans (#36)
