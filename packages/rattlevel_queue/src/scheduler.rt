@@ -1,0 +1,270 @@
+#![dialect(Rust)]
+
+//! What runs the entries of a schedule at their times.
+
+use std::lang::rust::native::{Eq, Hash, Ord, PartialEq, PartialOrd};
+use std::sync::Arc;
+use std::time::Duration;
+
+use beasync::time::{sleep, timeout};
+use beasync::{race, Handle};
+use rattlebell__datetime::DateTime;
+use rattlebell__rattlevel_app::{
+    Background, Caller, Commands, Console, Locks, Log, ServiceWork, Stopping, Stopwatch, Tasks,
+};
+use rattlebell__rattlevel_http::{Error, Result};
+use rattlebell__serialize::Serialize;
+
+use crate::clock::later;
+use crate::dispatch::Dispatched;
+use crate::plan::{looked_until, rest_until_next, Planned};
+use crate::queue::Queue;
+use crate::schedule::{Act, Entry, Schedule};
+use crate::zone::show_in;
+
+/// What the lines of the schedule have as their target.
+const TARGET: &str = "schedule";
+
+/// How long nobody looks at the clock at most, which may be set meanwhile.
+const LONGEST_REST_SECS: u64 = 60;
+
+/// How long the entries that run get at the stop.
+const STOP_WITHIN_SECS: u64 = 30;
+
+/// How soon an entry without overlap may run again once the process that ran it is gone.
+const OVERLAP_LEASE_SECS: u64 = 60;
+
+/// How long a time counts as run, for a server whose clock is late.
+const RUN_ONCE_SECS: u64 = 3_600;
+
+/// Runs a schedule. A service, which an application makes by a factory:
+///
+/// ```
+/// async fn open_scheduler(queue: Queue, caller: Caller, handle: Handle, log: Log) -> Result<Scheduler> {
+///     Ok(Scheduler::open(schedule()?, queue, caller, handle, log)?)
+/// }
+/// ```
+///
+/// It reads the time from the clock of the queue, so one `TestClock` moves both. A clone is the same scheduler.
+#[derive(Clone)]
+pub struct Scheduler {
+    plan: Arc<Vec<Planned>>,
+    queue: Queue,
+    caller: Caller,
+    handle: Handle,
+    log: Log,
+}
+
+/// When an entry is due next.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
+pub struct Upcoming {
+    /// The name of the entry.
+    pub entry: String,
+    /// Its times, as an expression of cron.
+    pub times: String,
+    /// The next one by a clock in its zone, such as `2026-03-29T03:30:00+02:00`.
+    pub next: Option<String>,
+}
+
+/// What became of an entry at one of its times.
+enum Performed {
+    Ran,
+    Skipped(&'static str),
+}
+
+impl Scheduler {
+    /// The scheduler of the schedule, or every fault of its entries.
+    #[unconfined]
+    pub fn open(schedule: Schedule, queue: Queue, caller: Caller, handle: Handle, log: Log) -> Result<Scheduler> {
+        let plan = Arc::new(schedule.plan()?);
+        Ok(Scheduler { plan, queue, caller, handle, log: log.named(TARGET) })
+    }
+
+    /// Runs each entry at its times, until it is told to stop. Then no other one begins, and those that run get half a
+    /// minute.
+    ///
+    /// Each run is a task of its own, so a slow one holds up no other. One that fails is a line of the log, and comes
+    /// again at its next time.
+    #[unconfined]
+    pub async fn run(&self, stopping: &Stopping) -> Result<()> {
+        let mut now = self.queue.now()?;
+        let mut looked = now;
+        let mut tasks = Tasks::new();
+        loop {
+            let longest = Duration::from_secs(LONGEST_REST_SECS);
+            let rest = rest_until_next(&self.plan, looked, now).map_or(longest, |rest| rest.min(longest));
+            race(stopping.wait(), sleep(&self.handle, rest)).await;
+            if stopping.is_told() {
+                break;
+            }
+            now = self.queue.now()?;
+            for (place, due) in self.due(looked, now) {
+                tasks.add(self.handle.spawn(run_in_task(self.clone(), place, due)));
+            }
+            looked = looked_until(looked, now);
+        }
+        let patience = Duration::from_secs(STOP_WITHIN_SECS);
+        if timeout(&self.handle, patience, tasks.join()).await.is_err() {
+            self.log.warn("the stop cut an entry that still ran");
+        }
+        Ok(())
+    }
+
+    /// Runs each entry that was due after `since` and is by now, one after the other, and gives the names of those that
+    /// ran, for a test that moved its clock:
+    ///
+    /// ```
+    /// let before = clock.now();
+    /// clock.move_by(Duration::from_secs(86_400));
+    /// assert_eq!(scheduler.run_due(before).await?, ["prune-exports"]);
+    /// ```
+    ///
+    /// As beside a server, an entry with several times in between runs once, for the last of them. It is an `Err` where
+    /// one fails, and the ones behind it do not run.
+    #[unconfined]
+    pub async fn run_due(&self, since: DateTime) -> Result<Vec<&'static str>> {
+        let mut ran = Vec::new();
+        for (place, due) in self.due(since, self.queue.now()?) {
+            let Some(planned) = self.plan.get(place) else {
+                continue;
+            };
+            if let Performed::Ran = self.perform(&planned.entry, due).await? {
+                ran.push(planned.entry.name);
+            }
+        }
+        Ok(ran)
+    }
+
+    /// Each entry with the time it is due at next.
+    #[unconfined]
+    pub fn upcoming(&self) -> Result<Vec<Upcoming>> {
+        let now = self.queue.now()?;
+        let upcoming = self.plan.iter().map(|planned| Upcoming {
+            entry: planned.entry.name.to_string(),
+            times: planned.entry.times.text().to_string(),
+            next: planned.next_after(now).map(|next| show_in(&planned.zone, next)),
+        });
+        Ok(upcoming.collect())
+    }
+
+    /// The places in the plan of the entries that are due, each with its time.
+    fn due(&self, since: DateTime, now: DateTime) -> Vec<(usize, DateTime)> {
+        let places = self.plan.iter().enumerate();
+        places.filter_map(|(place, planned)| Some((place, planned.last_due(since, now)?))).collect()
+    }
+
+    #[unconfined]
+    async fn perform(&self, entry: &Entry, due: DateTime) -> Result<Performed> {
+        let log = self.log.with("entry", entry.name);
+        let caller = self.caller.within(&log);
+        for condition in &entry.conditions {
+            if !caller.start(condition)?.await? {
+                return Ok(Performed::Skipped("a condition does not hold"));
+            }
+        }
+        let run_once = Duration::from_secs(RUN_ONCE_SECS);
+        let key = format!("schedule {} {}", entry.name, due.unix_seconds());
+        let work = match &entry.act {
+            Act::Call(work) => work,
+            Act::Dispatch(make) => {
+                return match self.queue.dispatch(make().unique_until(&key, later(due, run_once))).await? {
+                    Dispatched::AlreadyThere => Ok(Performed::Skipped("the job of this time is there already")),
+                    _ => Ok(Performed::Ran),
+                };
+            }
+        };
+        let Some(locks) = &entry.locks else {
+            caller.start(work)?.await?;
+            return Ok(Performed::Ran);
+        };
+        let locks = caller.start(locks)?.await?;
+        // It is held on, so that a server whose clock is late finds it.
+        if entry.is_on_one_server && locks.take(&key, run_once).await?.is_none() {
+            return Ok(Performed::Skipped("another server runs it"));
+        }
+        if entry.is_without_overlap {
+            return run_alone(&caller, &locks, entry.name, work).await;
+        }
+        caller.start(work)?.await?;
+        Ok(Performed::Ran)
+    }
+}
+
+/// Runs the work unless its run before still goes on.
+#[unconfined]
+async fn run_alone(caller: &Caller, locks: &Locks, name: &str, work: &ServiceWork<()>) -> Result<Performed> {
+    let lease = Duration::from_secs(OVERLAP_LEASE_SECS);
+    match locks.run(&format!("schedule {}", name), lease, caller.start(work)?).await? {
+        None => Ok(Performed::Skipped("its run before still goes on")),
+        Some(ended) => {
+            ended?;
+            Ok(Performed::Ran)
+        }
+    }
+}
+
+/// Runs an entry, and tells the log what became of it, since nobody else hears of it.
+#[unconfined]
+async fn run_in_task(scheduler: Scheduler, place: usize, due: DateTime) {
+    let Some(planned) = scheduler.plan.get(place) else {
+        return;
+    };
+    let watch = Stopwatch::start();
+    let performed = scheduler.perform(&planned.entry, due).await;
+    let log = scheduler.log.with("entry", planned.entry.name).with("due", due.to_string());
+    match performed {
+        Ok(Performed::Ran) => log.with_duration(watch.elapsed()).info("an entry ran"),
+        Ok(Performed::Skipped(reason)) => log.with("reason", reason).info("an entry was skipped"),
+        Err(error) => tell_failure(&log.with_duration(watch.elapsed()), &error),
+    }
+}
+
+#[unconfined]
+fn tell_failure(log: &Log, error: &Error) {
+    log.with_error(error).error("an entry failed");
+}
+
+/// Runs the scheduler beside the web server, as a hook of its start:
+///
+/// ```
+/// application.on_start(schedule_beside_server)
+/// ```
+///
+/// Where several servers do so, an entry runs on each of them at each time, unless it is `on_one_server` or dispatches
+/// a job.
+#[unconfined]
+pub async fn schedule_beside_server(scheduler: Scheduler, background: Background, stopping: Stopping) -> Result<()> {
+    background.run("the schedule", run_until_told(scheduler, stopping)).await;
+    Ok(())
+}
+
+#[unconfined]
+async fn run_until_told(scheduler: Scheduler, stopping: Stopping) -> Result<()> {
+    scheduler.run(&stopping).await
+}
+
+impl Schedule {
+    /// The commands `schedule:work`, which runs the schedule until the process is told to stop, and `schedule:list`,
+    /// which shows when each entry is due next. They take the service `Scheduler`, and tell every start of the
+    /// application which services the entries take.
+    #[unconfined]
+    pub fn commands(&self) -> Commands {
+        let commands = Commands::new()
+            .add("schedule:work", "run the schedule until the process is told to stop", work_schedule)
+            .add("schedule:list", "show each entry of the schedule with its next time", list_entries);
+        let tell = |commands: Commands, entry: &Entry| commands.calls(&format!("the entry {}", entry.name), entry.needs());
+        self.entries.iter().fold(commands, tell)
+    }
+}
+
+/// The command `schedule:work`.
+#[unconfined]
+async fn work_schedule(scheduler: Scheduler, stopping: Stopping) -> Result<()> {
+    scheduler.run(&stopping).await
+}
+
+/// The command `schedule:list`.
+#[unconfined]
+async fn list_entries(scheduler: Scheduler, console: Console) -> Result<()> {
+    console.table(&scheduler.upcoming()?)
+}
