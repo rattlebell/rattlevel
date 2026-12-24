@@ -6,7 +6,7 @@ pub(crate) mod carrier;
 pub(crate) mod draft;
 mod fault;
 mod step;
-mod values;
+pub(crate) mod values;
 
 pub use fault::SessionFault;
 
@@ -15,21 +15,22 @@ use std::time::Duration;
 
 use rattlebell__cookie::SetCookie;
 use rattlebell__rattlevel_http::{Extract, Flash, Request, Result, RouteFacts};
-use rattlebell__serialize::{json, Deserialize, Serialize};
+use rattlebell__serialize::{Deserialize, Serialize};
 
 use crate::clock::UnixMillis;
 use crate::cookies::CookiePolicy;
 use crate::csrf_token::TokenCookie;
 use crate::secret::SecretBytes;
 use crate::session::draft::{Brought, Draft, Rules, SignIn};
-use crate::session::values::{Change, Rewrite};
+use crate::session::values::{Change, Entry, Rewrite};
 
 /// The name of a value in a session, and its type. `session_keys!` declares one.
 pub trait SessionKey {
     /// What stands under the name.
     type Value: Serialize + Deserialize;
 
-    /// The name, one of its own among the keys of the application. The log shows it.
+    /// The name, one of its own among the keys of the application. The log shows it. Those that start with `_` are of
+    /// this package.
     const NAME: &'static str;
 }
 
@@ -138,38 +139,37 @@ impl Session {
     /// any more, as after a new version of the application.
     #[unconfined]
     pub fn get<K: SessionKey>(&self, _key: K) -> Option<K::Value> {
-        read_value::<K>(self.json_of(K::NAME)?.as_str())
+        self.entry_of(K::NAME)?.read()
     }
 
     /// Puts the value under the key, in place of the one there.
     #[unconfined]
     pub fn put<K: SessionKey>(&self, _key: K, value: &K::Value) -> Result<(), SessionFault> {
-        self.change(Change::Put { name: K::NAME, json: write_value(value)?, ends_at: None })
+        self.change(Change::Put { name: K::NAME, entry: Entry::of(value, None)? })
     }
 
     /// Puts the value under the key for so long. After that it counts as absent.
     #[unconfined]
     pub fn put_for<K: SessionKey>(&self, _key: K, value: &K::Value, time: Duration) -> Result<(), SessionFault> {
-        let json = write_value(value)?;
         let mut state = self.open_state()?;
-        let ends_at = Some(state.draft.now.after(time));
-        state.draft.apply(Change::Put { name: K::NAME, json, ends_at })
+        let entry = Entry::of(value, Some(state.draft.now.after(time)))?;
+        state.draft.apply(Change::Put { name: K::NAME, entry })
     }
 
     /// The value under the key, which is then forgotten.
     #[unconfined]
     pub fn take<K: SessionKey>(&self, _key: K) -> Result<Option<K::Value>, SessionFault> {
-        let Some(json) = self.json_of(K::NAME) else {
+        let Some(entry) = self.entry_of(K::NAME) else {
             return Ok(None);
         };
         self.change(Change::Forget { name: K::NAME })?;
-        Ok(read_value::<K>(&json))
+        Ok(entry.read())
     }
 
     /// Takes the value under the key away.
     #[unconfined]
     pub fn forget<K: SessionKey>(&self, _key: K) -> Result<(), SessionFault> {
-        if self.json_of(K::NAME).is_none() {
+        if self.entry_of(K::NAME).is_none() {
             return Ok(());
         }
         self.change(Change::Forget { name: K::NAME })
@@ -184,28 +184,21 @@ impl Session {
         _key: K,
         change: impl Fn(Option<K::Value>) -> K::Value + Send + Sync + 'static,
     ) -> Result<(), SessionFault> {
-        self.rewrite(K::NAME, Arc::new(move |json| write_value(&change(json.and_then(read_value::<K>))).map(Some)))
+        let rewrite = move |before: Option<&Entry>| {
+            let value = change(before.and_then(|entry| entry.read()));
+            Entry::of(&value, before.and_then(|entry| entry.ends_at)).map(Some)
+        };
+        self.rewrite(K::NAME, Arc::new(rewrite))
     }
 
-    /// The same for a value that is to go where `change` gives none.
+    /// The same for what stands under the name together with its end, both of which `rewrite` makes, or takes away.
     #[unconfined]
-    pub(crate) fn update_or_forget<K: SessionKey + 'static>(
-        &self,
-        _key: K,
-        change: impl Fn(Option<K::Value>) -> Option<K::Value> + Send + Sync + 'static,
-    ) -> Result<(), SessionFault> {
-        let rewrite: Rewrite =
-            Arc::new(move |json| change(json.and_then(read_value::<K>)).as_ref().map(write_value).transpose());
-        self.rewrite(K::NAME, rewrite)
-    }
-
-    #[unconfined]
-    fn rewrite(&self, name: &'static str, rewrite: Rewrite) -> Result<(), SessionFault> {
+    pub(crate) fn rewrite(&self, name: &'static str, rewrite: Rewrite) -> Result<(), SessionFault> {
         loop {
             // The lock is open while the function runs, since it may use this session itself.
-            let before = self.json_of(name);
-            let json = rewrite(before.as_deref())?;
-            if self.open_state()?.draft.update(name, before.as_deref(), json, &rewrite)? {
+            let before = self.entry_of(name);
+            let entry = rewrite(before.as_ref())?;
+            if self.open_state()?.draft.update(name, before.as_ref(), entry, &rewrite)? {
                 return Ok(());
             }
         }
@@ -225,8 +218,11 @@ impl Session {
     /// ```
     ///
     /// Where the answer is a redirect to a page of this site, that page gets it and no other, also over one redirect
-    /// more. After any other answer it is the next page, whichever that is. It is over once the page has it, and after
-    /// five minutes. A value for which the session has no room is dropped, and the log warns.
+    /// more. After any other answer it is the next page, whichever that is. It is over once the page has it, and five
+    /// minutes after the answer.
+    ///
+    /// What waits for pages takes at most half of the session. Where there is no room for all of it, what came first
+    /// goes. A value for which there is no room at all is dropped, and the log warns.
     #[unconfined]
     pub fn flash<T: Serialize>(&self, name: &str, value: &T) -> Result<()> {
         let mut state = self.open_state()?;
@@ -382,11 +378,10 @@ impl Session {
         }
     }
 
-    /// The JSON of a value, also after the response is made.
+    /// What stands under the name, also after the response is made.
     #[unconfined]
-    fn json_of(&self, name: &str) -> Option<String> {
-        let state = self.state.lock().ok()?;
-        state.draft.values.get(name).map(|json| json.to_string())
+    pub(crate) fn entry_of(&self, name: &str) -> Option<Entry> {
+        self.state.lock().ok()?.draft.values.get(name).cloned()
     }
 }
 
@@ -398,12 +393,4 @@ impl Extract for Session {
     async fn extract(request: &mut Request) -> Result<Session> {
         request.need_given::<Session>("the request has no session, since no `Sessions` stands before it")
     }
-}
-
-fn read_value<K: SessionKey>(json: &str) -> Option<K::Value> {
-    json::from_str(json).ok()
-}
-
-fn write_value<T: Serialize>(value: &T) -> Result<String, SessionFault> {
-    json::to_string(value).map_err(|_| SessionFault::Unwritable)
 }
