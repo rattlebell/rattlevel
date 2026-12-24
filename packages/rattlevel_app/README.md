@@ -181,6 +181,22 @@ flood of requests slows itself down. Such work is cut together with its request 
 says so. All of it lives in this process alone, so a crash or a second signal loses it too. What must not be lost
 belongs into a queue.
 
+## Several futures at once, and a chance
+
+`within` gives one deadline to all that a handler waits for, and answers a 504 at its end. `join` and `join_all` of
+`beasync` make one future of several, which then run at the same time:
+
+```rust
+let counting = join(database.count_users(), database.count_orders());
+let (users, orders) = within(&handle, Duration::from_secs(2), counting).await?;
+```
+
+They run in the task of the request, so they may borrow from it, and all of them are cancelled at the deadline and where
+the client leaves. What has to go on belongs into the `Background`.
+
+`Lottery::new(1, 100)` wins one time in a hundred, for work that need not come each time, such as a cleanup, and `draw`
+says whether it does now. As a service it is `Lottery::always()` or `Lottery::never()` in a test.
+
 ## The cache
 
 `Cache` keeps values as JSON in a store, each for a time. An application makes it by a factory:
