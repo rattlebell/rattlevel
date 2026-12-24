@@ -1,30 +1,31 @@
 //! A handler that takes its connection over, from the request to the bytes behind the 101.
 
-use std::sync::{Arc, Mutex};
-
 use beasync::block_on;
-use rattlebell__http_async::{Answer, Authority, Socket, Target, Upgraded};
+use rattlebell__http_async::{self as http_async, Answer, Authority, Socket, Target, Upgraded};
 use rattlebell__rattlevel_http::{
-    rattlebell__http_async, AnySocket, Body, Client, Dispatcher, Error, Headers, IntoResponse, Method, Next, Request,
-    RequestParts, Response, Result, RouteMatch, Router, Status,
+    rattlebell__http_async, AnySocket, Body, Client, Dispatcher, Error, ErrorFormat, Headers, IntoResponse, Method,
+    Request, RequestBuilder, RequestParts, Result, Router, Status,
 };
 
-use super::support::{client_of, get, serve_bytes, told, Trace, Trickle};
+use super::support::{client, client_of, get, send_built, serve_bytes, told, Changes, Log, Trace, Trickle, JSON};
+use crate::support::{Mark, Steps};
 
 pub fn run() {
     taken_over();
-    not_offered();
+    other_protocol();
     replaced_by_a_middleware();
-    seen_by_a_middleware();
+    seen_by_a_log();
+    refused();
+    held_by_a_page();
     kept_until_the_end();
     head_of_the_request();
 }
 
 /// Answers with all that the client sent behind its request, once the client ends.
-async fn echo() -> Result<Response> {
+async fn echo() -> Result<Answer<AnySocket>> {
     let mut headers = Headers::new();
     headers.append("x-own", "yes")?;
-    let answer = Answer::upgrade("echo", headers, |upgraded: Upgraded<AnySocket>| async move {
+    Ok(Answer::upgrade("echo", headers, |upgraded: Upgraded<AnySocket>| async move {
         let Upgraded { socket, unread } = upgraded;
         let mut sent = unread;
         let mut buffer = [0; 16];
@@ -37,28 +38,16 @@ async fn echo() -> Result<Response> {
         socket.write(&sent).await.unwrap();
         socket.flush().await.unwrap();
         socket.shutdown().await.unwrap();
-    })?;
-    match answer {
-        Answer::Upgrade(upgrade) => Ok(upgrade.into_response()),
-        Answer::Reply(_) => Err(Error::internal("an upgrade is no reply")),
-    }
+    })?)
 }
 
 fn dispatcher() -> Dispatcher {
-    async fn reset_status(request: Request, next: Next) -> Response {
-        next.run(request).await.with_status(Status::ACCEPTED)
-    }
-    async fn reset_body(request: Request, next: Next) -> Response {
-        next.run(request).await.with_body("closed").with_status(Status::OK)
-    }
-    async fn reset_body_alone(request: Request, next: Next) -> Response {
-        next.run(request).await.with_body(Body::empty())
-    }
     let router = Router::new().routes(|routes| {
         routes.get("/echo", echo).middleware(Trace("inner"));
-        routes.get("/status", echo).middleware(reset_status);
-        routes.get("/body", echo).middleware(reset_body);
-        routes.get("/body-alone", echo).middleware(reset_body_alone);
+        routes.get("/status", echo).middleware(Changes(|response| response.with_status(Status::ACCEPTED)));
+        let closed = Changes(|response| response.with_body("closed").with_status(Status::OK));
+        routes.get("/body", echo).middleware(closed);
+        routes.get("/body-alone", echo).middleware(Changes(|response| response.with_body(Body::empty())));
     });
     router.build().unwrap()
 }
@@ -80,7 +69,7 @@ fn taken_over() {
     assert!(!head.contains("x-out"), "{}", head);
 }
 
-fn not_offered() {
+fn other_protocol() {
     let written = upgraded("/echo", "other", "HELLO");
     assert!(written.starts_with("HTTP/1.1 500 ") && !written.contains("HELLO"), "{}", written);
 }
@@ -93,44 +82,77 @@ fn replaced_by_a_middleware() {
     assert!(upgraded("/body-alone", "echo", "").starts_with("HTTP/1.1 500 "));
 }
 
-fn seen_by_a_middleware() {
-    let seen = Arc::new(Mutex::new(Vec::new()));
-    let noted = seen.clone();
-    let log = move |request: Request, next: Next| {
-        let noted = noted.clone();
-        async move {
-            let response = next.run(request).await;
-            let route = response.extensions().get::<RouteMatch>().map(|route| route.pattern().to_string());
-            noted.lock().unwrap().push((response.status().code(), route));
-            response
-        }
-    };
-    let reply = get(&Client::new(dispatcher().wrapped_in(log)), "/echo");
-    assert_eq!(told(&reply), (101, String::new()));
-    assert_eq!(*seen.lock().unwrap(), [(101, Some("/echo".to_string()))]);
+/// The offer of a client in the making.
+fn offer(target: &str) -> RequestBuilder {
+    Request::builder(Method::Get, target).header("connection", "keep-alive, Upgrade").header("upgrade", "echo")
 }
 
-/// Notes its name once it is dropped.
-struct Note(&'static str, Arc<Mutex<Vec<&'static str>>>);
+/// The log sees what the client gets, also where it offered no upgrade and the server could not send the 101.
+fn seen_by_a_log() {
+    let log = Log::new();
+    let client = Client::new(dispatcher().wrapped_in(log.clone()));
+    assert_eq!(told(&send_built(&client, offer("/echo"))), (101, String::new()));
+    assert_eq!(log.take(), ["101 - - /echo -"]);
 
-impl Drop for Note {
-    fn drop(&mut self) {
-        self.1.lock().unwrap().push(self.0);
+    let unoffered = [
+        Request::builder(Method::Get, "/echo"),
+        Request::builder(Method::Get, "/echo").header("upgrade", "echo"),
+        Request::builder(Method::Get, "/echo").header("connection", "upgrade"),
+        offer("/echo").header("content-length", "10").body("0123456789"),
+        offer("/echo").header("transfer-encoding", "chunked").body("a"),
+    ];
+    for request in unoffered {
+        let reply = send_built(&client, request);
+        assert_eq!(told(&reply), (500, "{\"message\":\"Internal Server Error\"}".to_string()));
+        let detail = "a handler takes the connection of a client over that offered no upgrade";
+        assert_eq!(log.take(), [format!("500 application/json {} /echo -", detail)]);
     }
 }
 
+/// The refusal of a package that upgrades keeps its headers, which tell the client what it has to offer.
+fn refused() {
+    let reply_of = |code: u16| {
+        let status = Status::new(code).unwrap();
+        let mut headers = Headers::new();
+        headers.append("sec-websocket-version", "13").unwrap();
+        Answer::<AnySocket>::Reply(http_async::Response { status, headers, body: http_async::Body::empty() })
+    };
+    let client = client_of(|routes| {
+        routes.get("/refused", move || async move { reply_of(426) });
+        routes.get("/fine", move || async move { reply_of(200) });
+    });
+    let reply = get(&client, "/refused");
+    assert_eq!(told(&reply), (426, "{\"message\":\"Upgrade Required\"}".to_string()));
+    assert_eq!(reply.header("sec-websocket-version"), Some("13"));
+    assert_eq!(reply.header("content-type"), Some(JSON));
+
+    // Its body cannot be read, so the client would get nothing where the handler meant a page.
+    let reply = get(&client, "/fine");
+    assert_eq!((reply.status(), reply.header("sec-websocket-version")), (Status::INTERNAL_SERVER_ERROR, None));
+    let detail = "an answer of http_async is neither an upgrade nor a refusal";
+    assert_eq!(reply.error().and_then(|error| error.detail()), Some(detail));
+}
+
+/// The page of an error hands no connection over, so the client gets an answer it can read.
+fn held_by_a_page() {
+    let render = |_error: &Error, _format: ErrorFormat| block_on(echo()).into_response();
+    let client = client(Router::new().render_errors(render));
+    let reply = send_built(&client, offer("/none"));
+    assert_eq!(told(&reply), (500, "{\"message\":\"Internal Server Error\"}".to_string()));
+}
+
 fn kept_until_the_end() {
-    let dropped = Arc::new(Mutex::new(Vec::new()));
-    let note = |name| Note(name, dropped.clone());
+    let steps = Steps::new();
     let (socket, written) = Trickle::new(b"in".to_vec());
-    let socket = AnySocket::new(AnySocket::new(socket).keeping(note("inner"))).keeping(note("outer"));
+    let inner = AnySocket::new(socket).keeping(Mark::new(&steps, "inner"));
+    let socket = AnySocket::new(inner).keeping(Mark::new(&steps, "outer"));
     let mut buffer = [0; 4];
     assert_eq!(block_on(socket.read(&mut buffer)).unwrap(), 1);
     assert_eq!(block_on(socket.write(b"out")).unwrap(), 3);
     assert_eq!((buffer[0], written.lock().unwrap().as_slice()), (b'i', b"out".as_slice()));
-    assert!(dropped.lock().unwrap().is_empty());
+    assert_eq!(steps.count(), 0);
     drop(socket);
-    assert_eq!(*dropped.lock().unwrap(), ["inner", "outer"]);
+    assert_eq!(steps.text(), "inner outer");
 }
 
 /// The head as another package reads it, with what a middleware changed of it.
@@ -149,6 +171,6 @@ fn head_of_the_request() {
         routes.get("/a b", show_head);
     });
     let request = Request::builder(Method::Get, "/a%20b?c=%20").header("host", "Example.com:81").header("x-token", "t");
-    let reply = block_on(client.send(request.build().unwrap()));
+    let reply = send_built(&client, request);
     assert_eq!(told(&reply), (200, "GET /a%20b Some(\"c=%20\") example.com Some(81) t Http11".to_string()));
 }

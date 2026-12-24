@@ -30,27 +30,28 @@ const BYTES: &str = "application/octet-stream";
 pub struct Response {
     status: Status,
     headers: Headers,
-    body: Body,
+    content: Content,
     error: Option<Error>,
-    /// Whether the body is what the client gets, as it is not for an error nobody rendered yet.
-    has_final_body: bool,
-    /// Who takes the connection over, which only a response with a 101 has.
-    upgrade: Option<Upgrade<AnySocket>>,
     extensions: TypeMap,
+}
+
+/// What stands behind the headers.
+enum Content {
+    Body(Body),
+    /// Nothing yet: the router still has to render the error.
+    Unrendered,
+    /// The connection itself, which whoever takes it over gets behind a 101.
+    Upgrade(Upgrade<AnySocket>),
 }
 
 impl Response {
     /// A response without headers.
     pub fn new(status: Status, body: impl Into<Body>) -> Response {
-        Response {
-            status,
-            headers: Headers::new(),
-            body: body.into(),
-            error: None,
-            has_final_body: true,
-            upgrade: None,
-            extensions: TypeMap::new(),
-        }
+        Response::of(status, Content::Body(body.into()))
+    }
+
+    fn of(status: Status, content: Content) -> Response {
+        Response { status, headers: Headers::new(), content, error: None, extensions: TypeMap::new() }
     }
 
     /// The status.
@@ -88,7 +89,9 @@ impl Response {
     pub fn with_status(mut self, status: Status) -> Response {
         self.status = status;
         self.error = self.error.map(|error| error.with_status(status));
-        self.upgrade = self.upgrade.filter(|_| status == Status::SWITCHING_PROTOCOLS);
+        if status != Status::SWITCHING_PROTOCOLS && self.is_upgrade() {
+            self.content = Content::Body(Body::empty());
+        }
         self
     }
 
@@ -107,9 +110,7 @@ impl Response {
     /// The same response with another body. The response of an error is then not rendered any more, and one that takes
     /// the connection over does so no more.
     pub fn with_body(mut self, body: impl Into<Body>) -> Response {
-        self.body = body.into();
-        self.has_final_body = true;
-        self.upgrade = None;
+        self.content = Content::Body(body.into());
         self
     }
 
@@ -127,36 +128,39 @@ impl Response {
     /// The response as a server of `http_async` takes it whose connections run over an `AnySocket`.
     #[unconfined]
     pub fn into_wire(self) -> Answer<AnySocket> {
-        match self.upgrade {
-            Some(upgrade) => Answer::Upgrade(upgrade),
-            None => {
-                let body = self.body.into_wire();
-                Answer::Reply(http_async::Response { status: self.status, headers: self.headers, body })
-            }
+        let body = match self.content {
+            Content::Upgrade(upgrade) => return Answer::Upgrade(upgrade),
+            Content::Body(body) => body,
+            Content::Unrendered => Body::empty(),
+        };
+        Answer::Reply(http_async::Response { status: self.status, headers: self.headers, body: body.into_wire() })
+    }
+
+    /// Takes the body, and leaves an empty one. What has none yet, or hands its connection over, gives an empty one too.
+    pub(crate) fn take_body(&mut self) -> Body {
+        match std::mem::replace(&mut self.content, Content::Body(Body::empty())) {
+            Content::Body(body) => body,
+            Content::Unrendered | Content::Upgrade(_) => Body::empty(),
         }
     }
 
-    /// Takes the body, and leaves an empty one.
-    pub(crate) fn take_body(&mut self) -> Body {
-        std::mem::replace(&mut self.body, Body::empty())
-    }
-
-    /// Whether the response ends its request: a 1xx alone does so only where it hands the connection over.
-    pub(crate) fn ends_request(&self) -> bool {
-        !self.status.is_informational() || self.upgrade.is_some()
+    /// Whether the response hands its connection over.
+    pub(crate) fn is_upgrade(&self) -> bool {
+        matches!(self.content, Content::Upgrade(_))
     }
 
     /// The error nobody rendered yet.
     pub(crate) fn unrendered_error(&self) -> Option<&Error> {
-        if self.has_final_body {
-            return None;
+        match self.content {
+            Content::Unrendered => self.error.as_ref(),
+            Content::Body(_) | Content::Upgrade(_) => None,
         }
-        self.error.as_ref()
     }
 
     /// Takes the status, the headers, and the body of `page`. A header this response has itself wins over one of the
     /// page, so what a middleware set stays. `vary` alone keeps both, since each names what it depends on itself.
-    pub(crate) fn take_page(&mut self, page: Response) {
+    pub(crate) fn take_page(&mut self, mut page: Response) {
+        self.content = Content::Body(page.take_body());
         let mut headers = page.headers;
         for name in self.headers.iter().map(|header| header.0).filter(|name| *name != "vary") {
             headers.remove(name);
@@ -166,9 +170,6 @@ impl Response {
         }
         self.status = page.status;
         self.headers = headers;
-        self.body = page.body;
-        self.has_final_body = true;
-        self.upgrade = page.upgrade;
     }
 }
 
@@ -250,24 +251,35 @@ impl IntoResponse for Body {
 /// The response the router renders for the client. It has the extensions of the error, for the middleware around it.
 impl IntoResponse for Error {
     fn into_response(self) -> Response {
-        let mut response = Response::new(self.status(), Body::empty());
+        let mut response = Response::of(self.status(), Content::Unrendered);
         response.headers = self.headers().clone();
         response.extensions = self.extensions().clone();
         response.error = Some(self);
-        response.has_final_body = false;
         response
     }
 }
 
-/// A 101, behind which the connection belongs to whoever takes it. `Answer::upgrade` of `http_async` makes the upgrade,
-/// or a package that speaks the other protocol, such as `websocket_async`.
+/// What a package answers that speaks another protocol over the connection, such as `websocket_async`, or
+/// `Answer::upgrade` of `http_async` itself.
 ///
-/// The client gets the headers the upgrade was made with, and none that a middleware adds to the response.
-impl IntoResponse for Upgrade<AnySocket> {
+/// An `Answer::Upgrade` is a 101, behind which the connection belongs to whoever takes it. The client gets the headers it
+/// was made with, and none that a middleware adds to the response.
+///
+/// An `Answer::Reply` is the refusal of such a request: the `Error` of its status, with its headers. Nobody can read a
+/// body out of `http_async`, so its own is left out, and a reply that refuses nothing is an internal error. Give a
+/// `Response` for that.
+impl IntoResponse for Answer<AnySocket> {
     #[unconfined]
     fn into_response(self) -> Response {
-        let mut response = Response::new(Status::SWITCHING_PROTOCOLS, Body::empty());
-        response.upgrade = Some(self);
+        let reply = match self {
+            Answer::Upgrade(upgrade) => return Response::of(Status::SWITCHING_PROTOCOLS, Content::Upgrade(upgrade)),
+            Answer::Reply(reply) => reply,
+        };
+        if reply.status.code() < 400 {
+            return Error::internal("an answer of http_async is neither an upgrade nor a refusal").into_response();
+        }
+        let mut response = Error::of(reply.status).into_response();
+        response.headers = reply.headers;
         response
     }
 }
