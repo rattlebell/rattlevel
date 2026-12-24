@@ -70,8 +70,8 @@ config! {
 - **Every fault comes at once, by its key and never with its value**, such as `APP_PORT: expected an integer, found a
   text`, in the `Faults` of `rattlevel_http`. A program reads its configuration first, before it builds its router, and
   hands it on as an argument.
-- A section with a rule over several variables writes its `FromEnv` by hand. A `FieldReader` keeps what the variables
-  and the rule have wrong, so that these faults come at once too.
+- A section with a rule over several variables writes its `FromEnv` by hand. A `FieldReader` reads them and keeps what
+  the variables and the rule have wrong, so that these faults come at once too.
 - `Env::load` reads the variables of the process and below them those of the file `.env` in the folder the process runs
   in. The process wins. An empty variable counts as one that is not set.
 - In a `.env` file nothing is expanded: a `$` stands for itself. Its faulty lines come at once too, by their numbers,
@@ -437,7 +437,7 @@ started.stop().await?;
   `LockOwner`, which is a secret. `StartFault`, `StopFault`, and `RunError` have no comparison either, since they hold
   an `Error` of `rattlevel_http`, which has none, and `Context` has neither, since its clones share what is added to it.
   `ServiceKey` has no order, since the id of a type has none. The types that hold tasks, closures, a store, or an output
-  are no values, so they have neither.
+  are no values, so they have neither. `FieldReader` is none either: it lives for one reading of an `Env`.
 
 ## Not here
 

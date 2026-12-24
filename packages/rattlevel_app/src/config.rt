@@ -2,7 +2,10 @@
 
 //! The configuration of an application as a struct, read from its variables.
 
+use std::fmt::Display;
+
 use rattlebell__rattlevel_http::Faults;
+use rattlebell__serialize::{Deserialize, ErrorKind};
 
 use crate::env::{Env, VariableFault};
 
@@ -43,27 +46,31 @@ pub trait FromEnv: Sized {
 /// line for each, with its key and never its value.
 pub type ConfigErrors = Faults<VariableFault>;
 
-/// Keeps the faults of the variables that are read, so that all of them come at once. `config!` reads its fields by one.
+/// Reads the fields of a struct and keeps what is wrong with them, so that all faults come at once. `config!` reads by
+/// one. Two fields can have the same fault, such as two sections that read one variable: it is told once.
 ///
-/// A `FromEnv` written by hand needs one where its own rules have to be told together with the variables that do not fit:
+/// A `FromEnv` written by hand needs one where its own rules have to be told together with the variables that do not
+/// fit:
 ///
 /// ```
-/// let mut reader = FieldReader::new();
-/// let key = reader.keep(env.read::<Option<Secret<String>>>("SHOP_KEY")).flatten();
-/// let url = reader.keep(env.read::<Option<String>>("SHOP_URL")).flatten();
-/// if url.is_some() && key.is_none() && !reader.has_fault("SHOP_KEY") {
-///     reader.add(VariableFault::Missing { key: "SHOP_KEY".to_string() });
+/// let mut reader = FieldReader::new(env);
+/// let name = reader.keep(env.read::<String>("SHOP_NAME"));
+/// let url: Option<String> = reader.read_optional("SHOP_URL");
+/// let key: Option<Secret<String>> = reader.read_optional("SHOP_KEY");
+/// if url.is_some() && key.is_none() {
+///     reader.miss("SHOP_KEY");
 /// }
-/// reader.check()?;
+/// reader.finish(name.map(|name| Shop { name, url, key }))
 /// ```
-pub struct FieldReader {
+pub struct FieldReader<'a> {
+    env: &'a Env,
     faults: Vec<VariableFault>,
 }
 
-impl FieldReader {
-    /// A reader without a fault.
-    pub fn new() -> FieldReader {
-        FieldReader { faults: Vec::new() }
+impl<'a> FieldReader<'a> {
+    /// A reader of the variables, without a fault yet.
+    pub fn new(env: &'a Env) -> FieldReader<'a> {
+        FieldReader { env, faults: Vec::new() }
     }
 
     /// The value, or `None` where its faults are kept.
@@ -72,33 +79,55 @@ impl FieldReader {
             Ok(value) => Some(value),
             Err(fault) => {
                 let errors: ConfigErrors = fault.into();
-                self.faults.extend_from_slice(errors.faults());
+                for fault in errors.faults() {
+                    self.add(fault.clone());
+                }
                 None
             }
         }
     }
 
-    /// Keeps the fault that a rule found, behind the earlier ones and once alone.
-    pub fn add(&mut self, fault: VariableFault) {
-        if !self.faults.contains(&fault) {
-            self.faults.push(fault);
+    /// The value of the variable, or `None` where it is not set or its fault is kept.
+    pub fn read_optional<T: Deserialize>(&mut self, key: &str) -> Option<T> {
+        self.keep(self.env.read::<Option<T>>(key)).flatten()
+    }
+
+    /// Keeps that the variable is not set. One that has a fault already is left as it is, since that says why there is
+    /// no value.
+    pub fn miss(&mut self, key: &str) {
+        if !self.has_fault(key) {
+            self.add(VariableFault::Missing { key: key.to_string() });
         }
     }
 
-    /// Whether the variable has a fault, which then says why it has no value.
+    /// Keeps that the value of the variable does not do. The reason is told as it is, so it holds nothing of the value.
+    pub fn refuse(&mut self, key: &str, reason: impl Display) {
+        self.add(VariableFault::Misfit { key: key.to_string(), reason: ErrorKind::Custom(reason.to_string()) });
+    }
+
+    /// What was made of the value of the variable, or `None` where its error is kept, as `refuse` keeps a reason.
+    pub fn accept<T>(&mut self, key: &str, outcome: Result<T, impl Display>) -> Option<T> {
+        outcome.map_err(|error| self.refuse(key, error)).ok()
+    }
+
+    /// Whether the variable has a fault.
     pub fn has_fault(&self, key: &str) -> bool {
         self.faults.iter().any(|fault| fault.key() == key)
     }
 
-    /// An `Err` of every fault that was kept, or `Ok` where there is none.
-    pub fn check(self) -> Result<(), ConfigErrors> {
-        Faults::check(self.faults)
+    /// The value, or an `Err` of every fault that was kept.
+    ///
+    /// A `None` stands for a value that a fault keeps from being made. It panics where no fault was kept, which is a
+    /// mistake of the struct: whatever is needed and not there has to be a fault.
+    pub fn finish<T>(self, value: Option<T>) -> Result<T, ConfigErrors> {
+        Faults::check(self.faults)?;
+        Ok(value.expect("a fault for each value that is not there"))
     }
 
-    /// Only for a reader that gave a `None`, and so has a fault. Any other panics. It is public for the macro alone.
-    #[doc(hidden)]
-    pub fn into_errors(self) -> ConfigErrors {
-        Faults::check(self.faults).unwrap_err()
+    fn add(&mut self, fault: VariableFault) {
+        if !self.faults.contains(&fault) {
+            self.faults.push(fault);
+        }
     }
 }
 
@@ -144,11 +173,11 @@ macro_rules! config {
 
         impl $crate::FromEnv for $name {
             fn from_env(env: &$crate::Env) -> ::std::result::Result<$name, $crate::ConfigErrors> {
-                let mut reader = $crate::FieldReader::new();
+                let mut reader = $crate::FieldReader::new(env);
                 // One tuple, so that no default sees the fields before it as variables.
                 let ($($field,)*) = ($($crate::__config_field!(reader env $type $(, $key $(, $default)?)?),)*);
                 $(let ::std::option::Option::Some($field) = $field else {
-                    return ::std::result::Result::Err(reader.into_errors());
+                    return reader.finish(::std::option::Option::None);
                 };)*
                 ::std::result::Result::Ok($name { $($field),* })
             }
