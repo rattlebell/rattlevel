@@ -12,8 +12,12 @@ use rattlebell__rattlevel_app::rattlebell__tracing::Status as SpanStatus;
 use rattlebell__rattlevel_app::{EndedSpan, Service, Services, SpanKind, Started, Tracer, Value};
 use rattlebell__rattlevel_http::{Faults, Result, Status};
 use rattlebell__rattlevel_redis::rattlebell__redis_async::commands::{get, ping};
-use rattlebell__rattlevel_redis::rattlebell__redis_async::{Error, Settings};
-use rattlebell__rattlevel_redis::{ConnectionConfig, Connector, Redis, RedisConfig, RedisFault, RedisLocks, Socket};
+use rattlebell__rattlevel_redis::rattlebell__redis_async::{
+    AnswerError, Client, Command, Error, Reply, Request, Settings,
+};
+use rattlebell__rattlevel_redis::{
+    AnswerFuture, ConnectionConfig, Connector, Redis, RedisConfig, RedisConnector, RedisFault, RedisLocks, Socket,
+};
 
 use crate::support::{self, application, replies_of, with_spans, Output};
 
@@ -69,6 +73,12 @@ impl Connector for Played {
         let (sender, answers) = channel(64);
         let is_mute = address.port() == MUTE;
         Ok(PlayedSocket { played: self.clone(), index, is_mute, sender: Mutex::new(Some(sender)), answers })
+    }
+}
+
+impl RedisConnector for Played {
+    fn run<'a>(client: &'a Client, request: Request<Reply>) -> AnswerFuture<'a> {
+        Box::pin(client.run(request))
     }
 }
 
@@ -248,12 +258,16 @@ async fn open_redis(handle: Handle, played: Played, tracer: Tracer) -> Result<Re
     Ok(Redis::open(&handle, played, &config, tracer).await?)
 }
 
-/// Asks once by the spans of the request, which fails, and once by those of the service.
+/// Asks once by the spans of the request, which fails, and twice by those of the service, first for a text that is there
+/// and then for a number that is not.
 async fn ask(Service(redis): Service<Redis>, Service(tracer): Service<Tracer>) -> Result<Status> {
     let cache = redis.connection("cache")?.within(&tracer);
     let answer = cache.traced("GET", cache.client().run(get::<String>(&cache.key("jam")))).await;
     assert!(matches!(answer, Err(Error::Answer(_))));
-    redis.traced("PING", redis.client().run(ping())).await?;
+    let echo = || Request::new(Command::new("ECHO").arg(b"marmalade"));
+    assert_eq!(redis.run::<String>("ECHO text", echo()).await?, "OK");
+    let answer = redis.run::<u64>("ECHO number", echo()).await;
+    assert!(matches!(answer, Err(Error::Answer(AnswerError::Unexpected { .. }))));
     Ok(Status::NO_CONTENT)
 }
 
@@ -272,9 +286,9 @@ fn spans() {
     assert_eq!(replies[0].status(), Status::NO_CONTENT);
     let spans = spans.lock().unwrap();
     let names: Vec<&str> = spans.iter().map(|span| span.span().name()).collect();
-    assert_eq!(names, ["PING", "PING", "GET", "PING", "GET /"]);
-    let (failed, plain, request) = (&spans[2], &spans[3], &spans[4]);
-    for (span, name) in [(failed, "cache"), (plain, "default")] {
+    assert_eq!(names, ["PING", "PING", "GET", "ECHO text", "ECHO number", "GET /"]);
+    let (failed, plain, misread, request) = (&spans[2], &spans[3], &spans[4], &spans[5]);
+    for (span, name) in [(failed, "cache"), (plain, "default"), (misread, "default")] {
         assert_eq!((span.span().target(), span.span().kind()), ("redis", SpanKind::Client));
         assert_eq!(attribute(span, "db.system.name"), Some(&Value::from("redis")));
         assert_eq!(attribute(span, "db.client.connection.pool.name"), Some(&Value::from(name)));
@@ -283,6 +297,7 @@ fn spans() {
     // The code of the server, without its text, which repeats a value.
     assert_eq!(*failed.span().status(), SpanStatus::Error("the server answered the error WRONGTYPE".to_string()));
     assert_eq!(*plain.span().status(), SpanStatus::Unset);
+    assert_eq!(*misread.span().status(), SpanStatus::Error("expected a count in the answer".to_string()));
     assert_eq!(failed.span().parent(), Some(request.span().context()));
     assert_eq!(plain.span().parent(), None);
 }

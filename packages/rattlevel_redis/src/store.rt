@@ -6,7 +6,10 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use rattlebell__rattlevel_app::{CacheStore, Held, KeyPrefix, StoreFuture, StoreKey, TimeToLive};
-use rattlebell__redis_async::commands::{scan, script, set_with, unlink, Expiry, ScanOptions, SetOptions};
+use rattlebell__redis::commands::{
+    read_name_page, scan, set_with, unlink, Expiry, ScanOptions, ScanPage, SetOptions,
+};
+use rattlebell__redis_async::commands::script;
 use rattlebell__redis_async::{FromReply, Reply, ReplyError, Request, Script};
 
 use crate::redis::Redis;
@@ -71,8 +74,8 @@ impl CacheStore for RedisStore {
     fn read<'a>(&'a self, key: &'a StoreKey) -> StoreFuture<'a, Option<Held<String>>> {
         Box::pin(async move {
             let key = self.redis.key(key.as_str());
-            let request = Request::<Option<Timed<String>>>::of_script(&self.scripts.read, &[&key], &[]).repeatable();
-            Ok(self.redis.ask("EVALSHA read", request).await?.map(Timed::into_held))
+            let request = Request::of_script(&self.scripts.read, &[&key], &[]).repeatable();
+            Ok(self.redis.ask::<Option<Timed<String>>>("EVALSHA read", request).await?.map(Timed::into_held))
         })
     }
 
@@ -82,8 +85,7 @@ impl CacheStore for RedisStore {
             let key = self.redis.key(key.as_str());
             let options = SetOptions::default().expire(Expiry::Milliseconds(life.as_millis()));
             // It never goes out twice: the second one could take the place of a later value.
-            self.redis.ask("SET", set_with(&key, text.as_bytes(), &options)).await?;
-            Ok(())
+            self.redis.ask("SET", Request::new(set_with(&key, text.as_bytes(), &options))).await
         })
     }
 
@@ -91,7 +93,7 @@ impl CacheStore for RedisStore {
     fn remove<'a>(&'a self, key: &'a StoreKey) -> StoreFuture<'a, bool> {
         Box::pin(async move {
             let key = self.redis.key(key.as_str());
-            Ok(self.redis.ask("UNLINK", unlink(&[&key])).await? > 0)
+            Ok(self.redis.ask::<u64>("UNLINK", Request::new(unlink(&[&key]))).await? > 0)
         })
     }
 
@@ -102,11 +104,12 @@ impl CacheStore for RedisStore {
             let options = ScanOptions::default().matching(&pattern_around(&prefix)).with_count(SCAN_COUNT);
             let mut cursor = 0;
             loop {
-                let page = self.redis.ask("SCAN", scan(cursor, &options).repeatable()).await?;
+                let request = Request::new(scan(cursor, &options)).repeatable();
+                let KeyPage(page) = self.redis.ask("SCAN", request).await?;
                 let keys: Vec<&[u8]> =
                     page.items.iter().map(Vec::as_slice).filter(|key| key.starts_with(&prefix)).collect();
                 if !keys.is_empty() {
-                    self.redis.ask("UNLINK", unlink(&keys)).await?;
+                    self.redis.ask::<u64>("UNLINK", Request::new(unlink(&keys))).await?;
                 }
                 cursor = page.cursor;
                 if cursor == 0 {
@@ -122,8 +125,8 @@ impl CacheStore for RedisStore {
             let key = self.redis.key(key.as_str());
             let (by, life) = (by.to_string(), life.as_millis().to_string());
             let arguments = [by.as_bytes(), life.as_bytes()];
-            let request = Request::<Timed<i64>>::of_script(&self.scripts.count, &[&key], &arguments);
-            Ok(self.redis.ask("EVALSHA count", request).await?.into_held())
+            let request = Request::of_script(&self.scripts.count, &[&key], &arguments);
+            Ok(self.redis.ask::<Timed<i64>>("EVALSHA count", request).await?.into_held())
         })
     }
 }
@@ -133,6 +136,15 @@ impl CacheStore for RedisStore {
 fn pattern_around(prefix: &[u8]) -> Vec<u8> {
     let plain = prefix.iter().copied().take_while(|byte| !matches!(byte, b'*' | b'?' | b'[' | b'\\'));
     plain.chain([b'*']).collect()
+}
+
+/// A page of the keys of the database.
+struct KeyPage(ScanPage<Vec<u8>>);
+
+impl FromReply for KeyPage {
+    fn from_reply(reply: Reply) -> Result<KeyPage, ReplyError> {
+        read_name_page(reply).map(KeyPage)
+    }
 }
 
 /// What a script answers of a key: its value and the milliseconds it has left.
