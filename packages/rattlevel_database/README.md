@@ -400,7 +400,8 @@ wrong. Their docs say what each method owes. What they rest on:
   transaction that began last by itself, at whichever statement since. Each driver has to answer it, since a wrong
   `false` lets the statements behind such an end stand for good.
 - **A driver prepares and keeps statements beneath `run`**, within a bound of its own, so nothing above it asks for
-  that.
+  that. A driver for MySQL sends one that makes or drops a function, a procedure, or an event as a query, since the
+  server prepares none of these and `MigrationCommand::Fresh` drops them.
 - **A driver has no deadline and no pool.** This package holds the deadline of a call, drops its future, and has
   `canceller` cancel what still runs. `reset` has to be right after that, and after a cut at any place.
 - **A `DriverError` has no way in for the words of a server**, which repeat values: its `detail` is a `&'static str`.

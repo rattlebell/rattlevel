@@ -6,9 +6,11 @@ use std::time::Duration;
 
 use beasync::time::sleep;
 use rattlebell__rattlevel_app::Stopwatch;
-use rattlebell__rattlevel_http::{check_names, Faults, NameFault};
-use rattlebell__rattlevel_query::schema::{columns, drop_if_exists, drop_tables, tables, Change, Plan};
-use rattlebell__rattlevel_query::Row;
+use rattlebell__rattlevel_http::{check_lengths, check_names, Faults, NameFault};
+use rattlebell__rattlevel_query::schema::{
+    columns, drop_if_exists, drop_objects, objects, Change, ObjectKind, ObjectRow, Plan,
+};
+use rattlebell__rattlevel_query::{IntoName, Name, Row};
 
 use crate::database::Database;
 use crate::error::DatabaseError;
@@ -18,7 +20,7 @@ use crate::migrations::migration::{Direction, Migration, MigrationMove, Step, St
 use crate::migrations::plan::{find_status, plan_moves, MigrationCommand, MigrationStatus, Move};
 use crate::migrations::preview::{copy_texts, Changed, MigrationPreview, PlannedMigration, PlannedStep};
 use crate::migrations::record::{
-    add_to_record, create_record, read_record, remove_from_record, RanMigration, DEFAULT_TABLE,
+    add_to_record, create_record, read_record, remove_from_record, RanMigration, DEFAULT_TABLE, MAX_NAME_LENGTH,
 };
 use crate::migrations::schema::{make_move, plan_change, run_alone, Stopped};
 
@@ -50,12 +52,14 @@ pub struct Migrator {
 }
 
 impl Migrator {
-    /// A migrator over the list, or every name of it that is empty or stands there twice. It asks the database nothing
-    /// yet.
+    /// A migrator over the list, or every name of it that is empty, stands there twice, or has more than the 255
+    /// characters that the record keeps. It asks the database nothing yet.
     #[unconfined]
     pub fn new(database: Database, migrations: Vec<Migration>) -> Result<Migrator, Faults<NameFault>> {
         let names: Vec<&str> = migrations.iter().map(|migration| migration.name()).collect();
-        Faults::check(check_names("migration", None, &names))?;
+        let mut faults = check_names("migration", None, &names);
+        faults.extend(check_lengths("migration", MAX_NAME_LENGTH as usize, &names));
+        Faults::check(faults)?;
         let lock_wait = Duration::from_secs(60);
         Ok(Migrator { database, migrations, record: DEFAULT_TABLE.to_string(), lock_wait })
     }
@@ -112,7 +116,15 @@ impl Migrator {
         let mut drops = Vec::new();
         if is_fresh {
             drops.extend(copy_texts(self.plan_record_drop(&held)?.statements()));
-            drops.extend(copy_texts(plan_drops(&held).await?.statements()));
+            let mut held_objects = read_objects(&held).await?;
+            // It would be gone by then.
+            if self.has_record(&held).await? {
+                if let Some(place) = find_record(&self.record.as_str().into_name(), &held_objects) {
+                    held_objects.remove(place);
+                }
+            }
+            let dropped = drop_objects(&held_objects, held.dialect()).map_err(DatabaseError::from)?;
+            drops.extend(copy_texts(dropped.statements()));
         }
         let mut changed = Changed::new(is_fresh);
         let mut migrations = Vec::new();
@@ -184,9 +196,9 @@ impl Migrator {
             // The record goes first and by itself. Whatever stops the rest, no record says then that a migration ran
             // whose tables are gone.
             run_alone(held, &self.plan_record_drop(held)?).await?;
-            let drops = plan_drops(held).await?;
-            if !drops.statements().is_empty() {
-                run_alone(held, &drops).await?;
+            let held_objects = read_objects(held).await?;
+            if !held_objects.is_empty() {
+                run_alone(held, &drop_objects(&held_objects, held.dialect())?).await?;
             }
         }
         if ran.is_none() && !moves.is_empty() {
@@ -211,14 +223,20 @@ impl Migrator {
         Ok(())
     }
 
-    /// What the record says, or `None` where the database has none yet. The database is asked for the one table, since
-    /// it alone knows which names are the same to it.
+    /// What the record says, or `None` where the database has none yet.
     #[unconfined]
     async fn read_ran(&self, held: &Database) -> Result<Option<Vec<RanMigration>>, DatabaseError> {
-        if held.first::<Row>(&columns(&self.record, held.dialect())?).await?.is_none() {
+        if !self.has_record(held).await? {
             return Ok(None);
         }
         Ok(Some(held.all(&read_record(&self.record)).await?))
+    }
+
+    /// Whether the database has the record. It is asked for the one table, since it alone knows which names are the
+    /// same to it.
+    #[unconfined]
+    async fn has_record(&self, held: &Database) -> Result<bool, DatabaseError> {
+        Ok(held.first::<Row>(&columns(&self.record, held.dialect())?).await?.is_some())
     }
 
     fn plan_record_drop(&self, held: &Database) -> Result<Plan, DatabaseError> {
@@ -226,11 +244,30 @@ impl Migrator {
     }
 }
 
-/// The plan that drops all that the database holds now.
+/// All that the database holds now and that has to be dropped by itself.
 #[unconfined]
-async fn plan_drops(held: &Database) -> Result<Plan, DatabaseError> {
-    let tables: Vec<String> = held.column(&tables(held.dialect())?).await?;
-    Ok(drop_tables(&tables, held.dialect())?)
+async fn read_objects(held: &Database) -> Result<Vec<ObjectRow>, DatabaseError> {
+    held.all(&objects(held.dialect())?).await
+}
+
+/// The place of the record, which the database has, among all that it holds. `None` where the objects do not tell which
+/// one it is, such as with a table of its name in two schemas.
+///
+/// A name in other letters is the record too, on a server that takes the two for one. One that does not would have the
+/// record under its own name beside it.
+fn find_record(record: &Name, objects: &[ObjectRow]) -> Option<usize> {
+    let (name, schema) = record.parts().split_last()?;
+    let schema = schema.last().map(|schema| schema.as_str());
+    let find = |is_named: &dyn Fn(&str) -> bool| {
+        let is_record = |object: &ObjectRow| {
+            let is_in_schema = schema.is_none() || schema == object.schema_name();
+            object.kind() == ObjectKind::Table && is_in_schema && is_named(object.name())
+        };
+        let mut places = objects.iter().enumerate().filter(|(_, object)| is_record(object)).map(|(place, _)| place);
+        let first = places.next()?;
+        places.next().is_none().then_some(first)
+    };
+    find(&|other| other == name).or_else(|| find(&|other| other.eq_ignore_ascii_case(name)))
 }
 
 /// The lock of a command, on the connection that the command holds. A drop ends the session of that connection where
