@@ -12,12 +12,13 @@ use rattlebell__datetime::DateTime;
 use rattlebell__rattlevel_database::{ConnectionName, ConnectionNames, Connections, Database};
 use rattlebell__rattlevel_http::{Error, Faults, Result};
 
+use crate::batch::Batch;
 use crate::clock::{Clock, TestClock};
-use crate::dispatch::{Dispatch, Dispatched};
+use crate::dispatch::{Bounds, Dispatch, Dispatched};
 use crate::fault::QueueFault;
-use crate::id::JobId;
+use crate::id::{BatchId, JobId};
 use crate::names::{check_stored_names, DefaultQueue, QueueName, QueueNames};
-use crate::store::{FailedJob, NewJob, Pushed, QueueStore};
+use crate::store::{BatchState, FailedJob, NewBatch, Push, Pushed, QueueStore};
 
 /// A mebibyte.
 const MAX_PAYLOAD_BYTES: u32 = 1_048_576;
@@ -74,7 +75,8 @@ impl QueueSettings {
     }
 
     /// How many bytes a job may have as JSON, a mebibyte unless it is set. A larger one is an `Err` at its dispatch,
-    /// and one that somebody else wrote into the store is a failed job that nobody reads.
+    /// and one that somebody else wrote into the store is a failed job that nobody reads. What follows a job, or a
+    /// batch, may have as many together, and 8 MiB at most.
     pub fn max_payload(mut self, bytes: u32) -> QueueSettings {
         self.max_payload = bytes;
         self
@@ -202,31 +204,97 @@ impl Queue {
     /// dispatched.
     #[unconfined]
     pub async fn dispatch_all(&self, dispatches: Vec<Dispatch>) -> Result<Vec<Dispatched>> {
+        self.dispatch_into(None, dispatches).await
+    }
+
+    /// An id for `Batch::id`, by the clock of the queue, so that a dispatch whose answer was lost can be made again. A
+    /// job that is to know the batch it goes with can hold it too.
+    #[unconfined]
+    pub fn draw_batch_id(&self) -> Result<BatchId> {
+        BatchId::draw(self.now()?)
+    }
+
+    /// Dispatches the jobs of a batch at once, all or none, and gives its id, by which `batch` tells how far it is.
+    /// Without a job it has ended at once, and what follows it starts. A unique job whose key another one holds is left
+    /// out, and counts nowhere.
+    ///
+    /// Where the store gives an `Err`, nobody knows whether the batch is there. One with a `Batch::id` can be
+    /// dispatched again, and adds nothing where the first one is there.
+    #[unconfined]
+    pub async fn dispatch_batch(&self, batch: Batch) -> Result<BatchId> {
+        let now = self.now()?;
+        let mut ids = JobId::draw(now, batch.count_ids())?.into_iter();
+        let (id, push) = batch.resolve(BatchId::draw(now)?, &mut ids, &self.bounds(), now)?;
+        self.push(push, now).await?;
+        Ok(id)
+    }
+
+    /// Dispatches further jobs into a batch, all or none, as `dispatch_all` does. It is an `Err` where the batch has
+    /// ended, is cancelled, or is not there. So a job of the batch can add others for sure, since the batch is open as
+    /// long as that one runs.
+    #[unconfined]
+    pub async fn add_to_batch(&self, batch: BatchId, dispatches: Vec<Dispatch>) -> Result<Vec<Dispatched>> {
+        self.dispatch_into(Some(batch), dispatches).await
+    }
+
+    /// How far the batch is, or `None` where it is not there, such as after `prune_batches`.
+    #[unconfined]
+    pub async fn batch(&self, id: BatchId) -> Result<Option<BatchState>> {
+        self.place().batch(id).await
+    }
+
+    /// Cancels the batch, and tells whether it was open and is cancelled by this call. A job of it that runs goes on,
+    /// and none that waits begins any more. What it names for its end starts once those that run are over and a worker
+    /// has met the others.
+    #[unconfined]
+    pub async fn cancel_batch(&self, id: BatchId) -> Result<bool> {
+        self.place().cancel_batch(id, self.now()?).await
+    }
+
+    /// Deletes the batches that ended before the time, and tells how many. Nothing else deletes one. Their failed jobs
+    /// stay, and run by themselves where they are run again.
+    #[unconfined]
+    pub async fn prune_batches(&self, before: DateTime) -> Result<u64> {
+        self.place().prune_batches(before).await
+    }
+
+    #[unconfined]
+    async fn dispatch_into(&self, batch: Option<BatchId>, dispatches: Vec<Dispatch>) -> Result<Vec<Dispatched>> {
         if dispatches.is_empty() {
             return Ok(Vec::new());
         }
         let now = self.now()?;
-        let drawn = JobId::draw(now, dispatches.len())?;
+        let count = dispatches.iter().fold(0usize, |count, dispatch| count.saturating_add(dispatch.count_ids()));
+        let mut ids = JobId::draw(now, count)?.into_iter();
+        let mut jobs = Vec::new();
+        for dispatch in dispatches {
+            jobs.push(dispatch.resolve(batch, &mut ids, &self.bounds(), now)?);
+        }
+        self.push(Push { jobs, opens: None }, now).await
+    }
+
+    fn bounds(&self) -> Bounds<'_> {
         let max_payload = usize::try_from(self.shared.max_payload).unwrap_or(usize::MAX);
-        let jobs: Vec<NewJob> = drawn
-            .into_iter()
-            .zip(dispatches)
-            .map(|(id, dispatch)| dispatch.resolve(id, &self.shared.names, max_payload, now))
-            .collect::<Result<_>>()?;
-        let ids: Vec<JobId> = jobs.iter().map(|job| job.id).collect();
+        Bounds { queues: &self.shared.names, max_payload }
+    }
+
+    /// Hands the push to the store, in the transaction of `with` or behind it, and tells what became of each job.
+    #[unconfined]
+    async fn push(&self, push: Push, now: DateTime) -> Result<Vec<Dispatched>> {
         // The store would take the second one for the first, and nobody would learn that it is lost.
         let mut seen = BTreeSet::new();
-        if let Some(twice) = ids.iter().find(|id| !seen.insert(**id)) {
+        if let Some(twice) = all_ids(&push).into_iter().find(|id| !seen.insert(*id)) {
             return Err(Error::internal(&format!("two jobs of one dispatch have the id {}", twice)));
         }
+        let ids: Vec<JobId> = push.jobs.iter().map(|job| job.id).collect();
         let Some(database) = &self.database else {
-            return tell(&ids, &self.store.push(&jobs, now).await?);
+            return tell(&ids, &self.store.push(&push, now).await?);
         };
         if let Some(store) = self.store.within(database) {
-            return tell(&ids, &store.push(&jobs, now).await?);
+            return tell(&ids, &store.push(&push, now).await?);
         }
         let (sender, receiver) = channel();
-        database.after_commit(push_later(self.store.clone(), jobs, now, sender)).await?;
+        database.after_commit(push_later(self.store.clone(), push, now, sender)).await?;
         // Outside of a transaction it is over by now.
         match race(receiver, ready(())).await {
             Either::First(pushed) => tell(&ids, &pushed.map_err(|_| no_answer())??),
@@ -337,14 +405,28 @@ impl FailedPages {
 #[unconfined]
 async fn push_later(
     store: Arc<dyn QueueStore>,
-    jobs: Vec<NewJob>,
+    push: Push,
     now: DateTime,
     sender: Sender<Result<Vec<Pushed>>>,
 ) -> Result<()> {
-    match sender.send(store.push(&jobs, now).await) {
+    match sender.send(store.push(&push, now).await) {
         Ok(()) => Ok(()),
         Err(unheard) => unheard.map(|_| ()),
     }
+}
+
+/// The ids of the jobs, and of those that follow them or the batch.
+fn all_ids(push: &Push) -> Vec<JobId> {
+    let mut ids = Vec::new();
+    for job in &push.jobs {
+        ids.push(job.id);
+        ids.extend(job.followers.next.iter().chain(&job.followers.when_failed).map(|follower| follower.id));
+    }
+    if let Some(NewBatch { followers, .. }) = &push.opens {
+        let lists = [&followers.then, &followers.when_failed, &followers.at_end];
+        ids.extend(lists.into_iter().flatten().map(|follower| follower.id));
+    }
+    ids
 }
 
 fn tell(ids: &[JobId], pushed: &[Pushed]) -> Result<Vec<Dispatched>> {
