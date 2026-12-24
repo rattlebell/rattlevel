@@ -4,9 +4,11 @@
 
 use std::time::Duration;
 
-use rattlebell__rattlevel_http::{Error, Extract, IntoResponse, Method, Redirect, Request, Response, Result, Status};
+use rattlebell__rattlevel_http::{
+    Arguments, AsyncFunction, Error, Extract, IntoResponse, Method, Redirect, Request, Response, Result, Status,
+};
 
-use crate::authorize::Authorize;
+use crate::authorize::{Authorize, Judgement};
 use crate::clock::now;
 use crate::identity::{ask_for_token, Identity};
 use crate::session::Session;
@@ -25,33 +27,33 @@ impl Authorize {
     /// It stands behind a `Guard` and `Sessions`, as `confirmed_or_to` does.
     #[unconfined]
     pub fn signed_in_or_to(path: &str) -> Authorize {
-        let (target, fault) = read_target(path);
-        let gate = move |identity: Identity, session: Session, asked: Asked| {
-            let target = target.clone();
-            async move {
-                if identity.is_guest() {
-                    return asked.leave_for(target, &session, identity.refuse_guest());
+        Authorize::sending_to(path, |target| {
+            move |identity: Identity, session: Session, asked: Asked| {
+                let target = target.clone();
+                async move {
+                    if identity.is_guest() {
+                        return Err(asked.leave_for(target, &session, identity.refuse_guest()));
+                    }
+                    Ok(())
                 }
-                Ok(())
             }
-        };
-        Authorize::by(gate).with_fault(fault)
+        })
     }
 
     /// Lets a guest through, and sends a user to `path`. It is for the page of the sign in itself.
     #[unconfined]
     pub fn guest_or_to(path: &str) -> Authorize {
-        let (target, fault) = read_target(path);
-        let gate = move |identity: Identity| {
-            let target = target.clone();
-            async move {
-                match target {
-                    Some(target) if !identity.is_guest() => Err(target.into_response()),
-                    _ => Ok(()),
+        Authorize::sending_to(path, |target| {
+            move |identity: Identity| {
+                let target = target.clone();
+                async move {
+                    if identity.is_guest() {
+                        return Ok(());
+                    }
+                    Err(target.into_response())
                 }
             }
-        };
-        Authorize::by(gate).with_fault(fault)
+        })
     }
 
     /// Lets a user through who proved in the last hour who they are, by a sign in, `Auth::confirm_password`, or
@@ -61,23 +63,23 @@ impl Authorize {
     /// A browser that is only remembered has proven nothing yet, and a token never does.
     #[unconfined]
     pub fn confirmed_or_to(path: &str) -> Authorize {
-        let (target, fault) = read_target(path);
-        let gate = move |identity: Identity, session: Session, asked: Asked| {
-            let target = target.clone();
-            async move {
-                if identity.is_guest() {
-                    return Err(identity.refuse_guest().into_response());
+        Authorize::sending_to(path, |target| {
+            move |identity: Identity, session: Session, asked: Asked| {
+                let target = target.clone();
+                async move {
+                    if identity.is_guest() {
+                        return Err(identity.refuse_guest().into_response());
+                    }
+                    let now = now().map_err(|error| error.into_response())?;
+                    let fresh = Duration::from_secs(FRESH_SECONDS);
+                    if identity.proven_at().is_some_and(|proven_at| now < proven_at.after(fresh)) {
+                        return Ok(());
+                    }
+                    let refusal = Error::new(Status::FORBIDDEN, "Confirm first who you are.");
+                    Err(asked.leave_for(target, &session, refusal))
                 }
-                let now = now().map_err(|error| error.into_response())?;
-                let fresh = Duration::from_secs(FRESH_SECONDS);
-                if identity.proven_at().is_some_and(|proven_at| now < proven_at.after(fresh)) {
-                    return Ok(());
-                }
-                let refusal = Error::new(Status::FORBIDDEN, "Confirm first who you are.");
-                asked.leave_for(target, &session, refusal)
             }
-        };
-        Authorize::by(gate).with_fault(fault)
+        })
     }
 
     /// Lets a request through whose token has the ability, or that comes by a session, as `Identity::is_able` says. It
@@ -99,13 +101,19 @@ impl Authorize {
             }
         })
     }
-}
 
-/// The way to the path, and why there is none.
-fn read_target(path: &str) -> (Option<Redirect>, Option<String>) {
-    match Redirect::to(path) {
-        Ok(target) => (Some(target), None),
-        Err(fault) => (None, Some(format!("it cannot send anybody to {:?}: {}", path, fault))),
+    /// Asks the gate that `make` gives for the way to the path. A path that leads nowhere is a fault of the start.
+    #[unconfined]
+    fn sending_to<Args, Gate, Answer>(path: &str, make: impl FnOnce(Redirect) -> Gate) -> Authorize
+    where
+        Gate: AsyncFunction<Args, Output = Answer> + Clone,
+        Args: Arguments + 'static,
+        Answer: Judgement,
+    {
+        match Redirect::to(path) {
+            Ok(target) => Authorize::by(make(target)),
+            Err(fault) => Authorize::never::<Args>(format!("it cannot send anybody to {:?}: {}", path, fault)),
+        }
     }
 }
 
@@ -118,10 +126,7 @@ struct Asked {
 
 impl Extract for Asked {
     async fn extract(request: &mut Request) -> Result<Asked> {
-        let target = match request.query() {
-            Some(query) => [request.raw_path(), "?", query].concat(),
-            None => request.raw_path().to_string(),
-        };
+        let target = request.raw_target();
         let is_page = *request.method() == Method::Get && target.len() <= MAX_INTENDED_LEN;
         Ok(Asked { wants_json: request.wants_json(), page: is_page.then_some(target) })
     }
@@ -130,13 +135,13 @@ impl Extract for Asked {
 impl Asked {
     /// Sends a browser to the target and keeps the page, and gives any other client the refusal.
     #[unconfined]
-    fn leave_for(self, target: Option<Redirect>, session: &Session, refusal: Error) -> Result<(), Response> {
-        let Some(target) = target.filter(|_| !self.wants_json) else {
-            return Err(refusal.into_response());
-        };
+    fn leave_for(self, target: Redirect, session: &Session, refusal: Error) -> Response {
+        if self.wants_json {
+            return refusal.into_response();
+        }
         if let Some(page) = &self.page {
             keep_intended(session, page);
         }
-        Err(target.into_response())
+        target.into_response()
     }
 }

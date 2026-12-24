@@ -15,8 +15,9 @@ use crate::clock::now;
 use crate::identity::{ask_for_token, give_identity, put_identity, Identity};
 use crate::records::Records;
 use crate::remember::{Remembering, Turn};
+use crate::session::draft::SignIn;
 use crate::session::Session;
-use crate::signed_session::{begin_session, find_session_user, SessionUser};
+use crate::signed_session::{find_session_user, SessionUser};
 use crate::users::{check_users, find_with_stamp, id_among, owner_of, replace_stamp, Account, Users};
 
 /// Finds out which of the users `U` sends each request behind it, for `SignedIn`, `Identity`, and `Authorize`.
@@ -49,7 +50,8 @@ enum Ways {
 impl<U: Users> Guard<U> {
     /// By the session, behind `Sessions`. A browser that `Auth::remember` knows gets a new session where it has none.
     ///
-    /// A session whose user is gone, or has another stamp by now, ends, and the request is that of a guest.
+    /// A session whose user is gone, or has another stamp by now, counts for nothing, and the request is that of a
+    /// guest without a value.
     pub fn by_session() -> Guard<U> {
         Guard { ways: Ways::Session, users: PhantomData }
     }
@@ -69,29 +71,33 @@ impl<U: Users> Guard<U> {
     async fn answer(&self, mut request: Request, next: Next) -> Result<Response> {
         let Service(users) = <Service<U>>::extract(&mut request).await?;
         let Service(records) = <Service<Records>>::extract(&mut request).await?;
-        let token = bearer_token(&request).filter(|_| self.ways != Ways::Session).map(|token| token.to_vec());
         let takes_tokens = self.ways != Ways::Session;
+        let token = bearer_token(&request).filter(|_| takes_tokens).map(|token| token.to_vec());
         if let Some(token) = token {
             let (id, abilities) = <ApiTokens<U::User>>::new(records)?.open(&token).await?.ok_or_else(refuse_token)?;
             let user = users.find(&id).await?.ok_or_else(refuse_token)?;
             put_identity(&mut request, Identity::by_token(owner_of(&user)?, abilities), Some(user));
-        } else if self.ways == Ways::Token {
-            put_identity::<U::User>(&mut request, Identity::guest(takes_tokens), None);
-        } else {
-            let session = Session::extract(&mut request).await?;
-            let found = match find_session_user(&users, &session).await? {
-                Some(found) => Some(found),
-                None => recall(&users, records, &session, &mut request).await?,
-            };
-            let (identity, user) = match found {
-                Some(SessionUser { user, proven_at, .. }) => {
-                    (Identity::by_session(owner_of(&user)?, proven_at, takes_tokens), Some(user))
-                }
-                None => (Identity::guest(takes_tokens), None),
-            };
-            put_identity(&mut request, identity, user);
+            return Ok(next.run(request).await);
         }
-        Ok(next.run(request).await)
+        if self.ways == Ways::Token {
+            put_identity::<U::User>(&mut request, Identity::guest(takes_tokens), None);
+            return Ok(next.run(request).await);
+        }
+        let session = Session::extract(&mut request).await?;
+        let cookies = Cookies::extract(&mut request).await?;
+        let remembering = Remembering::of::<U::User>(records, &session, &cookies)?;
+        if let Some(found) = find_session_user(&users, &session).await? {
+            put_user(&mut request, Some(found), takes_tokens);
+            return Ok(next.run(request).await);
+        }
+        let recalled = recall(&users, &remembering, &session, &mut request).await?;
+        let is_recalled = recalled.is_some();
+        put_user(&mut request, recalled, takes_tokens);
+        let response = next.run(request).await;
+        if is_recalled {
+            end_unless_remembered(&remembering, &session).await?;
+        }
+        Ok(response)
     }
 }
 
@@ -101,20 +107,29 @@ fn refuse_token() -> Error {
     ask_for_token(error, "Bearer error=\"invalid_token\"")
 }
 
+/// Hands on the user of the session, or that there is none.
+fn put_user<U: Users>(request: &mut Request, found: Option<SessionUser<U>>, takes_tokens: bool) {
+    match found {
+        Some(SessionUser { user, sign_in }) => {
+            put_identity(request, Identity::by_session(sign_in.owner, sign_in.proven_at, takes_tokens), Some(user));
+        }
+        None => put_identity::<U::User>(request, Identity::guest(takes_tokens), None),
+    }
+}
+
 /// Signs in the user whom the browser remembers, where nobody else is signed in.
 #[unconfined]
 async fn recall<U: Users>(
     users: &U,
-    records: Records,
+    remembering: &Remembering,
     session: &Session,
     request: &mut Request,
 ) -> Result<Option<SessionUser<U>>> {
-    if session.owner()?.is_some() {
+    if session.sign_in()?.is_some() {
         return Ok(None);
     }
-    let (cookies, now) = (Cookies::extract(request).await?, now()?);
-    let remembering = Remembering::of::<U::User>(records, session.cookie_policy()?)?;
-    let Some(remembered) = remembering.find(&cookies, now).await? else {
+    let now = now()?;
+    let Some(remembered) = remembering.find(now).await? else {
         return Ok(None);
     };
     let Some(id) = id_among::<U::User>(remembered.owner()) else {
@@ -126,10 +141,10 @@ async fn recall<U: Users>(
         return Ok(None);
     };
     match remembering.take_turn(remembered, now).await? {
-        Turn::Next(cookie) => {
-            begin_session(session, owner_of(&user)?, stamp.clone(), None)?;
-            session.set_cookie(cookie)?;
-            Ok(Some(SessionUser { user, stamp, proven_at: None }))
+        Turn::Good => {
+            let sign_in = SignIn { owner: owner_of(&user)?, stamp, proven_at: None };
+            session.begin_for(sign_in.clone())?;
+            Ok(Some(SessionUser { user, sign_in }))
         }
         Turn::Stolen => {
             replace_stamp(users, &id, &stamp, None).await?;
@@ -139,6 +154,20 @@ async fn recall<U: Users>(
         }
         Turn::Gone => Ok(None),
     }
+}
+
+/// Ends the session that rests on nothing but a remembered browser, where that is remembered no more: another request
+/// of it has signed out while this one ran, and a sign in after that would undo it. Where nobody knows, it ends too.
+#[unconfined]
+async fn end_unless_remembered(remembering: &Remembering, session: &Session) -> Result<()> {
+    if !session.sign_in()?.is_some_and(|sign_in| sign_in.proven_at.is_none()) {
+        return Ok(());
+    }
+    let remembered = remembering.find(now()?).await;
+    if !matches!(remembered, Ok(Some(_))) {
+        session.end()?;
+    }
+    remembered.map(|_| ())
 }
 
 impl<U: Users> Middleware for Guard<U> {

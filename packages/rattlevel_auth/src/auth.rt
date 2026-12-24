@@ -2,19 +2,23 @@
 
 //! What a handler does with the sign in of a browser: begin it, confirm it, and end it.
 
-use rattlebell__rattlevel_app::{Log, Service};
-use rattlebell__rattlevel_http::{Cookies, Error, Extract, Network, Redirect, Request, Result, RouteFacts, Status};
+use std::net::IpAddr;
 
-use crate::clock::{now, UnixMillis};
+use rattlebell__rattlevel_app::{Log, RateLimiter, Service};
+use rattlebell__rattlevel_http::{Cookies, Error, Extract, Redirect, Request, Result, RouteFacts, Status};
+
+use crate::clock::now;
 use crate::failure::SignInFailure;
-use crate::identity::Identity;
-use crate::limits::SignInLimits;
-use crate::passwords::{PasswordCheck, Passwords};
-use crate::records::{Owner, Records};
+use crate::identity::refuse_guest;
+use crate::limits::Try;
+use crate::passwords::{PasswordCheck, PasswordHash, Passwords};
+use crate::reasons::tell_all;
+use crate::records::Records;
 use crate::remember::Remembering;
+use crate::session::draft::SignIn;
 use crate::session::Session;
-use crate::signed_session::{begin_session, confirm_session, find_session_user, take_intended, SessionUser};
-use crate::users::{check_users, owner_of, replace_hash, replace_stamp, Account, Stamp, Users};
+use crate::signed_session::{find_session_user, take_intended, SessionUser};
+use crate::users::{check_users, owner_of, replace_hash, replace_stamp, Account, Users};
 
 /// The sign in and the sign out of the users `U`, for the handlers behind `Sessions`.
 ///
@@ -33,34 +37,34 @@ use crate::users::{check_users, owner_of, replace_hash, replace_stamp, Account, 
 /// }
 /// ```
 ///
-/// It is an extractor, and needs the services `U`, `Records`, `Passwords`, and `SignInLimits`. Each sign in, sign out,
+/// It is an extractor, and needs the services `U`, `Records`, `Passwords`, and `RateLimiter`. Each sign in, sign out,
 /// and confirmation gives the session a new id. What it does shows in `SignedIn` and `Identity` from the next request
 /// on.
 pub struct Auth<U: Users> {
     users: U,
     passwords: Passwords,
-    limits: SignInLimits,
+    limiter: RateLimiter,
     session: Session,
     remembering: Remembering,
-    /// Those of the request.
-    cookies: Cookies,
-    client: Network,
+    client: IpAddr,
     log: Log,
 }
 
 impl<U: Users> Auth<U> {
     /// Signs in the user of the name and the password, and gives it.
     ///
-    /// A name that nobody has takes the time of a wrong password and fails alike. The tries are bounded, see
-    /// `SignInLimits`. Where the hash of the password has older parameters, it is made anew.
+    /// A name that nobody has takes the time of a wrong password and fails alike. Where the hash of the password has
+    /// older parameters, it is made anew.
+    ///
+    /// The tries are bounded: 5 a minute for a name from one client, 60 a minute from a client, and 100 an hour for a
+    /// name from everywhere. Names count as one where they differ in the case of their letters or in blanks around
+    /// them. The right password forgets the tries for its name, and one that the server cannot judge counts too.
     #[unconfined]
     pub async fn attempt(&self, name: &str, password: &str) -> Result<U::User, SignInFailure> {
-        let counted = self.limits.count(&[<U::User>::NAME, " ", name].concat(), self.client, now()?)?;
-        let user = self.users.find_by_name(name).await?;
-        let Some(user) = self.check_password(user, password).await? else {
-            return Err(SignInFailure::Refused);
-        };
-        self.limits.forgive(counted);
+        let account = ["name", <U::User>::NAME, &name.trim().to_lowercase()].join(" ");
+        let counted = Try::count(&self.limiter, &account, self.client).await?;
+        let found = self.users.find_by_name(name).await?;
+        let user = self.judge(counted, found, password).await?;
         self.sign_in(&user).await?;
         Ok(user)
     }
@@ -69,26 +73,35 @@ impl<U: Users> Auth<U> {
     /// another site. The values of the guest stay, and those of another user go.
     #[unconfined]
     pub async fn sign_in(&self, user: &U::User) -> Result<()> {
-        let now = now()?;
-        begin_session(&self.session, owner_of(user)?, user.credentials().stamp().clone(), Some(now))?;
-        self.forget_browser(now).await
+        let (stamp, now) = (user.credentials().stamp().clone(), now()?);
+        self.session.begin_for(SignIn { owner: owner_of(user)?, stamp, proven_at: Some(now) })?;
+        self.remembering.forget(now).await?;
+        Ok(())
     }
 
-    /// Lets this browser stay signed in after its session has ended, until 30 days pass without a request.
+    /// Lets this browser stay signed in after its session has ended, for 30 days from now, and from each time that its
+    /// cookie signs it in again.
     ///
-    /// Its cookie changes at each use. Where one comes back that was changed more than a minute ago, two hold it, so
-    /// the user is signed out everywhere, and the log warns.
+    /// The cookie changes as it is used, at most once a minute. Where one comes back that was changed more than a
+    /// minute ago, two hold it, so the user is signed out everywhere, and the log warns.
     #[unconfined]
     pub async fn remember(&self) -> Result<()> {
-        let SessionUser { user, stamp, .. } = self.require_user().await?;
-        self.remember_as(owner_of(&user)?, stamp, now()?).await
+        let SessionUser { sign_in, .. } = self.require_user().await?;
+        let now = now()?;
+        let ended = self.remembering.forget(now).await?;
+        if sign_in.proven_at.is_none() && ended.as_ref() != Some(&sign_in.owner) {
+            // The sign in rested on a cookie of before alone, and a sign out has ended that in the meantime.
+            return Err(refuse_guest(false));
+        }
+        self.remembering.begin(sign_in, now).await
     }
 
     /// Signs this browser out. The whole session ends.
     #[unconfined]
     pub async fn sign_out(&self) -> Result<()> {
         self.session.end()?;
-        self.forget_browser(now()?).await
+        self.remembering.forget(now()?).await?;
+        Ok(())
     }
 
     /// Signs the user out in every other browser. This one stays, and is remembered where it was.
@@ -107,23 +120,20 @@ impl<U: Users> Auth<U> {
     }
 
     /// Lets the user who is signed in prove by the password who they are, before something that matters. The tries are
-    /// bounded as those of a sign in are.
+    /// bounded as those of a sign in are, and those for the user count apart from them.
     #[unconfined]
     pub async fn confirm_password(&self, password: &str) -> Result<(), SignInFailure> {
-        let SessionUser { user, stamp, .. } = self.require_user().await?;
-        let counted = self.limits.count(owner_of(&user)?.as_str(), self.client, now()?)?;
-        if self.check_password(Some(user), password).await?.is_none() {
-            return Err(SignInFailure::Refused);
-        }
-        self.limits.forgive(counted);
-        Ok(confirm_session(&self.session, stamp, now()?)?)
+        let SessionUser { user, sign_in } = self.require_user().await?;
+        let account = ["owner", sign_in.owner.as_str()].join(" ");
+        let counted = Try::count(&self.limiter, &account, self.client).await?;
+        self.judge(counted, Some(user), password).await?;
+        Ok(self.renew_proof(sign_in)?)
     }
 
     /// Says that the user who is signed in has just proven in another way who they are, such as by a passkey.
     #[unconfined]
     pub async fn confirm(&self) -> Result<()> {
-        let SessionUser { stamp, .. } = self.require_user().await?;
-        confirm_session(&self.session, stamp, now()?)
+        self.renew_proof(self.require_user().await?.sign_in)
     }
 
     /// The way to the page that a guest asked for before `Authorize::signed_in_or_to` sent them away, once, or to
@@ -138,14 +148,14 @@ impl<U: Users> Auth<U> {
 
     /// The user where the password is the right one. Without a user, or without a hash, it takes the same time.
     #[unconfined]
-    async fn check_password(&self, user: Option<U::User>, password: &str) -> Result<Option<U::User>> {
-        let password_hash = user.as_ref().and_then(|user| Some(user.credentials().password_hash()?.to_string()));
+    async fn judge(&self, counted: Try, user: Option<U::User>, password: &str) -> Result<U::User, SignInFailure> {
+        let password_hash = user.as_ref().and_then(|user| user.credentials().password_hash().cloned());
         let (Some(user), Some(password_hash)) = (user, password_hash) else {
             self.passwords.verify_unknown(password).await?;
-            return Ok(None);
+            return Err(SignInFailure::Refused);
         };
         match self.passwords.verify(password, &password_hash).await? {
-            PasswordCheck::Wrong => return Ok(None),
+            PasswordCheck::Wrong => return Err(SignInFailure::Refused),
             PasswordCheck::Right => {}
             PasswordCheck::Outdated => {
                 // The password is the right one, so a failure here refuses nobody.
@@ -155,7 +165,8 @@ impl<U: Users> Auth<U> {
                 }
             }
         }
-        Ok(Some(user))
+        counted.succeed(&self.limiter).await?;
+        Ok(user)
     }
 
     #[unconfined]
@@ -167,55 +178,42 @@ impl<U: Users> Auth<U> {
     /// The user of this session.
     #[unconfined]
     async fn require_user(&self) -> Result<SessionUser<U>> {
-        find_session_user(&self.users, &self.session).await?.ok_or_else(|| Identity::guest(false).refuse_guest())
+        find_session_user(&self.users, &self.session).await?.ok_or_else(|| refuse_guest(false))
+    }
+
+    /// Goes on with a proof from now.
+    #[unconfined]
+    fn renew_proof(&self, sign_in: SignIn) -> Result<()> {
+        self.session.renew_with(SignIn { proven_at: Some(now()?), ..sign_in })
     }
 
     /// Gives the user a new stamp, by which every other browser is signed out, and lets this one go on under it.
     #[unconfined]
-    async fn restamp(&self, password_hash: Option<String>) -> Result<()> {
-        let SessionUser { user, stamp, proven_at } = self.require_user().await?;
-        let (owner, now) = (owner_of(&user)?, now()?);
-        let remembered = self.remembering.find(&self.cookies, now).await?;
-        let is_remembered = remembered.is_some_and(|remembered| remembered.owner() == Some(&owner));
-        let Some(stamp) = replace_stamp(&self.users, &user.id(), &stamp, password_hash).await? else {
+    async fn restamp(&self, password_hash: Option<PasswordHash>) -> Result<()> {
+        let SessionUser { user, sign_in } = self.require_user().await?;
+        let Some(stamp) = replace_stamp(&self.users, &user.id(), &sign_in.stamp, password_hash).await? else {
             return Err(Error::new(Status::CONFLICT, "The account changed at the same time. Sign in again."));
         };
-        begin_session(&self.session, owner.clone(), stamp.clone(), proven_at)?;
-        if is_remembered {
-            self.remember_as(owner, stamp, now).await?;
+        let (sign_in, now) = (SignIn { stamp, ..sign_in }, now()?);
+        self.session.renew_with(sign_in.clone())?;
+        // What the browser is remembered by holds the stamp from before.
+        if self.remembering.forget(now).await?.as_ref() == Some(&sign_in.owner) {
+            self.remembering.begin(sign_in, now).await?;
         }
         Ok(())
-    }
-
-    #[unconfined]
-    async fn remember_as(&self, owner: Owner, stamp: Stamp, now: UnixMillis) -> Result<()> {
-        self.forget_browser(now).await?;
-        let cookie = self.remembering.begin(owner, stamp, now).await?;
-        Ok(self.session.set_cookie(cookie)?)
-    }
-
-    /// Ends what this browser is remembered by. The cookie goes first, so that it goes also where the store fails.
-    #[unconfined]
-    async fn forget_browser(&self, now: UnixMillis) -> Result<()> {
-        let Some(removal) = self.remembering.removal(&self.cookies)? else {
-            return Ok(());
-        };
-        self.session.set_cookie(removal)?;
-        match self.remembering.find(&self.cookies, now).await? {
-            Some(remembered) => remembered.remove(now).await,
-            None => Ok(()),
-        }
     }
 }
 
 impl<U: Users> Extract for Auth<U> {
     #[unconfined]
     fn check(facts: &mut RouteFacts<'_>) -> Result<(), String> {
-        Session::check(facts)?;
-        check_users::<U>(facts)?;
-        <Service<Records>>::check(facts)?;
-        <Service<Passwords>>::check(facts)?;
-        <Service<SignInLimits>>::check(facts)
+        tell_all([
+            Session::check(facts),
+            check_users::<U>(facts),
+            <Service<Records>>::check(facts),
+            <Service<Passwords>>::check(facts),
+            <Service<RateLimiter>>::check(facts),
+        ])
     }
 
     #[unconfined]
@@ -224,11 +222,11 @@ impl<U: Users> Extract for Auth<U> {
         let Service(users) = <Service<U>>::extract(request).await?;
         let Service(records) = <Service<Records>>::extract(request).await?;
         let Service(passwords) = <Service<Passwords>>::extract(request).await?;
-        let Service(limits) = <Service<SignInLimits>>::extract(request).await?;
-        let remembering = Remembering::of::<U::User>(records, session.cookie_policy()?)?;
+        let Service(limiter) = <Service<RateLimiter>>::extract(request).await?;
         let cookies = Cookies::extract(request).await?;
+        let remembering = Remembering::of::<U::User>(records, &session, &cookies)?;
         let log = Log::extract(request).await?;
-        let client = Network::of_client(request.client_ip());
-        Ok(Auth { users, passwords, limits, session, remembering, cookies, client, log })
+        let client = request.client_ip();
+        Ok(Auth { users, passwords, limiter, session, remembering, client, log })
     }
 }
