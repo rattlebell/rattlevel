@@ -1,12 +1,12 @@
 //! `Logger` and `Log`: the lines, which of them are written, and an output that does not take them.
 
 use std::io::{self, Write};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 
 use rattlebell__rattlevel_app::rattlebell__tracing::Secret;
 use rattlebell__rattlevel_app::{Context, Filter, Level, Log, Logger};
-use rattlebell__rattlevel_http::Status;
+use rattlebell__rattlevel_http::{Error, Status};
 
 use crate::support::router::{client_of, get};
 use crate::support::{with_runtime, Output};
@@ -20,7 +20,9 @@ pub fn run() {
     line_feeds();
     whole_lines();
     failing_output();
+    broken_lines();
     outside_of_an_application();
+    errors_of_the_program();
 }
 
 fn line() {
@@ -180,6 +182,56 @@ fn failing_output() {
     assert_eq!(output.lines(), ["INFO  app: written"]);
 }
 
+/// An output with room for so many bytes, and then none. A signal interrupts each second write.
+struct Full {
+    output: Output,
+    room: Arc<AtomicUsize>,
+    is_interrupted: bool,
+}
+
+impl Write for Full {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.is_interrupted = !self.is_interrupted;
+        if self.is_interrupted {
+            return Err(io::Error::from(io::ErrorKind::Interrupted));
+        }
+        let room = self.room.load(Ordering::SeqCst);
+        if room == 0 {
+            return Err(io::Error::from(io::ErrorKind::StorageFull));
+        }
+        let count = self.output.write(bytes.get(..room).unwrap_or(bytes))?;
+        self.room.store(room - count, Ordering::SeqCst);
+        Ok(count)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+/// A line that broke off takes nothing of the one behind it, whichever form the lines have.
+fn broken_lines() {
+    let forms: [(fn(Logger) -> Logger, &str); 2] = [
+        (|logger| logger, "INFO  app: whole"),
+        (|logger| logger.as_json(), "\"level\":\"INFO\",\"target\":\"app\",\"message\":\"whole\"}"),
+    ];
+    for (form, due) in forms {
+        let (output, room) = (Output::new(), Arc::new(AtomicUsize::new(3)));
+        let full = Full { output: output.clone(), room: room.clone(), is_interrupted: false };
+        let log = form(Logger::to(full)).log();
+        log.info("broken");
+        // Nothing of this one goes out, so it changes nothing.
+        log.info("lost");
+        room.store(1_000, Ordering::SeqCst);
+        log.info("whole");
+        log.info("whole");
+        let text = output.text();
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!((lines.len(), lines[0].len()), (3, 3));
+        assert!(text.ends_with('\n') && lines[1..].iter().all(|line| line.ends_with(due)), "{}", text);
+    }
+}
+
 async fn with_log(_log: Log) {}
 
 async fn with_context(_context: Context) {}
@@ -195,4 +247,14 @@ fn outside_of_an_application() {
         assert_eq!(reply.status(), Status::INTERNAL_SERVER_ERROR);
         assert!(reply.error().unwrap().detail().unwrap().contains("no `Application` answers it"));
     }
+}
+
+/// The detail, which the client never sees, or else what it would be told.
+fn errors_of_the_program() {
+    let output = Output::new();
+    let log = output.logger().log();
+    log.with_error(&Error::internal("the disk is full")).error("a");
+    log.with_error(&Error::of(Status::INTERNAL_SERVER_ERROR)).error("b");
+    let due = ["ERROR app: a {error=\"the disk is full\"}", "ERROR app: b {error=\"Internal Server Error\"}"];
+    assert_eq!(output.lines(), due);
 }

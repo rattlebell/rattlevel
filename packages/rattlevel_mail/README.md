@@ -170,7 +170,8 @@ into the elements, since many clients of mail read no style sheet:
 | `APP_NAME`, `APP_URL`, `MAIL_LOGO_URL`                                    | the `Brand` of the templates                                  |
 
 Without fixed credentials `ses` takes those of the role of its container, for which AWS sets variables of its own, and
-else those of the role of its machine. The doc of `MailConfig` says all of it.
+else those of the role of its machine. A second section, read from an `Env::prefixed`, has its variables behind the
+prefix, but for `APP_ENV` and those that AWS sets for a container. The doc of `MailConfig` says all of it.
 
 An application adds a transport of its own between `mailers` and `build`, and `MAIL_MAILER` or `MAIL_FAILOVER` can name
 it. `Mailers` does the same without the environment:

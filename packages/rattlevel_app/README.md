@@ -84,6 +84,10 @@ config! {
 - `Environment` is a section that a package can share: `local`, `testing`, `staging`, or `production`, as `APP_ENV`
   says. One that is not set is `production`, so what an application forgot to say opens nothing: a developer writes
   `APP_ENV=local` into the `.env`. Every package that treats production otherwise asks this type.
+- `Env::prefixed("REPORTS")` holds the variables that begin with `REPORTS_`, each by the rest of its name. So one type
+  reads several of a kind, such as two databases, and a fault still names the whole variable. What says something of
+  the whole process has no prefix, such as `APP_ENV`, so its type reads it by `Env::unprefixed`. A `FromEnv` written by
+  hand takes its faults from `Env::missing` and `Env::misfit`.
 - A test gives its own variables by `Env::of`.
 
 ## Services
@@ -126,6 +130,7 @@ standard error. `Log`, an argument of a handler and a service of a factory, writ
 
 ```rust
 log.with("order", 7).info("the order is paid");
+log.with_error(&error).warn("no mail went out");
 ```
 
 - **One line stands for each request**: its method, the pattern of its route, the status, the time it took, its
@@ -139,7 +144,7 @@ log.with("order", 7).info("the order is paid");
 - `Application::on_span` gives the span of each request to a function, for an exporter. The crate
   `rattlebell__tracing`, which this package gives on, writes the spans as OTLP by `otlp_traces`.
 - A line is written whole, before the call returns. An output that is slow slows the request down, and one that is
-  closed drops the line.
+  closed drops the line. Where an output breaks off within a line, the next one still begins on a line of its own.
 
 ## Start and stop
 
