@@ -1,12 +1,10 @@
 //! The frames on the wire, as the documentation of the protocol has them. The other tests read them by the client of the
 //! package, which shares its reading with the server, so here stands each text itself.
 
-use beasync::Handle;
 use rattlebell__json::parse;
-use rattlebell__rattlevel_broadcast::rattlebell__websocket_async::{Receiver, Sender};
 use rattlebell__rattlevel_broadcast::{Channel, SocketId};
 
-use super::support::{message, next_text, presence, private, proof, public, serve, server, target, user, Visit};
+use super::support::{message, presence, private, proof, public, serve, server, target, user, Visit, Wire};
 
 const PONG: &str = r#"{"event":"pusher:pong","data":"{}"}"#;
 
@@ -18,37 +16,19 @@ pub fn run() {
     refusals();
 }
 
-/// A connection that speaks in texts.
-struct Wire {
-    handle: Handle,
-    sender: Sender,
-    receiver: Receiver,
-    socket: SocketId,
+/// A connection that was greeted, and its id.
+async fn open(visit: &Visit) -> (Wire, SocketId) {
+    let mut wire = visit.dial(&target()).await;
+    let greeting = parse(&wire.next().await).unwrap();
+    let data = parse(greeting.get("data").unwrap().as_str().unwrap()).unwrap();
+    (wire, data.get("socket_id").unwrap().as_str().unwrap().parse().unwrap())
 }
 
-impl Wire {
-    async fn open(visit: &Visit) -> Wire {
-        let (sender, mut receiver) = visit.dial(&target()).await.split();
-        let greeting = parse(&next_text(&visit.handle, &mut receiver).await).unwrap();
-        let data = parse(greeting.get("data").unwrap().as_str().unwrap()).unwrap();
-        let socket = data.get("socket_id").unwrap().as_str().unwrap().parse().unwrap();
-        Wire { handle: visit.handle.clone(), sender, receiver, socket }
-    }
-
-    async fn say(&self, text: &str) {
-        self.sender.send(text).await.unwrap();
-    }
-
-    async fn next(&mut self) -> String {
-        next_text(&self.handle, &mut self.receiver).await
-    }
-
-    /// Asks for the channel as `pusher-js` does: with all that the endpoint answered.
-    async fn subscribe(&self, channel: &Channel, channel_data: Option<&str>) {
-        let proof = proof(self.socket, channel, channel_data);
-        let rest = proof.strip_prefix('{').unwrap();
-        self.say(&format!(r#"{{"event":"pusher:subscribe","data":{{"channel":"{}",{}}}"#, channel, rest)).await;
-    }
+/// Asks for the channel as `pusher-js` does: with all that the endpoint answered.
+async fn subscribe(wire: &Wire, socket: SocketId, channel: &Channel, channel_data: Option<&str>) {
+    let proof = proof(socket, channel, channel_data);
+    let rest = proof.strip_prefix('{').unwrap();
+    wire.say(format!(r#"{{"event":"pusher:subscribe","data":{{"channel":"{}",{}}}"#, channel, rest)).await;
 }
 
 fn succeeded(channel: &str) -> String {
@@ -57,32 +37,32 @@ fn succeeded(channel: &str) -> String {
 
 fn greeting() {
     serve(server(), |visit| async move {
-        let (sender, mut receiver) = visit.dial(&target()).await.split();
-        let text = next_text(&visit.handle, &mut receiver).await;
+        let mut wire = visit.dial(&target()).await;
+        let text = wire.next().await;
         let before = r#"{"event":"pusher:connection_established","data":"{\"socket_id\":\""#;
         let after = r#"\",\"activity_timeout\":120}"}"#;
         let socket = text.strip_prefix(before).unwrap().strip_suffix(after).unwrap();
         let (first, second) = socket.split_once('.').unwrap();
         assert!([first, second].iter().all(|part| part.parse::<u64>().is_ok()));
 
-        sender.send(r#"{"event":"pusher:ping","data":{}}"#).await.unwrap();
-        assert_eq!(next_text(&visit.handle, &mut receiver).await, PONG);
+        wire.say(r#"{"event":"pusher:ping","data":{}}"#).await;
+        assert_eq!(wire.next().await, PONG);
         // The answer to a ping that the server never sends is no fault.
-        sender.send(r#"{"event":"pusher:pong"}"#).await.unwrap();
-        sender.send(r#"{"event":"pusher:ping"}"#).await.unwrap();
-        assert_eq!(next_text(&visit.handle, &mut receiver).await, PONG);
+        wire.say(r#"{"event":"pusher:pong"}"#).await;
+        wire.say(r#"{"event":"pusher:ping"}"#).await;
+        assert_eq!(wire.next().await, PONG);
     });
 }
 
 fn subscriptions() {
     serve(server(), |visit| async move {
-        let mut wire = Wire::open(&visit).await;
+        let (mut wire, socket) = open(&visit).await;
         // A public channel comes with an empty signature, and the data of a frame can be a text of its JSON.
         wire.say(r#"{"event":"pusher:subscribe","data":{"auth":"","channel":"status"}}"#).await;
         assert_eq!(wire.next().await, succeeded("status"));
         wire.say(r#"{"event":"pusher:subscribe","data":"{\"channel\":\"news\"}"}"#).await;
         assert_eq!(wire.next().await, succeeded("news"));
-        wire.subscribe(&private("orders.7"), None).await;
+        subscribe(&wire, socket, &private("orders.7"), None).await;
         assert_eq!(wire.next().await, succeeded("private-orders.7"));
 
         wire.say(r#"{"event":"pusher:unsubscribe","data":{"channel":"status"}}"#).await;
@@ -95,8 +75,8 @@ fn subscriptions() {
 
 fn members() {
     serve(server(), |visit| async move {
-        let mut wire = Wire::open(&visit).await;
-        wire.subscribe(&presence("rooms.1"), Some(&user(1))).await;
+        let (mut wire, socket) = open(&visit).await;
+        subscribe(&wire, socket, &presence("rooms.1"), Some(&user(1))).await;
         let expected = [
             r#"{"event":"pusher_internal:subscription_succeeded","channel":"presence-rooms.1","#,
             r#""data":"{\"presence\":{\"count\":1,\"ids\":[\"1\"],\"hash\":{\"1\":{\"name\":\"user 1\"}}}}"}"#,
@@ -123,17 +103,17 @@ fn members() {
 /// user, whoever the page claims to be.
 fn events_of_pages() {
     serve(server(), |visit| async move {
-        let mut first = Wire::open(&visit).await;
-        let mut second = Wire::open(&visit).await;
-        for wire in [&mut first, &mut second] {
-            wire.subscribe(&private("chats.1"), None).await;
+        let (mut first, first_socket) = open(&visit).await;
+        let (mut second, second_socket) = open(&visit).await;
+        for (wire, socket) in [(&mut first, first_socket), (&mut second, second_socket)] {
+            subscribe(wire, socket, &private("chats.1"), None).await;
             wire.next().await;
-            wire.subscribe(&presence("rooms.1"), Some(&user(1))).await;
+            subscribe(wire, socket, &presence("rooms.1"), Some(&user(1))).await;
             wire.next().await;
         }
         for data in [r#"{"at":[1,2]}"#, r#""{\"at\":1}""#, r#""plain""#, "null"] {
             let sent = format!(r#"{{"event":"client-typing","channel":"private-chats.1","data":{}}}"#, data);
-            first.say(&sent).await;
+            first.say(sent.as_str()).await;
             assert_eq!(second.next().await, sent);
         }
         first.say(r#"{"event":"client-typing","channel":"private-chats.1"}"#).await;
@@ -147,7 +127,7 @@ fn events_of_pages() {
 
 fn refusals() {
     serve(server(), |visit| async move {
-        let mut wire = Wire::open(&visit).await;
+        let (mut wire, _) = open(&visit).await;
         wire.say(r#"{"event":"pusher:subscribe","data":{"channel":"private-orders.7"}}"#).await;
         let expected = [
             r#"{"event":"pusher:subscription_error","channel":"private-orders.7","data":{"type":"AuthError","#,

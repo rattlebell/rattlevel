@@ -3,22 +3,22 @@
 //! One connection, from its handshake to its end.
 
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use beasync::{race, Either};
-use rattlebell__rattlevel_app::{Log, Relay, Stopping};
-use rattlebell__rattlevel_http::{Error, Network};
-use rattlebell__websocket_async::{Connection, Message, Overflow, Receiver, Sender};
+use rattlebell__rattlevel_app::{describe_error, Log, Relay, Stopping, Stopwatch};
+use rattlebell__rattlevel_http::Network;
+use rattlebell__websocket_async::{Connection, Message, Receiver, Sender};
 
 use crate::app::BroadcastApp;
-use crate::channel::ChannelKind;
 use crate::channels::Channels;
-use crate::member::Member;
-use crate::protocol::{ChannelEvent, ClientFrame, Farewell, ServerFrame, Subscription, SubscriptionRefusal, VERSION};
+use crate::error::BroadcastError;
+use crate::protocol::{ChannelEvent, ClientFrame, Farewell, ServerFrame, Subscription, VERSION};
+use crate::server::admission::Admitted;
 use crate::server::limits::SocketLimits;
 use crate::server::rate::Allowance;
 use crate::server::relayed::Relayed;
-use crate::server::rooms::{Place, Rooms};
+use crate::server::rooms::{offer, Place, Rooms};
 use crate::socket_id::SocketId;
 
 /// The code of a `pusher:error` for an event of a page that was dropped, since it sends too many.
@@ -80,8 +80,20 @@ impl Site {
             None => return Err(Farewell::NoVersion),
         }
         let place = self.rooms.enter(socket, greeting.client, sender)?;
-        send(sender, &ServerFrame::Established(socket));
+        offer(sender, &ServerFrame::Established(socket));
         Ok(place)
+    }
+
+    /// Hands the event to the relay, which brings it to every process, this one among them.
+    #[unconfined]
+    pub(super) async fn publish(&self, relayed: &Relayed) -> Result<(), BroadcastError> {
+        if relayed.waiting_bytes() > self.limits.waiting_bytes {
+            let reason = "its frames are longer together than what may wait for a client".to_string();
+            return Err(BroadcastError::Unsupported { reason });
+        }
+        let text = relayed.to_text().map_err(|reason| BroadcastError::Unsupported { reason })?;
+        let published = self.relay.publish(&text).await;
+        published.map_err(|error| BroadcastError::Unanswered { detail: describe_error(&error).to_string() })
     }
 }
 
@@ -91,7 +103,8 @@ struct Talk {
     socket: SocketId,
     place: Place,
     sender: Sender,
-    start: Option<Instant>,
+    /// Runs since the talk began. The allowances earn nothing where it stands still.
+    watch: Stopwatch,
     messages: Allowance,
     client_events: Allowance,
 }
@@ -101,7 +114,7 @@ impl Talk {
     fn new(site: Site, socket: SocketId, place: Place, sender: Sender) -> Talk {
         let messages = Allowance::new(site.limits.messages, Duration::ZERO);
         let client_events = Allowance::new(site.limits.client_events, Duration::ZERO);
-        Talk { site, socket, place, sender, start: Instant::try_now().ok(), messages, client_events }
+        Talk { site, socket, place, sender, watch: Stopwatch::start(), messages, client_events }
     }
 
     /// Takes what the client sends until it leaves, or until it breaks a rule, whose farewell this gives.
@@ -113,13 +126,13 @@ impl Talk {
                 Ok(Message::Binary(_)) => return Some(Farewell::Binary),
                 Err(_) => return None,
             };
-            if !self.messages.take(self.elapsed()) {
+            if !self.messages.take(self.watch.elapsed()) {
                 return Some(Farewell::TooFast);
             }
             match ClientFrame::parse(&text) {
-                Ok(ClientFrame::Subscribe(subscription)) => self.subscribe(subscription),
+                Ok(ClientFrame::Subscribe(wanted)) => self.subscribe(wanted),
                 Ok(ClientFrame::Unsubscribe(channel)) => self.place.leave(&channel),
-                Ok(ClientFrame::Ping) => send(&self.sender, &ServerFrame::Pong),
+                Ok(ClientFrame::Ping) => offer(&self.sender, &ServerFrame::Pong),
                 Ok(ClientFrame::Pong) => {}
                 Ok(ClientFrame::Event(event)) => self.hand_on(event).await,
                 Err(fault) => self.refuse(None, &fault.to_string()),
@@ -127,45 +140,29 @@ impl Talk {
         }
     }
 
-    /// Lets the client hear a channel that is public, or for which it brings the proof of the endpoint.
+    /// Lets the client hear the channel, or tells it why it may not.
     #[unconfined]
-    fn subscribe(&self, subscription: Subscription) {
-        let Subscription { channel, auth, channel_data } = subscription;
-        let is_signed = || {
-            let auth = auth.as_deref().unwrap_or("");
-            self.site.app.is_signed(auth, self.socket, &channel, channel_data.as_deref())
-        };
-        let member = channel_data.as_deref().and_then(Member::of_channel_data);
-        let (is_let_in, member) = match channel.kind() {
-            ChannelKind::Public => (true, None),
-            ChannelKind::Private => (is_signed(), None),
-            ChannelKind::Presence => (is_signed() && member.is_some(), member),
-        };
-        if is_let_in {
-            self.place.join(channel, member);
-        } else {
-            send(&self.sender, &ServerFrame::NotSubscribed { channel, refusal: SubscriptionRefusal::Unauthorized });
+    fn subscribe(&self, wanted: Subscription) {
+        match Admitted::judge(&self.site.app, self.socket, &wanted) {
+            Ok(admitted) => self.place.join(admitted),
+            Err(refusal) => offer(&self.sender, &ServerFrame::NotSubscribed { channel: wanted.channel, refusal }),
         }
     }
 
     /// Hands an event of the page to the others on its channel, in every process.
     #[unconfined]
     async fn hand_on(&mut self, event: ChannelEvent) {
-        if !self.client_events.take(self.elapsed()) {
+        if !self.client_events.take(self.watch.elapsed()) {
             return self.refuse(Some(EVENT_RATE_CODE), "The page sends too many events.");
         }
         let Some(event) = self.place.sign(event) else {
             return self.refuse(None, "The page does not hear the channel of its event.");
         };
-        if !self.site.channels.takes_client_events(&event.channel) {
+        if !self.site.channels.has_client_events(event.channel()) {
             return self.refuse(None, "The channel takes no events of a page.");
         }
-        let published = match Relayed::of_page(event, self.socket).to_text() {
-            Ok(text) => self.site.relay.publish(&text).await.map_err(|error| describe_error(&error)),
-            Err(reason) => Err(reason),
-        };
-        if let Err(reason) = published {
-            self.site.log.with("error", reason).warn("an event of a page did not go out");
+        if let Err(error) = self.site.publish(&Relayed::of_page(event, self.socket)).await {
+            self.site.log.with("error", error.to_string()).warn("an event of a page did not go out");
             self.refuse(None, "The event did not go out.");
         }
     }
@@ -173,26 +170,6 @@ impl Talk {
     /// Tells the client what is wrong with its message, after which the connection goes on.
     #[unconfined]
     fn refuse(&self, code: Option<u16>, message: &str) {
-        send(&self.sender, &ServerFrame::Error { code, message: message.to_string() });
+        offer(&self.sender, &ServerFrame::Error { code, message: message.to_string() });
     }
-
-    /// The time since the talk began. It stands still where Linux does not let the process read the clock.
-    #[unconfined]
-    fn elapsed(&self) -> Duration {
-        match (self.start, Instant::try_now()) {
-            (Some(start), Ok(now)) => now.saturating_duration_since(start),
-            _ => Duration::ZERO,
-        }
-    }
-}
-
-/// Queues the frame, or closes the connection of a client that takes nothing, which `receive` then tells of.
-#[unconfined]
-fn send(sender: &Sender, frame: &ServerFrame) {
-    let _ = sender.offer(frame.to_text(), Overflow::Close);
-}
-
-/// What the log says of an error of a relay.
-pub(super) fn describe_error(error: &Error) -> String {
-    error.detail().unwrap_or(error.message()).to_string()
 }

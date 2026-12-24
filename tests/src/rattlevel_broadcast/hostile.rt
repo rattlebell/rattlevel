@@ -6,14 +6,15 @@ use beasync::time::sleep;
 use rattlebell__rattlevel_app::Services;
 use rattlebell__rattlevel_broadcast::rattlebell__websocket_async::{Ending, Message as Content};
 use rattlebell__rattlevel_broadcast::{
-    serve_sockets, ClientFault, Message, Payload, Rate, ServerFrame, SocketLimits, SubscriptionRefusal,
+    serve_sockets, BroadcastError, Channel, Message, Payload, Rate, Retry, ServerFrame, SocketLimits,
+    SubscriptionRefusal,
 };
 
 use super::support::{
-    close_of, end_of, message, next_text, presence, private, public, refused_event, serve, server, target, user, KEY,
+    close_of, message, presence, private, public, refused_event, serve, server, target, user, KEY,
 };
 use crate::lawful::holds_laws;
-use crate::support::{application, get, replies_of, soon, Output};
+use crate::support::{application, get, replies_of, Output};
 
 pub fn run() {
     origins();
@@ -29,6 +30,7 @@ pub fn run() {
     too_many_channels();
     too_many_members();
     never_reads();
+    too_much_at_once();
     laws();
 }
 
@@ -44,8 +46,8 @@ fn origins() {
             assert_eq!(format!("{:?}", refused), "Some(Refused(403))", "{}", origin);
         }
         for origin in [Some("https://app.example.com"), None] {
-            let (_sender, mut receiver) = visit.dial_as(&target(), origin).await.unwrap().split();
-            assert!(next_text(&visit.handle, &mut receiver).await.contains("connection_established"));
+            let mut wire = visit.dial_as(&target(), origin).await.unwrap();
+            assert!(wire.next().await.contains("connection_established"));
         }
     });
 }
@@ -61,8 +63,7 @@ fn keys_and_versions() {
             (format!("/app/{}?client=js", KEY), 4008, "The version of the protocol is missing."),
         ];
         for (target, code, text) in cases {
-            let (_sender, mut receiver) = visit.dial(&target).await.split();
-            let ending = end_of(&visit.handle, &mut receiver).await;
+            let ending = visit.dial(&target).await.end().await;
             assert_eq!(close_of(&ending), (code, text.to_string()), "{}", target);
         }
     });
@@ -80,8 +81,8 @@ fn no_handshake() {
 /// Each is answered, and the connection goes on.
 fn broken_frames() {
     serve(server(), |visit| async move {
-        let (sender, mut receiver) = visit.dial(&target()).await.split();
-        next_text(&visit.handle, &mut receiver).await;
+        let mut wire = visit.dial(&target()).await;
+        wire.next().await;
         let deep = format!(r#"{{"event":"client-a","channel":"a","data":{}{}}}"#, "[".repeat(100), "]".repeat(100));
         let cases = [
             ("", "The message is no JSON."),
@@ -98,24 +99,24 @@ fn broken_frames() {
             (r#"{"event":"client-a","data":{}}"#, "The message names no channel."),
         ];
         for (frame, reason) in cases {
-            sender.send(frame).await.unwrap();
+            wire.say(frame).await;
             let expected = format!(r#"{{"event":"pusher:error","data":{{"code":null,"message":"{}"}}}}"#, reason);
-            assert_eq!(next_text(&visit.handle, &mut receiver).await, expected, "{:.40}", frame);
+            assert_eq!(wire.next().await, expected, "{:.40}", frame);
         }
         // What the client sent does not come back in the answer.
-        sender.send(r#"{"event":"pusher:subscribe","data":{"channel":"marmalade jam"}}"#).await.unwrap();
-        let answer = next_text(&visit.handle, &mut receiver).await;
+        wire.say(r#"{"event":"pusher:subscribe","data":{"channel":"marmalade jam"}}"#).await;
+        let answer = wire.next().await;
         assert!(answer.contains("The message names no channel: ") && !answer.contains("marmalade"), "{}", answer);
     });
 }
 
 fn binary() {
     serve(server(), |visit| async move {
-        let (sender, mut receiver) = visit.dial(&target()).await.split();
-        next_text(&visit.handle, &mut receiver).await;
-        sender.send(Content::Binary(br#"{"event":"pusher:ping"}"#.to_vec())).await.unwrap();
-        let ending = end_of(&visit.handle, &mut receiver).await;
-        assert_eq!(close_of(&ending), (1003, "The protocol has no binary messages.".to_string()));
+        let mut wire = visit.dial(&target()).await;
+        wire.next().await;
+        wire.say(Content::Binary(br#"{"event":"pusher:ping"}"#.to_vec())).await;
+        let expected = (1003, "The protocol has no binary messages.".to_string());
+        assert_eq!(close_of(&wire.end().await), expected);
     });
 }
 
@@ -131,37 +132,29 @@ fn too_long() {
         page.client.send_event(&private("chats.1"), "client-text", &event(10_000)).await.unwrap();
         assert!(matches!(other.next().await, ServerFrame::Event(_)));
         page.client.send_event(&private("chats.1"), "client-text", &event(20_000)).await.unwrap();
-        assert_eq!(close_of(&page.end().await).0, 1009);
+        let (frames, ending) = page.read_out().await;
+        assert_eq!((frames, close_of(&ending).0), (Vec::new(), 1009));
         other.hears_nothing().await;
     });
 }
 
 fn too_fast() {
-    let limits = SocketLimits { messages: Rate { per_second: 1, at_once: 20 }, ..limits() };
-    serve(server().limits(limits), |visit| async move {
+    serve(server().limits(limits().messages(Rate::new(1, 20))), |visit| async move {
         let mut page = visit.open().await;
         for _ in 0..40 {
             page.client.ping().await;
         }
-        let mut pongs = 0;
-        let ending = loop {
-            match soon(&visit.handle, "the end", page.client.next()).await {
-                Ok(ServerFrame::Pong) => pongs += 1,
-                Ok(other) => panic!("no pong but {:?}", other),
-                Err(ClientFault::Ended(ending)) => break ending,
-                Err(fault) => panic!("{}", fault),
-            }
-        };
+        let (frames, ending) = page.read_out().await;
         assert_eq!(close_of(&ending), (4100, "The client sends too fast.".to_string()));
+        assert!(frames.iter().all(|frame| *frame == ServerFrame::Pong), "{:?}", frames);
         // A slow machine earns some of them on the way.
-        assert!((20..40).contains(&pongs), "{}", pongs);
+        assert!((20..40).contains(&frames.len()), "{}", frames.len());
     });
 }
 
 /// An event too many is dropped, and the page goes on. After a time it may send again.
 fn too_many_events() {
-    let limits = SocketLimits { client_events: Rate { per_second: 5, at_once: 1 }, ..limits() };
-    serve(server().limits(limits), |visit| async move {
+    serve(server().limits(limits().client_events(Rate::new(5, 1))), |visit| async move {
         let mut page = visit.open().await;
         page.hear(&private("chats.1"), None).await;
         let refused = refused_event(Some(4301), "The page sends too many events.");
@@ -178,36 +171,28 @@ fn too_many_events() {
 }
 
 fn too_many_connections() {
-    serve(server().limits(SocketLimits { connections: 2, ..limits() }), |visit| async move {
+    serve(server().limits(limits().connections(2)), |visit| async move {
         let first = visit.open().await;
-        let mut second = visit.open().await;
-        let (_sender, mut receiver) = visit.dial(&target()).await.split();
-        let ending = end_of(&visit.handle, &mut receiver).await;
+        let _second = visit.open().await;
+        let ending = visit.dial(&target()).await.end().await;
         assert_eq!(close_of(&ending), (4100, "There are too many connections.".to_string()));
-        // One that leaves makes room, which its end tells the others in the room.
-        second.hear(&presence("rooms.1"), Some(&user(2))).await;
         drop(first);
-        let third = loop {
-            let (sender, mut receiver) = visit.dial(&target()).await.split();
-            match soon(&visit.handle, "the greeting", receiver.receive()).await {
-                Ok(_) => break sender,
-                Err(_) => sleep(&visit.handle, Duration::from_millis(5)).await,
-            }
-        };
-        drop(third);
+        // The place is free a moment later, once the server hears of the end.
+        while visit.dial(&target()).await.receive().await.is_err() {
+            sleep(&visit.handle, Duration::from_millis(5)).await;
+        }
     });
 }
 
 fn too_many_connections_of_a_client() {
-    serve(server().limits(SocketLimits { connections_by_client: 1, ..limits() }), |visit| async move {
+    serve(server().limits(limits().connections_by_client(1)), |visit| async move {
         let _first = visit.open().await;
-        let (_sender, mut receiver) = visit.dial(&target()).await.split();
-        assert_eq!(close_of(&end_of(&visit.handle, &mut receiver).await).0, 4100);
+        assert_eq!(close_of(&visit.dial(&target()).await.end().await).0, 4100);
     });
 }
 
 fn too_many_channels() {
-    serve(server().limits(SocketLimits { channels: 2, ..limits() }), |visit| async move {
+    serve(server().limits(limits().channels(2)), |visit| async move {
         let mut page = visit.open().await;
         page.hear(&public("a"), None).await;
         page.hear(&public("b"), None).await;
@@ -220,7 +205,7 @@ fn too_many_channels() {
 }
 
 fn too_many_members() {
-    serve(server().limits(SocketLimits { members: 1, ..limits() }), |visit| async move {
+    serve(server().limits(limits().members(1)), |visit| async move {
         let room = presence("rooms.1");
         let (mut first, mut second) = (visit.open().await, visit.open().await);
         first.hear(&room, Some(&user(1))).await;
@@ -235,8 +220,7 @@ fn too_many_members() {
 
 /// A page that takes nothing is closed once too much waits for it, and holds up neither the sender nor the others.
 fn never_reads() {
-    let limits = SocketLimits { waiting_bytes: 100_000, ..limits() };
-    serve(server().limits(limits), |visit| async move {
+    serve(server().limits(limits().waiting_bytes(100_000)), |visit| async move {
         let mut slow = visit.open().await;
         let mut other = visit.open().await;
         for page in [&mut slow, &mut other] {
@@ -249,24 +233,37 @@ fn never_reads() {
             visit.send(&long).await;
             assert_eq!(other.events(1).await, ["status deploy.done 1"]);
         }
-        let ending = loop {
-            match soon(&visit.handle, "the end", slow.client.next()).await {
-                Ok(_) => {}
-                Err(ClientFault::Ended(ending)) => break ending,
-                Err(fault) => panic!("{}", fault),
-            }
-        };
+        let (_, ending) = slow.read_out().await;
         assert!(matches!(ending, Ending::ByPeer(_)), "{:?}", ending);
         visit.send(&message("deploy.done", &[public("status")], 2)).await;
         assert_eq!(other.events(1).await, ["status deploy.done 2"]);
     });
 }
 
+/// A message that would close every page on all of its channels goes nowhere, whoever sends it.
+fn too_much_at_once() {
+    serve(server().limits(limits().waiting_bytes(10_000)), |visit| async move {
+        let mut page = visit.open().await;
+        let channels: Vec<Channel> = (0..10).map(|number| public(&format!("news.{}", number))).collect();
+        for channel in channels.iter().chain([&private("chats.1")]) {
+            page.hear(channel, None).await;
+        }
+        let long = Payload::new().with("text", &"a".repeat(5_000));
+        let message = Message::new("deploy.done", channels, long).unwrap();
+        let error = visit.broadcaster().deliver(&message).await.unwrap_err();
+        let reason = "its frames are longer together than what may wait for a client".to_string();
+        assert_eq!((error.retry(), error), (Retry::Never, BroadcastError::Unsupported { reason }));
+
+        let longer = Payload::new().with("text", &"a".repeat(10_000));
+        page.client.send_event(&private("chats.1"), "client-text", &longer).await.unwrap();
+        assert_eq!(page.next().await, refused_event(None, "The event did not go out."));
+        page.hears_nothing().await;
+    });
+}
+
 fn laws() {
-    let limits = |connections: usize| SocketLimits { connections, ..SocketLimits::default() };
-    assert!(holds_laws(&limits(1), &limits(1), &limits(2)));
-    let rate = |per_second: u32| Rate { per_second, at_once: 1 };
-    assert!(holds_laws(&rate(1), &rate(1), &rate(2)));
+    assert!(holds_laws(&limits().connections(1), &limits().connections(1), &limits().connections(2)));
+    assert!(holds_laws(&Rate::new(1, 1), &Rate::new(1, 1), &Rate::new(2, 1)));
     let refusals = [SubscriptionRefusal::Unauthorized, SubscriptionRefusal::Unauthorized, SubscriptionRefusal::Full];
     assert!(holds_laws(&refusals[0], &refusals[1], &refusals[2]));
 }

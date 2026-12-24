@@ -1,8 +1,8 @@
 #![dialect(Rust)]
 
-//! The connections of the server by their channels: it asks the roster what becomes of them, and tells the pages.
+//! The one book of the connections of the server and of what each of them hears, and what the pages are told of it.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
 
 use rattlebell__rattlevel_http::Network;
@@ -11,9 +11,9 @@ use rattlebell__websocket_async::{Hub, Membership, Overflow, Sender};
 use crate::channel::Channel;
 use crate::member::Member;
 use crate::protocol::{ChannelEvent, Farewell, ServerFrame};
+use crate::server::admission::{is_among, judge_entry, judge_joining, list_members, Admitted};
 use crate::server::limits::SocketLimits;
 use crate::server::relayed::Relayed;
-use crate::server::roster::{Joining, Left, Roster};
 use crate::socket_id::SocketId;
 
 /// Every connection of the server. A clone is the same.
@@ -27,21 +27,39 @@ pub(super) struct Rooms {
 }
 
 struct State {
-    roster: Roster,
+    limits: SocketLimits,
     guests: BTreeMap<SocketId, Guest>,
-    /// The connections on each channel that somebody hears.
-    hubs: BTreeMap<Channel, Hub>,
+    /// How many of the guests each client has, for those that have one.
+    clients: BTreeMap<Network, usize>,
+    /// The channels that somebody hears. None is empty.
+    rooms: BTreeMap<Channel, Room>,
 }
 
+/// A connection that was taken in.
 struct Guest {
+    client: Network,
     sender: Sender,
-    memberships: BTreeMap<Channel, Membership>,
+    /// The channels it hears, in each of which it has a seat.
+    channels: BTreeSet<Channel>,
+}
+
+/// Who hears a channel.
+struct Room {
+    hub: Hub,
+    seats: BTreeMap<SocketId, Seat>,
+}
+
+struct Seat {
+    /// Who it is, in a presence channel.
+    member: Option<Member>,
+    /// What brings the frames of the hub to the connection, until it is dropped.
+    membership: Membership,
 }
 
 impl Rooms {
     #[unconfined]
     pub(super) fn new(limits: SocketLimits) -> Rooms {
-        let state = State { roster: Roster::new(limits), guests: BTreeMap::new(), hubs: BTreeMap::new() };
+        let state = State { limits, guests: BTreeMap::new(), clients: BTreeMap::new(), rooms: BTreeMap::new() };
         Rooms { state: Arc::new(Mutex::new(state)) }
     }
 
@@ -49,24 +67,23 @@ impl Rooms {
     #[unconfined]
     pub(super) fn enter(&self, socket: SocketId, client: Network, sender: &Sender) -> Result<Place, Farewell> {
         let mut state = self.state.lock().map_err(|_| Farewell::OverCapacity)?;
-        state.roster.enter(socket, client)?;
-        state.guests.insert(socket, Guest { sender: sender.clone(), memberships: BTreeMap::new() });
+        state.enter(socket, client, sender)?;
         Ok(Place { rooms: self.clone(), socket })
     }
 
     /// Hands the event to every connection here that hears one of its channels.
     #[unconfined]
-    pub(super) fn tell(&self, relayed: Relayed) {
+    pub(super) fn tell(&self, relayed: &Relayed) {
         let Ok(state) = self.state.lock() else {
             return;
         };
         let left_out = relayed.left_out().and_then(|socket| state.guests.get(&socket));
         for event in relayed.events() {
-            if let Some(hub) = state.hubs.get(&event.channel) {
+            if let Some(room) = state.rooms.get(event.channel()) {
                 let frame = event.to_text();
                 match left_out {
-                    Some(guest) => hub.send_except(&guest.sender, frame, Overflow::Close),
-                    None => hub.send(frame, Overflow::Close),
+                    Some(guest) => room.hub.send_except(&guest.sender, frame, Overflow::Close),
+                    None => room.hub.send(frame, Overflow::Close),
                 };
             }
         }
@@ -80,11 +97,11 @@ pub(super) struct Place {
 }
 
 impl Place {
-    /// Lets the connection hear the channel, as the member for a presence channel, and tells it and the others.
+    /// Lets the connection hear the channel, and tells it and the others.
     #[unconfined]
-    pub(super) fn join(&self, channel: Channel, member: Option<Member>) {
+    pub(super) fn join(&self, admitted: Admitted) {
         if let Ok(mut state) = self.rooms.state.lock() {
-            state.join(self.socket, channel, member);
+            state.join(self.socket, admitted);
         }
     }
 
@@ -92,8 +109,7 @@ impl Place {
     #[unconfined]
     pub(super) fn leave(&self, channel: &Channel) {
         if let Ok(mut state) = self.rooms.state.lock() {
-            let left = state.roster.leave(self.socket, channel);
-            state.part(self.socket, left.into_iter().collect());
+            state.leave(self.socket, channel);
         }
     }
 
@@ -101,7 +117,8 @@ impl Place {
     #[unconfined]
     pub(super) fn sign(&self, event: ChannelEvent) -> Option<ChannelEvent> {
         let state = self.rooms.state.lock().ok()?;
-        let user_id = state.roster.find(self.socket, &event.channel)?.map(|member| member.id().to_string());
+        let seat = state.rooms.get(event.channel())?.seats.get(&self.socket)?;
+        let user_id = seat.member.as_ref().map(|member| member.id().to_string());
         Some(ChannelEvent { user_id, ..event })
     }
 }
@@ -110,49 +127,107 @@ impl Drop for Place {
     #[unconfined]
     fn drop(&mut self) {
         if let Ok(mut state) = self.rooms.state.lock() {
-            let left = state.roster.go(self.socket);
-            state.part(self.socket, left);
-            state.guests.remove(&self.socket);
+            state.go(self.socket);
         }
     }
 }
 
 impl State {
     #[unconfined]
-    fn join(&mut self, socket: SocketId, channel: Channel, member: Option<Member>) {
+    fn enter(&mut self, socket: SocketId, client: Network, sender: &Sender) -> Result<(), Farewell> {
+        if self.guests.contains_key(&socket) {
+            return Err(Farewell::OverCapacity);
+        }
+        let own = self.clients.get(&client).copied().unwrap_or(0);
+        judge_entry(&self.limits, self.guests.len(), own)?;
+        self.clients.insert(client, own.saturating_add(1));
+        self.guests.insert(socket, Guest { client, sender: sender.clone(), channels: BTreeSet::new() });
+        Ok(())
+    }
+
+    #[unconfined]
+    fn join(&mut self, socket: SocketId, admitted: Admitted) {
         let Some(guest) = self.guests.get_mut(&socket) else {
             return;
         };
-        let answer = match self.roster.join(socket, &channel, member.clone()) {
-            Joining::Joined { members, is_new } => {
-                let hub = self.hubs.entry(channel.clone()).or_default();
-                if let Some(member) = member.filter(|_| is_new) {
-                    hub.send(ServerFrame::MemberAdded { channel: channel.clone(), member }.to_text(), Overflow::Close);
-                }
-                guest.memberships.insert(channel.clone(), hub.join(&guest.sender));
-                ServerFrame::Subscribed { channel, members }
-            }
-            Joining::AlreadyThere => {
-                ServerFrame::Error { code: None, message: format!("The connection hears {} already.", channel) }
-            }
-            Joining::Refused(refusal) => ServerFrame::NotSubscribed { channel, refusal },
+        let channel = admitted.channel().clone();
+        if guest.channels.contains(&channel) {
+            let message = format!("The connection hears {} already.", channel);
+            return offer(&guest.sender, &ServerFrame::Error { code: None, message });
+        }
+        let mut members = self.rooms.get(&channel).map(Room::members).unwrap_or_default();
+        let is_new = match judge_joining(&self.limits, guest.channels.len(), &members, &admitted) {
+            Ok(is_new) => is_new,
+            Err(refusal) => return offer(&guest.sender, &ServerFrame::NotSubscribed { channel, refusal }),
         };
-        // A connection that is closed by it ends in its own task.
-        let _ = guest.sender.offer(answer.to_text(), Overflow::Close);
+        let member = admitted.member().cloned();
+        let room = self.rooms.entry(channel.clone()).or_insert_with(Room::new);
+        if let Some(member) = member.clone().filter(|_| is_new) {
+            members.push(member.clone());
+            room.tell(&ServerFrame::MemberAdded { channel: channel.clone(), member });
+        }
+        room.seats.insert(socket, Seat { member, membership: room.hub.join(&guest.sender) });
+        guest.channels.insert(channel.clone());
+        offer(&guest.sender, &ServerFrame::Subscribed { channel, members });
     }
 
-    /// Takes the connection out of the hubs of the channels it has left, and tells who has gone.
+    /// Takes the connection out of the channel, and tells who has gone with the last connection of a user.
     #[unconfined]
-    fn part(&mut self, socket: SocketId, left: Vec<Left>) {
-        for Left { channel, gone, is_empty } in left {
-            if let Some(guest) = self.guests.get_mut(&socket) {
-                guest.memberships.remove(&channel);
-            }
-            if is_empty {
-                self.hubs.remove(&channel);
-            } else if let (Some(hub), Some(user_id)) = (self.hubs.get(&channel), gone) {
-                hub.send(ServerFrame::MemberRemoved { channel, user_id }.to_text(), Overflow::Close);
-            }
+    fn leave(&mut self, socket: SocketId, channel: &Channel) {
+        if let Some(guest) = self.guests.get_mut(&socket) {
+            guest.channels.remove(channel);
+        }
+        let Some(room) = self.rooms.get_mut(channel) else {
+            return;
+        };
+        let Some(Seat { member, membership }) = room.seats.remove(&socket) else {
+            return;
+        };
+        drop(membership);
+        if room.seats.is_empty() {
+            self.rooms.remove(channel);
+        } else if let Some(member) = member.filter(|member| !is_among(&room.members(), member)) {
+            room.tell(&ServerFrame::MemberRemoved { channel: channel.clone(), user_id: member.id().to_string() });
         }
     }
+
+    /// Takes the connection out of every channel and forgets it.
+    #[unconfined]
+    fn go(&mut self, socket: SocketId) {
+        let Some(Guest { client, channels, .. }) = self.guests.remove(&socket) else {
+            return;
+        };
+        for channel in &channels {
+            self.leave(socket, channel);
+        }
+        match self.clients.get(&client).copied().unwrap_or(0) {
+            0 | 1 => self.clients.remove(&client),
+            count => self.clients.insert(client, count - 1),
+        };
+    }
+}
+
+impl Room {
+    #[unconfined]
+    fn new() -> Room {
+        Room { hub: Hub::new(), seats: BTreeMap::new() }
+    }
+
+    /// Everybody in a presence channel, each user once.
+    #[unconfined]
+    fn members(&self) -> Vec<Member> {
+        list_members(self.seats.values().filter_map(|seat| seat.member.as_ref()))
+    }
+
+    /// Tells everybody who hears the channel.
+    #[unconfined]
+    fn tell(&self, frame: &ServerFrame) {
+        self.hub.send(frame.to_text(), Overflow::Close);
+    }
+}
+
+/// Queues the frame, or closes the connection of a client that takes nothing, which `receive` then tells of.
+#[unconfined]
+pub(super) fn offer(sender: &Sender, frame: &ServerFrame) {
+    let _ = sender.offer(frame.to_text(), Overflow::Close);
 }

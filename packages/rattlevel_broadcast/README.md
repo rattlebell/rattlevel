@@ -182,7 +182,8 @@ async fn enter_room(
   `Service`, and who asks from the session, or by the extractor of the user once `rattlevel_auth` has one. An `Err` of
   it is what the page gets.
 - For a private channel it gives a `bool`. For a presence channel it gives a `Member`, the id of the user and what the
-  others see of them, up to 1 KiB, or `None` for who may not enter. A user with two open pages is one member.
+  others see of them, or `None` for who may not enter. That is up to 1 KiB as JSON, nested up to 30 deep, and the
+  endpoint answers more with a 500. A user with two open pages is one member.
 - A pattern has a dot between its segments, and `{name}` takes one of them. It stands without the `private-` and
   `presence-` that the protocol writes before a name.
 - **Its faults are faults of the start, all at once.** `Channels::new` tells a pattern that is broken, one that no name
@@ -207,9 +208,9 @@ listed once, and one without the other is a fault of the start or a server that 
   page of another one is refused with a 403 before the connection stands, and so is one with the origin `null`. A
   program that is no browser sends no origin and passes: what protects a channel is its function.
 - An application keeps this one list for the endpoint, for the server, and for its `Cors`, as in the example.
-- Everything that a client can grow has a bound, a field of `SocketLimits`:
+- Everything that a client can grow has a bound, set by `limits(SocketLimits::default().connections(800))` and the like:
 
-| Field                   | Default                  | Past it                                                  |
+| Bound                   | Default                  | Past it                                                  |
 | ----------------------- | ------------------------ | -------------------------------------------------------- |
 | `connections`           | 512                      | closed with 4100, and the page comes back after a pause  |
 | `connections_by_client` | 64                       | the same                                                 |
@@ -222,6 +223,8 @@ listed once, and one without the other is a fault of the start or a server that 
 
 - Each connection takes one of the `Settings::connections` of the server of the application, which are 1024. So raise
   those before `connections`, and leave enough for the requests.
+- A page that hears all channels of a message gets a frame for each of them at once. So a message whose frames are
+  longer together than `waiting_bytes` is refused as `Unsupported`, and closes no page.
 - Clients are told apart by `Network::of_client`. Behind a proxy that is one client unless `TrustedProxies` of
   `rattlevel_http` names the proxy, which also has to pass the upgrade on and to leave a quiet connection open for a
   minute.
@@ -270,7 +273,7 @@ SocketServer::new(&config.broadcast, &channels, &config.pages).relay(relay)
 - **A presence channel knows the pages of its own process alone.** Two processes would each tell their own members.
   Until the processes tell each other who is there, an application with several of them keeps its presence channels on
   a server beside it, or sends the pages of one room to one process. The texts of the relay carry a version, so that
-  this can come above the same trait.
+  this can come above the same trait. A process leaves out a text of another version, and its log tells of each one.
 - What is sent while the relay of a process is down never reaches the pages of that process. The log says so once for
   each try, and the server asks the relay again after a pause of 1 to 30 seconds. A page that must not miss an event
   loads its state anew once it is connected again.
@@ -307,6 +310,7 @@ again, by the `Retry` of `rattlevel_app`:
 | `Unreached`   | nobody was reached, so no page heard it                          | `Later`                          |
 | `Unanswered`  | nobody answered, so some pages may hear it twice after a retry   | `Later`                          |
 | `Refused`     | the server beside the application said no                         | what its status and headers say  |
+| `Redirected`  | the server beside the application stands at another address       | `Never`, before that is written  |
 
 `Broadcaster::send` and the listener give an `Error` whose extensions hold both, so a worker of a queue finds the
 `Retry` as it does that of every other package. An `Ok` says that the message is on its way, and not that somebody heard
@@ -322,8 +326,7 @@ these packages are there. Until then an application fires its event after the co
 `deliver` gives the bare `BroadcastError`, so a job puts the `Retry` into the extensions of its own error:
 
 ```rust
-let failed = |error: BroadcastError| Error::internal(&error.to_string()).with_extension(error.retry());
-broadcaster.deliver(&message).await.map_err(failed)?;
+broadcaster.deliver(&message).await.map_err(|error| error.retry().into_error(&error.to_string(), error))?;
 ```
 
 ## Live props of Inertia
