@@ -189,7 +189,8 @@ leaves a crate undecided, and so fails, at forms that `bell build` takes. `rattl
 - **A program that spawns the future of a large generic `async fn`**, such as `Application::serve`: "no proof can be
   generated yet for sending this future". Await or `join` it, and say so in its doc.
 - **A function without `#[unconfined]` that drops a value whose `Drop` does IO**, also one it takes by value and passes
-  on: `bell build` does not notice it. Mark each function such a value ends in.
+  on: `bell build` does not notice it. Mark each function such a value ends in, or hold the value behind a `Box<dyn Fn>`
+  that a function with the mark makes, as `rattlevel_view` holds its `Client` of `http_client_async`.
 - **A function without `#[unconfined]` that names such a value as the type of a call**, such as `check::<RateLimiter>()`:
   it counts as a drop too, though nothing is dropped. `TypeId::of` and `type_name` do not, so let the called function
   take what these two give, as `check_service` of `rattlevel_app` does.
