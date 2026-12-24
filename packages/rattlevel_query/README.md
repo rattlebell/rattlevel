@@ -373,8 +373,12 @@ does not compile; raw SQL stands there as an expression, such as `default(sql!("
 | `custom(name, sql!("inet"))` | as it stands | as it stands | as it stands |
 
 The modifiers are `nullable`, `default`, `default_now`, `generated_stored`, `generated_virtual`, `comment`, `unsigned`,
-`collation`, and in a change `first` and `after`.
+`collation`, `exact`, and in a change `first` and `after`.
 
+- `exact` compares a text by its bytes, so `Add` is not `add`: `string("key", 40).exact()`. It names `utf8mb4_0900_bin`
+  on MySQL and `utf8mb4_nopad_bin` on MariaDB, and nothing on the others, which do so by themselves. The last of
+  `exact` and `collation` counts. On a `fixed_string` it is an `Err`, since most databases do not tell the texts of a
+  `char` apart by the blanks at their ends.
 - A definition takes no parameter, so a value in it stands in the text as a literal, in a form that means the same in
   each quoting mode of the server. On PostgreSQL a number in an expression has the type its parameter would have, such
   as `cast(2 as numeric)`. MySQL and MariaDB write the expression of a check, a generated column, or a default of a
