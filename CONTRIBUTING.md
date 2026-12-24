@@ -158,9 +158,9 @@ program into every function it can reach. So a new form counts as accepted only 
 With the bell of the image `scripts/check-verified-build.sh` runs in, which calls itself 0.3.0, the verified build
 leaves a crate undecided, and so fails, at forms that `bell build` takes. `rattlebell/io` found the first two:
 
-- **A constant in two forms**: a `const` whose value calls a `const fn`, and a `const` table whose rows name another
-  `const`. The log shows the fault as "the codegen interfaces don't describe" a generated name. Write such a value out
-  and hold it by a test.
+- **A constant in three forms**: a `const` whose value calls a `const fn`, a `const` table whose rows name another
+  `const`, and a `const` of the type `RangeInclusive`. The log shows the fault as "the codegen interfaces don't
+  describe" a generated name, or the type. Write such a value out and hold it by a test, and a range as its two ends.
 - **A library that names a socket future of `beasync`**, the one of `TcpStream::read`, `write`, and what calls them, and
   of `TcpListener::accept`. The log says "the MIR of" the crate "fails its type check". A program that names the same
   future is accepted. So a package that needs sockets is generic over the traits `Listener`, `Connector`, and `Socket`
