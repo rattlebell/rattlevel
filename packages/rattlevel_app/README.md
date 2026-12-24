@@ -47,7 +47,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 ```
 
 [`examples/hello`][hello] is a whole small application, with a page, a form, a middleware, and its test. A program names
-`beasync` among its own dependencies, since `sockets!` writes the sockets of `beasync` into it.
+`beasync` among its own dependencies, since `sockets!` writes the sockets of `beasync` into it. The `Stream` is a socket
+of [`net_async`][net_async], so a client over that package takes it as well, by `beasync_connector!(Connecting, Stream)`.
 
 ## Configuration
 
@@ -551,5 +552,6 @@ started.stop().await?;
 
 Apache License 2.0, see [LICENSE](LICENSE).
 
+[net_async]: https://rattlebell.com/packages/rattlebell__net_async
 [rattlevel_http]: https://rattlebell.com/packages/rattlebell__rattlevel_http
 [hello]: https://github.com/rattlebell/rattlevel/tree/main/examples/hello
