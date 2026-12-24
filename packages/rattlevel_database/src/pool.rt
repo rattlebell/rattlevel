@@ -1,0 +1,118 @@
+#![dialect(Rust)]
+
+//! The connections to one address, of which each caller gets one that stood a moment ago.
+
+use std::ops::DerefMut;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use beasync::time::timeout;
+use beasync::Handle;
+use rattlebell__pool_async::{self as pool_async, ConnectionLifecycle, Limits, TakeError};
+use rattlebell__rattlevel_http::BoxedIn;
+
+use crate::driver::{Driver, DriverError};
+use crate::loan::{Kept, Lent, Loan};
+
+/// After how long an idle connection is asked whether it still stands, before it is lent.
+const CHECK_AFTER: Duration = Duration::from_secs(1);
+
+/// How long that answer may take before the connection counts as dead.
+const CHECK_WAIT: Duration = Duration::from_secs(2);
+
+/// The pool of one address. A clone names the same one.
+#[derive(Clone)]
+pub(crate) struct Pool {
+    handle: Handle,
+    wait: Duration,
+    lending: Arc<dyn Lending>,
+}
+
+impl Pool {
+    #[unconfined]
+    pub(crate) fn new(handle: &Handle, driver: Arc<dyn Driver>, limits: Limits) -> Pool {
+        let lending = pool_async::Pool::new(handle, limits, Lifecycle { driver });
+        Pool { handle: handle.clone(), wait: limits.wait, lending: Arc::new(lending) }
+    }
+
+    /// Lends a connection.
+    #[unconfined]
+    pub(crate) async fn take(&self) -> Result<Loan, TakeError<DriverError>> {
+        let lent = timeout(&self.handle, self.wait, self.take_standing()).await.unwrap_or(Err(TakeError::TimedOut))?;
+        Ok(Loan::new(&self.handle, lent))
+    }
+
+    /// Closes it, and waits until each connection is back and closed.
+    #[unconfined]
+    pub(crate) async fn close(&self) {
+        self.lending.close().await;
+    }
+
+    #[unconfined]
+    async fn take_standing(&self) -> Result<Lent, TakeError<DriverError>> {
+        loop {
+            let mut lent = self.lending.lend().await?;
+            let kept = DerefMut::deref_mut(&mut *lent);
+            // So the pool closes one whose check fails or is cut.
+            kept.is_clean = false;
+            if kept.idle_since.elapsed() < CHECK_AFTER || self.stands(kept).await {
+                return Ok(lent);
+            }
+        }
+    }
+
+    #[unconfined]
+    async fn stands(&self, kept: &mut Kept) -> bool {
+        matches!(timeout(&self.handle, CHECK_WAIT, kept.connection.check()).await, Ok(Ok(())))
+    }
+}
+
+/// A pool without the type of what opens its connections, since the verified build takes no program with a type that
+/// rests on it.
+trait Lending: Send + Sync {
+    #[unconfined]
+    fn lend(&self) -> BoxedIn<'_, Result<Lent, TakeError<DriverError>>>;
+
+    #[unconfined]
+    fn close(&self) -> BoxedIn<'_, ()>;
+}
+
+impl Lending for pool_async::Pool<Lifecycle> {
+    #[unconfined]
+    fn lend(&self) -> BoxedIn<'_, Result<Lent, TakeError<DriverError>>> {
+        Box::pin(async move {
+            let lent: Lent = Box::new(self.take().await?);
+            Ok(lent)
+        })
+    }
+
+    #[unconfined]
+    fn close(&self) -> BoxedIn<'_, ()> {
+        Box::pin(async move { pool_async::Pool::close(self).await })
+    }
+}
+
+struct Lifecycle {
+    driver: Arc<dyn Driver>,
+}
+
+impl ConnectionLifecycle for Lifecycle {
+    type Connection = Kept;
+    type Error = DriverError;
+
+    #[unconfined]
+    async fn open(&self) -> Result<Kept, DriverError> {
+        Ok(Kept { connection: self.driver.connect().await?, is_clean: true, idle_since: Instant::now() })
+    }
+
+    #[unconfined]
+    fn is_good(&self, kept: &mut Kept) -> bool {
+        kept.is_clean
+    }
+
+    #[unconfined]
+    async fn close(&self, kept: Kept) {
+        // It ends either way.
+        let _ = kept.connection.close().await;
+    }
+}
