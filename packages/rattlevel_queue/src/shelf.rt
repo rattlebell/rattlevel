@@ -11,17 +11,19 @@ use std::sync::{Arc, Mutex};
 use rattlebell__datetime::DateTime;
 use rattlebell__rattlevel_http::{Error, Result};
 
-use crate::batch::{check_open, count, takes_back, Change, Tally};
 use crate::follow::{to_count, BatchFollowers, Followers};
 use crate::id::{BatchId, JobId};
 use crate::settle::{settle, start_all, Ending, Settled};
 use crate::shelf::keys::Keys;
 use crate::shelf::row::{to_len, Place, Row};
 use crate::store::{
-    BatchState, Claim, ClaimOrder, ClaimedJob, End, Ended, FailedJob, NewBatch, NewJob, Push, Pushed,
+    BatchState, Claim, ClaimOrder, ClaimedJob, End, Ended, FailedJob, Kept, NewBatch, NewJob, Push, Pushed,
 };
+use crate::tally::{check_open, count, takes_back, Change, Tally};
 use crate::tries::Counts;
 use crate::unique::KeyLife;
+
+pub(crate) use row::Terms;
 
 /// A shelf behind a lock. A clone is the same shelf.
 #[derive(Clone)]
@@ -32,16 +34,7 @@ pub(crate) struct SharedShelf {
 impl SharedShelf {
     /// An empty one.
     pub fn new() -> SharedShelf {
-        SharedShelf::of(Shelf::default())
-    }
-
-    /// An empty one that keeps no job once it is over, not even by its key: one that is pushed again is a new job.
-    pub fn forgetful() -> SharedShelf {
-        SharedShelf::of(Shelf { is_forgetful: true, ..Shelf::default() })
-    }
-
-    fn of(shelf: Shelf) -> SharedShelf {
-        SharedShelf { shelf: Arc::new(Mutex::new(shelf)) }
+        SharedShelf { shelf: Arc::new(Mutex::new(Shelf::default())) }
     }
 
     /// Calls `act` with the shelf. It waits for no other call but for as long as one takes, so a drop can call it.
@@ -65,7 +58,6 @@ pub(crate) struct Shelf {
     batches: BTreeMap<BatchId, HeldBatch>,
     /// The jobs that were written since somebody asked for them.
     written: Vec<NewJob>,
-    is_forgetful: bool,
 }
 
 struct HeldBatch {
@@ -81,13 +73,34 @@ impl Shelf {
         std::mem::take(&mut self.written)
     }
 
-    pub fn push(&mut self, push: &Push, now: DateTime) -> Result<Vec<Pushed>> {
+    /// Whether there is anything to do for the push, which is an `Err` where a batch takes none of its jobs.
+    fn takes(&self, push: &Push) -> Result<bool> {
         let opened = push.opens.as_ref().map(|new| new.id);
         if opened.is_some_and(|id| self.batches.contains_key(&id)) {
-            return Ok(vec![Pushed::Written; push.jobs.len()]);
+            return Ok(false);
         }
         for id in push.jobs.iter().filter_map(|job| job.batch).filter(|id| Some(*id) != opened) {
             check_open(id, self.tally_of(id))?;
+        }
+        Ok(true)
+    }
+
+    /// Frees the keys that jobs of the push still hold though they are over, so that the push writes these jobs anew.
+    /// The key of a job that is not over stays, and so does each one where the push writes nothing.
+    pub fn free_keys_of_past_runs(&mut self, push: &Push) {
+        if !matches!(self.takes(push), Ok(true)) {
+            return;
+        }
+        for job in push.jobs.iter().filter(|job| !self.rows.contains_key(&job.id)) {
+            if let Some(unique) = job.unique {
+                self.keys.free_early(unique, job.id);
+            }
+        }
+    }
+
+    pub fn push(&mut self, push: &Push, now: DateTime) -> Result<Vec<Pushed>> {
+        if !self.takes(push)? {
+            return Ok(vec![Pushed::Written; push.jobs.len()]);
         }
         let mut added: BTreeMap<BatchId, u64> = BTreeMap::new();
         if let Some(NewBatch { id, name, allows_failures, followers }) = push.opens.clone() {
@@ -96,9 +109,9 @@ impl Shelf {
         }
         let mut pushed = Vec::new();
         for job in &push.jobs {
-            let count_before = self.rows.len();
-            pushed.push(self.add(job.clone(), now));
-            if let Some(id) = job.batch.filter(|_| self.rows.len() > count_before) {
+            let kept = self.add(job.clone(), now);
+            pushed.push(kept.told());
+            if let Some(id) = job.batch.filter(|_| kept == Kept::New) {
                 let weight = added.entry(id).or_insert(0);
                 *weight = weight.saturating_add(job.followers.weight());
             }
@@ -110,26 +123,29 @@ impl Shelf {
     }
 
     /// Writes the job where it is new and gets its key.
-    fn add(&mut self, job: NewJob, now: DateTime) -> Pushed {
+    fn add(&mut self, job: NewJob, now: DateTime) -> Kept {
         if self.rows.contains_key(&job.id) {
-            return Pushed::Written;
+            return Kept::There;
         }
         match job.unique.and_then(|unique| self.keys.take(unique, job.id, now)) {
-            // It is done already, and its key outlasts it.
-            Some(holder) if holder == job.id && !self.is_forgetful => return Pushed::Written,
-            Some(holder) if holder != job.id => return Pushed::KeyHeld,
-            _ => {}
+            Some(holder) if holder == job.id => return Kept::There,
+            Some(_) => return Kept::KeyHeld,
+            None => {}
         }
         self.written.push(job.clone());
         self.rows.insert(job.id, Row::from(job));
-        Pushed::Written
+        Kept::New
     }
 
-    /// Writes the jobs that follow others.
-    fn start(&mut self, jobs: Vec<NewJob>, now: DateTime) {
+    /// Writes the jobs that follow others, and tells how many of them were not there.
+    fn start(&mut self, jobs: Vec<NewJob>, now: DateTime) -> u64 {
+        let mut written = 0u64;
         for job in jobs {
-            self.add(job, now);
+            if self.add(job, now) == Kept::New {
+                written = written.saturating_add(1);
+            }
         }
+        written
     }
 
     fn tally_of(&self, id: BatchId) -> Option<Tally> {
@@ -157,33 +173,34 @@ impl Shelf {
     }
 
     pub fn claim(&mut self, order: &ClaimOrder, now: DateTime) -> Vec<ClaimedJob> {
+        let terms = Terms { token: order.token, lease_end: order.lease_end, max_payload: order.max_payload };
         let limit = to_len(order.limit);
         let mut claimed = Vec::new();
         // Jobs that are dropped can stand before others, and start one that is due.
         while claimed.is_empty() && limit > 0 {
             let of_queue = self.rows.iter().filter(|(_, row)| row.queue == order.queue);
             let mut due: Vec<(DateTime, JobId)> =
-                of_queue.filter_map(|(id, row)| row.is_due(now).map(|at| (at, *id))).collect();
+                of_queue.filter_map(|(id, row)| row.due_time(now).map(|at| (at, *id))).collect();
             if due.is_empty() {
                 break;
             }
             due.sort();
             due.truncate(limit);
             for (_, id) in due {
-                claimed.extend(self.take(id, order, now));
+                claimed.extend(self.take(id, terms, now));
             }
         }
         claimed
     }
 
-    /// Gives the job to the worker of the order, whatever its time, or drops it where its batch is cancelled.
-    pub fn take(&mut self, id: JobId, order: &ClaimOrder, now: DateTime) -> Option<ClaimedJob> {
+    /// Gives the job to the worker of the terms, whatever its time, or drops it where its batch is cancelled.
+    pub fn take(&mut self, id: JobId, terms: Terms, now: DateTime) -> Option<ClaimedJob> {
         let batch = self.rows.get(&id)?.batch;
         if batch.and_then(|batch| self.tally_of(batch)).is_some_and(|tally| tally.is_cancelled) {
             self.drop_job(id, now);
             return None;
         }
-        self.rows.get_mut(&id).map(|row| row.give_to(id, order))
+        self.rows.get_mut(&id).map(|row| row.give_on(id, terms))
     }
 
     /// Takes the job out of the store without a run.
@@ -218,14 +235,12 @@ impl Shelf {
 
     pub fn finish(&mut self, claim: Claim, end: &End, now: DateTime) -> Option<Ended> {
         let row = self.rows.get(&claim.id).filter(|row| row.is_held_by(claim.token))?;
-        let tally = row.batch.and_then(|batch| self.tally_of(batch));
-        let (unique, batch) = (row.unique, row.batch.filter(|_| tally.is_some()));
+        let (unique, batch) = (row.unique, row.batch);
         let ending = Ending {
             counts: row.counts,
             weight: row.followers.weight(),
             followers: Ok(row.followers.clone()),
-            batch,
-            is_cancelled: tally.is_some_and(|tally| tally.is_cancelled),
+            batch: batch.and_then(|id| self.tally_of(id).map(|tally| (id, tally))),
         };
         let Settled { end, ended, kept, change, starts } = settle(ending, end, now);
         let is_over = !matches!(end, End::Later { .. });
@@ -233,9 +248,9 @@ impl Shelf {
         if let Some(unique) = unique.filter(|_| is_over) {
             self.keys.free(unique, claim.id);
         }
-        self.start(starts, now);
+        let written = self.start(starts, now);
         if let (Some(batch), Some(change)) = (batch, change) {
-            self.count(batch, change, now);
+            self.count(batch, change.once_written(written), now);
         }
         Some(ended)
     }
@@ -269,7 +284,7 @@ impl Shelf {
             let Some(row) = self.rows.get(id).filter(|row| row.has_failed()) else {
                 continue;
             };
-            let batch = row.batch.filter(|batch| takes_back(self.tally_of(*batch)));
+            let batch = row.batch.filter(|batch| self.tally_of(*batch).is_some_and(takes_back));
             let weight = row.followers.weight();
             let until_over = row.unique.filter(|unique| unique.life == KeyLife::UntilOver);
             if until_over.and_then(|unique| self.keys.take(unique, *id, now)).is_some() {

@@ -1,9 +1,6 @@
 #![dialect(Rust)]
 
-//! Jobs that are dispatched together, and what is counted of them.
-//!
-//! Every store keeps the counts of a batch as a `Tally`, and changes them by `count` alone. So the rules of a batch
-//! stand here once, over values.
+//! Jobs that are dispatched together. What a store counts of them stands in `tally`.
 
 use std::vec::IntoIter;
 
@@ -11,10 +8,10 @@ use rattlebell__datetime::DateTime;
 use rattlebell__rattlevel_http::{Error, Result};
 
 use crate::dispatch::{resolve_followers, Bounds, Dispatch};
-use crate::follow::{BatchFollowers, Follower};
+use crate::follow::{BatchFollowers, FollowerLists};
 use crate::id::{BatchId, JobId};
 use crate::names::MAX_NAME_BYTES;
-use crate::store::{BatchState, NewBatch, Push};
+use crate::store::{NewBatch, Push};
 
 /// Jobs that are dispatched together, with what follows once all of them are over. `Queue::dispatch_batch` takes it:
 ///
@@ -38,8 +35,8 @@ pub struct Batch {
 }
 
 impl Batch {
-    /// A batch without jobs. The name is for people, 1 to 100 bytes of any text, and several batches may have the same.
-    /// It stands in the store, so it holds nothing secret.
+    /// A batch without jobs. The name is for people, 1 to 100 bytes of any text without a zero byte, and several
+    /// batches may have the same. It stands in the store, so it holds nothing secret.
     pub fn new(name: impl Into<String>) -> Batch {
         Batch {
             id: None,
@@ -105,10 +102,7 @@ impl Batch {
         bounds: &Bounds<'_>,
         now: DateTime,
     ) -> Result<(BatchId, Push)> {
-        let refuse = |reason: &str| Error::internal(&format!("the batch cannot be dispatched: {}", reason));
-        if self.name.is_empty() || self.name.len() > usize::from(MAX_NAME_BYTES) {
-            return Err(refuse(&format!("its name has {} bytes, and may have 1 to 100", self.name.len())));
-        }
+        check_name(&self.name).map_err(|reason| refuse(&reason))?;
         let id = self.id.unwrap_or(drawn);
         let mut jobs = Vec::new();
         for dispatch in self.jobs {
@@ -125,129 +119,17 @@ impl Batch {
     }
 }
 
-/// The counts of a batch as a store keeps them.
-#[derive(Clone, Copy)]
-pub(crate) struct Tally {
-    /// The jobs it has, but for those that were dropped.
-    pub total: u64,
-    /// Those of them that are not over.
-    pub open: u64,
-    /// Those that have failed, each with the rest of its chain. All others are done.
-    pub failed: u64,
-    pub allows_failures: bool,
-    pub is_cancelled: bool,
-    /// When the last one of them was over.
-    pub ended_at: Option<DateTime>,
-}
-
-/// What changes the counts. A weight is how many jobs a row stands for, by `Followers::weight`.
-#[derive(Clone, Copy)]
-pub(crate) enum Change {
-    /// Jobs of this weight came in.
-    Added(u64),
-    /// One job is done. The next one of its chain is counted already.
-    Done,
-    /// A job has failed, and the rest of its chain will not run.
-    Failed(u64),
-    /// Failed jobs run again.
-    Retried(u64),
-    /// Jobs left the store without a run.
-    Dropped(u64),
-}
-
-/// Which lists of its followers a batch starts, where they have not started yet.
-#[derive(Clone, Copy)]
-pub(crate) struct Starts {
-    then: bool,
-    when_failed: bool,
-    at_end: bool,
-}
-
-/// The counts after the change, and what it starts.
-pub(crate) fn count(before: Tally, change: Change, now: DateTime) -> (Tally, Starts) {
-    let mut tally = before;
-    match change {
-        Change::Added(weight) => {
-            tally.total = tally.total.saturating_add(weight);
-            tally.open = tally.open.saturating_add(weight);
-        }
-        Change::Done => tally.open = tally.open.saturating_sub(1),
-        Change::Failed(weight) => {
-            tally.open = tally.open.saturating_sub(weight);
-            tally.failed = tally.failed.saturating_add(weight);
-            tally.is_cancelled = tally.is_cancelled || !tally.allows_failures;
-        }
-        Change::Retried(weight) => {
-            tally.failed = tally.failed.saturating_sub(weight);
-            tally.open = tally.open.saturating_add(weight);
-        }
-        Change::Dropped(weight) => {
-            tally.open = tally.open.saturating_sub(weight);
-            tally.total = tally.total.saturating_sub(weight);
-        }
+/// Refuses a name that not every store takes, since a dispatch behind a commit could tell of it in the log alone.
+fn check_name(name: &str) -> Result<(), String> {
+    if name.is_empty() || name.len() > usize::from(MAX_NAME_BYTES) {
+        return Err(format!("its name has {} bytes, and may have 1 to {}", name.len(), MAX_NAME_BYTES));
     }
-    let is_over = tally.open == 0;
-    tally.ended_at = is_over.then(|| before.ended_at.unwrap_or(now));
-    let starts = Starts {
-        then: is_over && tally.failed == 0 && !tally.is_cancelled,
-        when_failed: matches!(change, Change::Failed(_)),
-        at_end: is_over,
-    };
-    (tally, starts)
+    if name.contains('\0') {
+        return Err(String::from("its name holds a zero byte"));
+    }
+    Ok(())
 }
 
-impl Tally {
-    /// That of a batch that is about to get its first jobs.
-    pub(crate) fn new(allows_failures: bool) -> Tally {
-        Tally { total: 0, open: 0, failed: 0, allows_failures, is_cancelled: false, ended_at: None }
-    }
-
-    /// The counts of a batch that somebody cancels, or `None` where there is nothing left to cancel.
-    pub(crate) fn cancel(self) -> Option<Tally> {
-        (!self.is_cancelled && self.ended_at.is_none()).then_some(Tally { is_cancelled: true, ..self })
-    }
-
-    /// What an application is told.
-    pub(crate) fn state(self, name: String) -> BatchState {
-        let Tally { total, open, failed, is_cancelled, ended_at, .. } = self;
-        BatchState { name, total, open, failed, is_cancelled, is_ended: ended_at.is_some() }
-    }
-}
-
-/// Refuses further jobs for a batch that takes none, or that is not there.
-pub(crate) fn check_open(id: BatchId, tally: Option<Tally>) -> Result<()> {
-    let reason = match tally {
-        None => "is not there",
-        Some(tally) if tally.is_cancelled => "is cancelled",
-        Some(tally) if tally.ended_at.is_some() => "has ended",
-        Some(_) => return Ok(()),
-    };
-    Err(Error::internal(&format!("the batch {} takes no more jobs: it {}", id, reason)))
-}
-
-/// Whether a failed job that is run again still belongs to its batch.
-pub(crate) fn takes_back(tally: Option<Tally>) -> bool {
-    tally.is_some_and(|tally| !tally.is_cancelled)
-}
-
-impl Starts {
-    pub(crate) fn any(self) -> bool {
-        self.then || self.when_failed || self.at_end
-    }
-
-    /// Takes the jobs out of the followers that start now, so that they start once.
-    pub(crate) fn take(self, followers: &mut BatchFollowers) -> Vec<Follower> {
-        let mut starting = Vec::new();
-        let lists = [
-            (self.when_failed, &mut followers.when_failed),
-            (self.then, &mut followers.then),
-            (self.at_end, &mut followers.at_end),
-        ];
-        for (starts, list) in lists {
-            if starts {
-                starting.append(list);
-            }
-        }
-        starting
-    }
+fn refuse(reason: &str) -> Error {
+    Error::internal(&format!("the batch cannot be dispatched: {}", reason))
 }

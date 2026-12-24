@@ -2,9 +2,12 @@
 
 //! The rows of the batches, whose counts every end of one of their jobs changes.
 //!
-//! Every step locks jobs first, the batches behind them in the order of their ids, and keys last. A cancel comes the
-//! other way round, from the batch to its jobs. So it passes over those that another step has, which then finds the
+//! A step locks the jobs that are there first, then all of its batches in the order of their ids, and keys behind them.
+//! The jobs that it writes come later, since nobody else has them yet. A cancel, also one by a failure, comes the other
+//! way round, from the batch to the jobs that wait. So it passes over those that another step has, which then finds the
 //! batch cancelled once it gets there.
+
+use std::collections::{BTreeMap, BTreeSet};
 
 use rattlebell__datetime::DateTime;
 use rattlebell__rattlevel_app::StoreFuture;
@@ -12,15 +15,72 @@ use rattlebell__rattlevel_database::Database;
 use rattlebell__rattlevel_http::Result;
 use rattlebell__rattlevel_query::Value;
 
-use crate::batch::{count, Change, Starts, Tally};
 use crate::database::insert::insert_jobs;
-use crate::database::rows::{read_dropped, read_handle, read_or_empty, read_tally, read_text, DroppedRow};
+use crate::database::rows::{read_dropped, read_or_empty, read_tally, read_text, DroppedRow};
 use crate::database::site::rows;
 use crate::database::statements::batches as statements;
-use crate::follow::BatchFollowers;
+use crate::follow::{BatchFollowers, FollowerLists};
 use crate::id::BatchId;
 use crate::settle::start_all;
 use crate::store::{BatchState, NewJob};
+use crate::tally::{count, takes_back, Change, Starts, Tally};
+
+/// The batches that a step changes together, each locked until the transaction ends, and the weight that the step has
+/// for it so far. One that is not there, or whose counts do not read, is none of them.
+pub(crate) struct LockedBatches {
+    batches: BTreeMap<BatchId, (Tally, u64)>,
+}
+
+impl LockedBatches {
+    /// Locks the batches in the order of their ids, so that two steps never wait for each other.
+    #[unconfined]
+    pub(crate) async fn lock(database: &Database, ids: BTreeSet<BatchId>) -> Result<LockedBatches> {
+        let mut batches = BTreeMap::new();
+        for id in ids {
+            if let Some(tally) = lock(database, id).await? {
+                batches.insert(id, (tally, 0));
+            }
+        }
+        Ok(LockedBatches { batches })
+    }
+
+    /// Takes a batch that the transaction has written, which nobody else knows yet.
+    pub(crate) fn open(&mut self, id: BatchId, tally: Tally) {
+        self.batches.insert(id, (tally, 0));
+    }
+
+    pub(crate) fn tally_of(&self, id: BatchId) -> Option<Tally> {
+        self.batches.get(&id).map(|(tally, _)| *tally)
+    }
+
+    /// Adds the weight of jobs to their batch, where that is one of these.
+    pub(crate) fn add(&mut self, id: BatchId, weight: u64) {
+        if let Some((_, sum)) = self.batches.get_mut(&id) {
+            *sum = sum.saturating_add(weight);
+        }
+    }
+
+    /// Those that a failed job which runs again still belongs to.
+    pub(crate) fn that_take_back(mut self) -> LockedBatches {
+        self.batches.retain(|_, (tally, _)| takes_back(*tally));
+        self
+    }
+
+    /// Those that got a weight, for a change that is none without one.
+    pub(crate) fn with_weight(mut self) -> LockedBatches {
+        self.batches.retain(|_, (_, weight)| *weight > 0);
+        self
+    }
+
+    /// Changes the counts of each by its weight, and starts what follows it by then.
+    #[unconfined]
+    pub(crate) async fn change(self, database: &Database, by: fn(u64) -> Change, now: DateTime) -> Result<()> {
+        for (id, (tally, weight)) in self.batches {
+            change(database, id, tally, by(weight), now).await?;
+        }
+        Ok(())
+    }
+}
 
 /// How far the batch is, or `None` where it is not there, or nobody can count with what stands there.
 #[unconfined]
@@ -117,27 +177,48 @@ pub(crate) async fn find_cancelled(database: &Database, ids: Vec<BatchId>) -> Re
     Ok(cancelled)
 }
 
-/// Takes jobs of the cancelled batch that are due out of the store, in one go, whatever queue they stand in. It tells
-/// how many rows they were, of a limited number.
-#[unconfined]
-pub(crate) async fn drop_due(database: &Database, id: BatchId, now: DateTime) -> Result<usize> {
-    let dialect = database.dialect();
-    let found = rows(database, &statements::find_due_of(id, now, dialect)).await?;
-    let dropped: Vec<DroppedRow> = found.iter().map(read_dropped).collect();
-    if dropped.is_empty() {
-        return Ok(0);
+/// Jobs of a cancelled batch that the transaction has taken out of the store. Their keys and the counts of the batch
+/// still have them.
+pub(crate) struct DroppedJobs {
+    pub batch: BatchId,
+    rows: Vec<DroppedRow>,
+}
+
+impl DroppedJobs {
+    /// Takes jobs of the batch that are due out of the store, in one go and of a limited number, whatever queue they
+    /// stand in.
+    ///
+    /// It comes before any lock of a batch, since MySQL can look through all jobs for these, and wait for one whose
+    /// step needs the batch.
+    #[unconfined]
+    pub(crate) async fn take_out(database: &Database, batch: BatchId, now: DateTime) -> Result<DroppedJobs> {
+        let dialect = database.dialect();
+        let found = rows(database, &statements::find_due_of(batch, now, dialect)).await?;
+        let dropped: Vec<DroppedRow> = found.iter().map(read_dropped).collect();
+        if !dropped.is_empty() {
+            let handles = dropped.iter().map(|row| row.handle.clone()).collect();
+            database.run(&statements::delete_jobs(handles, dialect)).await?;
+        }
+        Ok(DroppedJobs { batch, rows: dropped })
     }
-    // Before the batch is locked: MySQL can look through all jobs for these, and wait for one that needs the batch.
-    database.run(&statements::delete_jobs(dropped.iter().map(|row| row.handle.clone()).collect(), dialect)).await?;
-    let tally = lock(database, id).await?;
-    let held: Vec<String> = dropped.iter().filter_map(|row| row.key.clone()).collect();
-    if !held.is_empty() {
-        let ids = dropped.iter().map(|row| row.id.clone()).collect();
-        database.run(&statements::free_keys(held, ids)).await?;
+
+    pub(crate) fn count(&self) -> usize {
+        self.rows.len()
     }
-    if let Some(tally) = tally {
-        let weight = dropped.iter().fold(0u64, |weight, row| weight.saturating_add(row.weight));
-        change(database, id, tally, Change::Dropped(weight), now).await?;
+
+    /// How many jobs of the batch they stand for.
+    pub(crate) fn weight(&self) -> u64 {
+        self.rows.iter().fold(0, |weight, row| weight.saturating_add(row.weight))
     }
-    Ok(dropped.len())
+
+    /// Frees the keys that they held until they were over.
+    #[unconfined]
+    pub(crate) async fn free_keys(&self, database: &Database) -> Result<()> {
+        let held: Vec<String> = self.rows.iter().filter_map(|row| row.key.clone()).collect();
+        if !held.is_empty() {
+            let ids = self.rows.iter().map(|row| row.id.clone()).collect();
+            database.run(&statements::free_keys(held, ids)).await?;
+        }
+        Ok(())
+    }
 }
