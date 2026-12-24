@@ -596,14 +596,16 @@ the cause alone:
 mailer.deliver(&email).await.map_err(|error| error.retry().into_error(&error.to_string(), error))?;
 ```
 
-`Backoff` says how long to pause before it, where the service named no pause: always the same with `fixed`, twice as
-long each time with `doubling`, or as a list says with `steps`. It counts no tries, so whoever tries again says when it
-is enough:
+`Backoff` says how long to pause before it: always the same with `fixed`, twice as long each time with `doubling`, or as
+a list says with `steps`. It counts no tries, so whoever tries again says when it is enough:
 
 ```rust
 let backoff = Backoff::doubling(Duration::from_secs(1), Duration::from_secs(60));
 sleep(&handle, backoff.pause_after(tries)).await;
 ```
+
+The pause that a service named is the least one, so the longer of the two holds. A short one that it names each time
+would else use up all tries within seconds.
 
 ## A test without a socket
 
