@@ -1,0 +1,533 @@
+#![dialect(Rust)]
+
+//! The pages of a query as the response of a list, with the links to its other pages.
+
+mod window;
+
+use std::fmt;
+use std::lang::rust::native::{Eq, Hash, Ord, PartialEq, PartialOrd};
+
+use rattlebell__rattlevel_http::{
+    Error, Extract, IntoResponse, Json, Redirect, Request, Response, Result as HttpResult, Status,
+};
+use rattlebell__rattlevel_query::{
+    BuildError, Counted, Cursors, FromRow, Keyset, Numbered, Page, PageError, Query, Row,
+};
+use rattlebell__serialize::{Error as SerializeError, Serialize, Sink};
+use rattlebell__url::{form_decode, form_encode};
+
+use crate::database::{access_of, Database};
+use crate::error::DatabaseError;
+use crate::listing::window::choose_numbers;
+use crate::registry::Access;
+
+/// The parameter that names a page by its number.
+const PAGE: &str = "page";
+/// The parameter that holds the token of a page.
+const CURSOR: &str = "cursor";
+/// The parameter by which a client chooses how many items a page has.
+const PER_PAGE: &str = "per_page";
+
+/// What a request says of the page of a list it wants: its path, and the parameters `page` and `cursor`.
+///
+/// ```
+/// async fn list_users(Service(database): Service<Database>, list: ListRequest) -> Result<Listing<User, Counted>> {
+///     let users = table(Users).order_by(Users::id());
+///     database.paginate(users, 15, &list.keep(&["sort"])).await
+/// }
+/// ```
+///
+/// A `page` that is no number from 1, and each of the two that stands twice, is a 400 that names the parameter and not
+/// its value. An empty one counts as one that was not sent, as everywhere in a query.
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct ListRequest {
+    path: String,
+    page: Option<u64>,
+    cursor: Option<String>,
+    /// Every parameter of the query, in the order they came.
+    parameters: Vec<(String, String)>,
+    /// The names of those that the links repeat.
+    kept: Vec<String>,
+}
+
+impl ListRequest {
+    /// The same request whose links repeat these parameters of its query, with the keys in brackets behind the names:
+    /// `filter` keeps `filter[city]` too. The links hold no parameter that is not named here, since one that nobody
+    /// expects would else go on from page to page.
+    pub fn keep(mut self, names: &[&str]) -> ListRequest {
+        self.kept.extend(names.iter().map(|name| name.to_string()));
+        self
+    }
+
+    fn is_kept(&self, parameter: &str) -> bool {
+        let is_own = parameter == PAGE || parameter == CURSOR;
+        let is_named = |name: &String| match parameter.strip_prefix(name.as_str()) {
+            Some(rest) => rest.is_empty() || rest.starts_with('['),
+            None => false,
+        };
+        !is_own && self.kept.iter().any(is_named)
+    }
+
+    /// The links of a list whose pages have a size of this kind.
+    fn links(&self, per_page: PerPage) -> Links {
+        let is_repeated = |name: &str| self.is_kept(name) || (per_page.max.is_some() && name == PER_PAGE);
+        let kept = self.parameters.iter().filter(|(name, _)| is_repeated(name)).cloned();
+        Links { path: self.path.clone(), kept: form_encode(&kept.collect::<Vec<(String, String)>>()) }
+    }
+}
+
+/// The path and the names of the kept parameters alone, since the client wrote the rest.
+impl fmt::Debug for ListRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "ListRequest {{ kept: {:?} }}", self.kept)
+    }
+}
+
+impl Extract for ListRequest {
+    #[unconfined]
+    async fn extract(request: &mut Request) -> HttpResult<ListRequest> {
+        let path = request.raw_path();
+        // A path such as `//example.com` would lead to another site as a link.
+        if Redirect::to(path).is_err() {
+            return Err(Error::new(Status::BAD_REQUEST, "The path of the request cannot stand in a link."));
+        }
+        let parameters = form_decode(request.query().unwrap_or("")).map_err(|fault| {
+            Error::new(Status::BAD_REQUEST, "The fields of the request are broken.").with_detail(&fault.to_string())
+        })?;
+        let read_page = |text: &str| read_number(text).ok_or_else(|| refuse(PAGE, "has to be a number from 1"));
+        let page = single(&parameters, PAGE)?.map(read_page).transpose()?;
+        let cursor = single(&parameters, CURSOR)?.map(str::to_string);
+        Ok(ListRequest { path: path.to_string(), page, cursor, parameters, kept: Vec::new() })
+    }
+}
+
+/// How many items a page has: a number of the program, or one that the client chooses within a bound.
+///
+/// ```
+/// database.paginate(users, 15, &list).await?;
+/// database.paginate(users, PerPage::up_to(15, 100), &list).await?;
+/// ```
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct PerPage {
+    default: u32,
+    max: Option<u32>,
+}
+
+impl PerPage {
+    /// What the parameter `per_page` of the request says, from 1 to `max`, or `default` where it says nothing. Any
+    /// other value is a 400. The links repeat the parameter, so that each page of a list has the same size.
+    pub fn up_to(default: u32, max: u32) -> PerPage {
+        PerPage { default, max: Some(max) }
+    }
+
+    fn choose(self, request: &ListRequest) -> HttpResult<u32> {
+        let Some(max) = self.max else {
+            return Ok(self.default);
+        };
+        let Some(text) = single(&request.parameters, PER_PAGE)? else {
+            return Ok(self.default);
+        };
+        let chosen = read_number(text).and_then(|number| u32::try_from(number).ok());
+        let chosen = chosen.filter(|number| *number <= max);
+        chosen.ok_or_else(|| refuse(PER_PAGE, &format!("has to be a number from 1 to {}", max)))
+    }
+}
+
+impl From<u32> for PerPage {
+    fn from(size: u32) -> PerPage {
+        PerPage { default: size, max: None }
+    }
+}
+
+/// The one text of a parameter, or `None` where there is none or an empty one.
+fn single<'a>(parameters: &'a [(String, String)], name: &str) -> HttpResult<Option<&'a str>> {
+    let mut texts = parameters.iter().filter(|parameter| parameter.0 == name).map(|parameter| parameter.1.as_str());
+    let first = texts.next();
+    if texts.next().is_some() {
+        return Err(refuse(name, "stands twice"));
+    }
+    Ok(first.filter(|text| !text.is_empty()))
+}
+
+/// A number from 1, of digits alone.
+fn read_number(text: &str) -> Option<u64> {
+    let is_plain = text.bytes().all(|byte| byte.is_ascii_digit());
+    let number = if is_plain { text.parse::<u64>().ok() } else { None };
+    number.filter(|number| *number > 0)
+}
+
+/// The 400 for a parameter, which names no value.
+fn refuse(parameter: &str, words: &str) -> Error {
+    Error::new(Status::BAD_REQUEST, &format!("The parameter `{}` {}.", parameter, words))
+}
+
+impl Database {
+    /// The page of the query that the request asks for, with the count of all items.
+    ///
+    /// The order of the query has to tell each two rows apart, or one can stand on two pages. A page behind the last
+    /// one is empty, and one whose place no database counts is a 400. A query with a limit of its own is an internal
+    /// error. The count and the rows are asked in one go on one connection, so both come from the same address.
+    #[unconfined]
+    pub async fn paginate<T: FromRow>(
+        &self,
+        query: Query,
+        per_page: impl Into<PerPage>,
+        request: &ListRequest,
+    ) -> HttpResult<Listing<T, Counted>> {
+        let per_page = per_page.into();
+        let size = per_page.choose(request)?;
+        let pages = query.paginate(request.page.unwrap_or(1), size).map_err(refuse_page)?;
+        let (count, rows) = self.count_and_rows(pages.count(), pages.rows()).await?;
+        let page = pages.finish(rows, count).read().map_err(DatabaseError::Row)?;
+        Ok(Listing { page, links: request.links(per_page) })
+    }
+
+    /// The same without the count, which a large table answers slowly. So nobody knows how many pages there are, only
+    /// whether another one follows.
+    #[unconfined]
+    pub async fn simple_paginate<T: FromRow>(
+        &self,
+        query: Query,
+        per_page: impl Into<PerPage>,
+        request: &ListRequest,
+    ) -> HttpResult<Listing<T, Numbered>> {
+        let per_page = per_page.into();
+        let size = per_page.choose(request)?;
+        let pages = query.simple_paginate(request.page.unwrap_or(1), size).map_err(refuse_page)?;
+        let rows = self.all(pages.rows()).await?;
+        Ok(Listing { page: pages.finish(rows), links: request.links(per_page) })
+    }
+
+    /// The page that the token of the request leads to, in the order of the keys. However far it lies, it is as fast as
+    /// the first, and a row that comes or goes meanwhile moves no other to another page.
+    ///
+    /// `Query::cursor_paginate` says what the keys and the query have to be; what is wrong with them is an internal
+    /// error. A token that is none for these keys is a 400.
+    #[unconfined]
+    pub async fn cursor_paginate<T: FromRow>(
+        &self,
+        query: Query,
+        keyset: &Keyset,
+        per_page: impl Into<PerPage>,
+        request: &ListRequest,
+    ) -> HttpResult<Listing<T, Cursors>> {
+        let per_page = per_page.into();
+        let size = per_page.choose(request)?;
+        let read = self.read_page(query.clone(), keyset, size, request.cursor.as_deref()).await;
+        let page = match read {
+            Ok(page) => page,
+            Err(DatabaseError::Page(error)) => return Err(refuse_page(error)),
+            // SQLite refuses some numbers of a forged token only here. The query is at fault where it fails without it.
+            Err(DatabaseError::Build(BuildError::UnfitValue { .. }))
+                if request.cursor.is_some() && self.builds_first_page(query, keyset, size) =>
+            {
+                return Err(refuse_page(PageError::InvalidToken));
+            }
+            Err(error) => return Err(error.into()),
+        };
+        Ok(Listing { page, links: request.links(per_page) })
+    }
+
+    fn builds_first_page(&self, query: Query, keyset: &Keyset, per_page: u32) -> bool {
+        let pages = query.cursor_paginate(keyset, per_page, None);
+        pages.is_ok_and(|pages| pages.rows().build(self.dialect()).is_ok())
+    }
+
+    #[unconfined]
+    async fn count_and_rows(&self, count: &Query, rows: &Query) -> Result<(u64, Vec<Row>), DatabaseError> {
+        let statements = [count.build(self.dialect())?, rows.build(self.dialect())?];
+        let is_reading = statements.iter().all(|statement| access_of(statement, true) == Access::Read);
+        let access = if is_reading { Access::Read } else { Access::Write };
+        let mut answers = self.visit(access).await?.run(&self.caller, &statements).await?.into_iter();
+        // `Loan::run` gives one for each statement.
+        let (Some(count), Some(rows)) = (answers.next(), answers.next()) else {
+            return Err(DatabaseError::Ended);
+        };
+        let total = count.rows().first().map(<(u64,)>::from_row).transpose()?;
+        Ok((total.map_or(0, |(total,)| total), rows.into_rows()))
+    }
+}
+
+/// What the client sent is a 400, and all else that keeps a query from its pages is a fault of the program.
+fn refuse_page(error: PageError) -> Error {
+    match error {
+        PageError::PageZero | PageError::PageTooFar => refuse(PAGE, "names no page of the list"),
+        PageError::InvalidToken => refuse(CURSOR, "leads to no page of the list"),
+        other => DatabaseError::Page(other).into(),
+    }
+}
+
+/// The links of a list, without the parameter that names a page.
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+struct Links {
+    path: String,
+    /// The kept parameters, encoded.
+    kept: String,
+}
+
+impl Links {
+    fn to(&self, parameter: &str, value: &str) -> String {
+        let own = form_encode(&[(parameter.to_string(), value.to_string())]);
+        let separator = if self.kept.is_empty() { "" } else { "&" };
+        [self.path.as_str(), "?", &self.kept, separator, &own].concat()
+    }
+
+    fn to_page(&self, page: u64) -> String {
+        self.to(PAGE, &page.to_string())
+    }
+}
+
+/// A page of a list with its links, as `Database::paginate`, `simple_paginate`, and `cursor_paginate` give it: `P` is
+/// `Counted`, `Numbered`, or `Cursors`.
+///
+/// As a response it is a JSON object with the items under `data`, and `Serialize` writes the same into another value.
+/// Each link is the path of the request with a query, and names no host, since the host of a request is the word of a
+/// client. `Urls::absolute` makes one with the host of the site.
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Listing<T, P> {
+    page: Page<T, P>,
+    links: Links,
+}
+
+impl<T, P> Listing<T, P> {
+    /// The page itself: its items, and what is known of its place.
+    pub fn page(&self) -> &Page<T, P> {
+        &self.page
+    }
+
+    /// The page by itself.
+    pub fn into_page(self) -> Page<T, P> {
+        self.page
+    }
+
+    /// The path of the list, without a query.
+    pub fn path(&self) -> &str {
+        &self.links.path
+    }
+
+    /// The same list with `change` of each item, such as the part of a row that the client may see.
+    pub fn map<U>(self, change: impl FnMut(T) -> U) -> Listing<U, P> {
+        Listing { page: self.page.map(change), links: self.links }
+    }
+}
+
+/// How many items there are, and none of them, since they may be personal.
+impl<T, P> fmt::Debug for Listing<T, P> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "Listing {{ items: {} }}", self.page.items().len())
+    }
+}
+
+/// The places of the first and the last item of a page among all, counted from 1, or `None` for an empty page.
+fn range_of<T, P>(page: &Page<T, P>, number: u64) -> Option<(u64, u64)> {
+    let count = u64::try_from(page.items().len()).ok().filter(|count| *count > 0)?;
+    let before = number.saturating_sub(1).saturating_mul(u64::from(page.per_page()));
+    Some((before.saturating_add(1), before.saturating_add(count)))
+}
+
+impl<T> Listing<T, Counted> {
+    /// The link to the page of a number.
+    pub fn url_of(&self, page: u64) -> String {
+        self.links.to_page(page)
+    }
+
+    /// The link to the page before, which is the last one for a page behind it, or `None` on the first page.
+    pub fn previous_url(&self) -> Option<String> {
+        let before = self.page.page().saturating_sub(1).min(self.page.last_page());
+        (before > 0).then(|| self.url_of(before))
+    }
+
+    /// The link to the page behind, or `None` where none follows.
+    pub fn next_url(&self) -> Option<String> {
+        self.page.has_more().then(|| self.url_of(self.page.page().saturating_add(1)))
+    }
+
+    /// The links to the pages by their numbers: the first, the last, and those around this one, with a gap where some
+    /// are left out. They are nine at most, however many pages there are.
+    pub fn page_links(&self) -> Vec<PageLink> {
+        let current = self.page.page();
+        let link_to = |number: Option<u64>| PageLink {
+            is_current: number == Some(current),
+            page: number,
+            url: number.map(|number| self.url_of(number)),
+        };
+        choose_numbers(current, self.page.last_page()).into_iter().map(link_to).collect()
+    }
+}
+
+impl<T> Listing<T, Numbered> {
+    /// The link to the page of a number.
+    pub fn url_of(&self, page: u64) -> String {
+        self.links.to_page(page)
+    }
+
+    /// The link to the page before, or `None` on the first page.
+    pub fn previous_url(&self) -> Option<String> {
+        let before = self.page.page().saturating_sub(1);
+        (before > 0).then(|| self.url_of(before))
+    }
+
+    /// The link to the page behind, or `None` where none follows.
+    pub fn next_url(&self) -> Option<String> {
+        self.page.has_more().then(|| self.url_of(self.page.page().saturating_add(1)))
+    }
+}
+
+impl<T> Listing<T, Cursors> {
+    /// The link to the page before, or `None` where there is none.
+    pub fn previous_url(&self) -> Option<String> {
+        self.page.previous().map(|token| self.links.to(CURSOR, token))
+    }
+
+    /// The link to the page behind, or `None` where none follows.
+    pub fn next_url(&self) -> Option<String> {
+        self.page.next().map(|token| self.links.to(CURSOR, token))
+    }
+}
+
+/// A link to a page by its number, or a gap between two of them, where pages are left out.
+///
+/// In JSON it is `{"active":false,"page":3,"url":"/users?page=3"}`, and a gap has null for its page and its URL. It has
+/// no label: how a number, a gap, or a word such as `Next` looks is up to whoever shows it, in the language of the
+/// reader.
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
+pub struct PageLink {
+    #[serialize(rename = "active")]
+    is_current: bool,
+    page: Option<u64>,
+    url: Option<String>,
+}
+
+impl PageLink {
+    /// Whether it is the page that the list shows.
+    pub fn is_current(&self) -> bool {
+        self.is_current
+    }
+
+    /// The number of the page, or `None` for a gap.
+    pub fn page(&self) -> Option<u64> {
+        self.page
+    }
+
+    /// The link, or `None` for a gap.
+    pub fn url(&self) -> Option<&str> {
+        self.url.as_deref()
+    }
+}
+
+/// The number alone, since the URL holds what the client sent.
+impl fmt::Debug for PageLink {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "PageLink {{ page: {:?}, is_current: {} }}", self.page, self.is_current)
+    }
+}
+
+/// The JSON of a list with a count.
+#[derive(Serialize)]
+struct CountedBody<'a, T> {
+    current_page: u64,
+    data: &'a [T],
+    first_page_url: String,
+    from: Option<u64>,
+    last_page: u64,
+    last_page_url: String,
+    links: Vec<PageLink>,
+    next_page_url: Option<String>,
+    path: &'a str,
+    per_page: u32,
+    prev_page_url: Option<String>,
+    to: Option<u64>,
+    total: u64,
+}
+
+/// The JSON of a list without a count.
+#[derive(Serialize)]
+struct NumberedBody<'a, T> {
+    current_page: u64,
+    current_page_url: String,
+    data: &'a [T],
+    first_page_url: String,
+    from: Option<u64>,
+    next_page_url: Option<String>,
+    path: &'a str,
+    per_page: u32,
+    prev_page_url: Option<String>,
+    to: Option<u64>,
+}
+
+/// The JSON of a list by a cursor.
+#[derive(Serialize)]
+struct CursorBody<'a, T> {
+    data: &'a [T],
+    path: &'a str,
+    per_page: u32,
+    next_cursor: Option<&'a str>,
+    next_page_url: Option<String>,
+    prev_cursor: Option<&'a str>,
+    prev_page_url: Option<String>,
+}
+
+impl<T: Serialize> Serialize for Listing<T, Counted> {
+    fn serialize<K: Sink>(&self, sink: &mut K) -> Result<(), SerializeError> {
+        let range = range_of(&self.page, self.page.page());
+        let body = CountedBody {
+            current_page: self.page.page(),
+            data: self.page.items(),
+            first_page_url: self.url_of(1),
+            from: range.map(|(from, _)| from),
+            last_page: self.page.last_page(),
+            last_page_url: self.url_of(self.page.last_page()),
+            links: self.page_links(),
+            next_page_url: self.next_url(),
+            path: self.path(),
+            per_page: self.page.per_page(),
+            prev_page_url: self.previous_url(),
+            to: range.map(|(_, to)| to),
+            total: self.page.total(),
+        };
+        body.serialize(sink)
+    }
+}
+
+impl<T: Serialize> Serialize for Listing<T, Numbered> {
+    fn serialize<K: Sink>(&self, sink: &mut K) -> Result<(), SerializeError> {
+        let range = range_of(&self.page, self.page.page());
+        let body = NumberedBody {
+            current_page: self.page.page(),
+            current_page_url: self.url_of(self.page.page()),
+            data: self.page.items(),
+            first_page_url: self.url_of(1),
+            from: range.map(|(from, _)| from),
+            next_page_url: self.next_url(),
+            path: self.path(),
+            per_page: self.page.per_page(),
+            prev_page_url: self.previous_url(),
+            to: range.map(|(_, to)| to),
+        };
+        body.serialize(sink)
+    }
+}
+
+impl<T: Serialize> Serialize for Listing<T, Cursors> {
+    fn serialize<K: Sink>(&self, sink: &mut K) -> Result<(), SerializeError> {
+        let body = CursorBody {
+            data: self.page.items(),
+            path: self.path(),
+            per_page: self.page.per_page(),
+            next_cursor: self.page.next(),
+            next_page_url: self.next_url(),
+            prev_cursor: self.page.previous(),
+            prev_page_url: self.previous_url(),
+        };
+        body.serialize(sink)
+    }
+}
+
+impl<T, P> IntoResponse for Listing<T, P>
+where
+    Listing<T, P>: Serialize,
+{
+    fn into_response(self) -> Response {
+        Json(self).into_response()
+    }
+}
