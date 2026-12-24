@@ -7,4 +7,4 @@ What changed for a user of `rattlebell__rattlevel_auth` in each release, the new
 ### Features
 
 - add the package rattlebell__rattlevel_auth (#19)
-- name the pages that the csrf protection trusts by one list (#39)
+- name the pages that the csrf protection trusts by one list (#40)
