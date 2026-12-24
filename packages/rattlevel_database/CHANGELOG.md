@@ -10,4 +10,5 @@ What changed for a user of `rattlebell__rattlevel_database` in each release, the
 - add migrations, seeders, the lists of pages, and the rules unique and exists (#48)
 - tell the connection a `Database` is on (#58)
 - add models: structs that are rows of a table, with typed columns, scopes, soft deletes, and encrypted values (#59)
+- let a driver ask its server whether a transaction is gone, and end a stream that was left (#54)
 - add the relationships of models, loaded ahead for many rows at once, and a child within its parent from a path
