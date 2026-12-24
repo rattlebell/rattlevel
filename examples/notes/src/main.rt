@@ -22,12 +22,13 @@ mod notes;
 use std::error::Error;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::process::ExitCode;
+use std::time::Duration;
 
 use beasync::Handle;
 use rattlebell__rattlevel_app::{config, sockets, Application, Env, FromEnv, Service, Services};
+use rattlebell__rattlevel_auth::{remove_ended_records, CookiePolicy, Csrf, Records, Sessions};
 use rattlebell__rattlevel_http::{
-    input, Anyone, BodyLimit, Extract, Files, InputErrors, IntoResponse, Path, Query, Redirect, Request, Response,
-    Result, Router, Routes, SecurityHeaders, Valid,
+    input, Anyone, BodyLimit, Files, Path, Query, Redirect, Response, Result, Router, Routes, SecurityHeaders, Valid,
 };
 use rattlebell__rattlevel_view::{
     view_names, ContentSecurityPolicy, HandleInertia, Head, Inertia, InertiaApp, Prop, View, Views, Vite,
@@ -82,13 +83,14 @@ async fn show_home(views: Views) -> View {
     views.view(HomePage).head(head)
 }
 
-async fn show_notes(inertia: Inertia, notes: Service<Notes>, Query(query): Query<Search>) -> Result<Response> {
-    render_notes(inertia, notes.0, &query.search.unwrap_or_default()).await
-}
-
-async fn render_notes(inertia: Inertia, notes: Notes, search: &str) -> Result<Response> {
+async fn show_notes(
+    inertia: Inertia,
+    Service(notes): Service<Notes>,
+    Query(query): Query<Search>,
+) -> Result<Response> {
+    let search = query.search.unwrap_or_default();
     let page = inertia.page("Notes").head(Head::new().title("Notes"));
-    let page = page.with("notes", &notes.find(search)).with("search", &search);
+    let page = page.with("notes", &notes.find(&search)).with("search", &search);
     page.prop("summary", Prop::lazy(summarize(notes)).deferred()).render().await
 }
 
@@ -97,21 +99,11 @@ async fn summarize(notes: Notes) -> Result<Summary> {
     Ok(notes.summarize())
 }
 
-/// Adds a note, or shows the page again with the error beside the field.
-///
-/// Nothing carries the errors over a redirect here, so they go into this request, where the page looks for them. The
-/// session of `rattlevel_auth` will carry them, and the handler then takes a `Valid<Draft>` and does no more than add it.
-#[unconfined]
-async fn add_note(Service(notes): Service<Notes>, mut request: Request) -> Result<Response> {
-    let added = Valid::<Draft>::extract(&mut request).await.and_then(|Valid(draft)| notes.add(&draft.text));
-    let Err(error) = added else {
-        return Ok(Redirect::to("/notes")?.into_response());
-    };
-    let Some(errors) = error.extensions().get::<InputErrors>() else {
-        return Err(error);
-    };
-    request.extensions_mut().insert(errors.texts());
-    render_notes(Inertia::extract(&mut request).await?, notes, "").await
+/// Adds a note. Where the input refuses the text, or the notes have no room for it, `Sessions` leads the browser back
+/// to the page, which shows the error beside the field.
+async fn add_note(Service(notes): Service<Notes>, Valid(draft): Valid<Draft>) -> Result<Redirect> {
+    notes.add(&draft.text)?;
+    Ok(Redirect::to("/notes")?)
 }
 
 /// The redirect is a 303, so the browser asks for the page with a `GET` and not with another `DELETE`.
@@ -135,9 +127,14 @@ async fn open_build(handle: Handle) -> Result<Files> {
 
 fn define_routes(routes: &mut Routes) {
     routes.get("/", show_home);
-    routes.get("/notes", show_notes);
-    routes.post("/notes", add_note).middleware(BodyLimit::new(8192));
-    routes.delete("/notes/{number:int}", delete_note);
+    routes.group(|pages| {
+        // The example speaks plain HTTP on the loopback interface, and not each browser takes that for secure.
+        let sessions = Sessions::in_records().cookie_policy(CookiePolicy::for_plain_http());
+        pages.middleware(sessions).middleware(Csrf::new());
+        pages.get("/notes", show_notes);
+        pages.post("/notes", add_note).middleware(BodyLimit::new(8192));
+        pages.delete("/notes/{number:int}", delete_note);
+    });
 }
 
 fn build_application(config: &NotesConfig) -> std::result::Result<Application, Box<dyn Error>> {
@@ -158,14 +155,15 @@ fn build_application(config: &NotesConfig) -> std::result::Result<Application, B
         .global(ContentSecurityPolicy::new(POLICY)?)
         .global(HandleInertia::new(inertia.clone()))
         .routes(define_routes);
-    let mut services = Services::new().value(views).value(inertia).value(Notes::new());
+    let mut services = Services::new().value(views).value(inertia).value(Notes::new()).value(Records::in_memory());
     if config.vite.is_none() {
         router = router.routes(|routes| {
             routes.get("/build/{path*}", send_built);
         });
         services = services.single(open_build);
     }
-    Ok(Application::new(router).services(services))
+    let application = Application::new(router).services(services);
+    Ok(application.every("ended records", Duration::from_secs(600), remove_ended_records))
 }
 
 fn main() -> std::result::Result<ExitCode, Box<dyn Error>> {
