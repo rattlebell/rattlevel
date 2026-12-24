@@ -13,7 +13,7 @@ use rattlebell__json::Value as JsonValue;
 use rattlebell__rattlevel_app::{FileFault, Service};
 use rattlebell__rattlevel_http::{
     check_names, impl_display, impl_fault, Error, Extract, Faults, FieldErrors, Flash, Html, IntoResponse, NameFault,
-    Request, Response, Result, RouteFacts,
+    NameFaultKind, Request, Response, Result, RouteFacts,
 };
 use rattlebell__serialize::Serialize;
 use rattlebell__template::{parse, Html as TrustedHtml, Record, Templates, Value};
@@ -78,7 +78,7 @@ struct Source {
 
 /// What came out of a `Source`.
 struct Reading {
-    /// Each text with its name, in the order of the names, and each name once.
+    /// Each name with its text, in the order of the names, of which one can stand twice.
     texts: Vec<(String, String)>,
     unread: Vec<Unread>,
 }
@@ -184,31 +184,28 @@ impl ViewsBuilder {
     /// Reads the templates and checks them. It reads files, so it is called at the start.
     #[unconfined]
     pub fn read(self) -> Result<Views, Faults<ViewFault>> {
-        let mut faults = Vec::new();
-        let reading = self.setup.source.read(&mut faults);
-        let found = reading.names_of(&self.names);
-        faults.extend(check_names("template", Some(&self.names), &found).into_iter().map(ViewFault::Name));
+        let reading = self.setup.source.read();
+        let mut faults = reading.check_declared(&self.names);
         if let Some(template) = self.setup.head.placeless_title_template() {
             faults.push(ViewFault::TitleTemplate(template.to_string()));
         }
         let values = self.values.finish_into(&mut faults, ViewFault::Value);
-        let templates = reading.parse(&mut faults);
+        let own = Faults::<ViewFault>::both(reading.parse(), Faults::check(faults));
         let markup = Markup::read().map_err(ViewFault::Template);
-        faults.extend(markup.as_ref().err().cloned());
-        Faults::check(faults)?;
+        let ((templates, ()), markup) = Faults::<ViewFault>::both(own, markup)?;
         Ok(Views {
             setup: Arc::new(Setup { values, ..self.setup }),
-            templates: Arc::new(templates?),
-            markup: Arc::new(markup?),
+            templates: Arc::new(templates),
+            markup: Arc::new(markup),
             request: RequestData::of_nobody(),
         })
     }
 }
 
 impl Source {
-    /// Every text, and in `faults` what could not be read and which names stand more than once.
+    /// Every text, and what could not be read.
     #[unconfined]
-    fn read(&self, faults: &mut Vec<ViewFault>) -> Reading {
+    fn read(&self) -> Reading {
         let mut texts = self.texts.clone();
         let mut unread = Vec::new();
         if let Some(folder) = &self.folder {
@@ -216,19 +213,21 @@ impl Source {
             texts.extend(of_folder);
             unread = left;
         }
-        faults.extend(unread.iter().map(|part| part.fault.clone()));
         texts.sort();
-        let names: Vec<&str> = texts.iter().map(|text| text.0.as_str()).collect();
-        // Those alone that stand more than once, since `check_names` compares each with each.
-        let twice = names.windows(2).filter(|pair| pair.first() == pair.last()).flatten().copied();
-        faults.extend(check_names("template", None, &twice.collect::<Vec<&str>>()).into_iter().map(ViewFault::Name));
-        // `parse` would refuse the second one before it reads any, and so hide what is wrong with the others.
-        texts.dedup_by(|later, earlier| later.0 == earlier.0);
         Reading { texts, unread }
     }
 }
 
 impl Reading {
+    /// What is wrong with the names that `view_names!` declares, but for what `parse` tells of those of the templates.
+    fn check_declared(&self, declared: &[&str]) -> Vec<ViewFault> {
+        let mut faults = check_names("template", Some(declared), &self.names_of(declared));
+        if self.texts.iter().any(|text| text.0.is_empty()) {
+            faults.retain(|fault| fault.kind() != NameFaultKind::Empty);
+        }
+        faults.into_iter().map(ViewFault::Name).collect()
+    }
+
     /// Those of the names that a template has, or that one may have which is unread, each once.
     fn names_of<'a>(&self, declared: &[&'a str]) -> Vec<&'a str> {
         let mut names = declared.to_vec();
@@ -240,16 +239,24 @@ impl Reading {
         names
     }
 
-    /// The templates, or in `faults` why they do not read. Where a part is unread, nothing is parsed, since a template
-    /// that names one of that part would be a second fault: the `Err` is then the first one, which `Source::read` told.
-    fn parse(&self, faults: &mut Vec<ViewFault>) -> Result<Templates, ViewFault> {
-        if let Some(part) = self.unread.first() {
-            return Err(part.fault.clone());
-        }
-        let texts: Vec<(&str, &str)> = self.texts.iter().map(|(name, text)| (name.as_str(), text.as_str())).collect();
-        let templates = parse(&texts).map_err(|fault| ViewFault::Template(fault.to_string()));
-        faults.extend(templates.as_ref().err().cloned());
-        templates
+    /// The templates, or every fault they have by themselves: what is unread, which names are empty or stand twice, and
+    /// why a text does not read.
+    fn parse(&self) -> Result<Templates, Faults<ViewFault>> {
+        let names: Vec<&str> = self.texts.iter().map(|text| text.0.as_str()).collect();
+        let names = check_names("template", None, &names).into_iter().map(ViewFault::Name).collect();
+        let unread = Faults::check(self.unread.iter().map(|part| part.fault.clone()).collect());
+        // Where a part is unread, a template that names one of that part would be a second fault.
+        let templates = unread.and_then(|()| self.parse_texts().map_err(Faults::from));
+        let (templates, ()) = Faults::<ViewFault>::both(templates, Faults::check(names))?;
+        Ok(templates)
+    }
+
+    fn parse_texts(&self) -> Result<Templates, ViewFault> {
+        let mut texts: Vec<(&str, &str)> =
+            self.texts.iter().map(|(name, text)| (name.as_str(), text.as_str())).collect();
+        // `parse` would refuse the second one before it reads any, and so hide what is wrong with the others.
+        texts.dedup_by_key(|text| text.0);
+        parse(&texts).map_err(|fault| ViewFault::Template(fault.to_string()))
     }
 }
 
@@ -360,13 +367,8 @@ impl Views {
     #[unconfined]
     async fn reread(self, handle: &Handle) -> Result<Views> {
         let setup = self.setup.clone();
-        let reading = handle.spawn_blocking(move || {
-            let mut faults = Vec::new();
-            let templates = setup.source.read(&mut faults).parse(&mut faults);
-            Faults::check(faults)?;
-            Ok::<Templates, Faults<ViewFault>>(templates?)
-        });
-        Ok(Views { templates: Arc::new(reading.await??), ..self })
+        let templates = handle.spawn_blocking(move || setup.source.read().parse()).await??;
+        Ok(Views { templates: Arc::new(templates), ..self })
     }
 }
 

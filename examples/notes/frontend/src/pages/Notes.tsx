@@ -8,7 +8,7 @@ type Summary = { notes: number; words: number };
 type NotesProps = {
   notes: Note[];
   search: string;
-  /** Deferred, so the first page comes without it. */
+  // Deferred, so the first page comes without it.
   summary?: Summary;
 };
 
