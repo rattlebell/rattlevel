@@ -1,18 +1,16 @@
 //! What the tests on a server share: databases over the driver, and a second pool that watches the server beside them.
 
-use std::future::Future;
-use std::time::Duration;
+use std::future::{pending, Future};
 
-use beasync::time::sleep;
 use beasync::{race, Either, Handle};
 use rattlebell__rattlevel_database::driver::DriverError;
-use rattlebell__rattlevel_database::{CallEvent, Database, DatabaseError, Databases, Limits, TakeError};
+use rattlebell__rattlevel_database::{CallEvent, Database, DatabaseError, Databases, TakeError};
 use rattlebell__rattlevel_postgres::rattlebell__postgres_async::Config;
 use rattlebell__rattlevel_postgres::PostgresConfig;
-use rattlebell__rattlevel_query::Raw;
 
+use crate::database_tests::{one_connection, raw};
 use crate::rattlevel_postgres::server::{open, open_with, PostgresServer};
-use crate::support::{soon, with_runtime, Output, Steps};
+use crate::support::{cut, soon, until_async, with_runtime, Output, Steps};
 
 /// The database that the tests of the driver make anew.
 pub const DATABASE: &str = "rattlevel";
@@ -41,7 +39,7 @@ pub fn on_bench<F: Future, T: FnOnce(Bench) -> F>(server: &PostgresServer, test:
     on_bench_with(server, PostgresConfig::new(login(server)), test)
 }
 
-/// The same with a pool of one, so that each use of a connection meets what the one before left on it.
+/// The same with a pool of one.
 pub fn on_one_connection<F: Future, T: FnOnce(Bench) -> F>(server: &PostgresServer, test: T) -> F::Output {
     on_bench_with(server, PostgresConfig::new(login(server)).limits(one_connection()), test)
 }
@@ -64,10 +62,6 @@ where
         let watcher = open(&handle, &output, &PostgresConfig::new(watching)).database();
         test(Bench { handle, output, databases, heard, watcher })
     })
-}
-
-pub fn one_connection() -> Limits {
-    Limits { connections: 1, ..Limits::default() }
 }
 
 impl Bench {
@@ -98,27 +92,20 @@ impl Bench {
     /// Waits until the condition holds at the server.
     pub async fn until(&self, what: &str, condition: &str) {
         let question = raw(&["select ", condition].concat());
-        let waiting = async {
-            while self.watcher.value::<bool>(&question).await.unwrap() != Some(true) {
-                sleep(&self.handle, Duration::from_millis(5)).await;
-            }
-        };
-        soon(&self.handle, what, waiting).await
+        let holds = || async { self.watcher.value::<bool>(&question).await.unwrap() == Some(true) };
+        until_async(&self.handle, what, holds).await
     }
 
     /// Waits until the server runs the statement, and gives the number of its process.
     pub async fn until_active(&self, text: &str) -> i32 {
-        let active = format!("from pg_stat_activity where query = '{}' and state = 'active'", text);
-        self.until("the statement at the server", &format!("exists (select {})", active)).await;
-        self.watcher.value(&raw(&["select pid ", &active].concat())).await.unwrap().unwrap()
+        let running = running(text);
+        self.until("the statement at the server", &format!("exists (select {})", running)).await;
+        self.watcher.value(&raw(&["select pid ", &running].concat())).await.unwrap().unwrap()
     }
 
     /// Runs the call until the server runs the statement, and drops it there.
     pub async fn cut(&self, text: &str, call: impl Future) {
-        match race(call, self.until_active(text)).await {
-            Either::First(_) => panic!("the call ended before it was cut"),
-            Either::Second(_) => {}
-        }
+        cut(call, self.until_active(text)).await
     }
 
     /// What the call gives, during which the server ends the statement by the function, such as `pg_cancel_backend`.
@@ -126,7 +113,7 @@ impl Bench {
         let ending = async {
             let process = self.until_active(text).await;
             self.intervene(&format!("select {}({})", function, process)).await;
-            std::future::pending::<()>().await
+            pending::<()>().await
         };
         match race(soon(&self.handle, "the end of the statement", call), ending).await {
             Either::First(outcome) => outcome,
@@ -135,8 +122,9 @@ impl Bench {
     }
 }
 
-pub fn raw(text: &str) -> Raw {
-    Raw::from_trusted(text)
+/// The sessions that run the statement now, as what stands behind the columns of a query.
+pub fn running(text: &str) -> String {
+    format!("from pg_stat_activity where query = '{}' and state = 'active'", text)
 }
 
 pub async fn run(database: &Database, text: &str) -> u64 {
