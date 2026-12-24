@@ -1,0 +1,97 @@
+#![dialect(Rust)]
+
+//! The spans that a service writes.
+
+use rattlebell__tracing::{Span, SpanContext, SpanKind, Status, Value};
+
+use crate::log::Log;
+use crate::span::{open_span, OnSpan, Start};
+
+/// Writes a span around work, such as a question to a database. It is a service that the package gives, so a factory
+/// takes it for a service that asks another program, and a handler takes a `Service<Tracer>`:
+///
+/// ```
+/// async fn find_place(Service(tracer): Service<Tracer>, Service(map): Service<Map>) -> Result<Json<Place>> {
+///     let mut span = tracer.start(SpanKind::Client, "map", "find place");
+///     let place = map.find().await.inspect_err(|error| span.fail(&error.to_string()))?;
+///     Ok(Json(place))
+/// }
+/// ```
+///
+/// In a request, and in a listener that a request calls, the span lies below that of the request. Elsewhere it is the
+/// first of a trace of its own, also for a single service that a request uses, since its factory took the `Tracer`
+/// before any request.
+///
+/// The spans go to the function of `Application::on_span`. Without one, a `Tracer` does nothing.
+#[derive(Clone)]
+pub struct Tracer {
+    on_span: Option<OnSpan>,
+    parent: Option<SpanContext>,
+}
+
+impl Tracer {
+    #[unconfined]
+    pub(crate) fn new(on_span: Option<OnSpan>) -> Tracer {
+        Tracer { on_span, parent: None }
+    }
+
+    /// The same tracer for the request of the log, where it has one.
+    #[unconfined]
+    pub(crate) fn within(&self, log: &Log) -> Tracer {
+        Tracer { parent: log.span().cloned(), ..self.clone() }
+    }
+
+    /// Starts a span of the part `target` of the program, such as `mail`, under the name of the work.
+    ///
+    /// It ends once it is dropped, so it has the time of the work also where nobody waits for its end any more. Where
+    /// the system gives no random bytes for its id, there is no span, and the work goes on.
+    #[unconfined]
+    pub fn start(&self, kind: SpanKind, target: &str, name: &str) -> RunningSpan {
+        let open = self.on_span.as_ref().and_then(|on_span| {
+            let start = Start::now();
+            let span = open_span(self.parent.as_ref(), kind, target, name, &start).ok()?;
+            Some(OpenSpan { span, start, on_span: on_span.clone() })
+        });
+        RunningSpan { open }
+    }
+}
+
+/// A span that `Tracer::start` gave. Its drop ends it.
+///
+/// What it is given goes to whoever reads the traces. So a value of a client does not belong into it, since it may be
+/// personal, and neither does a secret.
+pub struct RunningSpan {
+    /// `None` where nobody takes the span.
+    open: Option<OpenSpan>,
+}
+
+struct OpenSpan {
+    span: Span,
+    start: Start,
+    on_span: OnSpan,
+}
+
+impl RunningSpan {
+    /// Puts a value on the span, in place of an earlier one of the key.
+    pub fn set_attribute(&mut self, key: &str, value: impl Into<Value>) {
+        if let Some(open) = &mut self.open {
+            open.span.set_attribute(key, value);
+        }
+    }
+
+    /// Says that the work failed, and why, for a developer.
+    pub fn fail(&mut self, reason: &str) {
+        if let Some(open) = &mut self.open {
+            open.span.set_status(Status::Error(reason.to_string()));
+        }
+    }
+}
+
+impl Drop for RunningSpan {
+    #[unconfined]
+    fn drop(&mut self) {
+        if let Some(OpenSpan { span, start, on_span }) = self.open.take() {
+            on_span(span.end(start.time_after(start.elapsed())));
+        }
+    }
+}
