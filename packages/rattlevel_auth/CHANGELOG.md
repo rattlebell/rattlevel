@@ -8,3 +8,4 @@ What changed for a user of `rattlebell__rattlevel_auth` in each release, the new
 
 - add the package rattlebell__rattlevel_auth (#19)
 - add authentication and authorization (#41)
+- carry flash data and the errors of a form across a redirect (#46)
