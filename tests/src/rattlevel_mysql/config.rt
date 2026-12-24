@@ -1,0 +1,278 @@
+//! `MySqlConfig`: what each variable says to the client, and what is a fault on MySQL and MariaDB alone. The variables
+//! of every server and their faults have their tests with `ServerVariables` of `rattlevel_database`.
+
+use std::path::PathBuf;
+use std::time::Duration;
+
+use beasync::Handle;
+use rattlebell__rattlevel_app::{Env, FromEnv};
+use rattlebell__rattlevel_mysql::rattlebell__mysql_async::{
+    Client, ConnectError, ServerKey, Settings, SslMode, Trust,
+};
+use rattlebell__rattlevel_mysql::{MySqlConfig, ServerKind};
+
+use crate::rattlevel_mysql::connecting::GREETING;
+use crate::support::peers::Peers;
+use crate::support::with_runtime;
+
+const URL: (&str, &str) = ("DATABASE_URL", "mysql://shop:secret@db.example.com:3307/orders");
+
+const PARTS: [(&str, &str); 4] = [
+    ("DATABASE_HOST", "10.0.0.7"),
+    ("DATABASE_USER", "shop"),
+    ("DATABASE_NAME", "orders"),
+    ("DATABASE_DIALECT", "mariadb"),
+];
+
+/// The packet by which a server asks for the password itself, behind the login.
+const FULL_LOGIN: &[u8] = &[2, 0, 0, 2, 1, 4];
+
+/// The packet by which the client asks a server for its key.
+const KEY_REQUEST: &[u8] = &[1, 0, 0, 3, 2];
+
+pub fn run() {
+    by_url();
+    by_parts();
+    beside_either();
+    tls_left_open();
+    key_by_host();
+    passwords();
+    other_prefix();
+    parts_without_a_dialect();
+    other_url();
+    url_that_lacks();
+    said_twice();
+    said_by_a_default();
+    faults_at_once();
+}
+
+fn read(pairs: &[(&str, &str)]) -> Settings {
+    MySqlConfig::from_env(&Env::of(pairs.to_vec())).unwrap().server()
+}
+
+fn read_url(url: &str) -> Settings {
+    read(&[("DATABASE_URL", url)])
+}
+
+/// The faults, one on each line. None of them holds a value.
+fn faults(pairs: &[(&str, &str)]) -> Vec<String> {
+    let text = MySqlConfig::from_env(&Env::of(pairs.to_vec())).err().unwrap().to_string();
+    assert!(!text.contains("secret"), "{}", text);
+    text.lines().map(str::to_string).collect()
+}
+
+/// Where the server is, as whom, and in which database.
+fn login(server: &Settings) -> (&str, u16, &str, Option<&str>) {
+    (&server.host, server.port, &server.user, server.database.as_deref())
+}
+
+fn by_url() {
+    let server = read(&[URL]);
+    assert_eq!(login(&server), ("db.example.com", 3307, "shop", Some("orders")));
+    // What a program opens with it by itself is no less safe than the connections of the application.
+    assert_eq!(server.ssl_mode, SslMode::Verified);
+    assert_eq!(server.server_key, ServerKey::Unused);
+    assert_eq!(server.answer_timeout, Duration::MAX);
+
+    let server = read_url("MariaDB://shop@[::1]/orders?ssl-ca=/a.pem&server-public-key-path=/k.pem&statement-cache=7");
+    assert_eq!(login(&server), ("::1", 3306, "shop", Some("orders")));
+    assert_eq!(server.trust, Trust::File(PathBuf::from("/a.pem")));
+    assert_eq!(server.server_key, ServerKey::File(PathBuf::from("/k.pem")));
+    assert_eq!(server.statement_cache, 7);
+}
+
+fn by_parts() {
+    assert_eq!(login(&read(&PARTS)), ("10.0.0.7", 3306, "shop", Some("orders")));
+    let with_port = [PARTS.as_slice(), &[("DATABASE_PORT", "3307")]].concat();
+    assert_eq!(login(&read(&with_port)), ("10.0.0.7", 3307, "shop", Some("orders")));
+    assert_eq!(read(&PARTS).ssl_mode, SslMode::Verified);
+}
+
+fn beside_either() {
+    for login in [&[URL], PARTS.as_slice()] {
+        let beside = [
+            ("DATABASE_TLS", "disable"),
+            ("DATABASE_TLS_ROOTS", "/etc/roots.pem"),
+            ("DATABASE_SERVER_KEY", "/etc/key.pem"),
+            ("DATABASE_PREPARED_STATEMENTS", "0"),
+        ];
+        let server = read(&[login, &beside].concat());
+        assert_eq!(server.ssl_mode, SslMode::Disabled);
+        assert_eq!(server.trust, Trust::File(PathBuf::from("/etc/roots.pem")));
+        assert_eq!(server.server_key, ServerKey::File(PathBuf::from("/etc/key.pem")));
+        assert_eq!(server.statement_cache, 0);
+    }
+}
+
+/// Without a word about TLS the host decides, and a word holds on every host.
+fn tls_left_open() {
+    let mode_of = |host: &str, query: &str| read_url(&["mysql://shop@", host, "/orders", query].concat()).ssl_mode;
+    for query in ["", "?ssl-mode=PREFERRED", "?ssl%2Dmode=preferred"] {
+        assert_eq!(mode_of("localhost", query), SslMode::Disabled, "{}", query);
+        assert_eq!(mode_of("10.0.0.7", query), SslMode::Verified, "{}", query);
+    }
+    for host in ["localhost", "10.0.0.7"] {
+        assert_eq!(mode_of(host, "?ssl-mode=DISABLED"), SslMode::Disabled, "{}", host);
+        assert_eq!(mode_of(host, "?ssl-mode=REQUIRED"), SslMode::Verified, "{}", host);
+        let url = ["mysql://shop@", host, "/orders?ssl-mode=PREFERRED"].concat();
+        for (choice, mode) in [("require", SslMode::Verified), ("disable", SslMode::Disabled)] {
+            assert_eq!(read(&[("DATABASE_URL", &url), ("DATABASE_TLS", choice)]).ssl_mode, mode, "{}", host);
+        }
+    }
+    // The settings of a program say it by themselves.
+    let settings = MySqlConfig::new(ServerKind::MySql, Settings::new("localhost", "shop")).server();
+    assert_eq!(settings.ssl_mode, SslMode::Verified);
+}
+
+/// Only a server on this machine is asked for its key: elsewhere, whoever stands on the way would answer.
+fn key_by_host() {
+    let log_in_at = |host: &str, server_key: ServerKey| {
+        let mut settings = Settings::new(host, "shop");
+        settings.ssl_mode = SslMode::Disabled;
+        settings.server_key = server_key;
+        settings.password = "secret".into();
+        let sent = [GREETING, FULL_LOGIN].concat();
+        log_in(MySqlConfig::new(ServerKind::MySql, settings), &sent)
+    };
+    for key in [ServerKey::Unused, ServerKey::Asked] {
+        let (_, written) = log_in_at("127.0.0.1", key.clone());
+        assert!(written.ends_with(KEY_REQUEST), "{:?}", key);
+        let (error, written) = log_in_at("10.0.0.7", key.clone());
+        assert!(matches!(error, ConnectError::PasswordNeedsTls), "{:?}", error);
+        assert!(!written.ends_with(KEY_REQUEST), "{:?}", key);
+    }
+}
+
+/// The client shows no password, so the bytes of its login tell which one it has.
+fn passwords() {
+    let login_with = |pairs: &[(&str, &str)]| {
+        log_in(MySqlConfig::from_env(&Env::of(pairs.to_vec())).unwrap(), GREETING).1
+    };
+    let url = |login: &str| ["mysql://", login, "@127.0.0.1/orders"].concat();
+    let in_url = login_with(&[("DATABASE_URL", &url("shop:p%40%3A"))]);
+    assert_ne!(in_url, login_with(&[("DATABASE_URL", &url("shop"))]));
+    // A deployment that hands out the password by itself. An empty one in the URL is none.
+    for login in ["shop", "shop:"] {
+        assert_eq!(in_url, login_with(&[("DATABASE_URL", &url(login)), ("DATABASE_PASSWORD", "p@:")]), "{}", login);
+    }
+    let parts = [
+        ("DATABASE_HOST", "127.0.0.1"),
+        ("DATABASE_USER", "shop"),
+        ("DATABASE_NAME", "orders"),
+        ("DATABASE_DIALECT", "mysql"),
+        ("DATABASE_PASSWORD", "p@:"),
+    ];
+    assert_eq!(in_url, login_with(&parts));
+}
+
+/// The error of a login at a server that sends the bytes and ends the connection then, and what it got.
+fn log_in(config: MySqlConfig, sent: &[u8]) -> (ConnectError, Vec<u8>) {
+    let (peers, connections) = Peers::new(sent);
+    let error = with_runtime(|handle| fail_to_connect(handle, peers, config.server()));
+    let connections = connections.lock().unwrap();
+    let (_, written) = connections.first().unwrap();
+    let written = written.lock().unwrap().clone();
+    (error, written)
+}
+
+async fn fail_to_connect(handle: Handle, peers: Peers, settings: Settings) -> ConnectError {
+    Client::new(&handle, peers, settings).unwrap().connect().await.err().unwrap()
+}
+
+fn other_prefix() {
+    let env = Env::of([("REPORTS_DATABASE_URL", URL.1), ("DATABASE_URL", "no url")]);
+    let reports = MySqlConfig::from_env(&env.prefixed("REPORTS")).unwrap();
+    assert_eq!(reports.server().host, "db.example.com");
+}
+
+fn parts_without_a_dialect() {
+    assert_eq!(faults(&PARTS[..3]), ["DATABASE_DIALECT: not set"]);
+    let due = [
+        "DATABASE_HOST: not set",
+        "DATABASE_USER: not set",
+        "DATABASE_NAME: not set",
+        "DATABASE_DIALECT: neither mysql nor mariadb",
+    ];
+    assert_eq!(faults(&[("DATABASE_PORT", "3306"), ("DATABASE_DIALECT", "secret")]), due);
+}
+
+/// The words of the client tell why, and hold nothing of the URL.
+fn other_url() {
+    for url in [
+        "postgres://shop:secret@db/orders",
+        "secret",
+        "mysql://shop:se cret@db/orders",
+        "mysql://shop:secret@db/orders/secret",
+        "mysql://shop:secret@db/orders?secret=1",
+        "mysql://shop:secret@db/orders?ssl-mode=secret",
+    ] {
+        let client = Settings::from_url(url).err().unwrap();
+        assert_eq!(faults(&[("DATABASE_URL", url)]), [format!("DATABASE_URL: {}", client)]);
+    }
+}
+
+const NO_DATABASE: &str = "DATABASE_URL: it names no database, such as orders in mysql://shop@db/orders";
+const ANSWER_TIMEOUT: &str =
+    "DATABASE_URL: its answer-timeout counts for nothing, and ConnectionSettings::deadline bounds a call";
+
+fn url_that_lacks() {
+    for url in ["mysql://shop:secret@db", "mariadb://shop:secret@db/"] {
+        assert_eq!(faults(&[("DATABASE_URL", url)]), [NO_DATABASE], "{}", url);
+    }
+    for name in ["answer-timeout", "answer%2dtimeout"] {
+        let url = ["mysql://shop:secret@db/orders?", name, "=60"].concat();
+        assert_eq!(faults(&[("DATABASE_URL", &url)]), [ANSWER_TIMEOUT], "{}", name);
+    }
+}
+
+fn repeat(key: &str) -> String {
+    format!("DATABASE_{}: set beside DATABASE_URL, which says it too", key)
+}
+
+/// Nobody could tell which of the two counts.
+fn said_twice() {
+    let url = "mysql://shop:secret@db/orders?ssl-mode=REQUIRED&ssl-ca=/a.pem&statement-cache=9\
+               &server-public-key-path=/k.pem";
+    let found = faults(&[
+        ("DATABASE_URL", url),
+        ("DATABASE_NAME", "orders"),
+        ("DATABASE_DIALECT", "mysql"),
+        ("DATABASE_PASSWORD", "secret"),
+        ("DATABASE_TLS", "require"),
+        ("DATABASE_TLS_ROOTS", "/a.pem"),
+        ("DATABASE_PREPARED_STATEMENTS", "9"),
+        ("DATABASE_SERVER_KEY", "/k.pem"),
+    ]);
+    let keys = ["NAME", "DIALECT", "PASSWORD", "TLS", "TLS_ROOTS", "PREPARED_STATEMENTS", "SERVER_KEY"];
+    assert_eq!(found, keys.map(repeat));
+}
+
+/// A URL that says what the client does by itself says it all the same.
+fn said_by_a_default() {
+    for (query, key, text) in [
+        ("ssl-mode=VERIFY_IDENTITY", "TLS", "require"),
+        ("ssl-mode=DISABLED", "TLS", "disable"),
+        ("statement-cache=100", "PREPARED_STATEMENTS", "100"),
+        ("get-server-public-key=false", "SERVER_KEY", "/k.pem"),
+        ("get-server-public-key=true", "SERVER_KEY", "/k.pem"),
+    ] {
+        let url = ["mysql://shop@db/orders?", query].concat();
+        let variable = ["DATABASE_", key].concat();
+        assert_eq!(faults(&[("DATABASE_URL", &url), (&variable, text)]), [repeat(key)], "{}", query);
+    }
+}
+
+/// Those of the URL, of the shared variables, and of this driver.
+fn faults_at_once() {
+    let found = faults(&[
+        ("DATABASE_URL", "mysql://shop:secret@db?answer-timeout=60"),
+        ("DATABASE_HOST", "secret"),
+        ("DATABASE_DIALECT", "secret"),
+        ("DATABASE_TLS", "secret"),
+        ("DATABASE_PREPARED_STATEMENTS", "secret"),
+    ]);
+    let due = [NO_DATABASE.to_string(), ANSWER_TIMEOUT.to_string(), repeat("HOST"), repeat("DIALECT")];
+    assert_eq!(found[..4], due);
+    let keys: Vec<&str> = found[4..].iter().map(|fault| fault.split(':').next().unwrap()).collect();
+    assert_eq!(keys, ["DATABASE_TLS", "DATABASE_PREPARED_STATEMENTS"]);
+}
