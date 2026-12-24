@@ -17,7 +17,7 @@ use crate::error::DatabaseError;
 use crate::models::load::Loads;
 use crate::models::model::{find_rows, Model};
 use crate::models::query::ModelQuery;
-use crate::models::search::engine::{Document, Hits, Lookup, SearchEngine};
+use crate::models::search::engine::{Document, Hits, Lookup, SearchEngine, SearchIndex};
 use crate::models::table_row::{check_column, TableRow};
 use crate::registry::Access;
 
@@ -25,7 +25,7 @@ pub(crate) mod database;
 pub(crate) mod engine;
 pub(crate) mod memory;
 
-/// How many rows `put_all` reads at once and gives the engine in one call.
+/// How many rows `put_all` reads at once and gives the index in one call.
 const PORTION: u32 = 500;
 
 /// A model that a `Search` finds by a text.
@@ -110,23 +110,36 @@ impl Search {
     /// that is not there any more, or that a scope leaves out, such as a deleted one, is taken out of it. So this is
     /// right behind every write of a row, its deletion too, and a late call writes no old state.
     ///
+    /// It knows the key of `row` alone. Where a write gave the row another key, call `remove` with the row before it
+    /// too, else the document of the old key stays in the index.
+    ///
     /// The write stands where the engine fails, so its error goes into the log and not to the caller. A value that a
     /// scope needs and the `Database` does not carry is an error of this call.
+    ///
+    /// Over an engine without an index, such as `DatabaseSearch`, it tells the errors of the call and asks nothing, and
+    /// so do `remove` and `put_all`. An application keeps its listener when it changes the engine.
     #[unconfined]
     pub async fn put<M: Searchable>(&self, database: &Database, row: &M) -> HttpResult<()> {
-        let columns = searched_columns::<M>()?;
+        searched_columns::<M>()?;
         let key = key_value(row)?;
-        let query = rows_of(&M::query().filter(M::key_column().eq(row.key())), database)?;
-        let work = put_stored::<M>(self.engine.clone(), database.clone(), query, columns, key);
+        let query = M::query().filter(M::key_column().eq(row.key())).rows(database)?;
+        if self.engine.index().is_none() {
+            return Ok(());
+        }
+        let work = put_stored::<M>(self.engine.clone(), database.clone(), query, key);
         Ok(database.after_commit(work).await?)
     }
 
     /// Takes the row out of the index, once the outermost transaction is committed, and at once outside of one. It asks
-    /// the database nothing, so it is for a row that is to be found no more though it is there. An error of the engine
-    /// goes into the log.
+    /// the database nothing, so it is for a row that is to be found no more though it is there, and for the row before
+    /// a change of its key. An error of the engine goes into the log.
     #[unconfined]
     pub async fn remove<M: Searchable>(&self, database: &Database, row: &M) -> HttpResult<()> {
-        let work = remove_key(self.engine.clone(), M::index(), key_value(row)?);
+        let key = key_value(row)?;
+        if self.engine.index().is_none() {
+            return Ok(());
+        }
+        let work = remove_key(self.engine.clone(), M::index(), key);
         Ok(database.after_commit(work).await?)
     }
 
@@ -141,18 +154,21 @@ impl Search {
     /// commit, as `put` does, and an error goes into the log, since nobody is left to hear it.
     #[unconfined]
     pub async fn put_all<M: Searchable>(&self, database: &Database, query: ModelQuery<M>) -> HttpResult<()> {
-        let columns = searched_columns::<M>()?;
-        let query = rows_of(&query, database)?;
+        searched_columns::<M>()?;
+        let query = query.rows(database)?;
         let keyset = Keyset::new().ascending(M::key_column());
         // What is wrong with the query is told now, and not in the log behind the commit.
         query.clone().cursor_paginate(&keyset, PORTION, None).map_err(DatabaseError::from)?;
+        let Some(index) = self.engine.index() else {
+            return Ok(());
+        };
         if database.is_in_transaction() {
-            let work = put_behind::<M>(self.engine.clone(), database.clone(), query, keyset, columns);
+            let work = put_behind::<M>(self.engine.clone(), database.clone(), query, keyset);
             return Ok(database.after_commit(work).await?);
         }
         // An address that is only read may be behind, and an old state would stay in the index.
         database.direct(Access::Write);
-        put_portions::<M>(self.engine.clone(), database.chunks(query, &keyset, PORTION), columns).await
+        put_portions::<M>(index, database.chunks(query, &keyset, PORTION)).await
     }
 }
 
@@ -170,11 +186,6 @@ fn searched_columns<M: Searchable>() -> Result<Vec<Expr>, DatabaseError> {
 
 fn key_value<M: Model>(row: &M) -> Result<Value, DatabaseError> {
     Ok(row.key().to_value()?)
-}
-
-/// The query of the rows as models, with its scopes.
-fn rows_of<M: TableRow>(query: &ModelQuery<M>, database: &Database) -> HttpResult<Query> {
-    Ok(query.to_query(database)?.select(M::columns()))
 }
 
 fn without_order<M: TableRow>(query: ModelQuery<M>) -> ModelQuery<M> {
@@ -205,7 +216,7 @@ async fn rows_of_keys<M: Model>(
     let limit = usize::try_from(limit).unwrap_or(usize::MAX);
     let mut wanted: Vec<M::Key> = Vec::new();
     for key in keys.iter().take(limit) {
-        wanted.push(M::Key::from_value(key).map_err(|_| foreign_key::<M>())?);
+        wanted.push(M::Key::from_value(key).map_err(|_| key_of_another_type::<M>())?);
     }
     let unique: BTreeSet<M::Key> = wanted.iter().cloned().collect();
     let rows = find_rows(database, query, unique).await?;
@@ -214,7 +225,7 @@ async fn rows_of_keys<M: Model>(
     Ok(wanted.iter().filter_map(|key| by_key.remove(key)).collect())
 }
 
-fn foreign_key<M: Model>() -> Error {
+fn key_of_another_type<M: Model>() -> Error {
     Error::internal(&format!("the engine of the search gave a key that is none of {}", M::type_name()))
 }
 
@@ -224,19 +235,24 @@ async fn put_stored<M: Searchable>(
     engine: Arc<dyn SearchEngine>,
     database: Database,
     query: Query,
-    columns: Vec<Expr>,
     key: Value,
 ) -> HttpResult<()> {
+    let Some(index) = engine.index() else {
+        return Ok(());
+    };
     let row: Option<M> = database.behind_commit().first(&query).await?;
     match row {
-        Some(row) => engine.put(&documents_of(&columns, &[row])?).await,
-        None => engine.remove(M::index(), &[key]).await,
+        Some(row) => index.put(&documents_of(&[row])?).await,
+        None => index.remove(M::index(), &[key]).await,
     }
 }
 
 #[unconfined]
-async fn remove_key(engine: Arc<dyn SearchEngine>, index: &'static str, key: Value) -> HttpResult<()> {
-    engine.remove(index, &[key]).await
+async fn remove_key(engine: Arc<dyn SearchEngine>, name: &'static str, key: Value) -> HttpResult<()> {
+    match engine.index() {
+        Some(index) => index.remove(name, &[key]).await,
+        None => Ok(()),
+    }
 }
 
 #[unconfined]
@@ -245,27 +261,26 @@ async fn put_behind<M: Searchable>(
     database: Database,
     query: Query,
     keyset: Keyset,
-    columns: Vec<Expr>,
 ) -> HttpResult<()> {
-    put_portions::<M>(engine, database.behind_commit().chunks(query, &keyset, PORTION), columns).await
+    match engine.index() {
+        Some(index) => put_portions::<M>(index, database.behind_commit().chunks(query, &keyset, PORTION)).await,
+        None => Ok(()),
+    }
 }
 
 #[unconfined]
-async fn put_portions<M: Searchable>(
-    engine: Arc<dyn SearchEngine>,
-    mut rows: Chunks<M>,
-    columns: Vec<Expr>,
-) -> HttpResult<()> {
+async fn put_portions<M: Searchable>(index: &dyn SearchIndex, mut rows: Chunks<M>) -> HttpResult<()> {
     while let Some(portion) = rows.next().await? {
-        engine.put(&documents_of(&columns, &portion)?).await?;
+        index.put(&documents_of(&portion)?).await?;
     }
     Ok(())
 }
 
-fn documents_of<M: Searchable>(columns: &[Expr], rows: &[M]) -> Result<Vec<Document>, DatabaseError> {
+fn documents_of<M: Searchable>(rows: &[M]) -> Result<Vec<Document>, DatabaseError> {
+    let columns = M::searched();
     let mut documents = Vec::new();
     for row in rows {
-        documents.push(Document::of(M::index(), columns, row)?);
+        documents.push(Document::of(&columns, row)?);
     }
     Ok(documents)
 }

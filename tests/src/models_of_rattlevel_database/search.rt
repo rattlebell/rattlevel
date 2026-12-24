@@ -1,25 +1,22 @@
 //! The search of models: what each engine asks, what the query of the caller keeps out whatever an engine says, and
 //! what an index holds behind a commit, a rollback, and an engine that fails.
 
-use std::lang::rust::LoosePartialEq;
-use std::sync::{Arc, Mutex};
-
-use rattlebell__rattlevel_app::{Events, Listeners, Services};
+use rattlebell__rattlevel_app::{Events, Listeners, Recording, Services};
 use rattlebell__rattlevel_database::{
     Database, DatabaseSearch, DatabaseSettings, Databases, Document, Encrypted, FakeDriver, Hits, Lookup, MemorySearch,
-    Model, ModelEvent, Search, SearchEngine, Searchable,
+    Model, ModelEvent, Search, SearchEngine, SearchIndex, Searchable,
 };
 use rattlebell__rattlevel_http::{BoxedIn, Error, Result as HttpResult};
 use rattlebell__rattlevel_query::{Dialect, Expr, ExprList, FromValue, SearchLanguage, ToValue, Value};
 
-use crate::database_tests::{changed, quote};
+use crate::database_tests::{changed, quote, text};
 use crate::fake_database::{detail_of, on_bench, on_bench_with, Bench};
 use crate::lawful::holds_laws;
 use crate::models_of_rattlevel_database::fixture::{
     at, bound, note, post, post_id, related, rows, user, Note, Post, Tenant, User,
 };
 use crate::models_of_rattlevel_database::scopes::last_condition;
-use crate::support::{application, Steps};
+use crate::support::{bare_application, service_of, start_with_caller, Steps};
 
 pub fn run() {
     statement_of_each_dialect();
@@ -27,7 +24,7 @@ pub fn run() {
     around_the_query_of_the_caller();
     keys_in_the_order_of_the_engine();
     keys_within_the_query();
-    a_foreign_key();
+    a_key_of_another_type();
     beside_a_relationship();
     texts_without_a_word();
     texts_that_are_too_long();
@@ -45,6 +42,7 @@ pub fn run() {
     kept_in_step_by_a_listener();
     without_the_value_of_a_scope();
     faults_of_a_model();
+    without_an_index();
     columns_of_a_document();
     in_memory();
     laws();
@@ -107,41 +105,44 @@ fn guide(title: &str) -> Guide {
     Guide { id: 1, title: title.to_string(), draft: "hunter2".to_string(), code }
 }
 
-fn text(text: &str) -> Value {
-    Value::Text(text.to_string())
-}
-
-/// An engine that gives these keys, whatever it is asked.
+/// An engine that gives these keys, whatever it is asked, and keeps what that was. A clone has the same list.
+#[derive(Clone)]
 struct Fixed {
     keys: Vec<Value>,
+    asked: Recording<Lookup, Error>,
+}
+
+impl Fixed {
+    fn giving(keys: Vec<Value>) -> Fixed {
+        Fixed { keys, asked: Recording::new() }
+    }
 }
 
 impl SearchEngine for Fixed {
-    fn find<'a>(&'a self, _lookup: &'a Lookup) -> BoxedIn<'a, HttpResult<Hits>> {
-        Box::pin(async move { Ok(Hits::Keys(self.keys.clone())) })
+    fn find<'a>(&'a self, lookup: &'a Lookup) -> BoxedIn<'a, HttpResult<Hits>> {
+        Box::pin(async move {
+            self.asked.take(lookup, Error::internal("the lock of the recording is broken"))?;
+            Ok(Hits::Keys(self.keys.clone()))
+        })
     }
 
-    fn put<'a>(&'a self, _documents: &'a [Document]) -> BoxedIn<'a, HttpResult<()>> {
-        Box::pin(async move { Ok(()) })
-    }
-
-    fn remove<'a>(&'a self, _index: &'a str, _keys: &'a [Value]) -> BoxedIn<'a, HttpResult<()>> {
-        Box::pin(async move { Ok(()) })
+    fn index(&self) -> Option<&dyn SearchIndex> {
+        None
     }
 }
 
 fn finding(numbers: &[u8]) -> Search {
-    Search::new(Fixed { keys: numbers.iter().map(|number| post_id(*number).to_value().unwrap()).collect() })
+    Search::new(Fixed::giving(numbers.iter().map(|number| post_id(*number).to_value().unwrap()).collect()))
 }
 
 /// The search over an index in memory, and the index.
-fn in_an_index() -> (Search, MemorySearch) {
+pub fn in_an_index() -> (Search, MemorySearch) {
     let engine = MemorySearch::new();
     (Search::new(engine.clone()), engine)
 }
 
 /// The first text of each document.
-fn titles(engine: &MemorySearch, index: &str) -> Vec<String> {
+pub fn titles(engine: &MemorySearch, index: &str) -> Vec<String> {
     let title = |document: &Document| String::from_value(&document.fields()[0].1).unwrap();
     engine.documents(index).iter().map(title).collect()
 }
@@ -226,7 +227,7 @@ fn keys_in_the_order_of_the_engine() {
 fn keys_within_the_query() {
     on_bench(Dialect::Postgres, |bench| async move {
         let database = bench.database().with(Tenant { id: 7 });
-        let search = Search::new(Fixed { keys: vec![Value::Int(9), Value::Int(1)] });
+        let search = Search::new(Fixed::giving(vec![Value::Int(9), Value::Int(1)]));
         bench.fake.reply(rows(&[note()]));
         let query = Note::query().filter(Note::text().ne("b")).order_by(Note::text()).limit(1);
         assert_eq!(search.find(&database, query, "a", 5).await.unwrap(), [note()]);
@@ -236,9 +237,9 @@ fn keys_within_the_query() {
     });
 }
 
-fn a_foreign_key() {
+fn a_key_of_another_type() {
     on_bench(Dialect::Postgres, |bench| async move {
-        let search = Search::new(Fixed { keys: vec![text("hunter2")] });
+        let search = Search::new(Fixed::giving(vec![text("hunter2")]));
         let error = search.find(&bench.database(), Post::query(), "fox", 5).await.err().unwrap();
         let detail = detail_of(error);
         assert!(detail.contains("Post") && !detail.contains("hunter2"), "{}", detail);
@@ -494,32 +495,30 @@ async fn index_guides(
     search: Search,
     steps: Steps,
 ) -> HttpResult<()> {
+    let database = databases.database();
     let guide = match event {
         ModelEvent::Created(guide) | ModelEvent::Restored(guide) | ModelEvent::Deleted(guide) => guide,
-        ModelEvent::Updated { after, .. } => after,
+        ModelEvent::Updated { before, after } => {
+            if before.key() != after.key() {
+                search.remove(&database, &before).await?;
+            }
+            after
+        }
         ModelEvent::Creating(_) | ModelEvent::Updating { .. } | ModelEvent::Deleting(_) => return Ok(()),
     };
     steps.add("put");
-    search.put(&databases.database(), &guide).await
+    search.put(&database, &guide).await
 }
 
 fn kept_in_step_by_a_listener() {
     on_bench(Dialect::Postgres, |bench| async move {
         let (search, engine) = in_an_index();
         let steps = Steps::new();
-        let kept: Arc<Mutex<Option<Events>>> = Arc::new(Mutex::new(None));
-        let slot = kept.clone();
         let services = Services::new().value(bench.databases.clone()).value(search).value(steps.clone());
-        let application = application(&bench.output, |_| {})
-            .services(services)
-            .listeners(Listeners::new().on(index_guides))
-            .on_start(move |events: Events| {
-                *slot.lock().unwrap() = Some(events);
-                async { Ok(()) }
-            });
-        let _started = application.start(&bench.handle).await.unwrap();
-        let events = kept.lock().unwrap().take().unwrap();
-        let database = bench.database().with_events(events);
+        let listeners = Listeners::new().on(index_guides);
+        let application = bare_application(&bench.output).services(services).listeners(listeners);
+        let (_started, caller) = start_with_caller(&bench.handle, application).await;
+        let database = bench.database().with_events(service_of::<Events>(&caller).await);
 
         bench.fake.reply(rows(&[guide("a")]));
         bench.fake.reply(rows(&[guide("a")]));
@@ -529,6 +528,13 @@ fn kept_in_step_by_a_listener() {
         bench.fake.reply(rows(&[guide("b")]));
         let updated = created.update(&database, Guide::title().set("b")).await.unwrap();
         assert_eq!(titles(&engine, "guides"), ["b"]);
+        // A row with another key leaves no document of the old one.
+        let moved = Guide { id: 2, ..guide("b") };
+        bench.fake.reply(rows(&[moved.clone()]));
+        bench.fake.reply(rows(&[moved]));
+        let updated = updated.update(&database, Guide::id().set(2)).await.unwrap();
+        let keys: Vec<Value> = engine.documents("guides").iter().map(|document| document.key().clone()).collect();
+        assert_eq!(keys, [Value::BigInt(2)]);
         // A change that is taken back reaches no listener, and so no index.
         bench.fake.reply(rows(&[guide("c")]));
         let row = updated.clone();
@@ -542,7 +548,7 @@ fn kept_in_step_by_a_listener() {
         bench.fake.reply(rows::<Guide>(&[]));
         updated.delete(&database).await.unwrap();
         assert!(engine.documents("guides").is_empty());
-        assert_eq!((steps.text().as_str(), bench.output.text().as_str()), ("put put put", ""));
+        assert_eq!((steps.text().as_str(), bench.output.text().as_str()), ("put put put put", ""));
     });
 }
 
@@ -583,6 +589,39 @@ fn faults_of_a_model() {
     });
 }
 
+/// Over the database itself nothing is read or waited for, and a fault of the call is told all the same.
+fn without_an_index() {
+    on_bench(Dialect::Postgres, |bench| async move {
+        let search = Search::new(DatabaseSearch::new());
+        keep_in_step(&search, &bench.database()).await;
+        assert!(bench.fake.asked().is_empty());
+        let work = |database: Database| async move {
+            keep_in_step(&search, &database).await;
+            Ok(())
+        };
+        bench.database().transaction(work).await.unwrap();
+        assert_eq!(bench.fake.texts(), ["begin", "select 1", "commit"]);
+        assert!(bench.output.lines().is_empty());
+    });
+}
+
+/// Each call that keeps an index in step, once as it should be and once with each fault.
+async fn keep_in_step(search: &Search, database: &Database) {
+    search.put(database, &post(1)).await.unwrap();
+    search.remove(database, &post(1)).await.unwrap();
+    search.put_all(database, Post::query()).await.unwrap();
+    let faults = [
+        (search.put(database, &user(1)).await, "posts.headline"),
+        (search.put_all(database, User::query()).await, "posts.headline"),
+        (search.put(database, &note()).await, "Tenant"),
+        (search.put_all(database, Note::query()).await, "Tenant"),
+    ];
+    for (outcome, due) in faults {
+        assert!(detail_of(outcome.err().unwrap()).contains(due), "{}", due);
+    }
+    assert!(search.put_all(database, Post::query().limit(3)).await.is_err());
+}
+
 /// The columns that are searched and no other one, an encrypted one as it is stored.
 fn columns_of_a_document() {
     on_bench(Dialect::Postgres, |bench| async move {
@@ -596,37 +635,8 @@ fn columns_of_a_document() {
         assert_eq!(document.fields(), due);
         let shown = format!("{:?}", document);
         assert!(!shown.contains("visible") && !shown.contains("sealed"), "{}", shown);
-        assert!(is_loosely_same(document, &document.clone()));
+        assert!(*document == document.clone());
     });
-}
-
-fn is_loosely_same<T: LoosePartialEq>(left: &T, right: &T) -> bool {
-    left == right
-}
-
-/// An engine that keeps what `Debug` shows of the lookup, and that gives nothing.
-#[derive(Clone)]
-struct Showing {
-    steps: Steps,
-}
-
-impl SearchEngine for Showing {
-    fn find<'a>(&'a self, lookup: &'a Lookup) -> BoxedIn<'a, HttpResult<Hits>> {
-        Box::pin(async move {
-            assert_eq!((lookup.index(), lookup.text(), lookup.limit()), ("posts", "Red fox", 5));
-            assert_eq!((lookup.columns().len(), lookup.dialect()), (1, Dialect::Postgres));
-            self.steps.add(&format!("{:?}", lookup));
-            Ok(Hits::Keys(Vec::new()))
-        })
-    }
-
-    fn put<'a>(&'a self, _documents: &'a [Document]) -> BoxedIn<'a, HttpResult<()>> {
-        Box::pin(async move { Ok(()) })
-    }
-
-    fn remove<'a>(&'a self, _index: &'a str, _keys: &'a [Value]) -> BoxedIn<'a, HttpResult<()>> {
-        Box::pin(async move { Ok(()) })
-    }
 }
 
 fn in_memory() {
@@ -643,10 +653,14 @@ fn in_memory() {
         assert_eq!(found.iter().map(|post| post.id).collect::<Vec<_>>(), [post_id(1), post_id(2)]);
         assert_eq!(bound(&bench, bench.fake.texts().len() - 1).len(), 2);
 
-        let steps = Steps::new();
-        let showing = Search::new(Showing { steps: steps.clone() });
-        showing.find(&bench.database(), Post::query(), "Red  fox", 5).await.unwrap();
-        assert_eq!(steps.text(), "Lookup(\"posts\", at most 5)");
+        let fixed = Fixed::giving(Vec::new());
+        Search::new(fixed.clone()).find(&bench.database(), Post::query(), "Red  fox", 5).await.unwrap();
+        let asked = fixed.asked.items();
+        assert_eq!(asked.len(), 1);
+        let lookup = &asked[0];
+        assert_eq!((lookup.index(), lookup.text(), lookup.limit()), ("posts", "Red fox", 5));
+        assert_eq!((lookup.columns().len(), lookup.dialect()), (1, Dialect::Postgres));
+        assert_eq!(format!("{:?}", lookup), "Lookup(\"posts\", at most 5)");
     });
 }
 
