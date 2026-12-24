@@ -2,17 +2,15 @@
 
 //! What a write does to one row: which columns differ, the statement, and how the row comes back. It asks nothing.
 
-use rattlebell__datetime::DateTime;
-use rattlebell__rattlevel_http::impl_display;
 use rattlebell__rattlevel_query::{
-    table, Assignment, BuildError, Dialect, Dynamic, Expr, Feature, Insert, Operand, Query, Statement, ToValue, Value,
+    table, Assignment, Dialect, Dynamic, Expr, Feature, Insert, Operand, Query, Statement, ToValue, Value,
 };
 
 use crate::error::DatabaseError;
 use crate::models::model::Model;
 use crate::models::moment::Moment;
 use crate::models::table_row::TableRow;
-use crate::models::written::{assignment_to, complete_new, touch};
+use crate::models::written::{assignment_to, complete_new, set_deleted, touch};
 
 /// What a write does to one row. A row that is there is the one with the key of the model.
 pub(crate) enum RowChange<M> {
@@ -36,40 +34,13 @@ pub(crate) enum Write<M> {
     Unread(Statement),
     /// A statement that answers the row.
     Answered(Statement),
-    /// An update, and a second statement that reads the row by the key it has then.
-    UpdateAndRead { update: Statement, key: Value },
+    /// An update, and a second statement that reads the row by the key it has then, which may be one that the update
+    /// gives it.
+    UpdateAndRead { update: Statement, key: Value, has_new_key: bool },
     /// An insert, and a second statement that reads the row by its key.
     InsertAndRead { insert: Statement, key: Value },
     /// The same for a key that the server makes and tells.
     InsertForKey(Insert),
-}
-
-/// Why a write gave no row.
-pub(crate) enum WriteError {
-    /// A statement was not built or did not run.
-    Database(DatabaseError),
-    /// The row of this model cannot be read again, since nobody knows its key.
-    UnknownKey(&'static str),
-    /// The insert of a row of this model went through, and the server has no such row.
-    NoRow(&'static str),
-}
-
-impl_display!(WriteError {
-    Database(error) => "{}", error;
-    UnknownKey(name) => "a row of {} cannot be read again: its key is no value, and the server tells none", name;
-    NoRow(name) => "the server gave no row of {} back for its insert", name;
-});
-
-impl From<DatabaseError> for WriteError {
-    fn from(error: DatabaseError) -> WriteError {
-        WriteError::Database(error)
-    }
-}
-
-impl From<BuildError> for WriteError {
-    fn from(error: BuildError) -> WriteError {
-        WriteError::Database(error.into())
-    }
 }
 
 impl<M: Model> RowChange<M> {
@@ -79,7 +50,7 @@ impl<M: Model> RowChange<M> {
     }
 
     /// What it asks a server of the dialect at the moment.
-    pub(crate) fn into_write(self, moment: &Moment, dialect: Dialect) -> Result<Write<M>, WriteError> {
+    pub(crate) fn into_write(self, moment: &Moment, dialect: Dialect) -> Result<Write<M>, DatabaseError> {
         match self {
             RowChange::Create(row) => write_new(complete_new::<M>(row, moment)?, dialect),
             RowChange::Update { row, changes } => {
@@ -126,7 +97,7 @@ pub(crate) fn with_key<M: Model>(key: impl Operand<Dynamic>) -> Query {
     table(M::table()).filter(column.eq(key))
 }
 
-fn write_new<M: Model>(row: Vec<Assignment>, dialect: Dialect) -> Result<Write<M>, WriteError> {
+fn write_new<M: Model>(row: Vec<Assignment>, dialect: Dialect) -> Result<Write<M>, DatabaseError> {
     let key = assigned_key::<M>(&row);
     let insert = table(M::table()).insert([row]);
     if dialect.supports(Feature::InsertReturning) {
@@ -141,31 +112,27 @@ fn write_new<M: Model>(row: Vec<Assignment>, dialect: Dialect) -> Result<Write<M
     })
 }
 
-fn write_change<M: Model>(row: &M, changes: Vec<Assignment>, dialect: Dialect) -> Result<Write<M>, WriteError> {
+fn write_change<M: Model>(row: &M, changes: Vec<Assignment>, dialect: Dialect) -> Result<Write<M>, DatabaseError> {
     let new_key = assigned_key::<M>(&changes);
     let update = with_key::<M>(row.key()).update(changes);
     if dialect.supports(Feature::UpdateReturning) {
         return Ok(Write::Answered(update.returning(M::columns()).build(dialect)?));
     }
     let update = update.build(dialect)?;
-    let key = match new_key? {
+    let new_key = new_key?;
+    let has_new_key = new_key.is_some();
+    let key = match new_key {
         Some(key) => key,
         None => row.key().to_value()?,
     };
-    Ok(Write::UpdateAndRead { update, key })
+    Ok(Write::UpdateAndRead { update, key, has_new_key })
 }
 
 /// The key that the assignments give the row, or `None` where they name none. That of an expression is an error, since
 /// the database alone computes it.
-fn assigned_key<M: Model>(assignments: &[Assignment]) -> Result<Option<Value>, WriteError> {
+fn assigned_key<M: Model>(assignments: &[Assignment]) -> Result<Option<Value>, DatabaseError> {
     let Some(assignment) = assignment_to(assignments, &M::key_column()) else {
         return Ok(None);
     };
-    assignment.value().cloned().map(Some).ok_or(WriteError::UnknownKey(M::type_name()))
-}
-
-/// The change of the time at which a row was deleted. For a model without one it is empty, which no statement takes.
-fn set_deleted<M: Model>(time: Option<DateTime>, moment: &Moment) -> Vec<Assignment> {
-    let changes = M::stamps().deleted.into_iter().map(|column| column.set(time)).collect();
-    touch::<M>(changes, moment)
+    assignment.value().cloned().map(Some).ok_or(DatabaseError::UnknownKey(M::type_name()))
 }
