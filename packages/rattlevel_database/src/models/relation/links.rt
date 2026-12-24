@@ -16,10 +16,10 @@ use crate::database::{found_or_404, Database};
 use crate::models::key::ModelKey;
 use crate::models::model::bulk::insert_rows;
 use crate::models::model::change::{differing, with_key};
+use crate::models::model::write::{end_insertion, Insertion};
 use crate::models::model::Model;
 use crate::models::query::ModelQuery;
 use crate::models::relation::cardinality::Linked;
-use crate::models::relation::keys::read_key;
 use crate::models::relation::Relation;
 use crate::models::table_row::{Held, TableRow};
 use crate::models::written::assignment_to;
@@ -50,11 +50,16 @@ impl<K> Synced<K> {
     }
 }
 
-/// Each call runs in a transaction that locks the row of the parent, so that two calls at once link no pair twice. A
-/// parent that is gone is a 404. SQLite has no such lock, and lets one transaction write at a time.
+/// Each call runs in a transaction that locks the row of the parent, so that calls from one side wait for one another.
+/// A parent that is gone is a 404. SQLite has no such lock, and lets one transaction write at a time.
 ///
-/// Within a transaction of the caller on MySQL and MariaDB the links are those of its first read, as every row is
-/// there. A pair that another one linked since then is what the unique index refuses.
+/// A call from the other side of the table locks another row. There the unique index over both columns holds the pair:
+/// the later call is refused, runs once more, and finds the link. Without the index the pair can stand twice. On MySQL
+/// and MariaDB a foreign key locks the rows it names too, so two calls from both sides can still end in a deadlock,
+/// after which `Database::retry_transaction` calls anew.
+///
+/// Within a transaction of the caller at repeatable read, the default of MySQL and MariaDB, the links are those of its
+/// first read, as every row is there. A pair that another one linked since then is an error, that of the unique index.
 ///
 /// The scopes of `T` hold, and those of `C` do not: a link to a deleted row is a link still. A key that is named twice
 /// counts once.
@@ -70,8 +75,9 @@ impl<P: Model, C: Model, T: TableRow, L> Relation<P, C, Linked<T>, L> {
     /// The keys are not looked up, and a foreign key of the table refuses one that no row has. So keys from a request
     /// go through `Tag::find_many` first, where a scope of the tags has to hold for them.
     ///
-    /// A unique index over both columns belongs on the table all the same, since not every write goes through here. It
-    /// counts a link that is deleted softly too, unless it leaves those out.
+    /// A unique index over both columns belongs on the table. It alone holds a pair that is linked from both sides at
+    /// once, where the later call finds the link and attaches nothing. It counts a link that is deleted softly too,
+    /// unless it leaves those out.
     #[unconfined]
     pub async fn attach(
         &self,
@@ -185,45 +191,37 @@ enum LinkChange {
     Sync,
 }
 
-/// A link that the caller names.
-struct Wanted<K> {
-    key: K,
-    /// The key as the text by which maps find it.
-    text: String,
-    /// The key as a statement binds it.
-    value: Value,
-    columns: Vec<Assignment>,
-}
-
-/// The links that are there, by the text of the key. A table without a unique index may hold several for one.
-type Present<K, T> = BTreeMap<String, (K, Vec<T>)>;
-
-/// What is to be written.
+/// What is to be written, by the keys of the related rows and the columns that the caller names for each.
 struct Plan<K> {
-    attached: Vec<Wanted<K>>,
+    attached: Vec<(K, Vec<Assignment>)>,
     detached: Vec<K>,
-    updated: Vec<Wanted<K>>,
+    updated: Vec<(K, Vec<Assignment>)>,
 }
 
 impl<K: ModelKey> Plan<K> {
-    /// The difference between the links that are `present` and those that are `wanted`, as the change asks for it.
-    fn of<T: TableRow>(change: LinkChange, present: Present<K, T>, wanted: Vec<Wanted<K>>) -> Plan<K> {
+    /// The difference between the links that are `present` and those that are `wanted`, as the change asks for it. A
+    /// table without a unique index may hold several links for one key.
+    fn of<T: TableRow>(
+        change: LinkChange,
+        present: BTreeMap<K, Vec<T>>,
+        wanted: Vec<(K, Vec<Assignment>)>,
+    ) -> Plan<K> {
         let mut present = present;
         let mut plan = Plan { attached: Vec::new(), detached: Vec::new(), updated: Vec::new() };
-        for link in wanted {
-            match (present.remove(&link.text), change) {
+        for (key, columns) in wanted {
+            match (present.remove(&key), change) {
                 (None, LinkChange::Detach) => {}
-                (None, _) => plan.attached.push(link),
-                (Some((key, _)), LinkChange::Detach | LinkChange::Toggle) => plan.detached.push(key),
-                (Some((_, rows)), LinkChange::Attach | LinkChange::Sync) => {
-                    if rows.iter().any(|row| !differing(row, link.columns.clone()).is_empty()) {
-                        plan.updated.push(link);
+                (None, _) => plan.attached.push((key, columns)),
+                (Some(_), LinkChange::Detach | LinkChange::Toggle) => plan.detached.push(key),
+                (Some(rows), LinkChange::Attach | LinkChange::Sync) => {
+                    if rows.iter().any(|row| !differing(row, columns.clone()).is_empty()) {
+                        plan.updated.push((key, columns));
                     }
                 }
             }
         }
         if matches!(change, LinkChange::Sync) {
-            plan.detached.extend(present.into_values().map(|(key, _)| key));
+            plan.detached.extend(present.into_keys());
         }
         plan
     }
@@ -243,6 +241,10 @@ struct LinksOfParent<T> {
 
 impl<T: TableRow> LinksOfParent<T> {
     /// Changes the links, all or none, and gives what it did and how many links went.
+    ///
+    /// Where a unique index refuses the change, it runs once more: a call from the other side of the table, which the
+    /// lock of the parent does not hold back, may have linked a pair since the links were read. A second violation is
+    /// one of another index, or of a link that the transaction of the caller cannot see.
     #[unconfined]
     async fn change<K: ModelKey>(
         &self,
@@ -256,9 +258,26 @@ impl<T: TableRow> LinksOfParent<T> {
         }
         // A scope of `T` whose value the database does not carry is told before any statement.
         self.query().to_query(database)?;
+        if let Insertion::Done(done) = self.try_change(database, change, wanted.clone()).await? {
+            return Ok(done);
+        }
+        match self.try_change(database, change, wanted).await? {
+            Insertion::Done(done) => Ok(done),
+            Insertion::Taken(violation) => Err(violation),
+        }
+    }
+
+    /// Changes them once, in a transaction of its own.
+    #[unconfined]
+    async fn try_change<K: ModelKey>(
+        &self,
+        database: &Database,
+        change: LinkChange,
+        wanted: Vec<(K, Vec<Assignment>)>,
+    ) -> HttpResult<Insertion<(Synced<K>, u64)>> {
         let transaction = database.begin().await?;
         let outcome = self.change_within(&transaction, change, wanted).await;
-        transaction.end_by(outcome).await
+        end_insertion(transaction, outcome).await
     }
 
     /// The same in the transaction of `database`.
@@ -267,11 +286,12 @@ impl<T: TableRow> LinksOfParent<T> {
         &self,
         database: &Database,
         change: LinkChange,
-        wanted: Vec<Wanted<K>>,
+        wanted: Vec<(K, Vec<Assignment>)>,
     ) -> HttpResult<(Synced<K>, u64)> {
         // SQLite has no such lock, and needs none: its transaction is the only one that writes.
         let has_locks = database.dialect().supports(Feature::RowLock);
-        let parent = self.parent.clone().when(has_locks, |query| query.lock(RowLock::for_update()));
+        // The insert of a call from the other side asks by its foreign key for the row that is locked here.
+        let parent = self.parent.clone().when(has_locks, |query| query.lock(RowLock::for_no_key_update()));
         let row: Option<Row> = database.first(&parent).await?;
         found_or_404(row)?;
         let present = self.read(database, change, &wanted).await?;
@@ -279,17 +299,17 @@ impl<T: TableRow> LinksOfParent<T> {
         // Links go first and new ones come last, so that a value which a unique index allows once is free by then.
         let count = self.remove(database, &plan.detached).await?;
         let mut updated = Vec::new();
-        for link in plan.updated {
-            self.to(&[link.value]).update(database, link.columns).await?;
-            updated.push(link.key);
+        for (key, columns) in plan.updated {
+            self.to(std::slice::from_ref(&key)).update(database, columns).await?;
+            updated.push(key);
         }
         let mut attached = Vec::new();
         let mut rows = Vec::new();
-        for link in plan.attached {
-            let mut row = vec![self.far.clone().set(self.key.clone()), self.other.clone().set(link.value)];
-            row.extend(link.columns);
+        for (key, columns) in plan.attached {
+            let mut row = vec![self.far.clone().set(self.key.clone()), self.other.clone().set(key.to_value()?)];
+            row.extend(columns);
             rows.push(row);
-            attached.push(link.key);
+            attached.push(key);
         }
         insert_rows::<T>(database, rows).await?;
         Ok((Synced { attached, detached: plan.detached, updated }, count))
@@ -304,26 +324,25 @@ impl<T: TableRow> LinksOfParent<T> {
         &self,
         database: &Database,
         change: LinkChange,
-        wanted: &[Wanted<K>],
-    ) -> HttpResult<Present<K, T>> {
+        wanted: &[(K, Vec<Assignment>)],
+    ) -> HttpResult<BTreeMap<K, Vec<T>>> {
         let mut rows: Vec<T> = Vec::new();
         if matches!(change, LinkChange::Sync) {
             rows = self.query().all(database).await?;
         } else {
-            let values: Vec<Value> = wanted.iter().map(|link| link.value.clone()).collect();
-            for part in split_keys(&values, &self.query().to_query(database)?, database.dialect())? {
+            let keys: Vec<K> = wanted.iter().map(|(key, _)| key.clone()).collect();
+            for part in split_keys(&keys, &self.query().to_query(database)?, database.dialect())? {
                 rows.extend(self.to(part).all(database).await?);
             }
         }
-        let mut present: Present<K, T> = BTreeMap::new();
+        let mut present: BTreeMap<K, Vec<T>> = BTreeMap::new();
         for row in rows {
             let value = Held::of(&row, &self.other).to_value()?;
             // A row without a key links the parent to nothing.
             if matches!(value, Value::Null) {
                 continue;
             }
-            let links = present.entry(read_key::<K>(&value)?).or_insert((K::from_value(&value)?, Vec::new()));
-            links.1.push(row);
+            present.entry(K::from_value(&value)?).or_default().push(row);
         }
         Ok(present)
     }
@@ -331,12 +350,8 @@ impl<T: TableRow> LinksOfParent<T> {
     /// Deletes the links to the keys, and gives how many there were.
     #[unconfined]
     async fn remove<K: ModelKey>(&self, database: &Database, keys: &[K]) -> HttpResult<u64> {
-        let mut values = Vec::new();
-        for key in keys {
-            values.push(key.to_value()?);
-        }
         let mut count: u64 = 0;
-        for part in split_keys(&values, &self.query().deletion(database)?, database.dialect())? {
+        for part in split_keys(keys, &self.query().deletion(database)?, database.dialect())? {
             count = count.saturating_add(self.to(part).delete(database).await?);
         }
         Ok(count)
@@ -348,27 +363,24 @@ impl<T: TableRow> LinksOfParent<T> {
     }
 
     /// The query of the links to the keys.
-    fn to(&self, keys: &[Value]) -> ModelQuery<T> {
+    fn to<K: ModelKey>(&self, keys: &[K]) -> ModelQuery<T> {
         self.query().filter(self.other.clone().is_in(keys.iter().cloned()))
     }
 
     /// Each key once, with the columns that were named last. Columns that name one of the two keys are an error, since
     /// they would move a link to another row.
-    fn once_each<K: ModelKey>(&self, links: Vec<(K, Vec<Assignment>)>) -> HttpResult<Vec<Wanted<K>>> {
-        let mut places: BTreeMap<String, usize> = BTreeMap::new();
-        let mut wanted: Vec<Wanted<K>> = Vec::new();
+    fn once_each<K: ModelKey>(&self, links: Vec<(K, Vec<Assignment>)>) -> HttpResult<Vec<(K, Vec<Assignment>)>> {
+        let mut places: BTreeMap<K, usize> = BTreeMap::new();
+        let mut wanted: Vec<(K, Vec<Assignment>)> = Vec::new();
         for (key, columns) in links {
             if [&self.far, &self.other].into_iter().any(|column| assignment_to(&columns, column).is_some()) {
                 return Err(Error::internal("the columns of a link name a key, which the call itself writes"));
             }
-            let value = key.to_value()?;
-            let text = read_key::<K>(&value)?;
-            let link = Wanted { key, text: text.clone(), value, columns };
-            match places.get(&text).and_then(|place| wanted.get_mut(*place)) {
-                Some(earlier) => *earlier = link,
+            match places.get(&key).and_then(|place| wanted.get_mut(*place)) {
+                Some((_, earlier)) => *earlier = columns,
                 None => {
-                    places.insert(text, wanted.len());
-                    wanted.push(link);
+                    places.insert(key.clone(), wanted.len());
+                    wanted.push((key, columns));
                 }
             }
         }
