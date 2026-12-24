@@ -1,0 +1,167 @@
+#![dialect(Rust)]
+
+//! What the scripts share that write a job, start what follows one, or count in a batch, and the steps of a batch
+//! alone.
+
+/// Behind `SHARED`, for each script that writes a job or counts in a batch.
+///
+/// - `write_job` takes a table with the texts of a job. Its first command is an addition, for a push on a server that
+///   is full, and its last one that can meet a key of another type stands before the hash of the job. A batch that it
+///   names is there or about to be.
+/// - `followers_of` reads the followers from the front of a list, up to the place `last`, and gives `nil` where they do
+///   not read. `start_all` starts each one of a list outside of any batch, once, and leaves a list that does not read
+///   where it is.
+/// - `tally_of` gives the counts of a batch, or `nil` where it is not there or nobody can count with what stands there.
+///   A count has no more digits than a number of Lua keeps exactly.
+/// - `change_batch` adds to the total of a batch, to its open jobs, and to its failed ones, each of which stays at 0 or
+///   above, and starts what follows the batch by then. Only a failure raises the failed ones.
+/// - `cancel` begins with a removal, for a server that is full. The set of the waiting jobs is empty from then on,
+///   since a cancelled batch gets no job that is due later.
+/// - `drop_job` takes a job of a cancelled batch out of the store and out of its batch.
+///
+/// A job stands for itself and each one behind it in its chain, which is its weight. One whose elements are cut off
+/// counts all the same.
+pub(super) const BATCHES: &[u8] = b"local batches_ended = start .. 'batches_ended' \
+    local function next_of(id) return start .. 'next:' .. id end \
+    local function if_failed_of(id) return start .. 'if_failed:' .. id end \
+    local function batch_of(batch) return start .. 'batch:' .. batch end \
+    local function waiting_of(batch) return start .. 'batch_waiting:' .. batch end \
+    local function then_of(batch) return start .. 'batch_then:' .. batch end \
+    local function failure_of(batch) return start .. 'batch_failed:' .. batch end \
+    local function end_of(batch) return start .. 'batch_end:' .. batch end \
+    local function whole(number) return ('%.0f'):format(number) end \
+    local function wait_in(batch, id, due_at, now) \
+        if tonumber(due_at) > tonumber(now) then redis.call('SADD', waiting_of(batch), id) end \
+    end \
+    local function write_job(job, now) \
+        redis.call('ZADD', due_in(job.queue), job.due_at, job.id) \
+        redis.call('ZREM', failed, job.id) \
+        local fields = {'queue', job.queue, 'name', job.name, 'payload', job.payload, \
+            'dispatched_at', job.dispatched_at, 'attempts', 0, 'errors', 0} \
+        local function set(field, value) \
+            fields[#fields + 1] = field \
+            fields[#fields + 1] = value \
+        end \
+        if job.key then \
+            take_key(job.key, job.id, job.key_ends_at) \
+            if job.key_ends_at == '' then set('key', job.key) end \
+        end \
+        if job.batch then \
+            wait_in(job.batch, job.id, job.due_at, now) \
+            set('batch', job.batch) \
+        end \
+        redis.call('UNLINK', next_of(job.id), if_failed_of(job.id)) \
+        redis.call('HSET', job_of(job.id), unpack(fields)) \
+        wake_if_due(job.queue, job.due_at, now) \
+    end \
+    local function followers_of(list, last) \
+        local parts, followers = redis.pcall('LRANGE', list, 0, last), {} \
+        if parts.err or #parts % 5 ~= 0 then return nil end \
+        for first = 1, #parts, 5 do \
+            local id, title, queue, payload, start_at = unpack(parts, first, first + 4) \
+            if not id:find(id_form) or not start_at:find('^[+-]?%d+$') then return nil end \
+            followers[#followers + 1] = {id = id, name = title, queue = queue, payload = payload, start_at = start_at} \
+        end \
+        return followers \
+    end \
+    local function due_time_of(follower, now) \
+        local start_at = follower.start_at \
+        if start_at:sub(1, 1) == '+' then return whole(now + start_at:sub(2)) end \
+        return tonumber(start_at) > tonumber(now) and start_at or now \
+    end \
+    local function start_job(follower, due_at, batch, now) \
+        if redis.call('EXISTS', job_of(follower.id)) == 1 then return false end \
+        follower.due_at, follower.dispatched_at, follower.batch = due_at, now, batch \
+        write_job(follower, now) \
+        return true \
+    end \
+    local function start_all(list, now) \
+        local followers = followers_of(list, -1) \
+        if not followers or #followers == 0 then return end \
+        for _, follower in ipairs(followers) do start_job(follower, due_time_of(follower, now), nil, now) end \
+        redis.call('UNLINK', list) \
+    end \
+    local function weight_of(id) \
+        local length = redis.pcall('LLEN', next_of(id)) \
+        return type(length) == 'number' and 1 + math.ceil(length / 5) or 1 \
+    end \
+    local function tally_of(batch) \
+        local ended_at = redis.call('ZSCORE', batches_ended, batch) \
+        local fields = redis.pcall('HMGET', batch_of(batch), 'total', 'open', 'failed', 'allows_failures', \
+            'is_cancelled') \
+        for place = 1, 3 do \
+            local count = fields[place] or '' \
+            if not count:find('^%d+$') or #count > 15 then return nil end \
+        end \
+        return {total = tonumber(fields[1]), open = tonumber(fields[2]), failed = tonumber(fields[3]), \
+            allows_failures = fields[4] == '1', is_cancelled = fields[5] == '1', is_ended = ended_at ~= false} \
+    end \
+    local function cancel(batch, now) \
+        repeat \
+            local ids = redis.call('SPOP', waiting_of(batch), 1000) \
+            for _, id in ipairs(ids) do \
+                local queue = is_job(id) and redis.call('HGET', job_of(id), 'queue') \
+                local due_at = queue and score_in(queue, id) \
+                if due_at and due_at > tonumber(now) then \
+                    put(id, queue, now) \
+                    wake(queue) \
+                end \
+            end \
+        until #ids == 0 \
+        redis.call('HSET', batch_of(batch), 'is_cancelled', 1) \
+    end \
+    local function change_batch(batch, more_total, more_open, more_failed, now) \
+        local tally = tally_of(batch) \
+        if not tally then return end \
+        local total = math.max(tally.total + more_total, 0) \
+        local open = math.max(tally.open + more_open, 0) \
+        local count_failed = math.max(tally.failed + more_failed, 0) \
+        redis.call('HSET', batch_of(batch), 'total', whole(total), 'open', whole(open), 'failed', whole(count_failed)) \
+        local is_cancelled = tally.is_cancelled \
+        if more_failed > 0 then \
+            if not is_cancelled and not tally.allows_failures then \
+                cancel(batch, now) \
+                is_cancelled = true \
+            end \
+            start_all(failure_of(batch), now) \
+        end \
+        if open > 0 then \
+            if tally.is_ended then redis.call('ZREM', batches_ended, batch) end \
+        else \
+            if not tally.is_ended then redis.call('ZADD', batches_ended, now, batch) end \
+            if count_failed == 0 and not is_cancelled then start_all(then_of(batch), now) end \
+            start_all(end_of(batch), now) \
+        end \
+    end \
+    local function drop_job(id, queue, batch, now) \
+        local key, weight = redis.call('HGET', job_of(id), 'key'), weight_of(id) \
+        local frees_key = is_holder(key, id) \
+        redis.call('ZREM', due_in(queue), id) \
+        redis.call('UNLINK', job_of(id), next_of(id), if_failed_of(id)) \
+        if frees_key then redis.call('HDEL', keys, key) end \
+        change_batch(batch, -weight, -weight, 0, now) \
+    end ";
+
+/// Its argument is the batch. It gives what `StoredBatch` reads, or nothing where the batch is not there or does not
+/// count.
+pub(super) const BATCH: &[u8] = b"local batch = ARGV[1] \
+    local tally = tally_of(batch) \
+    if not tally then return false end \
+    return {read(batch_of(batch), 'name'), tally.total, tally.open, tally.failed, tally.is_cancelled and 1 or 0, \
+        tally.is_ended and 1 or 0}";
+
+/// Its arguments are the batch and the time. It tells whether the batch was open until then.
+pub(super) const CANCEL: &[u8] = b"local batch, now = unpack(ARGV) \
+    local tally = tally_of(batch) \
+    if not tally or tally.is_cancelled or tally.is_ended then return 0 end \
+    cancel(batch, now) \
+    return 1";
+
+/// Its arguments are the time and how many batches go at most. It gives how many went.
+pub(super) const PRUNE: &[u8] = b"local before, limit = unpack(ARGV) \
+    local ended = redis.call('ZRANGEBYSCORE', batches_ended, '-inf', '(' .. before, 'LIMIT', 0, limit) \
+    for _, batch in ipairs(ended) do \
+        redis.call('UNLINK', batch_of(batch), waiting_of(batch), then_of(batch), failure_of(batch), end_of(batch)) \
+        redis.call('ZREM', batches_ended, batch) \
+    end \
+    return #ended";

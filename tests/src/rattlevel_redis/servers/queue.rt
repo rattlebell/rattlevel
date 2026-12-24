@@ -1,6 +1,8 @@
 //! `RedisQueue` against a real server: the promises of every store, and what only a server shows, such as one that is
 //! full, a wait that a push ends, and keys that somebody else wrote.
 
+mod batches;
+
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -9,8 +11,9 @@ use rattlebell__datetime::{parse_rfc3339, DateTime};
 use rattlebell__rattlevel_app::{Retry, Stopper};
 use rattlebell__rattlevel_http::{Error, Result};
 use rattlebell__rattlevel_queue::{
-    queue_names, ClaimOrder, ClaimedJob, Counts, Dispatch, End, FailedJob, Job, JobId, JobKey, Jobs, KeyLife, NewJob,
-    Pushed, Queue, QueueSettings, QueueStore, TestClock, UniqueKey, WorkOrder, WorkerSettings,
+    queue_names, ClaimOrder, ClaimedJob, Counts, Dispatch, End, Ended, FailedJob, Follower, Followers, Job, JobId,
+    JobKey, Jobs, KeyLife, NewJob, Pushed, Queue, QueueSettings, QueueStore, TestClock, UniqueKey, WorkOrder,
+    WorkerSettings,
 };
 use rattlebell__rattlevel_redis::rattlebell__redis_async::commands::llen;
 use rattlebell__rattlevel_redis::rattlebell__redis_async::{Command, Request};
@@ -20,8 +23,8 @@ use rattlebell__serialize::{Deserialize, Serialize};
 use crate::rattlevel_redis::servers::{check_error, check_spans, config, lasting, with_server, Bench};
 use crate::stores::hold_queue_store;
 use crate::stores::queues::{
-    at, claim_all, counts, end_all, hold_queue_races, hold_queue_workers, id, ids_of, job, numbered_jobs, order,
-    push_one, start_worker, unique_job, worker_services,
+    at, claim_all, counts, end_all, follower, hold_queue_races, hold_queue_workers, id, ids_of, job, numbered_jobs,
+    order, push_of, push_one, start_worker, unique_job, worker_services,
 };
 use crate::support::{hour, soon, until, until_async, Steps};
 
@@ -54,6 +57,7 @@ pub fn run() {
     with_server(worker_wakes);
     with_server(handed_on);
     with_server(workers_hand_on);
+    batches::run();
 }
 
 /// A store, and the names of its keys for who looks at them or writes there beside it.
@@ -78,11 +82,11 @@ impl Shelf {
     }
 
     async fn push(&self, jobs: &[NewJob]) -> Vec<Pushed> {
-        self.store.push(jobs, at(0)).await.unwrap()
+        self.store.push(&push_of(jobs), at(0)).await.unwrap()
     }
 
     async fn end(&self, claimed: &ClaimedJob, end: &End) {
-        assert!(self.store.finish(claimed.claim, end, at(0)).await.unwrap());
+        assert_eq!(self.store.finish(claimed.claim, end, at(0)).await.unwrap(), Some(Ended::AsTold));
     }
 
     async fn failed(&self) -> Vec<FailedJob> {
@@ -171,9 +175,12 @@ async fn too_long(bench: Bench) {
     let shelf = Shelf::open(&bench, "queue-long:").await;
     let mut payload = "secret".repeat(32 * MEBIBYTE / 6 + 1);
     payload.truncate(32 * MEBIBYTE + 1);
-    let refused = shelf.store.push(&[NewJob { payload, ..job(1) }, job(2)], at(0)).await.unwrap_err();
-    check_error(&refused, Retry::Never, &["secret", "queue-long", "mail"]);
-    assert!(claim_all(&shelf.store).await.is_empty());
+    let followers = Followers { next: vec![Follower { payload: payload.clone(), ..follower(3) }], when_failed: vec![] };
+    for long in [NewJob { payload, ..job(1) }, NewJob { followers, ..job(1) }] {
+        let refused = shelf.store.push(&push_of([long, job(2)]), at(0)).await.unwrap_err();
+        check_error(&refused, Retry::Never, &["secret", "queue-long", "mail"]);
+        assert!(claim_all(&shelf.store).await.is_empty());
+    }
 }
 
 /// A step that the server would end the connection for is an `Err`, changes nothing, and says what to do.
@@ -185,8 +192,8 @@ async fn too_large(bench: Bench) {
     let large = |number: u8| NewJob { payload: "secret".repeat(3 * MEBIBYTE), ..job(number) };
     let ids = vec![id(1); 1_000_001];
     let refused = [
-        shelf.store.push(&[large(2), large(3), large(4), large(5)], at(0)).await.err(),
-        shelf.store.push(&numbered_jobs(125_000), at(0)).await.err(),
+        shelf.store.push(&push_of([large(2), large(3), large(4), large(5)]), at(0)).await.err(),
+        shelf.store.push(&push_of(numbered_jobs(91_000)), at(0)).await.err(),
         shelf.store.retry(&ids, at(0)).await.err(),
         shelf.store.forget(&ids).await.err(),
     ];
@@ -210,9 +217,9 @@ async fn full(bench: Bench) {
 
     bench.send::<()>("CONFIG SET maxmemory 1").await;
     let refused = [
-        store.push(&[job(8)], at(0)).await.err(),
-        store.push(&[unique(9)], at(0)).await.err(),
-        store.push(&[unique(1), job(8), unique(9)], at(0)).await.err(),
+        store.push(&push_of([job(8)]), at(0)).await.err(),
+        store.push(&push_of([unique(9)]), at(0)).await.err(),
+        store.push(&push_of([unique(1), job(8), unique(9)]), at(0)).await.err(),
     ];
     for error in refused {
         check_error(&error.unwrap(), Retry::Later, &["secret", "queue-full", "mail", "greet", "guest"]);
@@ -332,7 +339,7 @@ async fn jobs_in_two_queues(bench: Bench) {
     shelf.push(&[job(3)]).await;
     let claimed = claim_all(&shelf.store).await;
     bench.send::<u64>(&format!("HDEL {} queue", shelf.job_key(3))).await;
-    assert!(!shelf.store.finish(claimed[0].claim, &End::Done, at(0)).await.unwrap());
+    assert_eq!(shelf.store.finish(claimed[0].claim, &End::Done, at(0)).await.unwrap(), None);
     assert!(!shelf.store.extend(claimed[0].claim, at(90)).await.unwrap());
     let claimed = shelf.store.claim(&order(9), at(60)).await.unwrap();
     assert_eq!((ids_of(&claimed), claimed[0].counts), (vec![id(3)], counts(2, 0)));
@@ -387,8 +394,8 @@ async fn broken_keys(bench: Bench) {
     };
 
     bench.send::<()>(&set("due:mail")).await;
-    check(store.push(&[job(1)], at(0)).await.unwrap_err());
-    check(store.push(&[job(1)], at(0)).await.unwrap_err());
+    check(store.push(&push_of([job(1)]), at(0)).await.unwrap_err());
+    check(store.push(&push_of([job(1)]), at(0)).await.unwrap_err());
     bench.send::<u64>(&delete("due:mail")).await;
     shelf.push(&[job(1), unique_job(2, "typed", KeyLife::UntilOver), job(3)]).await;
 
@@ -479,11 +486,11 @@ async fn far_times(bench: Bench) {
     }
     let told: Vec<(JobId, DateTime)> = claimed.iter().map(|job| (job.claim.id, job.dispatched_at)).collect();
     assert_eq!(told, [(id(3), before), (id(2), early), (id(1), late)]);
-    assert!(shelf.store.finish(claimed[0].claim, &fail(), before).await.unwrap());
+    assert!(shelf.store.finish(claimed[0].claim, &fail(), before).await.unwrap().is_some());
     assert_eq!(shelf.failed().await[0].failed_at, before);
 
     assert_eq!(push_one(&shelf.store, unique_job(4, "last", KeyLife::Until(last)), 0).await, Pushed::Written);
-    let other = [unique_job(5, "last", KeyLife::Until(last))];
+    let other = push_of([unique_job(5, "last", KeyLife::Until(last))]);
     assert_eq!(shelf.store.push(&other, late).await.unwrap(), [Pushed::KeyHeld]);
     assert_eq!(shelf.store.push(&other, last).await.unwrap(), [Pushed::Written]);
 }
@@ -507,7 +514,7 @@ async fn two_prefixes(bench: Bench) {
         assert_eq!(shelf.push(&[unique_job(1, "same", KeyLife::UntilOver)]).await, [Pushed::Written]);
     }
     let claimed = claim_all(&shelves[0].store).await;
-    assert!(!shelves[1].store.finish(claimed[0].claim, &End::Done, at(0)).await.unwrap());
+    assert_eq!(shelves[1].store.finish(claimed[0].claim, &End::Done, at(0)).await.unwrap(), None);
     shelves[0].end(&claimed[0], &fail()).await;
     assert!(shelves[1].failed().await.is_empty());
     assert_eq!(shelves[1].store.forget(&[id(1)]).await.unwrap(), 0);
@@ -570,7 +577,7 @@ async fn woken(bench: Bench) {
     assert_eq!(bench.send::<u64>(&wake).await, 0);
 
     // A worker whose time was read before a push misses the job, and hears of it all the same.
-    store.push(&[NewJob { due_at: at(1), ..job(4) }], at(1)).await.unwrap();
+    push_one(store, NewJob { due_at: at(1), ..job(4) }, 1).await;
     assert!(claim_all(store).await.is_empty());
     waiting("the job that a claim missed").await;
 }
@@ -629,8 +636,8 @@ async fn cut_wait(bench: Bench) {
 /// A push goes out again, and writes its job once.
 async fn cut_push(bench: Bench) {
     let shelf = Shelf::open(&bench, "queue-cut-push:").await;
-    let jobs = [unique_job(1, "cut", KeyLife::UntilOver)];
-    let pushed = bench.cut_during("the push", shelf.store.push(&jobs, at(0))).await;
+    let push = push_of([unique_job(1, "cut", KeyLife::UntilOver)]);
+    let pushed = bench.cut_during("the push", shelf.store.push(&push, at(0))).await;
     assert_eq!(pushed.unwrap(), [Pushed::Written]);
     assert_eq!(ids_of(&claim_all(&shelf.store).await), [id(1)]);
 }
@@ -660,7 +667,7 @@ async fn cut_end(bench: Bench) {
     check_error(&is_ended.unwrap_err(), Retry::Later, &["mail", "queue-cut", &id(1).to_string()]);
     let is_ended = || async { shelf.store.finish(claim, &End::Done, at(0)).await.is_ok() };
     until_async(&bench.handle, "the end that is asked for again", is_ended).await;
-    assert!(!shelf.store.finish(claim, &End::Done, at(0)).await.unwrap());
+    assert_eq!(shelf.store.finish(claim, &End::Done, at(0)).await.unwrap(), None);
     assert_eq!(shelf.names(&bench).await, ["wake:mail"]);
 }
 
