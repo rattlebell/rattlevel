@@ -13,10 +13,7 @@ use crate::handlers::Jobs;
 use crate::id::JobId;
 use crate::queue::Queue;
 use crate::store::FailedJob;
-use crate::worker::{open_connection, WorkOrder, Worker};
-
-/// How many failed jobs a command asks for at a time.
-const PAGE: u32 = 100;
+use crate::worker::{WorkOrder, Worker};
 
 arguments! {
     /// What `queue:work` is told.
@@ -97,15 +94,9 @@ pub fn commands(jobs: &Jobs) -> Commands {
 }
 
 #[unconfined]
-async fn work(
-    arguments: WorkArguments,
-    worker: Worker,
-    queue: Queue,
-    stopping: Stopping,
-    console: Console,
-) -> Result<()> {
+async fn work(arguments: WorkArguments, worker: Worker, stopping: Stopping, console: Console) -> Result<()> {
     let WorkArguments { connection, queues, jobs_at_once, ends_when_empty } = arguments;
-    let order = WorkOrder::read(&queue, connection.as_deref(), queues.as_deref(), jobs_at_once)?;
+    let order = WorkOrder::read(connection, queues.as_deref(), jobs_at_once);
     let worked = worker.work(&order, &stopping, ends_when_empty).await?;
     console.line(&format!("{} done, {} to come again, {} failed", worked.done, worked.again, worked.failed))
 }
@@ -130,14 +121,11 @@ impl From<FailedJob> for FailedRow {
 
 #[unconfined]
 async fn show_failed(arguments: FailedArguments, queue: Queue, console: Console) -> Result<()> {
-    let queue = on_connection(queue, arguments.connection)?;
-    let (mut rows, mut pages) = (Vec::<FailedRow>::new(), Pages::new(queue));
-    loop {
-        let count = u32::try_from(rows.len()).unwrap_or(u32::MAX);
-        let page = pages.next(arguments.limit.saturating_sub(count).min(PAGE)).await?;
-        if page.is_empty() {
-            break;
-        }
+    let FailedArguments { connection, limit: mut left } = arguments;
+    let mut pages = on_connection(queue, connection)?.failed_pages();
+    let mut rows = Vec::<FailedRow>::new();
+    while let Some(page) = pages.next(left).await? {
+        left = left.saturating_sub(u32::try_from(page.len()).unwrap_or(u32::MAX));
         rows.extend(page.into_iter().map(FailedRow::from));
     }
     console.table(&rows)?;
@@ -149,17 +137,7 @@ async fn retry(arguments: RetryArguments, queue: Queue, console: Console) -> Res
     let RetryArguments { connection, is_all, ids } = arguments;
     let queue = on_connection(queue, connection)?;
     check_choice(&ids, is_all, "--all")?;
-    let mut count = queue.retry(&ids).await?;
-    if is_all {
-        let mut pages = Pages::new(queue.clone());
-        loop {
-            let page = ids_of(&pages.next(PAGE).await?, None);
-            if page.is_empty() {
-                break;
-            }
-            count = count.saturating_add(queue.retry(&page).await?);
-        }
-    }
+    let count = if is_all { queue.retry_all().await? } else { queue.retry(&ids).await? };
     console.line(&format!("Failed jobs that run again: {}", count))
 }
 
@@ -171,58 +149,27 @@ async fn forget(arguments: ForgetArguments, queue: Queue, console: Console) -> R
     if is_all && !console.confirm("Forget all of these failed jobs for good?", false).await? {
         return console.line("Every failed job stays.");
     }
-    let mut count = queue.forget(&ids).await?;
-    if ids.is_empty() {
-        let mut pages = Pages::new(queue.clone());
-        loop {
-            let page = pages.next(PAGE).await?;
-            if page.is_empty() {
-                break;
-            }
-            count = count.saturating_add(queue.forget(&ids_of(&page, before.as_ref())).await?);
-        }
-    }
+    let count = if ids.is_empty() {
+        queue.forget_all(before.map(|before| before.0)).await?
+    } else {
+        queue.forget(&ids).await?
+    };
     console.line(&format!("Failed jobs that are forgotten: {}", count))
 }
 
 /// The queue on the connection of the word, or on the default one.
 #[unconfined]
 fn on_connection(queue: Queue, word: Option<String>) -> Result<Queue> {
-    word.map_or(Ok(queue.clone()), |word| open_connection(&queue, &word))
+    match word {
+        Some(name) => queue.on_connection(&name),
+        None => Ok(queue),
+    }
 }
 
 /// Refuses words that name no job, and those that name some in two ways, of which one would not count.
-fn check_choice(ids: &[JobId], is_more: bool, others: &str) -> Result<()> {
-    if ids.is_empty() != is_more {
+fn check_choice(ids: &[JobId], names_by_option: bool, others: &str) -> Result<()> {
+    if ids.is_empty() != names_by_option {
         return Err(Error::internal(&format!("name the jobs either by their ids or by {}", others)));
     }
     Ok(())
-}
-
-/// The ids of those that failed before the time, or of all.
-fn ids_of(jobs: &[FailedJob], before: Option<&Moment>) -> Vec<JobId> {
-    jobs.iter().filter(|job| before.is_none_or(|before| job.failed_at < before.0)).map(|job| job.id).collect()
-}
-
-/// The failed jobs of a queue page by page, each once. One that fails again meanwhile stands in no later page, so a
-/// walk comes to its end.
-struct Pages {
-    queue: Queue,
-    /// The last one of the page before.
-    last: Option<JobId>,
-}
-
-impl Pages {
-    #[unconfined]
-    fn new(queue: Queue) -> Pages {
-        Pages { queue, last: None }
-    }
-
-    /// The next page of so many at most, which is empty behind the last one.
-    #[unconfined]
-    async fn next(&mut self, limit: u32) -> Result<Vec<FailedJob>> {
-        let page = self.queue.failed(self.last, limit).await?;
-        self.last = page.last().map(|job| job.id).or(self.last);
-        Ok(page)
-    }
 }
