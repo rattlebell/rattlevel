@@ -9,9 +9,10 @@ use rattlebell__rattlevel_mysql::{MySqlConfig, ServerKind};
 use crate::database_tests::bench::{ask, driver_error, on_one_connection, run as run_text, Bench, DATABASE};
 use crate::database_tests::server::TestServer;
 use crate::database_tests::sessions::ServerSessions;
-use crate::database_tests::{one_connection, raw};
-use crate::rattlevel_mysql::server::login;
+use crate::database_tests::{one_connection, raw, values as shared_values};
+use crate::rattlevel_mysql::server::{login, SLEEP};
 use crate::rattlevel_mysql::support::{count_of, on_bench_with};
+use crate::rattlevel_mysql::values::values;
 
 /// The settings of a server that decide how it reads a statement and writes an answer, each with another value than the
 /// one of a session of the driver.
@@ -41,13 +42,51 @@ pub fn sessions() -> ServerSessions {
 }
 
 pub fn run(server: &TestServer, kind: ServerKind) {
+    let own = set_foreign(server);
     on_one_connection(server, |bench| async move { known_state(&bench, kind).await });
+    // The values of every type go there and back in that state too.
+    shared_values::run(server, &values(kind));
+    set_back(server, own);
     on_one_connection(server, |bench| async move {
         other_database(&bench).await;
+        other_role(&bench).await;
         idle_for_too_long(&bench).await;
+        cut_by_its_deadline(&bench).await;
         nested_transactions(&bench).await;
     });
     deadline_of_the_client(server, kind);
+}
+
+/// Sets the server to the foreign settings, and gives what it had, each as a statement writes it.
+fn set_foreign(server: &TestServer) -> Vec<String> {
+    on_one_connection(server, |bench| async move {
+        let mut own = Vec::new();
+        // All of them first, since the character set brings its collation along.
+        for (setting, _) in FOREIGN {
+            own.push(bench.ask(&show_setting(setting)).await);
+        }
+        for (setting, value) in FOREIGN {
+            bench.run(&format!("set global {} = {}", setting, value)).await;
+        }
+        own
+    })
+}
+
+fn set_back(server: &TestServer, own: Vec<String>) {
+    on_one_connection(server, |bench| async move {
+        for ((setting, _), value) in FOREIGN.iter().zip(&own) {
+            bench.run(&format!("set global {} = {}", setting, value)).await;
+        }
+        // Behind all of them, since one can change another one.
+        for ((setting, _), value) in FOREIGN.iter().zip(&own) {
+            assert_eq!(bench.ask(&show_setting(setting)).await, *value, "{}", setting);
+        }
+    });
+}
+
+/// Asks for a setting of the whole server as a statement writes it: a number stands without quotes.
+fn show_setting(setting: &str) -> String {
+    format!("select if(@@global.{0} regexp '^[0-9]+$', concat(@@global.{0}), quote(@@global.{0}))", setting)
 }
 
 /// The one in the settings of the client counts for nothing, since the client would end the connection of each
@@ -68,12 +107,6 @@ fn deadline_of_the_client(server: &TestServer, kind: ServerKind) {
 async fn known_state(bench: &Bench, kind: ServerKind) {
     bench.intervene("create table stated (id integer primary key)").await;
     bench.intervene("insert into stated values (1)").await;
-    let operator = bench.watcher.hold().await.unwrap();
-    for (setting, value) in FOREIGN {
-        run_text(&operator, &format!("set @{0} = @@global.{0}", setting)).await;
-        run_text(&operator, &format!("set global {} = {}", setting, value)).await;
-    }
-
     let collation = match kind {
         ServerKind::MySql => "utf8mb4_0900_ai_ci",
         ServerKind::MariaDb => "utf8mb4_uca1400_ai_ci",
@@ -101,10 +134,6 @@ async fn known_state(bench: &Bench, kind: ServerKind) {
         run_text(&held, "set names latin1").await;
     }
     assert_eq!(bench.number_of(&database).await, number);
-
-    for (setting, _) in FOREIGN {
-        run_text(&operator, &format!("set global {0} = @{0}", setting)).await;
-    }
 }
 
 /// The state with the names of the mode in one order, since each server writes them in its own.
@@ -124,6 +153,31 @@ async fn other_database(bench: &Bench) {
     drop(held);
     assert_ne!(bench.number_of(&bench.database()).await, number);
     assert_eq!(bench.ask("select database()").await, DATABASE);
+}
+
+/// Nor does one take a role back.
+async fn other_role(bench: &Bench) {
+    // The role belongs to the server, and can be left of a run that failed.
+    bench.intervene("drop role if exists rattlevel_clerk").await;
+    bench.intervene("create role rattlevel_clerk").await;
+    bench.intervene("grant rattlevel_clerk to current_user()").await;
+    let number = bench.number_of(&bench.database()).await;
+    let held = bench.database().hold().await.unwrap();
+    run_text(&held, "set role rattlevel_clerk").await;
+    drop(held);
+    assert_ne!(bench.number_of(&bench.database()).await, number);
+    let is_without = "select concat(coalesce(current_role(), 'NONE') = 'NONE')";
+    assert_eq!(bench.ask(is_without).await, "1");
+    bench.intervene("drop role rattlevel_clerk").await;
+}
+
+/// A call beyond its deadline is ended at the server by a second connection, so its own one goes on.
+async fn cut_by_its_deadline(bench: &Bench) {
+    let number = bench.number_of(&bench.database()).await;
+    let hasty = bench.database().with_deadline(Duration::from_millis(50));
+    assert_eq!(driver_error(hasty.run(&raw(SLEEP)).await).kind(), FailureKind::TimedOut);
+    assert_eq!(bench.number_of(&bench.database()).await, number);
+    assert!(!bench.is_active(SLEEP).await);
 }
 
 /// The server closes a session that lay idle for longer than it allows. The next call on it says so.
