@@ -95,6 +95,8 @@ fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
   letters and digits is percent-encoded there. With a URL, the five single variables of the server are not read.
 - A limit of 0 is a fault, since no call would get an answer then.
 - Every fault comes at once, by its key and never with its value.
+- A section read from an `Env::prefixed("SHOP")` has all of them behind that prefix, such as `SHOP_REDIS_URL`, and its
+  faults name them so.
 - What has no variable is set in the program: `config.redis.with_settings(|name, settings| …)` changes the settings of
   each connection. So `settings.with_tls_config(config)` trusts the roots of a private CA.
 
