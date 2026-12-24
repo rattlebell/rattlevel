@@ -157,7 +157,8 @@ async fn join(Service(handle): Service<Handle>, parts: RequestParts) -> Answer<A
 }
 ```
 
-An `Answer::Reply` is such a refusal: the client gets its status and its headers, and the page of any other error.
+An `Answer::Reply` is such a refusal: the client gets its status, its headers but for those of its body, and the page of
+any other error.
 
 `Service` is that of `rattlevel_app`, whose server runs each connection over an `AnySocket`, a socket of any type. A
 server of your own does the same, since `Response::into_wire` gives the answer for one. It costs a boxed future for each
@@ -401,7 +402,7 @@ impl Middleware for OpenVisit {
   configuration, for all that ask for such a list. `fields::CommaList` reads any other such list.
 - A package that matches names of its own, such as those of channels, puts their parameters into the request by
   `RequestParts::set_parameters`, where `Path` reads them as it reads those of a path. At the start it asks the
-  extractors within `RouteFacts::with_parameters`.
+  extractors of all its names within one call of `RouteFacts::with_parameters`.
 
 ### The middleware of this package
 
