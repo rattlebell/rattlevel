@@ -1,0 +1,82 @@
+//! A connector whose type is forgotten, over one of the test that reaches no network.
+
+use std::io;
+use std::net::SocketAddr;
+use std::sync::{Arc, Mutex};
+
+use beasync::Handle;
+use rattlebell__net_async::{Connector, Socket};
+use rattlebell__rattlevel_http::AnyConnector;
+
+use super::support::Trickle;
+use crate::support::with_runtime;
+
+pub fn run() {
+    clones();
+    refused();
+}
+
+/// The address of a connection, and what was written to it.
+type Connection = (SocketAddr, Arc<Mutex<Vec<u8>>>);
+
+/// Connects to peers that send `hi` each, and keeps every connection. Nobody listens on the port 1.
+struct Peers {
+    connections: Arc<Mutex<Vec<Connection>>>,
+}
+
+impl Connector for Peers {
+    type Socket = Trickle;
+
+    async fn connect(&self, _handle: &Handle, address: SocketAddr) -> io::Result<Trickle> {
+        if address.port() == 1 {
+            return Err(io::Error::new(io::ErrorKind::ConnectionRefused, "nobody listens"));
+        }
+        let (socket, written) = Trickle::new(b"hi".to_vec());
+        self.connections.lock().unwrap().push((address, written));
+        Ok(socket)
+    }
+}
+
+/// An address of this machine with the port.
+fn port(port: u16) -> SocketAddr {
+    SocketAddr::from(([127, 0, 0, 1], port))
+}
+
+/// All that the peer sends to its end.
+async fn read_all<S: Socket>(socket: &S) -> Vec<u8> {
+    let mut read = Vec::new();
+    let mut buffer = [0; 16];
+    loop {
+        let count = socket.read(&mut buffer).await.unwrap();
+        if count == 0 {
+            return read;
+        }
+        read.extend_from_slice(&buffer[..count]);
+    }
+}
+
+/// Two clones reach the one connector and get a socket each, whose bytes go both ways.
+fn clones() {
+    let connections = Arc::new(Mutex::new(Vec::new()));
+    let first = AnyConnector::new(Peers { connections: connections.clone() });
+    let second = first.clone();
+    with_runtime(|handle| async move {
+        let one = first.connect(&handle, port(2)).await.unwrap();
+        let other = second.connect(&handle, port(3)).await.unwrap();
+        assert_eq!(one.write(b"one").await.unwrap(), 3);
+        assert_eq!(other.write(b"other").await.unwrap(), 5);
+        assert_eq!(read_all(&one).await, b"hi");
+        assert_eq!(read_all(&other).await, b"hi");
+    });
+    let connections = connections.lock().unwrap();
+    let seen: Vec<(SocketAddr, Vec<u8>)> =
+        connections.iter().map(|(address, written)| (*address, written.lock().unwrap().clone())).collect();
+    assert_eq!(seen, [(port(2), b"one".to_vec()), (port(3), b"other".to_vec())]);
+}
+
+/// The error of the connector comes through as it is.
+fn refused() {
+    let connector = AnyConnector::new(Peers { connections: Arc::new(Mutex::new(Vec::new())) });
+    let error = with_runtime(|handle| async move { connector.connect(&handle, port(1)).await.err().unwrap() });
+    assert_eq!((error.kind(), error.to_string()), (io::ErrorKind::ConnectionRefused, "nobody listens".to_string()));
+}
