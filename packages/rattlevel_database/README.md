@@ -124,9 +124,9 @@ transaction.commit().await?;
   a pause that doubles from 10 ms. Any other error ends it. What the closure does beside the database happens again.
 - **`after_commit(future)`** runs the future once the outermost transaction is committed, and drops it where that one,
   or the savepoint it was given in, rolls back. For a job, an event, or a mail that must not tell of what is taken back.
-  It runs once the connection is on its way to the pool, one after the other in their order, and at once outside of a
-  transaction. Its error goes into the log, and the commit stands: an error of the call would say that nothing was
-  written, and a caller that tries again would write twice.
+  It runs once the connection is on its way to the pool, and at once outside of a transaction. Of several each runs
+  after the one before, those of a savepoint in the place of its commit. An error goes into the log, and the commit
+  stands: an error of the call would say that nothing was written, and a caller that tries again would write twice.
 - The commit runs in a task of its own with the work behind it, so a request that is cut meanwhile loses neither.
   `Databases::close` waits for these tasks.
 - An `Err` of a commit whose connection was lost leaves open whether the server committed. Nobody can know.
@@ -158,7 +158,7 @@ driver.reply(Ok(Answer::of_rows(&["name"], vec![vec![Value::Text("Ada".to_string
 driver.reply_to("commit", Err(DriverError::new(FailureKind::SerializationFailure)));
 let databases = Databases::open(&handle, &log, DatabaseSettings::new(ConnectionSettings::new(driver.clone())))?;
 // … what is tested runs …
-assert_eq!(driver.texts(), ["begin", "select \"name\" from \"users\"", "select 1", "commit", "rollback"]);
+assert_eq!(driver.texts(), ["begin", "select \"name\" from \"users\"", "select 1", "commit"]);
 ```
 
 A statement for which no reply is left is an error, so a test hears of one it did not expect. The steps of a transaction
