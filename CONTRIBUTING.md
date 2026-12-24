@@ -10,8 +10,9 @@ The scripts are copies, since bell publishes packages of Rattle alone and `rattl
 repository. Mend a fault of one there too.
 
 **Differs:** `scripts/run-program.sh`, `scripts/check-refused.mjs`, `scripts/check-databases.sh`,
-`scripts/check-modules.mjs`, and the tests beside them have no counterpart there: only here does a package promise what
-does not compile, write text that a database reads, and have so many modules that their order needs a check.
+`scripts/check-redis.sh`, `scripts/servers.sh`, `scripts/check-modules.mjs`, and the tests beside them have no
+counterpart there: only here does a package promise what does not compile, write text that a database reads, hold the
+stores on a server to the promises of those in memory, and have so many modules that their order needs a check.
 
 ## The rules of a package
 
@@ -70,8 +71,9 @@ does not compile, write text that a database reads, and have so many modules tha
    A test may open sockets, on the loopback interface alone, on a port the system picks. It waits for what it expects
    and not for a time, and where a deadline is the thing tested, it sets a short one.
 
-   **Differs:** what a driver does on a server is tested on one. `scripts/check-databases.sh` starts the test program
-   with an argument for each server, so `run` holds only the tests that need none.
+   **Differs:** what a driver or a store does on a server is tested on one. `scripts/check-databases.sh` and
+   `scripts/check-redis.sh` start the test program with an argument for each server, so `run` holds only the tests that
+   need none.
 
    **Differs:** a package here has more parts than one of `rattlebell/io`, so its `run` calls one submodule per part,
    `tests/src/<name>/<part>.rt`. And what a package promises not to compile, such as a comparison of a column with a
@@ -155,9 +157,15 @@ leaves a crate undecided, and so fails, at forms that `bell build` takes. `rattl
   and hold it by a test.
 - **A library that names a socket future of `beasync`**, the one of `TcpStream::read`, `write`, and what calls them, and
   of `TcpListener::accept`. The log says "the MIR of" the crate "fails its type check". A program that names the same
-  future is accepted. So a package that needs sockets is generic over the traits `Listener` and `Socket` of
-  `http_async`, and a macro writes the types into the program. The cause is a public `async fn` that hands a closure of
-  its own to a private generic `async fn`, so no public `async fn` of a package here does that.
+  future is accepted. So a package that needs sockets is generic over the traits `Listener`, `Connector`, and `Socket`
+  of `net_async`, and a macro writes the types into the program. The cause is a public `async fn` that hands a closure
+  of its own to a private generic `async fn`, so no public `async fn` of a package here does that.
+- **A library that awaits an `async fn` of another package which hands an `async` block of its own to a generic
+  `async fn`**, such as the `timeout` of `beasync`: "the MIR of" the library "fails its type check with
+  `--max-type-depth`". The package that has the function is accepted, and so is a program that awaits it, so only a
+  library over it shows the fault. In a function of your own, hand on the future of an `async fn` in place of the block.
+  Where another package has the function, as `redis_async` 0.1.0 has `Client::run`, let a macro write the call into the
+  program and keep it as a pointer to a function, as `redis_connector!` of `rattlevel_redis` does.
 - **An `async fn` in an impl whose parameter has an `Fn` bound**, such as a trait of handlers implemented for every
   function: "proofs don't support this bound on a function that is `async` yet". Write a plain `fn` that gives a
   `Pin<Box<dyn Future<Output = _> + Send>>` and boxes an `async` block.

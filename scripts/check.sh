@@ -7,7 +7,7 @@
 # toolchain of the test program, builds, and passes the check it runs on itself with the argument test, the test
 # program builds and runs, on x86-64 Linux both start and end as processes of their own as
 # scripts/check-processes.mjs asks, and each program in tests/refused is refused. Exit 0 is a pass.
-# scripts/check-verified-build.sh and scripts/check-databases.sh are the other checks.
+# scripts/check-verified-build.sh, scripts/check-databases.sh, and scripts/check-redis.sh are the other checks.
 set -eu
 . "$(dirname "$0")/shared.sh"
 bell="$root/node_modules/.bin/bell"

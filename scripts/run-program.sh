@@ -3,8 +3,8 @@
 # CI. A program that writes files gets the folder it writes them into as WRITABLE_FOLDER too. The exit status is the one
 # of the program.
 #
-# Where the program speaks to a server in a container, SERVER_CONTAINER names that one: a program that runs in a
-# container itself then runs in its network, and so reaches the server at the same address as one that does not. A
+# Where the program speaks to a server in a container, SERVER_CONTAINER names that one. The program then runs in its
+# network on every machine, and so reaches the server on the loopback interface and at the address of the container. A
 # caller that runs the program several times at once has the first run build it, and sets IS_BUILT for the others, since
 # two builds in one folder would run into each other.
 set -eu
@@ -32,14 +32,13 @@ fi
 
 build="$program/.rattlebell/build"
 name=$(node -p 'require(process.argv[1]).name' "$program/rattlebell.json")
-# The program is one for x86-64 Linux, so elsewhere it runs in a container. Without a server it reaches no host but the
-# loopback interface, which stands without a network too.
-if [ "$(uname -s)" = Linux ] && [ "$(uname -m)" = x86_64 ]; then
+# The program is one for x86-64 Linux, so elsewhere it runs in a container, and so it does everywhere in the network of a
+# server. Without a server it reaches no host but the loopback interface, which stands without a network too.
+if [ -z "${SERVER_CONTAINER:-}" ] && [ "$(uname -s)" = Linux ] && [ "$(uname -m)" = x86_64 ]; then
   "$build/$name" "$@"
 else
-  network=none
-  [ -z "${SERVER_CONTAINER:-}" ] || network="container:$SERVER_CONTAINER"
-  docker run --rm --platform linux/amd64 --network "$network" --volume "$build:/build:ro" \
+  network=${SERVER_CONTAINER:+container:$SERVER_CONTAINER}
+  docker run --rm --platform linux/amd64 --network "${network:-none}" --volume "$build:/build:ro" \
     ${WRITABLE_FOLDER:+--user "$(id -u):$(id -g)" --volume "$WRITABLE_FOLDER:$WRITABLE_FOLDER"} \
     "$runner_image" "/build/$name" "$@"
 fi

@@ -1,37 +1,7 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
-import { setTimeout as sleep } from 'node:timers/promises';
 
-import { withTestScript } from './release/test-repository.mjs';
-
-// A docker whose containers are named by their image, and whose clients answer each line that is no statement. It logs
-// what the clients read beside a case too.
-const docker = `#!/usr/bin/env bash
-set -eu
-command=$1
-echo "$command \${*: -1}" >>"$COMMAND_LOG"
-case $command in
-  run)
-    sleep "\${START_SECONDS:-0}"
-    while [ "$1" != --cidfile ]; do shift; done
-    printf '%s' "\${*: -1}" | tr ':/' '-.' >"$2"
-    ;;
-  inspect)
-    case $* in
-      *IPAddress*) printf '%s\\n' 172.17.0.2 172.18.0.2 ;;
-      *) printf '%s\\n' "\${*: -1}" | sed 's/^postgis\\./postgis\\//; s/-/:/' ;;
-    esac
-    ;;
-  exec)
-    [ -z "\${IS_SERVER_SILENT:-}" ] || exit 1
-    input=$(cat)
-    case $input in
-      *"create database"*) printf '%s\\n' "$input" >>"$COMMAND_LOG" ;;
-    esac
-    printf '%s\\n' "$input" | grep -v ';$' || true
-    ;;
-esac
-`;
+import { assertRemovedWhenEnded, testServers, withServerCheck } from './test-servers.mjs';
 
 // A sqlite3 that reads the .sqliterc of whoever runs it, unless it is told another file.
 const sqlite = `#!/usr/bin/env bash
@@ -68,34 +38,22 @@ case "$1 $2" in
 esac
 `;
 
-const workflow = `
-      postgres_newest:
-        image: postgis/postgis:18-3.6
-      mysql_newest:
-        image: mysql:9
-`;
-
-// Starts the check in a repository of its own, with this docker, this sqlite3, and these cases, and hands it to the
-// test.
-const withDatabases = (environment, testRun) =>
-  withTestScript(
-    {
-      '.github/workflows/ci.yml': workflow,
-      '.sqliterc': 'a header\n',
-      'bin/docker': docker,
-      'bin/sqlite3': sqlite,
-      'scripts/run-program.sh': runProgram,
-    },
-    ['scripts/check-databases.sh'],
-    environment,
-    testRun,
-  );
+// The check with this sqlite3, these cases, and the variables.
+const buildCheck = (environment) => ({
+  script: 'check-databases.sh',
+  files: {
+    '.sqliterc': 'a header\n',
+    'bin/sqlite3': sqlite,
+    'scripts/run-program.sh': runProgram,
+  },
+  environment,
+});
 
 describe('check-databases.sh', () =>
 {
-  it('starts the images of ci.yml, runs the driver and the cases in each mode, and removes the containers', async () =>
+  it('starts the images of its job alone, runs the driver and the cases, and removes the containers', async () =>
   {
-    await withDatabases({}, async ({ waitForExit, readCommands }) =>
+    await withServerCheck(buildCheck({}), async ({ waitForExit, readCommands }) =>
     {
       const { status, stdout, stderr } = await waitForExit();
       const passed = stdout.split('\n').filter((line) => line.endsWith(': 1 cases passed'));
@@ -120,91 +78,41 @@ describe('check-databases.sh', () =>
     });
   });
 
-  it('takes the containers it is given, and leaves them', async () =>
+  it('removes its containers when it is ended while a container starts', async () =>
   {
-    await withDatabases({ CI: 'true', CONTAINERS: 'mariadb-11.8' }, async ({ waitForExit, readCommands }) =>
-    {
-      const { status, stdout, stderr } = await waitForExit();
-
-      assert.deepEqual({ status, stderr }, { status: 0, stderr: '' });
-      assert.match(stdout, /^mariadb:11\.8 after set /mu);
-      assert.deepEqual(readCommands('run', 'rm'), []);
-    });
+    await assertRemovedWhenEnded(
+      buildCheck({ START_SECONDS: '0.5' }),
+      ['run postgis/postgis:18-3.6'],
+      ['rm postgis.postgis-18-3.6'],
+    );
   });
 
-  const refusedCases = [
-    { name: 'in CI without a container', environment: { CI: 'true', CONTAINERS: '' }, text: /CONTAINERS is empty/u },
-    {
-      name: 'on a container of another database',
-      environment: { CONTAINERS: 'redis-8' },
-      text: /redis:8: no database of rattlevel_query/u,
-    },
-    {
-      name: 'where the driver does not pass',
-      environment: { CONTAINERS: 'postgis.postgis-15-3.5', DRIVER_STATUS: '132' },
-      text: /a database did not pass/u,
-    },
-    {
-      name: 'where a process that migrates beside another one does not pass',
-      environment: { CONTAINERS: 'postgis.postgis-15-3.5', MIGRATOR_STATUS: '132' },
-      text: /postgis:15-3\.5: the processes twin and twin ended with 132 and 132, not with 0 and 0/u,
-    },
-    {
-      name: 'where the process that has to die in a migration ends well',
-      environment: { CONTAINERS: 'postgis.postgis-15-3.5', DYING_STATUS: '0' },
-      text: /postgis:15-3\.5: the processes dying and heir ended with 0 and 0, not with 3 and 0/u,
-    },
-  ];
-
-  for (const testCase of refusedCases)
-  {
-    it(`fails ${testCase.name}`, async () =>
-    {
-      await withDatabases(testCase.environment, async ({ waitForExit }) =>
+  testServers(buildCheck, {
+    givenContainers: 'mariadb-11.8',
+    passedOutput: /^mariadb:11\.8 after set /mu,
+    refusedCases: [
       {
-        const { status, stderr } = await waitForExit();
-
-        assert.match(stderr, testCase.text);
-        assert.notEqual(status, 0);
-      });
-    });
-  }
-
-  // Each case ends the script once docker ran these commands, and names the containers that have to go.
-  const endedCases = [
-    {
-      name: 'while a container starts',
-      environment: { START_SECONDS: '0.5' },
-      commands: ['run postgis/postgis:18-3.6'],
-      removed: ['rm postgis.postgis-18-3.6'],
-    },
-    {
-      name: 'before the servers answer',
-      environment: { IS_SERVER_SILENT: 'true' },
-      commands: ['inspect postgis.postgis-18-3.6', 'inspect mysql-9'],
-      removed: ['rm postgis.postgis-18-3.6', 'rm mysql-9'],
-    },
-  ];
-
-  for (const testCase of endedCases)
-  {
-    it(`removes its containers when it is ended ${testCase.name}`, async () =>
-    {
-      await withDatabases(testCase.environment, async ({ endRun, waitForExit, readCommands }) =>
+        name: 'on a container of another database',
+        environment: { CONTAINERS: 'redis-8' },
+        text: /redis:8: no database of rattlevel_query/u,
+      },
       {
-        while (!testCase.commands.every((command) => readCommands('run', 'inspect').includes(command)))
-        {
-          await sleep(20);
-        }
-
-        endRun();
-
-        const { status } = await waitForExit();
-        const removed = readCommands('rm');
-
-        assert.notEqual(status, 0);
-        assert.ok(testCase.removed.every((command) => removed.includes(command)), removed.join(', '));
-      });
-    });
-  }
+        name: 'where the driver does not pass',
+        environment: { CONTAINERS: 'postgis.postgis-15-3.5', DRIVER_STATUS: '132' },
+        text: /a database did not pass/u,
+      },
+      {
+        name: 'where a process that migrates beside another one does not pass',
+        environment: { CONTAINERS: 'postgis.postgis-15-3.5', MIGRATOR_STATUS: '132' },
+        text: /postgis:15-3\.5: the processes twin and twin ended with 132 and 132, not with 0 and 0/u,
+      },
+      {
+        name: 'where the process that has to die in a migration ends well',
+        environment: { CONTAINERS: 'postgis.postgis-15-3.5', DYING_STATUS: '0' },
+        text: /postgis:15-3\.5: the processes dying and heir ended with 0 and 0, not with 3 and 0/u,
+      },
+    ],
+    commandsBeforeEnd: ['inspect postgis.postgis-18-3.6', 'inspect mysql-9'],
+    removed: ['rm mysql-9', 'rm postgis.postgis-18-3.6'],
+  });
 });

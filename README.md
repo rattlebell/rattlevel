@@ -30,7 +30,7 @@ What an application can do without is a package of its own, which it adds:
 | ------------------------------------------------------------- | ------------------------------- |
 | [`rattlevel_postgres`](packages/rattlevel_postgres/README.md) | the driver of PostgreSQL        |
 | `rattlevel_mysql`, `rattlevel_sqlite`                         | the driver of one database each |
-| `rattlevel_redis`                                             | Redis                           |
+| [`rattlevel_redis`](packages/rattlevel_redis/README.md)       | Redis and Valkey                |
 | [`rattlevel_mail`](packages/rattlevel_mail/README.md)         | mail                            |
 | `rattlevel_view`                                              | views, Vite, Inertia            |
 | `rattlevel_broadcast`                                         | broadcasts                      |
@@ -93,6 +93,8 @@ hold applies to it here. What a package takes from the registry is held, which r
 | `scripts/run-program.sh`          | the part of that check which builds and runs the test program and each example         |
 | `scripts/check-refused.mjs`       | the part of that check which builds the programs of `tests/refused`                    |
 | `scripts/check-databases.sh`      | the statements, the drivers, and migrations on real databases, also in CI              |
+| `scripts/check-redis.sh`          | the tests of `rattlevel_redis` that need a server, also in CI                          |
+| `scripts/servers.sh`              | how these two get their servers: those of CI, or containers they start themselves      |
 | `scripts/check-verified-build.sh` | the verified build of each package, its tests, and each example, on a machine as in CI |
 | `scripts/check-modules.mjs`       | the check that refuses a circle of modules in a package, with its test                |
 | `scripts/check-processes.mjs`     | the check of how a process with an application starts, and ends by a signal           |
@@ -130,7 +132,16 @@ scripts/check-databases.sh
 It needs Docker on every machine, for the servers, and on the PATH a `sqlite3` of a version the
 [package](packages/rattlevel_query/README.md) builds for. Its header says what it runs.
 
-The verified build is the third check:
+A change of `rattlevel_redis` takes one too, and so does one of what `rattlevel_app` or `rattlevel_auth` promises of a
+store, since the same tests hold the stores in memory and those on a server:
+
+```sh
+scripts/check-redis.sh
+```
+
+It needs Docker on every machine too.
+
+The verified build is the last check:
 
 ```sh
 scripts/check-verified-build.sh
