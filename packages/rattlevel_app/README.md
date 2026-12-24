@@ -51,7 +51,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 ## Configuration
 
 `config!` declares a struct whose fields name their variables. `or` gives the value of one that is not set, an `Option`
-is `None` then, and a field without a key is a struct of its own:
+is `None` then. A field without a key is a section, a type that reads its own variables by the trait `FromEnv`, such as
+another struct of `config!`:
 
 ```rust
 config! {
@@ -74,7 +75,7 @@ config! {
   and one of more than a mebibyte is refused. The doc of `Env` says the whole format.
 - `Secret<T>` shows its value to `expose` alone. A debug print, an error, and a log write `[redacted]`. It has no
   comparison, since one that stops at the first difference tells a client the value by its time.
-- `Environment`, a section as a field without a key, is `local`, `testing`, `staging`, or `production`, as `APP_ENV`
+- `Environment` is a section that a package can share: `local`, `testing`, `staging`, or `production`, as `APP_ENV`
   says. One that is not set is `production`, so what an application forgot to say opens nothing: a developer writes
   `APP_ENV=local` into the `.env`. Every package that treats production otherwise asks this type.
 - A test gives its own variables by `Env::of`.
