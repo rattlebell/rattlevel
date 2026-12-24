@@ -4,46 +4,12 @@
 
 use std::marker::PhantomData;
 
-use rattlebell__base64::URL_SAFE_NO_PAD;
-use rattlebell__rattlevel_app::rattlebell__tracing::Timestamp;
 use rattlebell__rattlevel_http::{Error, Result};
-use rattlebell__secure_random::array;
 use rattlebell__serialize::{json, Deserialize, Serialize};
 
+use crate::clock::UnixMillis;
 use crate::records::{Owner, Record, RecordId, RecordKind, Records};
-
-/// The random bytes of a secret.
-const SECRET_LEN: usize = 32;
-
-/// What opens a record: 32 random bytes, which the client holds and a store never sees. It has no `Debug` and no
-/// comparison.
-#[derive(Clone)]
-pub(crate) struct RecordSecret {
-    bytes: [u8; SECRET_LEN],
-}
-
-impl RecordSecret {
-    /// A new one. It writes nothing, so whoever draws it can use it before its record is saved.
-    #[unconfined]
-    pub(crate) fn draw() -> Result<RecordSecret> {
-        Ok(RecordSecret { bytes: array()? })
-    }
-
-    /// The one that `to_text` wrote.
-    pub(crate) fn parse(text: &str) -> Option<RecordSecret> {
-        Some(RecordSecret { bytes: URL_SAFE_NO_PAD.decode(text).ok()?.try_into().ok()? })
-    }
-
-    /// The secret as 43 characters of base64url, for the client alone.
-    pub(crate) fn to_text(&self) -> String {
-        URL_SAFE_NO_PAD.encode(&self.bytes)
-    }
-
-    /// The secret as the key of a token that is bound to it.
-    pub(crate) fn as_bytes(&self) -> &[u8] {
-        &self.bytes
-    }
-}
+use crate::secret::SecretBytes;
 
 /// The records of one kind, whose data is a `D`.
 ///
@@ -55,39 +21,42 @@ pub(crate) struct Ledger<D> {
     data: PhantomData<fn() -> D>,
 }
 
-/// A record that was read, with what a change of it needs.
-pub(crate) struct Held<D> {
-    id: RecordId,
-    owner: Option<Owner>,
-    version: u64,
-    pub(crate) ends_at: Timestamp,
-    pub(crate) data: D,
-}
-
-impl<D> Held<D> {
-    /// Whose record it is.
-    pub(crate) fn owner(&self) -> Option<&Owner> {
-        self.owner.as_ref()
+/// A clone names the same records. It is written by hand, since a derived one would ask it of `D` too.
+impl<D> Clone for Ledger<D> {
+    fn clone(&self) -> Ledger<D> {
+        Ledger { records: self.records.clone(), kind: self.kind.clone(), data: PhantomData }
     }
 }
 
+/// A record as this request knows it, which it can write as long as nobody else did in the meantime.
+pub(crate) struct Held<D> {
+    ledger: Ledger<D>,
+    id: RecordId,
+    owner: Option<Owner>,
+    version: u64,
+    ends_at: UnixMillis,
+    data: D,
+}
+
 impl<D: Serialize + Deserialize> Ledger<D> {
-    /// The records of the kind, a name that is written out in the package and that a `RecordKind` can have.
-    pub(crate) fn new(records: Records, kind: &'static str) -> Ledger<D> {
-        Ledger { records, kind: RecordKind { name: kind.to_string() }, data: PhantomData }
+    /// The records of the kind.
+    pub(crate) fn new(records: Records, kind: RecordKind) -> Ledger<D> {
+        Ledger { records, kind, data: PhantomData }
     }
 
     /// Writes a new record that the secret opens.
     #[unconfined]
     pub(crate) async fn insert(
         &self,
-        secret: &RecordSecret,
+        secret: &SecretBytes,
         owner: Option<Owner>,
-        data: &D,
-        ends_at: Timestamp,
-    ) -> Result<()> {
-        if self.write(RecordId::of(&self.kind, secret.as_bytes()), owner, 1, data, ends_at).await? {
-            return Ok(());
+        data: D,
+        ends_at: UnixMillis,
+    ) -> Result<Held<D>> {
+        let id = RecordId::of(&self.kind, secret.as_bytes());
+        let mut held = Held { ledger: self.clone(), id, owner, version: 0, ends_at, data };
+        if held.write_next().await? {
+            return Ok(held);
         }
         // No two draws of 32 random bytes are the same, so only a store that breaks its word comes here.
         Err(Error::internal("the store of the records holds the id of a new one already"))
@@ -95,50 +64,72 @@ impl<D: Serialize + Deserialize> Ledger<D> {
 
     /// The record that the secret opens, where it ends after `now`.
     #[unconfined]
-    pub(crate) async fn find(&self, secret: &RecordSecret, now: Timestamp) -> Result<Option<Held<D>>> {
+    pub(crate) async fn find(&self, secret: &SecretBytes, now: UnixMillis) -> Result<Option<Held<D>>> {
         self.read(RecordId::of(&self.kind, secret.as_bytes()), now).await
     }
 
-    /// The record as it stands by now, after another write came before one of this one.
     #[unconfined]
-    pub(crate) async fn find_again(&self, held: &Held<D>, now: Timestamp) -> Result<Option<Held<D>>> {
-        self.read(held.id, now).await
+    async fn read(&self, id: RecordId, now: UnixMillis) -> Result<Option<Held<D>>> {
+        let found = self.records.store.find(id).await?;
+        let found = found.filter(|record| record.ends_at > now && record.kind == self.kind);
+        Ok(found.and_then(|record| self.hold(record)))
     }
 
-    /// Writes other data and another end into the record. `false` says that another write came first.
+    fn hold(&self, record: Record) -> Option<Held<D>> {
+        let Record { id, owner, version, ends_at, data, .. } = record;
+        Some(Held { ledger: self.clone(), id, owner, version, ends_at, data: json::from_str(&data).ok()? })
+    }
+}
+
+impl<D: Serialize + Deserialize> Held<D> {
+    /// Whose record it is.
+    pub(crate) fn owner(&self) -> Option<&Owner> {
+        self.owner.as_ref()
+    }
+
+    /// When it ends.
+    pub(crate) fn ends_at(&self) -> UnixMillis {
+        self.ends_at
+    }
+
+    /// What it holds.
+    pub(crate) fn data(&self) -> &D {
+        &self.data
+    }
+
+    /// The record as it stands by now, or `None` where it is gone, after another write came before one of this one.
     #[unconfined]
-    pub(crate) async fn replace(&self, held: &Held<D>, data: &D, ends_at: Timestamp) -> Result<bool> {
-        let version = held.version.saturating_add(1);
-        self.write(held.id, held.owner.clone(), version, data, ends_at).await
+    pub(crate) async fn find_again(&self, now: UnixMillis) -> Result<Option<Held<D>>> {
+        self.ledger.read(self.id, now).await
+    }
+
+    /// Writes other data and another end into the record. `false` says that another write came first, and then this one
+    /// still knows what it knew before.
+    #[unconfined]
+    pub(crate) async fn replace(&mut self, data: D, ends_at: UnixMillis) -> Result<bool> {
+        let before = (std::mem::replace(&mut self.data, data), std::mem::replace(&mut self.ends_at, ends_at));
+        let written = self.write_next().await;
+        if !matches!(written, Ok(true)) {
+            (self.data, self.ends_at) = before;
+        }
+        written
     }
 
     /// Removes the record. `false` says that another write came first, or that it is gone.
     #[unconfined]
-    pub(crate) async fn remove(&self, held: &Held<D>) -> Result<bool> {
-        self.records.store.remove(held.id, held.version).await
+    pub(crate) async fn remove(&self) -> Result<bool> {
+        self.ledger.records.store.remove(self.id, self.version).await
     }
 
+    /// Writes what it holds as the next version.
     #[unconfined]
-    async fn read(&self, id: RecordId, now: Timestamp) -> Result<Option<Held<D>>> {
-        let found = self.records.store.find(id).await?;
-        Ok(found.filter(|record| record.ends_at() > now && record.kind() == &self.kind).and_then(open))
+    async fn write_next(&mut self) -> Result<bool> {
+        let (version, data) = (self.version.saturating_add(1), json::to_string(&self.data)?);
+        let record = Record::new(self.id, self.ledger.kind.clone(), self.owner.clone(), version, self.ends_at, data);
+        let is_written = self.ledger.records.store.save(record).await?;
+        if is_written {
+            self.version = version;
+        }
+        Ok(is_written)
     }
-
-    #[unconfined]
-    async fn write(
-        &self,
-        id: RecordId,
-        owner: Option<Owner>,
-        version: u64,
-        data: &D,
-        ends_at: Timestamp,
-    ) -> Result<bool> {
-        let data = json::to_string(data)?;
-        self.records.store.save(Record::new(id, self.kind.clone(), owner, version, ends_at, data)).await
-    }
-}
-
-fn open<D: Deserialize>(record: Record) -> Option<Held<D>> {
-    let Record { id, owner, version, ends_at, data, .. } = record;
-    Some(Held { id, owner, version, ends_at, data: json::from_str(&data).ok()? })
 }

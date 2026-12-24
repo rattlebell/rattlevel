@@ -2,6 +2,7 @@
 
 //! The middleware that gives each request its session.
 
+use std::lang::rust::native::{Eq, Hash, Ord, PartialEq, PartialOrd};
 use std::time::Duration;
 
 use rattlebell__rattlevel_app::{Log, Service};
@@ -10,22 +11,20 @@ use rattlebell__rattlevel_http::{
 };
 
 use crate::clock::now;
-use crate::cookies::{CookiePolicy, ProtectedCookie};
+use crate::cookies::CookiePolicy;
+use crate::csrf_token::TokenCookie;
 use crate::keys::AppKeys;
-use crate::records::ledger::Ledger;
 use crate::records::Records;
 use crate::session::carrier::Carrier;
-use crate::session::{Rules, Session};
-
-/// The kind of the records of sessions.
-const KIND: &str = "session";
+use crate::session::draft::Rules;
+use crate::session::{OpenSession, Session};
 
 /// The most bytes of the values of a session in the records.
-const RECORD_BOUND: usize = 64 * 1024;
+const RECORD_MAX_BYTES: usize = 64 * 1024;
 
 /// The most bytes of the values of a session in a cookie: with the id, the owner, and the encryption of them they stay
 /// below the 4096 bytes that a browser keeps.
-const COOKIE_BOUND: usize = 2560;
+const COOKIE_MAX_BYTES: usize = 2560;
 
 const IDLE_SECONDS: u64 = 2 * 60 * 60;
 
@@ -46,22 +45,19 @@ const CACHE_CONTROL: &str = "cache-control";
 /// is over, seven days without a call. A use moves the idle end at most once in a tenth of that time, so a session may
 /// end by so much too early, and never too late.
 ///
-/// The cookie is `__Host-session` unless a name or a `CookiePolicy` is set. A response that sets it, or that says
-/// nothing of caches, gets `cache-control: private, no-cache`, so that no cache gives the page of one visitor to
+/// The cookie is `__Host-session` unless a name or a `CookiePolicy` is set. A response that sets any cookie, or that
+/// says nothing of caches, gets `cache-control: private, no-cache`, so that no cache gives the page of one visitor to
 /// another.
 ///
 /// A route has one `Sessions`. Two kinds of users, such as customers and staff, take one each on a group of their own,
 /// under two names of the cookie.
-#[derive(Clone)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Sessions {
     place: Place,
-    cookie: String,
-    idle: Duration,
-    lifetime: Duration,
-    policy: CookiePolicy,
+    rules: Rules,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 enum Place {
     Records,
     Cookie,
@@ -70,7 +66,7 @@ enum Place {
 impl Sessions {
     /// Sessions in the service `Records`, each with at most 64 KiB of values.
     pub fn in_records() -> Sessions {
-        Sessions::of(Place::Records)
+        Sessions::of(Place::Records, RECORD_MAX_BYTES)
     }
 
     /// Sessions that stand whole in their cookie, encrypted under the service `AppKeys`, each with at most 2560 bytes
@@ -79,85 +75,74 @@ impl Sessions {
     /// - Of two requests at once the last response wins with all of its values, without a word.
     /// - A copy of the cookie is good until its end, also after `Session::end`.
     pub fn in_cookie() -> Sessions {
-        Sessions::of(Place::Cookie)
+        Sessions::of(Place::Cookie, COOKIE_MAX_BYTES)
     }
 
-    fn of(place: Place) -> Sessions {
-        Sessions {
-            place,
+    fn of(place: Place, bound: usize) -> Sessions {
+        let rules = Rules {
             cookie: "session".to_string(),
             idle: Duration::from_secs(IDLE_SECONDS),
             lifetime: Duration::from_secs(LIFETIME_SECONDS),
+            bound,
             policy: CookiePolicy::new(),
-        }
+        };
+        Sessions { place, rules }
     }
 
     /// Ends a session after so long without a request.
     pub fn idle_time(mut self, time: Duration) -> Sessions {
-        self.idle = time;
+        self.rules.idle = time;
         self
     }
 
     /// Ends a session after so long however much it is used.
     pub fn lifetime(mut self, time: Duration) -> Sessions {
-        self.lifetime = time;
+        self.rules.lifetime = time;
         self
     }
 
     /// Names the cookie, without the prefix that its policy sets before it.
     pub fn cookie_name(mut self, name: &str) -> Sessions {
-        self.cookie = name.to_string();
+        self.rules.cookie = name.to_string();
         self
     }
 
     /// Whom the browser gives the cookie.
     pub fn cookie_policy(mut self, policy: CookiePolicy) -> Sessions {
-        self.policy = policy;
+        self.rules.policy = policy;
         self
-    }
-
-    fn rules(&self) -> Rules {
-        let bound = match self.place {
-            Place::Records => RECORD_BOUND,
-            Place::Cookie => COOKIE_BOUND,
-        };
-        Rules { idle: self.idle, lifetime: self.lifetime, bound, policy: self.policy.clone() }
-    }
-
-    #[unconfined]
-    async fn carrier(&self, request: &mut Request) -> Result<Carrier> {
-        Ok(match self.place {
-            Place::Records => {
-                let Service(records) = <Service<Records>>::extract(request).await?;
-                Carrier::Records { ledger: Ledger::new(records, KIND), cookie: self.cookie.clone() }
-            }
-            Place::Cookie => {
-                let Service(keys) = <Service<AppKeys>>::extract(request).await?;
-                let cookie = ProtectedCookie::encrypted(&self.cookie, self.lifetime, self.policy.clone())?;
-                Carrier::Cookie { cookie, keys }
-            }
-        })
     }
 
     #[unconfined]
     async fn answer(&self, mut request: Request, next: Next) -> Result<Response> {
-        let now = now()?;
-        let rules = self.rules();
-        let carrier = self.carrier(&mut request).await?;
+        let began_at = now()?;
         let log = Log::extract(&mut request).await?;
         let cookies = Cookies::extract(&mut request).await?;
-        let loaded = carrier.load(&cookies, now, &rules).await?;
-        let session = Session::open(loaded.as_ref(), now, rules)?;
-        request.extensions_mut().insert(session.clone());
+        let (carrier, brought) = match self.place {
+            Place::Records => {
+                let Service(records) = <Service<Records>>::extract(&mut request).await?;
+                Carrier::from_records(records, &cookies, began_at, &self.rules).await?
+            }
+            Place::Cookie => {
+                let Service(keys) = <Service<AppKeys>>::extract(&mut request).await?;
+                Carrier::from_cookie(keys, &cookies, began_at, &self.rules)?
+            }
+        };
+        let open = OpenSession::new(brought, began_at, self.rules.clone())?;
+        request.extensions_mut().insert(open.session());
         let mut response = next.run(request).await;
-        let cookie = carrier.save(loaded, &session.close()?, &log).await?;
-        if cookie.is_some() || response.headers().get(CACHE_CONTROL).is_none() {
-            keep_private(response.headers_mut())?;
+        let draft = open.close()?;
+        // By the clock of now, since a handler that took long would move the end back that a quicker one has set.
+        let saved = carrier.save(&draft, now()?, &log).await?;
+        if let Some(cookie) = &saved.cookie {
+            response = response.with_cookie(cookie)?;
         }
-        Ok(match cookie {
-            Some(cookie) => response.with_cookie(&cookie)?,
-            None => response,
-        })
+        if saved.stands && draft.lacks_token_cookie() {
+            let cookie = TokenCookie::change_to(&draft.standing.secret, &draft.rules.policy)?;
+            response = response.with_cookie(&cookie)?;
+        }
+        keep_private(response.headers_mut())?;
+        Ok(response)
     }
 }
 
@@ -171,10 +156,10 @@ impl Middleware for Sessions {
         if facts.is_given::<Session>() {
             reasons.push("another `Sessions` stands before it, and a request has one session".to_string());
         }
-        if let Err(fault) = self.policy.check(&self.cookie) {
+        if let Err(fault) = self.rules.policy.check(&self.rules.cookie) {
             reasons.push(format!("no browser takes the cookie of the session: {}", fault));
         }
-        if self.idle.is_zero() || self.lifetime.is_zero() {
+        if self.rules.idle.is_zero() || self.rules.lifetime.is_zero() {
             reasons.push("a session without an idle time or a lifetime ends before it begins".to_string());
         }
         facts.give::<Session>();
@@ -187,15 +172,16 @@ impl Middleware for Sessions {
     }
 }
 
-/// Lets no cache but that of the browser keep the response, unless it says so itself.
+/// Lets no cache but that of the browser keep a response that sets a cookie or says nothing of caches.
 fn keep_private(headers: &mut Headers) -> Result<()> {
+    let is_free = headers.get(CACHE_CONTROL).is_some() && headers.get("set-cookie").is_none();
     let is_private = headers.all(CACHE_CONTROL).iter().any(|value| {
         value.split(|byte| *byte == b',').any(|directive| {
             let directive = directive.trim_ascii();
             directive.eq_ignore_ascii_case(b"private") || directive.eq_ignore_ascii_case(b"no-store")
         })
     });
-    if !is_private {
+    if !is_free && !is_private {
         headers.remove(CACHE_CONTROL);
         headers.append(CACHE_CONTROL, "private, no-cache")?;
     }

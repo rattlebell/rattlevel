@@ -5,34 +5,36 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Mutex, MutexGuard};
 
-use rattlebell__rattlevel_app::rattlebell__tracing::Timestamp;
 use rattlebell__rattlevel_http::{Error, Result};
 
+use crate::clock::UnixMillis;
 use crate::records::{Owner, Record, RecordId, RecordKind, RecordStore};
 
 /// The bound of a store whose application names none.
 const DEFAULT_BYTES: usize = 64 * 1024 * 1024;
 
 /// What a record takes beside its texts: its other fields, and its places in the two trees.
-const RECORD_OVERHEAD: usize = 256;
+const RECORD_OVERHEAD_BYTES: usize = 256;
 
 /// Records in the memory of this process, for a program that runs alone and may forget them, and for a test.
 ///
 /// They are gone once the process ends, and another process that serves the same site has its own. Together they take
 /// at most 64 MiB, or the bound of `with_bound`. A new record that has no room first drives out those without an owner,
 /// the one that ends soonest before the others, so a flood of guests costs guests their session and never a user who is
-/// signed in. Where only records with an owner are left, the write is an `Err`. What is over goes by
-/// `remove_ended_records` alone, so let that recur.
+/// signed in. One that has no room beside those with an owner drives nobody out, and its write is an `Err`. What is
+/// over goes by `remove_ended_records` alone, so let that recur.
 pub struct MemoryRecords {
     shelf: Mutex<Shelf>,
 }
 
 struct Shelf {
     records: BTreeMap<RecordId, Record>,
-    /// Every record in the order in which they go: whether it has an owner, its end, and its id.
-    order: BTreeSet<(bool, Timestamp, RecordId)>,
+    /// Those without an owner in the order in which they go, by their end and their id.
+    guests: BTreeSet<(UnixMillis, RecordId)>,
     /// What all of them take.
     bytes: usize,
+    /// What those with an owner take, for whom nobody makes room.
+    owned_bytes: usize,
     bound: usize,
 }
 
@@ -44,8 +46,8 @@ impl MemoryRecords {
 
     /// No records, under a bound of so many bytes. Each record counts with its texts and 256 bytes more.
     pub fn with_bound(bytes: usize) -> MemoryRecords {
-        let shelf = Shelf { records: BTreeMap::new(), order: BTreeSet::new(), bytes: 0, bound: bytes };
-        MemoryRecords { shelf: Mutex::new(shelf) }
+        let (records, guests) = (BTreeMap::new(), BTreeSet::new());
+        MemoryRecords { shelf: Mutex::new(Shelf { records, guests, bytes: 0, owned_bytes: 0, bound: bytes }) }
     }
 
     #[unconfined]
@@ -86,7 +88,7 @@ impl RecordStore for MemoryRecords {
     }
 
     #[unconfined]
-    async fn remove_ended(&self, now: Timestamp) -> Result<u64> {
+    async fn remove_ended(&self, now: UnixMillis) -> Result<u64> {
         let mut shelf = self.open()?;
         let ended = shelf.records.values().filter(|record| record.ends_at() <= now).map(|record| record.id());
         let ended: Vec<RecordId> = ended.collect();
@@ -105,51 +107,50 @@ impl Shelf {
             return Ok(false);
         }
         let before = self.take(record.id());
-        if !self.make_room(size_of(&record)) {
+        let needed = size_of(&record);
+        if self.owned_bytes.saturating_add(needed) > self.bound {
             if let Some(before) = before {
                 self.put(before);
             }
-            return Err(Error::internal("the records in memory are full, and each of them has an owner"));
+            return Err(Error::internal("the records in memory have no room beside those that have an owner"));
+        }
+        while self.bytes.saturating_add(needed) > self.bound {
+            let Some((_, id)) = self.guests.first().copied() else {
+                break;
+            };
+            self.take(id);
         }
         self.put(record);
         Ok(true)
     }
 
-    /// Drives records of guests out until so many bytes are free, or gives `false`.
-    fn make_room(&mut self, needed: usize) -> bool {
-        if needed > self.bound {
-            return false;
-        }
-        while self.bytes.saturating_add(needed) > self.bound {
-            match self.order.first().copied() {
-                Some((false, _, id)) => self.take(id),
-                _ => return false,
-            };
-        }
-        true
-    }
-
     fn put(&mut self, record: Record) {
-        self.bytes = self.bytes.saturating_add(size_of(&record));
-        self.order.insert(place_of(&record));
+        let size = size_of(&record);
+        self.bytes = self.bytes.saturating_add(size);
+        if record.owner().is_some() {
+            self.owned_bytes = self.owned_bytes.saturating_add(size);
+        } else {
+            self.guests.insert((record.ends_at(), record.id()));
+        }
         self.records.insert(record.id(), record);
     }
 
     fn take(&mut self, id: RecordId) -> Option<Record> {
         let record = self.records.remove(&id)?;
-        self.order.remove(&place_of(&record));
-        self.bytes = self.bytes.saturating_sub(size_of(&record));
+        let size = size_of(&record);
+        self.bytes = self.bytes.saturating_sub(size);
+        if record.owner().is_some() {
+            self.owned_bytes = self.owned_bytes.saturating_sub(size);
+        } else {
+            self.guests.remove(&(record.ends_at(), record.id()));
+        }
         Some(record)
     }
-}
-
-fn place_of(record: &Record) -> (bool, Timestamp, RecordId) {
-    (record.owner().is_some(), record.ends_at(), record.id())
 }
 
 /// The bytes a record counts for.
 fn size_of(record: &Record) -> usize {
     let owner = record.owner().map_or(0, |owner| owner.as_str().len());
     let texts = [record.kind().as_str().len(), owner, record.data().len()];
-    texts.iter().fold(RECORD_OVERHEAD, |sum, length| sum.saturating_add(*length))
+    texts.iter().fold(RECORD_OVERHEAD_BYTES, |sum, length| sum.saturating_add(*length))
 }
