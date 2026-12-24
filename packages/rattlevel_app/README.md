@@ -117,10 +117,10 @@ none is a fault of the start, and all of them come at once with the faults of th
 A service is a plain struct with a `Clone`, without type parameters, as a value of the state is. It is cloned for each
 use, so it holds what is shared behind an `Arc`.
 
-Eight are there without a word: the `Handle` of the runtime, the `Log`, the `Background`, the `Events`, the `Caller`,
-`Stopping`, and in a request its `Context` and its `RequestParts`. Those are the head of the request, with its headers
-and with what the middleware put into its extensions until the service is made, such as who signed in. A command has its
-`Console` beside them.
+Nine are there without a word: the `Handle` of the runtime, the `Log`, the `Background`, the `Events`, the `Caller`,
+`Stopping`, the `Tracer`, and in a request its `Context` and its `RequestParts`. Those are the head of the request, with
+its headers and with what the middleware put into its extensions until the service is made, such as who signed in. A
+command has its `Console` beside them.
 
 ## The log
 
@@ -141,10 +141,27 @@ log.with_error(&error).warn("no mail went out");
   goes to the log: keep personal values out of the `Display` of an error type.
 - A request that brings a `traceparent` goes on with that trace, and `context.span().traceparent()` hands it to the
   next service, with `context.span().state()` as `tracestate` where it is not empty.
-- `Application::on_span` gives the span of each request to a function, for an exporter. The crate
-  `rattlebell__tracing`, which this package gives on, writes the spans as OTLP by `otlp_traces`.
+- `Application::on_span` gives each span to a function, for an exporter: that of each request, and those a service
+  writes. The crate `rattlebell__tracing`, which this package gives on, writes the spans as OTLP by `otlp_traces`.
 - A line is written whole, before the call returns. An output that is slow slows the request down, and one that is
   closed drops the line. Where an output breaks off within a line, the next one still begins on a line of its own.
+
+### The spans of a service
+
+What asks another program, such as a database, writes a span around each question, by the service `Tracer`:
+
+```rust
+let mut span = tracer.start(SpanKind::Client, "map", "find place");
+let place = map.find().await.inspect_err(|error| span.fail(&error.to_string()))?;
+```
+
+- The span ends with its drop, so it has the time of the work also where the work is cut in the middle.
+- In a request it lies below the span of the request, and so it does in a listener that the request calls. A single
+  service takes its `Tracer` before any request, so its spans begin traces of their own: one that shall show in the
+  trace of a request lets the handler give it the `Tracer` of that request.
+- Its name, its attributes, and its failure go to whoever reads the traces, so they hold no value of a client and no
+  secret.
+- Without `on_span` it costs nothing: no span is made, and no clock is read.
 
 ## Start and stop
 
@@ -584,7 +601,9 @@ started.stop().await?;
 - `sockets!(Listening, Stream)` stands once in the program, since the verified build of bell refuses a library that
   names a socket of `beasync`.
 - The line of a request is written when its handler has answered. A body that streams and breaks later cuts the
-  connection, and the line does not say so. A request that is cut at the deadline of the stop has no line.
+  connection, and the line does not say so. A client that leaves before the answer cuts nothing: the handler runs to its
+  end, and the line tells its answer. A request that is cut, such as by the deadline of the stop, has no line. Its span
+  ends all the same, after those of its services, with an error that says so.
 - `server(settings)` sets the deadlines and the number of connections. `limits.body` counts for nothing there: the
   limit of a body is that of `rattlevel_http`, with its middleware `BodyLimit`.
 - `Env` and `Words` have no `Debug`, since they hold secrets. `Secret` has one that shows none, and no comparison, and
