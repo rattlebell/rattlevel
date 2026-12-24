@@ -22,7 +22,7 @@ it stand six packages, released together under one version:
 | [`rattlevel_query`](packages/rattlevel_query/README.md)       | statements and schema for each dialect                            |
 | [`rattlevel_database`](packages/rattlevel_database/README.md) | connections, transactions, migrations, models                     |
 | [`rattlevel_auth`](packages/rattlevel_auth/README.md)         | session, CSRF, authentication, authorization, hashing, encryption |
-| `rattlevel_queue`                                             | jobs, schedule, workflows                                         |
+| [`rattlevel_queue`](packages/rattlevel_queue/README.md)       | jobs, schedule, workflows                                         |
 
 What an application can do without is a package of its own, which it adds:
 
