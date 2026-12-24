@@ -80,7 +80,9 @@ A statement is what a builder of `rattlevel_query` is, a `Raw`, or a `Statement`
 - `first`, `one`, and `value` of a `Query` ask for one row, in place of the limit that the query has itself.
 - `insert_for_key` reads the key by `returning` where the dialect has it, else from the answer of the server, which on
   MySQL knows it of a column with `auto_increment` alone. Where a conflict leaves rows out, it is the key of the first
-  one that was added, and `None` where none was.
+  one that was added, and `None` where none was. It is for a key that the server makes: where the rows bring their own,
+  take it from them, since of several such rows MySQL answers the last one's. An upsert that leaves its row as it was is
+  `None` on MySQL.
 - `run_all` on MySQL and MariaDB keeps what ran up to a change of the schema, which commits there.
 - Each call has a deadline of 30 seconds, which `ConnectionSettings::deadline` and `with_deadline` set. It begins once
   the call has a connection, and holds for each portion of a stream. A call beyond it is cancelled on the server.
@@ -980,7 +982,8 @@ wrong. Their docs say what each method owes. What they rest on:
   not say whether one is open, which its `reset` may have to know. `FakeDriver` follows its transactions by the same, so
   a test meets the state that a server is in. `TransactionWatch` follows a connection by it: `begin` before the texts
   run and `succeed` once all of them did. Its `state` is `Unsure` where only the server knows, and `settle` takes what
-  that one said.
+  that one said. Where it said that none is open, the server ended the transaction by itself, and `is_gone` tells so
+  until the next one is open. So a driver that has to ask its server answers `is_transaction_gone` by it.
 - **What a statement changed is 0 where it only reads.** A server such as PostgreSQL counts the rows of a query too, and
   the driver leaves that out. `split_verb` gives the first word that tells it, past brackets and the comments of the
   dialect. It gives an empty one where none stands there, such as at a comment that MySQL runs.
@@ -993,7 +996,9 @@ wrong. Their docs say what each method owes. What they rest on:
   `check` in a held session, whose transaction goes on.
 - **A `DriverError` has no way in for the words of a server**, which repeat values: its `detail` is a `&'static str`.
   The server gives its code, the name of a constraint, and the position in the text. By the name of the constraint an
-  application answers an insert that lost as the rule `unique` does, so give it wherever the server has it.
+  application answers an insert that lost as the rule `unique` does, so give it wherever the server has it. What every
+  driver has to say stands there in one wording: `unreadable`, `unfit`, and `for_another_database` make such errors, and
+  `NoConnection` has the details for `unreachable`.
 - **The lock of a migrator belongs to the session**, so `reset` has to give back such locks too.
 - The session is in UTC, and each value of a row is the case of `Value` that `rattlevel_query` names for the type of its
   column.
@@ -1012,15 +1017,18 @@ and for a pragma too, since the lock of a migrator waits by it, and its `reset` 
 
 ## For the driver of a server over the network
 
-The module `server` reads which server an application speaks to, so that each driver takes the same variables and
-refuses them by the same rules. `ServerVariables` is a section of `config!`, whose doc lists them, and a driver gives
-its login alone, over the settings of its client:
+The module `server` reads which servers an application speaks to, so that each driver takes the same variables and
+refuses them by the same rules. `Servers` is a section of `config!`, whose doc lists them, and a driver gives its login
+alone, over the settings of its client:
 
 ```rust
-use rattlebell__rattlevel_app::{config, FromEnv};
-use rattlebell__rattlevel_database::server::{LoginParts, ServerLogin, ServerVariables};
+use rattlebell__rattlevel_app::{config, FromEnv, Secret};
+use rattlebell__rattlevel_database::server::{
+    has_parameter, LoginParts, ServerAddress, ServerLogin, Servers, TlsChoice,
+};
 
 /// The settings of the client, which hold the password where the URL has one.
+#[derive(Clone)]
 struct Login(Settings);
 
 config! {
@@ -1039,24 +1047,48 @@ impl ServerLogin for Login {
         Login(Settings::new(parts.host(), parts.port().unwrap_or(5432), parts.user(), parts.name()))
     }
 
-    fn said(&self) -> Vec<&'static str> {
-        if self.0.password.is_some() { vec!["PASSWORD"] } else { Vec::new() }
+    fn said(&self, url: &str) -> Vec<(&'static str, bool)> {
+        vec![("PASSWORD", self.0.password.is_some()), ("TLS_ROOTS", has_parameter(url, "roots"))]
+    }
+
+    fn set_password(&mut self, password: &Secret<String>) {
+        self.0.password = Some(password.expose().clone());
+    }
+
+    fn set_tls(&mut self, choice: TlsChoice) {
+        self.0.needs_tls = choice == TlsChoice::Require;
+    }
+
+    fn set_roots(&mut self, path: String) {
+        self.0.roots = Some(path);
+    }
+
+    fn set_prepared_statements(&mut self, count: usize) {
+        self.0.prepared_statements = count;
+    }
+
+    fn set_address(&mut self, address: &ServerAddress) {
+        self.0.host = address.host().to_string();
+        self.0.port = address.port().unwrap_or(self.0.port);
     }
 }
 
-let variables = ServerVariables::<Login>::from_env(&env.prefixed("DATABASE"))?;
+let servers = Servers::<Login>::from_env(&env.prefixed("DATABASE"))?;
+let settings = servers.connection(|Login(server)| MyDriver::new(server));
 ```
 
-- **`said` names each variable that the URL says too**, those of the driver among them. One that is set beside the URL
-  is a fault, as `HOST`, `PORT`, `USER`, and `NAME` are beside every URL. `find_faults` tells what else is wrong with
-  the URL.
+- **`connection` opens each server by its own login**: the one that is written to, then those that are only read, which
+  differ by `set_address` alone.
+- **`said` tells of each variable that a URL can say too**, those of the driver among them, whether this one does. One
+  that is set beside a URL that says it is a fault, as `HOST`, `PORT`, `USER`, and `NAME` are beside every URL.
+  `find_faults` tells what else is wrong with the URL.
 - **The text of a refused URL goes into the fault as it is**, so it repeats nothing of the URL, which holds a password.
 - `has_parameter` finds a parameter in the URL for a client that does not tell its default from a word that was said.
-- `is_own_machine` tells whether a server needs no TLS where nobody said a word of it. A driver asks it for each server
-  of `readers` by its own host.
+- `is_own_machine` tells whether a server needs no TLS where nobody said a word of it. A driver asks it where it opens a
+  server, by the host of that one.
 
-`ServerVariables` gives the password of its own variable as a `Secret`, which a driver exposes where it hands it to the
-client. It has no `Debug` and no comparison, since the login of the driver can hold a password too.
+A driver keeps its `Servers` behind a type of its own, with `login_mut` for what it reads beside these variables.
+`Servers` has no `Debug` and no comparison, since the login holds the password.
 
 ## For the packages built on it
 
