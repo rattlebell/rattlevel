@@ -52,14 +52,14 @@ fn dispatcher() -> Dispatcher {
     router.build().unwrap()
 }
 
-/// What a client gets that offers the protocol and sends `behind` right after its request.
-fn upgraded(target: &str, offered: &str, behind: &str) -> String {
+/// What a client gets that offers the protocol `offered` and sends `behind` right after its request.
+fn upgraded(dispatcher: Dispatcher, target: &str, offered: &str, behind: &str) -> String {
     let head = format!("GET {} HTTP/1.1\r\nHost: a\r\nConnection: upgrade\r\nUpgrade: {}\r\n\r\n", target, offered);
-    serve_bytes(dispatcher(), [head.as_str(), behind].concat().into_bytes())
+    serve_bytes(dispatcher, [head.as_str(), behind].concat().into_bytes())
 }
 
 fn taken_over() {
-    let written = upgraded("/echo", "echo", "HELLO\r\n\r\nGET / HTTP/1.1");
+    let written = upgraded(dispatcher(), "/echo", "echo", "HELLO\r\n\r\nGET / HTTP/1.1");
     let (head, behind) = written.split_once("\r\n\r\n").unwrap();
     assert!(head.starts_with("HTTP/1.1 101 "), "{}", head);
     assert_eq!(behind, "HELLO\r\n\r\nGET / HTTP/1.1");
@@ -69,17 +69,21 @@ fn taken_over() {
     assert!(!head.contains("x-out"), "{}", head);
 }
 
+/// The server refuses what the handler did not judge, and nobody before it can tell, so a log sees the 101.
 fn other_protocol() {
-    let written = upgraded("/echo", "other", "HELLO");
+    let log = Log::new();
+    let written = upgraded(dispatcher().wrapped_in(log.clone()), "/echo", "other", "HELLO");
     assert!(written.starts_with("HTTP/1.1 500 ") && !written.contains("HELLO"), "{}", written);
+    assert_eq!(log.take(), ["101 - - /echo -"]);
 }
 
 fn replaced_by_a_middleware() {
-    assert!(upgraded("/status", "echo", "").starts_with("HTTP/1.1 202 "));
-    let written = upgraded("/body", "echo", "");
+    let changed = |target: &str| upgraded(dispatcher(), target, "echo", "");
+    assert!(changed("/status").starts_with("HTTP/1.1 202 "));
+    let written = changed("/body");
     assert!(written.starts_with("HTTP/1.1 200 ") && written.ends_with("closed"), "{}", written);
     // A 101 that lost its upgrade ends no request, as any other 1xx.
-    assert!(upgraded("/body-alone", "echo", "").starts_with("HTTP/1.1 500 "));
+    assert!(changed("/body-alone").starts_with("HTTP/1.1 500 "));
 }
 
 /// The offer of a client in the making.
@@ -91,13 +95,19 @@ fn offer(target: &str) -> RequestBuilder {
 fn seen_by_a_log() {
     let log = Log::new();
     let client = Client::new(dispatcher().wrapped_in(log.clone()));
-    assert_eq!(told(&send_built(&client, offer("/echo"))), (101, String::new()));
-    assert_eq!(log.take(), ["101 - - /echo -"]);
+    let connecting = || Request::builder(Method::Get, "/echo").header("connection", "upgrade");
+    // The lines of a list count together, and an item without a text is none.
+    let offered = [offer("/echo"), connecting().header("upgrade", "").header("upgrade", " , echo")];
+    for request in offered {
+        assert_eq!(told(&send_built(&client, request)), (101, String::new()));
+        assert_eq!(log.take(), ["101 - - /echo -"]);
+    }
 
     let unoffered = [
         Request::builder(Method::Get, "/echo"),
         Request::builder(Method::Get, "/echo").header("upgrade", "echo"),
-        Request::builder(Method::Get, "/echo").header("connection", "upgrade"),
+        connecting(),
+        connecting().header("upgrade", " ,"),
         offer("/echo").header("content-length", "10").body("0123456789"),
         offer("/echo").header("transfer-encoding", "chunked").body("a"),
     ];
@@ -114,7 +124,10 @@ fn refused() {
     let reply_of = |code: u16| {
         let status = Status::new(code).unwrap();
         let mut headers = Headers::new();
-        headers.append("sec-websocket-version", "13").unwrap();
+        for (name, value) in [("sec-websocket-version", "13"), ("content-type", "text/plain"), ("content-encoding", "gzip")]
+        {
+            headers.append(name, value).unwrap();
+        }
         Answer::<AnySocket>::Reply(http_async::Response { status, headers, body: http_async::Body::empty() })
     };
     let client = client_of(|routes| {
@@ -124,7 +137,8 @@ fn refused() {
     let reply = get(&client, "/refused");
     assert_eq!(told(&reply), (426, "{\"message\":\"Upgrade Required\"}".to_string()));
     assert_eq!(reply.header("sec-websocket-version"), Some("13"));
-    assert_eq!(reply.header("content-type"), Some(JSON));
+    // The page is another body than the one of the package, whose headers go with it.
+    assert_eq!((reply.header("content-type"), reply.header("content-encoding")), (Some(JSON), None));
 
     // Its body cannot be read, so the client would get nothing where the handler meant a page.
     let reply = get(&client, "/fine");
