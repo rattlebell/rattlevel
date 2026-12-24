@@ -13,3 +13,4 @@ What changed for a user of `rattlebell__rattlevel_app` in each release, the newe
 - add the rate limit (#22)
 - add events and their listeners (#24)
 - add the console (#29)
+- add a deadline for several futures, and the lottery (#31)
