@@ -125,6 +125,9 @@ prefix `__Host-`. A browser takes `http://localhost` for secure too; for another
   A handler that hands its `Session` to a task gets `SessionFault::Closed` from a change after that.
 - **No shared cache keeps the page of a visitor.** A response that sets any cookie, or says nothing of caches, gets
   `cache-control: private, no-cache`.
+- **No cookie goes with an answer that takes the connection over**, such as that to a WebSocket. Its handler reads the
+  session and knows its user. But a new id or a sign in there never reaches the browser, and neither does a value of a
+  session that stands in a cookie.
 
 ### Two requests at once
 
@@ -273,8 +276,9 @@ and no `Csrf` does start, so put it there yourself: nothing else asks where a fo
 - **`remember`** lets a browser come back after its session has ended, for 30 days from the call and from each time that
   it comes back. Its cookie holds a token that changes as it is used, at most once a minute. A token that comes back
   more than a minute after its change was copied: the user is signed out everywhere, and the log warns. That also
-  happens to a browser which never got the answer with the new token and comes back later than that. A browser that
-  comes back has proven nothing yet, so `confirmed_or_to` asks it for the password.
+  happens to a browser which never got the answer with the new token and comes back later than that. A request that
+  offers to speak another protocol, as a WebSocket begins, changes no token. A browser that comes back has proven
+  nothing yet, so `confirmed_or_to` asks it for the password.
 - What an action does shows in `SignedIn` and `Identity` from the next request on.
 
 Two kinds of users, such as customers and staff, are two types with `Account`, each with its `Users`, a `Guard`, and
