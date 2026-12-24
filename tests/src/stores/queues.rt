@@ -1,15 +1,29 @@
-//! What `QueueStore` promises, held through the store itself, and the values that a test asks a store with. A store
-//! takes the time as an argument, so no case waits.
+//! What `QueueStore` promises, held through the store itself, what callers that meet at one store find there, and the
+//! values that a test asks a store with. A store takes the time as an argument, so no case waits for one.
 
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use beasync::{join, join_all, Handle};
 use rattlebell__datetime::DateTime;
+use rattlebell__rattlevel_app::{Services, Started, Stopper};
+use rattlebell__rattlevel_http::Result;
 use rattlebell__rattlevel_query::Uuid;
 use rattlebell__rattlevel_queue::{
-    Claim, ClaimOrder, ClaimToken, ClaimedJob, Counts, End, FailedJob, JobId, JobKey, KeyLife, NewJob, Pushed,
-    QueueStore, UniqueKey,
+    Attempt, Claim, ClaimOrder, ClaimToken, ClaimedJob, Counts, End, FailedJob, Job, JobId, JobKey, Jobs, KeyLife,
+    NewJob, Pushed, Queue, QueueSettings, QueueStore, TestClock, UniqueKey, WorkOrder, Worker, WorkerSettings,
 };
+use rattlebell__serialize::{Deserialize, Serialize};
+
+use crate::support::{
+    bare_application, cut, hour, service_of, soon, start_with_caller, until, wait_for_ever, Output, Steps,
+};
+
+/// How many callers meet at once in the races.
+const RACERS: u8 = 8;
+
+/// How many jobs two workers share, far more than both take at once.
+const SHARED_JOBS: usize = 50;
 
 /// The time so many seconds after the start of a case, with a fraction as fine as a store has to keep.
 pub fn at(seconds: i64) -> DateTime {
@@ -44,6 +58,12 @@ pub fn job(number: u8) -> NewJob {
         dispatched_at: at(0),
         unique: None,
     }
+}
+
+/// So many such jobs, whose ids sort in their order.
+pub fn numbered_jobs(count: u128) -> Vec<NewJob> {
+    let numbered = |number: u128| JobId::from_uuid(Uuid::from_bytes(number.to_be_bytes()));
+    (0..count).map(|number| NewJob { id: numbered(number), ..job(1) }).collect()
 }
 
 pub fn unique_job(number: u8, key: &str, life: KeyLife) -> NewJob {
@@ -418,4 +438,204 @@ async fn key_of_a_failed_job(bench: &Bench) {
     bench.end_one("taken for a time", 1, fail("away"), 2).await;
     assert_eq!(bench.retry(&[bench.id(4)], 3).await, 1);
     bench.end_one("taken for a time", 1, End::Done, 3).await;
+}
+
+/// Holds the store to what callers find that meet at one key or one queue. Nobody else uses its queue `mail`, and
+/// afterwards it holds nothing of the cases but keys that are held for a time.
+pub async fn hold_queue_races(store: &Arc<dyn QueueStore>) {
+    one_key_at_once(store).await;
+    ended_key_at_once(store).await;
+    many_keys_at_once(store).await;
+    each_job_once(store).await;
+}
+
+pub async fn push_one(store: &Arc<dyn QueueStore>, job: NewJob, seconds: i64) -> Pushed {
+    store.push(&[job], at(seconds)).await.unwrap()[0]
+}
+
+/// Claims the jobs of `mail` that are due at the start, ten at most.
+pub async fn claim_all(store: &Arc<dyn QueueStore>) -> Vec<ClaimedJob> {
+    store.claim(&order(9), at(0)).await.unwrap()
+}
+
+/// The same, and ends them. It tells how many they were.
+pub async fn end_all(store: &Arc<dyn QueueStore>) -> usize {
+    let claimed = claim_all(store).await;
+    for job in &claimed {
+        assert!(store.finish(job.claim, &End::Done, at(0)).await.unwrap());
+    }
+    claimed.len()
+}
+
+/// Pushes a job of each racer with the key, all at once, and tells how many were written.
+async fn push_at_once(store: &Arc<dyn QueueStore>, key: &str, life: KeyLife, first: u8, seconds: i64) -> usize {
+    let jobs = (first..first + RACERS).map(|number| unique_job(number, key, life));
+    let pushed = join_all(jobs.map(|job| push_one(store, job, seconds)).collect::<Vec<_>>()).await;
+    pushed.iter().filter(|pushed| **pushed == Pushed::Written).count()
+}
+
+async fn one_key_at_once(store: &Arc<dyn QueueStore>) {
+    for _ in 0..10 {
+        assert_eq!(push_at_once(store, "one", KeyLife::UntilOver, 1, 0).await, 1);
+        assert_eq!(end_all(store).await, 1);
+    }
+}
+
+async fn ended_key_at_once(store: &Arc<dyn QueueStore>) {
+    for round in 0..10 {
+        let life = KeyLife::Until(at(10 * round + 10));
+        // The key of the round before ends at this time.
+        assert_eq!(push_at_once(store, "ended", life, 1 + 20 * (round as u8 % 2), 10 * round).await, 1);
+        assert_eq!(end_all(store).await, 1);
+    }
+}
+
+/// Each racer pushes the same keys in another order.
+async fn many_keys_at_once(store: &Arc<dyn QueueStore>) {
+    let written = join_all((0..RACERS).map(|racer| push_all_keys(store, racer)).collect::<Vec<_>>()).await;
+    assert_eq!(written.iter().sum::<usize>(), usize::from(RACERS));
+    assert_eq!(end_all(store).await, usize::from(RACERS));
+}
+
+async fn push_all_keys(store: &Arc<dyn QueueStore>, racer: u8) -> usize {
+    let key = |place: u8| ((place + racer) % RACERS).to_string();
+    let numbered = |place: u8| unique_job(1 + RACERS * racer + place, &key(place), KeyLife::UntilOver);
+    let jobs: Vec<NewJob> = (0..RACERS).map(numbered).collect();
+    let pushed = store.push(&jobs, at(0)).await.unwrap();
+    pushed.iter().filter(|pushed| **pushed == Pushed::Written).count()
+}
+
+/// Racers that claim at once never get the same job, and leave none.
+async fn each_job_once(store: &Arc<dyn QueueStore>) {
+    let jobs: Vec<NewJob> = (1..=200).map(job).collect();
+    store.push(&jobs, at(0)).await.unwrap();
+    let mut ids = join_all((0..RACERS).map(|racer| claim_until_none(store, racer)).collect::<Vec<_>>()).await.concat();
+    // A racer may stop while another one still has jobs, but none is left behind.
+    ids.sort();
+    assert_eq!(ids, jobs.iter().map(|job| job.id).collect::<Vec<_>>());
+}
+
+/// Claims and ends jobs until a claim finds none, and tells which.
+async fn claim_until_none(store: &Arc<dyn QueueStore>, racer: u8) -> Vec<JobId> {
+    let mut ids: Vec<JobId> = Vec::new();
+    loop {
+        let claimed = store.claim(&order(racer), at(0)).await.unwrap();
+        if claimed.is_empty() {
+            return ids;
+        }
+        for job in claimed {
+            assert_eq!(job.claim.token, token(racer));
+            ids.push(job.claim.id);
+            assert!(store.finish(job.claim, &End::Done, at(0)).await.unwrap());
+        }
+    }
+}
+
+/// A worker with what it is opened from. A test adds the services that the handlers of its jobs take.
+pub fn worker_services(settings: WorkerSettings, jobs: Jobs, queue: Queue) -> Services {
+    Services::new().value(settings).value(jobs).value(queue).single(Worker::open)
+}
+
+/// Holds what two workers do together over one store, whose default queue nobody else uses: they share its jobs, and
+/// one gets the job of the other that died.
+pub async fn hold_queue_workers<S: QueueStore + Clone>(handle: &Handle, store: S) {
+    let (clock, steps) = (TestClock::at(at(0)), Steps::new());
+    let first = Desk::open(handle, store.clone(), &clock, &steps, "first").await;
+    let second = Desk::open(handle, store, &clock, &steps, "second").await;
+    share_jobs(handle, &first, &second).await;
+    outlive_another(handle, &clock, &first, &second).await;
+    first.started.stop().await.unwrap();
+    second.started.stop().await.unwrap();
+}
+
+/// A job of which each worker wants to run some.
+#[derive(Serialize, Deserialize)]
+struct Share {}
+
+impl Job for Share {
+    const NAME: &'static str = "share";
+}
+
+/// A job in whose first attempt the worker dies.
+#[derive(Serialize, Deserialize)]
+struct Outlive {}
+
+impl Job for Outlive {
+    const NAME: &'static str = "outlive";
+}
+
+/// One of the two workers, as its jobs know it.
+#[derive(Clone)]
+struct Colleague {
+    name: &'static str,
+    handle: Handle,
+    /// Those of both.
+    steps: Steps,
+}
+
+/// A worker in an application of its own, with a queue over the store of both.
+struct Desk {
+    queue: Queue,
+    worker: Worker,
+    started: Started,
+    steps: Steps,
+}
+
+impl Desk {
+    async fn open<S: QueueStore>(
+        handle: &Handle,
+        store: S,
+        clock: &TestClock,
+        steps: &Steps,
+        name: &'static str,
+    ) -> Desk {
+        let queue = Queue::open(QueueSettings::new(store).clock(clock.clone())).unwrap();
+        let jobs = Jobs::new().on(share).on(outlive);
+        let services = worker_services(WorkerSettings::new().jobs_at_once(4), jobs, queue.clone());
+        let services = services.value(Colleague { name, handle: handle.clone(), steps: steps.clone() });
+        let (started, caller) = start_with_caller(handle, bare_application(&Output::new()).services(services)).await;
+        Desk { queue, worker: service_of(&caller).await, started, steps: steps.clone() }
+    }
+}
+
+/// It ends once both workers run some, so neither can take all of them.
+async fn share(_: Share, colleague: Colleague) -> Result<()> {
+    colleague.steps.add(colleague.name);
+    let both_run = || ["first", "second"].iter().all(|name| colleague.steps.text().contains(name));
+    until(&colleague.handle, "the jobs of the other worker", both_run).await;
+    Ok(())
+}
+
+async fn outlive(_: Outlive, attempt: Attempt, colleague: Colleague) -> Result<()> {
+    colleague.steps.add(&format!("{} {}", colleague.name, attempt.number()));
+    if attempt.number() == 1 {
+        wait_for_ever(&colleague.steps, "dropped").await;
+    }
+    Ok(())
+}
+
+/// Each job runs once.
+async fn share_jobs(handle: &Handle, first: &Desk, second: &Desk) {
+    let jobs = (0..SHARED_JOBS).map(|_| Share {}.into()).collect();
+    first.queue.dispatch_all(jobs).await.unwrap();
+    let working = join(first.worker.run_until_empty(), second.worker.run_until_empty());
+    let (worked, other_worked) = soon(handle, "the shared jobs", working).await;
+    let (worked, other_worked) = (worked.unwrap(), other_worked.unwrap());
+    assert_eq!(worked.done() + other_worked.done(), u64::try_from(SHARED_JOBS).unwrap());
+    assert_eq!((worked.again() + other_worked.again(), worked.failed() + other_worked.failed()), (0, 0));
+    assert_eq!(first.steps.take().len(), SHARED_JOBS);
+}
+
+/// The first worker is dropped within a job, as if its process ended. The second one gets the job as its second
+/// attempt, once the lease is over.
+async fn outlive_another(handle: &Handle, clock: &TestClock, first: &Desk, second: &Desk) {
+    first.queue.dispatch(Outlive {}).await.unwrap();
+    let (stopper, order, steps) = (Stopper::new(), WorkOrder::default(), &first.steps);
+    let stopping = stopper.stopping();
+    cut(first.worker.run(&order, &stopping), until(handle, "the first attempt", || steps.count() == 2)).await;
+    until(handle, "the end of the first worker", || steps.count() == 3).await;
+    assert_eq!(second.worker.run_until_empty().await.unwrap().done(), 0);
+    clock.move_by(hour());
+    assert_eq!(second.worker.run_until_empty().await.unwrap().done(), 1);
+    assert_eq!(steps.take(), ["first 1", "begin", "dropped", "second 2"]);
 }
