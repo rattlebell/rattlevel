@@ -1,0 +1,198 @@
+//! Each `FailureKind` by a failure of the server itself, and that no error holds a value.
+
+use std::time::Duration;
+
+use beasync::{race, Either};
+use rattlebell__rattlevel_database::{ConnectionSettings, DatabaseError, DatabaseSettings, Databases, FailureKind};
+use rattlebell__rattlevel_postgres::rattlebell__postgres_async::{Config, TlsMode};
+use rattlebell__rattlevel_postgres::PostgresConfig;
+use rattlebell__rattlevel_query::{set, table, Dialect};
+
+use crate::rattlevel_postgres::server::{ask, one_connection, raw, run as run_text, Bench, Server};
+
+/// What stands in every value that fails here.
+const SECRET: &str = "4711";
+
+pub fn run(server: &Server) {
+    server.test(|bench| async move {
+        constraints(&bench).await;
+        refused_statements(&bench).await;
+        failed_transaction(&bench).await;
+        taken_lock(&bench).await;
+        too_late(&bench).await;
+        cancelled(&bench).await;
+        lost(&bench).await;
+    });
+    too_large(server);
+    unreachable(server);
+}
+
+/// The kind of the error and the code of the server. Its texts show no value.
+fn read<T>(outcome: Result<T, DatabaseError>) -> (FailureKind, String) {
+    let error = outcome.err().unwrap();
+    for text in [error.to_string(), format!("{:?}", error)] {
+        assert!(!text.contains(SECRET), "{}", text);
+    }
+    let text = error.to_string();
+    let code = text.split("code ").nth(1).map_or("", |rest| rest.split(|sign: char| !sign.is_ascii_alphanumeric()).next().unwrap());
+    (error.kind().unwrap(), code.to_string())
+}
+
+async fn constraints(bench: &Bench) {
+    bench.run("create table owners (id integer primary key)").await;
+    bench
+        .run(
+            "create table pets (id integer primary key, name text not null constraint pets_name_key unique, \
+             age integer constraint pets_age_check check (age < 100), \
+             owner_id integer constraint pets_owner_fkey references owners on delete restrict)",
+        )
+        .await;
+    bench.run("insert into owners values (1)").await;
+    bench.run("insert into pets values (1, '4711', 1, 1)").await;
+    let database = bench.database();
+    let pets = [
+        (set! { id: 2, name: "4711" }, FailureKind::UniqueViolation, "23505", Some("pets_name_key")),
+        (set! { id: 1, name: "b" }, FailureKind::UniqueViolation, "23505", Some("pets_pkey")),
+        (set! { id: 2, name: "b", age: 4711 }, FailureKind::CheckViolation, "23514", Some("pets_age_check")),
+        (set! { id: 2, name: "b", owner_id: 4711 }, FailureKind::ForeignKeyViolation, "23503", Some("pets_owner_fkey")),
+        (set! { id: 4711 }, FailureKind::NotNullViolation, "23502", None),
+    ];
+    for (pet, kind, code, constraint) in pets {
+        let outcome = database.run(&table("pets").insert([pet])).await;
+        assert_eq!(outcome.as_ref().err().unwrap().constraint(), constraint);
+        assert_eq!(read(outcome), (kind, code.to_string()));
+    }
+    // PostgreSQL 18 has a code of its own for a row that is kept by `restrict`.
+    let outcome = database.run(&table("owners").delete()).await;
+    assert_eq!(outcome.as_ref().err().unwrap().constraint(), Some("pets_owner_fkey"));
+    assert_eq!(read(outcome).0, FailureKind::ForeignKeyViolation);
+}
+
+async fn refused_statements(bench: &Bench) {
+    let database = bench.database();
+    let outcome = database.run(&raw("select * from nowhere")).await;
+    assert!(outcome.as_ref().err().unwrap().to_string().contains("15"), "the position is missing: {:?}", outcome);
+    assert_eq!(read(outcome), (FailureKind::Other, "42P01".to_string()));
+    assert_eq!(read(database.run(&raw("selec")).await), (FailureKind::Other, "42601".to_string()));
+    // The server repeats such a value in its words.
+    let misfit = table("pets").insert([set! { id: "x4711", name: "c" }]);
+    assert_eq!(read(database.run(&misfit).await), (FailureKind::Other, "22P02".to_string()));
+    // The connection stands, and so does the statement behind it.
+    assert_eq!(bench.ask("select 'fine'").await, "fine");
+    // One written for another database is not sent.
+    let statement = table("pets").build(Dialect::MySql).unwrap();
+    assert!(matches!(database.run(&statement).await, Err(DatabaseError::OtherDialect { .. })));
+}
+
+async fn failed_transaction(bench: &Bench) {
+    let transaction = bench.database().begin().await.unwrap();
+    assert_eq!(read(transaction.run(&raw("select 1 / 0")).await), (FailureKind::Other, "22012".to_string()));
+    let behind = transaction.run(&raw("select 1")).await;
+    assert_eq!(read(behind), (FailureKind::TransactionFailed, "25P02".to_string()));
+    // The server would answer a commit with a rollback, and nobody would hear of it.
+    let commit = transaction.commit().await;
+    assert_eq!(read(commit).0, FailureKind::TransactionFailed);
+}
+
+async fn taken_lock(bench: &Bench) {
+    let holder = bench.database().begin().await.unwrap();
+    run_text(&holder, "select from pets where id = 1 for update").await;
+    let outcome = bench.database().run(&raw("select from pets where id = 1 for update nowait")).await;
+    assert_eq!(read(outcome), (FailureKind::LockUnavailable, "55P03".to_string()));
+    holder.roll_back().await.unwrap();
+}
+
+/// The deadline of the call cancels the statement at the server too.
+async fn too_late(bench: &Bench) {
+    let hasty = bench.database().with_deadline(Duration::from_millis(50));
+    assert_eq!(read(hasty.run(&raw("select pg_sleep(60)")).await).0, FailureKind::TimedOut);
+    nobody_sleeps(bench).await;
+}
+
+pub async fn nobody_sleeps(bench: &Bench) {
+    let question = "select not exists (select from pg_stat_activity where query like 'select pg_sleep(60)%' \
+        and state = 'active')";
+    bench.until("the end of the statement at the server", question).await;
+}
+
+/// Waits until the server runs the statement, and gives the number of its process.
+pub async fn process_that_sleeps(bench: &Bench) -> i32 {
+    let sleeping = "from pg_stat_activity where query like 'select pg_sleep(60)%' and state = 'active'";
+    bench.until("the statement at the server", &["select exists (select ", sleeping, ")"].concat()).await;
+    bench.database().value(&raw(&["select pid ", sleeping].concat())).await.unwrap().unwrap()
+}
+
+/// By somebody else, who sits at the server.
+async fn cancelled(bench: &Bench) {
+    let database = bench.database();
+    let statement = raw("select pg_sleep(60)");
+    let running = async { database.run(&statement).await };
+    let cancelling = async {
+        let process = process_that_sleeps(bench).await;
+        bench.run(&format!("select pg_cancel_backend({})", process)).await;
+        std::future::pending::<()>().await
+    };
+    match race(running, cancelling).await {
+        Either::First(outcome) => assert_eq!(read(outcome), (FailureKind::Cancelled, "57014".to_string())),
+        Either::Second(()) => unreachable!(),
+    }
+}
+
+/// The connection is gone in the middle of a statement, and the next call has another one.
+async fn lost(bench: &Bench) {
+    let database = bench.database();
+    let statement = raw("select pg_sleep(60)");
+    let running = async { database.run(&statement).await };
+    let ending = async {
+        let process = process_that_sleeps(bench).await;
+        bench.run(&format!("select pg_terminate_backend({})", process)).await;
+        std::future::pending::<()>().await
+    };
+    match race(running, ending).await {
+        Either::First(outcome) => assert_eq!(read(outcome).0, FailureKind::ConnectionLost),
+        Either::Second(()) => unreachable!(),
+    }
+    assert_eq!(bench.ask("select 'fine'").await, "fine");
+}
+
+/// An answer beyond the limit of the client ends the connection, and the next call has another one.
+fn too_large(server: &Server) {
+    let mut login = server.login();
+    login.limits.result = 100_000;
+    server.on(PostgresConfig::new(login).limits(one_connection()), |bench| async move {
+        let database = bench.database();
+        let outcome = database.run(&raw("select repeat('x', 400) from generate_series(1, 1000)")).await;
+        assert_eq!(read(outcome).0, FailureKind::AnswerTooLarge);
+        assert_eq!(ask(&database, "select 'fine'").await, "fine");
+    });
+}
+
+fn unreachable(server: &Server) {
+    let change = |change: fn(&mut Config)| {
+        let mut login = server.login();
+        change(&mut login);
+        check(server, login)
+    };
+    let nothing_listens = change(|login| login.port = 1);
+    assert!(nothing_listens.contains("nothing answers at the host and the port"), "{}", nothing_listens);
+    let password = change(|login| login.password = Some(b"x4711".to_vec()));
+    assert!(password.contains("the server refused the login") && password.contains("28P01"), "{}", password);
+    let database = change(|login| login.database = Some("x4711".to_string()));
+    assert!(database.contains("the server refused the login") && database.contains("3D000"), "{}", database);
+    if server.is_other_machine() {
+        // Nothing said of TLS is not the same as a server that needs none.
+        let clear = change(|login| login.tls_mode = TlsMode::Prefer);
+        assert!(clear.contains("the server offers no TLS"), "{}", clear);
+    }
+}
+
+/// What `check` says of a server that it does not reach.
+fn check(server: &Server, login: Config) -> String {
+    let text = server.on(PostgresConfig::new(login), |bench| async move {
+        let database = bench.database();
+        assert_eq!(read(database.run(&raw("select 1")).await).0, FailureKind::Unreachable);
+        bench.databases.check().await.err().unwrap().to_string()
+    });
+    assert!(!text.contains(SECRET), "{}", text);
+    text
+}
