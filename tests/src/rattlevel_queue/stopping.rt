@@ -1,0 +1,119 @@
+//! How a worker stops: what becomes of the jobs that run, of those a claim just gave, and of a run that is dropped.
+
+use std::time::Duration;
+
+use beasync::join;
+use beasync::time::sleep;
+use rattlebell__rattlevel_queue::{
+    work_beside_server, Counts, End, MemoryQueue, Queue, QueueSettings, WorkOrder, WorkerSettings,
+};
+
+use crate::rattlevel_queue::support::{claim_from, start, worker_services, Urgent};
+use crate::rattlevel_queue::workplace::{act, plays, work, Mood, Place, Stage};
+use crate::support::{bare_application, cut, hour, soon, until, with_runtime, Output};
+
+pub fn run() {
+    stop_with_time();
+    stop_without_time();
+    stop_behind_the_window();
+    stop_within_a_claim();
+    dropped();
+    beside_the_server();
+}
+
+/// What runs may end, and nothing else begins.
+fn stop_with_time() {
+    with_runtime(|handle| async move {
+        let place = Place::open(&handle, WorkerSettings::new().look_every(Duration::from_millis(1))).await;
+        place.dispatch("gate").await;
+        let working = place.work();
+        until(&handle, "the begin", || place.steps.count() == 1).await;
+        place.store.stopper.tell();
+        place.dispatch("late").await;
+        sleep(&handle, Duration::from_millis(10)).await;
+        assert!(!working.is_finished());
+        place.gate.open(1);
+        soon(&handle, "the stop", working).await.unwrap().unwrap();
+        assert_eq!(place.steps.text(), "begin end");
+        assert_eq!(claim_from(&place.store.memory, "default", start()).await.len(), 1);
+    });
+}
+
+fn stop_without_time() {
+    with_runtime(|handle| async move {
+        let place = Place::open(&handle, WorkerSettings::new().stop_within(Duration::from_millis(5))).await;
+        place.dispatch("hang").await;
+        let working = place.work();
+        until(&handle, "the begin", || place.steps.count() == 1).await;
+        place.stop(working).await;
+        assert_eq!(place.steps.text(), "begin dropped");
+        assert_eq!(place.lines_with("queue: the job comes again {job=play ").len(), 1);
+        // It is due at once, and this is its first attempt again.
+        let claimed = claim_from(&place.store.memory, "default", start()).await;
+        assert_eq!(claimed[0].counts, Counts { attempts: 1, errors: 0 });
+    });
+}
+
+/// The window of the job is over when its first attempt is cut, and it goes back all the same, as if there had been none.
+fn stop_behind_the_window() {
+    with_runtime(|handle| async move {
+        let place = Place::open(&handle, WorkerSettings::new().stop_within(Duration::from_millis(5))).await;
+        place.dispatch("hang").await;
+        place.clock.move_by(Duration::from_secs(7200));
+        let working = place.work();
+        until(&handle, "the begin", || place.steps.count() == 1).await;
+        place.stop(working).await;
+        let again = End::Later { due_at: place.clock.now(), counts: Counts::default(), error: None };
+        assert_eq!(place.store.ends(), [again]);
+    });
+}
+
+/// The jobs of a claim that answers behind the stop go back without a run, and one that never answers ends no stop.
+fn stop_within_a_claim() {
+    with_runtime(|handle| async move {
+        let place = Place::open(&handle, WorkerSettings::new().look_every(hour())).await;
+        place.queue.dispatch(act("one").on_queue(Urgent)).await.unwrap();
+        place.store.claims(&[Mood::Stops]);
+        soon(&handle, "the stop", place.work()).await.unwrap().unwrap();
+        assert_eq!((place.steps.count(), place.store.limits().len()), (0, 1));
+        let claimed = claim_from(&place.store.memory, "urgent", start()).await;
+        assert_eq!(claimed[0].counts, Counts { attempts: 1, errors: 0 });
+
+        let place = Place::open(&handle, WorkerSettings::new().stop_within(Duration::from_millis(5))).await;
+        place.store.claims(&[Mood::Hangs]);
+        let working = place.work();
+        until(&handle, "the claim", || place.store.limits().len() == 1).await;
+        place.stop(working).await;
+    });
+}
+
+/// The drop of the run drops its jobs, which nobody ends.
+fn dropped() {
+    with_runtime(|handle| async move {
+        let place = Place::open(&handle, WorkerSettings::new()).await;
+        place.dispatch("hang").await;
+        let running = work(place.worker.clone(), WorkOrder::default(), place.store.stopper.stopping());
+        cut(running, until(&handle, "the begin", || place.steps.count() == 1)).await;
+        until(&handle, "the drop", || place.steps.count() == 2).await;
+        assert!(place.store.ends().is_empty());
+    });
+}
+
+/// As a hook of the start, whose application waits for the job that runs.
+fn beside_the_server() {
+    let (output, stage) = (Output::new(), Stage::new());
+    let queue = Queue::open(QueueSettings::new(MemoryQueue::new())).unwrap();
+    let services = worker_services(WorkerSettings::new(), plays(), queue.clone()).value(stage.clone());
+    let application = bare_application(&output).services(services).on_start(work_beside_server);
+    with_runtime(|handle| async move {
+        queue.dispatch(act("gate")).await.unwrap();
+        let started = application.start(&handle).await.unwrap();
+        until(&handle, "the job", || stage.steps.count() == 1).await;
+        let opening = async {
+            sleep(&handle, Duration::from_millis(10)).await;
+            stage.gate.open(1);
+        };
+        soon(&handle, "the stop", join(started.stop(), opening)).await.0.unwrap();
+        assert_eq!(stage.steps.text(), "begin end");
+    });
+}

@@ -381,6 +381,20 @@ const buildCases = (hello, tests) => [
     judge: endAfter('the command runs', sendTwoSignals, SIGNALLED_EXIT_CODE, cutPattern),
   },
   {
+    // The job ends within the time that the worker gives it at the stop.
+    name: 'a worker that is told to stop',
+    path: tests,
+    programArguments: ['queue:work'],
+    judge: endAfter(
+      'the job runs',
+      sendSignal,
+      0,
+      /the job hears of the stop\n/u,
+      /queue: the job is done \{job=end /u,
+      /^1 done, 0 to come again, 0 failed$/mu,
+    ),
+  },
+  {
     // No terminal is there, so the safe answer stands and the command waits for nobody.
     name: 'a question to nobody',
     path: tests,

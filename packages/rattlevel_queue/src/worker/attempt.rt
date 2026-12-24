@@ -1,0 +1,173 @@
+#![dialect(Rust)]
+
+//! One attempt of a worker, from the claim to the end that the store has of it.
+
+use std::lang::rust::native::{Eq, Hash, Ord, PartialEq, PartialOrd};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
+
+use beasync::time::{sleep, timeout};
+use beasync::{race, Either, Handle};
+use rattlebell__datetime::DateTime;
+use rattlebell__rattlevel_app::{hold_while, Backoff, Seat, Stopping};
+use rattlebell__rattlevel_http::{Error, Result};
+
+use crate::queue::Queue;
+use crate::runner::{Report, Runner};
+use crate::store::{ClaimedJob, End};
+use crate::verdict::Attempted;
+use crate::worker::lease::{HeldLease, Lease};
+
+/// How many attempts of a worker came to an end, by what became of the job. One whose lease was lost counts nowhere.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Worked {
+    done: u64,
+    again: u64,
+    failed: u64,
+}
+
+impl Worked {
+    /// Those whose job is done.
+    pub fn done(&self) -> u64 {
+        self.done
+    }
+
+    /// Those whose job comes again, after an error or since it wants to.
+    pub fn again(&self) -> u64 {
+        self.again
+    }
+
+    /// Those whose job has failed for good.
+    pub fn failed(&self) -> u64 {
+        self.failed
+    }
+}
+
+/// What the attempts of one run of a worker share.
+pub(crate) struct Desk {
+    pub handle: Handle,
+    /// On the connection whose jobs it runs.
+    pub queue: Queue,
+    pub runner: Runner,
+    pub lease: Duration,
+    /// Told once no further job may begin.
+    pub stopping: Stopping,
+    /// Told once those that still run have had their time.
+    pub grace_over: Stopping,
+    pub worked: Mutex<Worked>,
+}
+
+impl Desk {
+    /// How many attempts came to an end so far.
+    #[unconfined]
+    pub(crate) fn worked(&self) -> Worked {
+        *self.tally()
+    }
+
+    #[unconfined]
+    fn tally(&self) -> MutexGuard<'_, Worked> {
+        self.worked.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    #[unconfined]
+    fn count(&self, end: &End) {
+        let mut worked = self.tally();
+        let count = match end {
+            End::Done => &mut worked.done,
+            End::Later { .. } => &mut worked.again,
+            End::Failed { .. } => &mut worked.failed,
+        };
+        *count = count.saturating_add(1);
+    }
+}
+
+/// Makes the attempt, and has the store end the claim. The log gets one line for it, once the store has answered.
+#[unconfined]
+pub(crate) async fn attempt(desk: Arc<Desk>, claimed: ClaimedJob, lease: Arc<Lease>, seat: Seat) {
+    let report = desk.runner.report(&claimed);
+    match bring_to_end(&desk, &claimed, &lease, &report).await {
+        Ok(end) => {
+            report.tell(&end);
+            desk.count(&end);
+        }
+        Err(error) => report.tell_lost(&error),
+    }
+    // Free only now, so that whoever takes the seat finds in the store what this attempt left there.
+    drop(seat);
+}
+
+/// The end that the store has now, or an `Err` where the job belongs to this worker no more.
+#[unconfined]
+async fn bring_to_end(desk: &Desk, claimed: &ClaimedJob, lease: &Arc<Lease>, report: &Report) -> Result<End> {
+    let now = desk.queue.now()?;
+    let (end, now) = match desk.runner.refuse(claimed, now) {
+        Some(end) => (end, now),
+        None => {
+            let attempted = run_leased(desk, claimed, lease, report).await?;
+            let now = desk.queue.now()?;
+            (desk.runner.judge(claimed, attempted, now), now)
+        }
+    };
+    write_end(desk, lease, &end, now, report).await?;
+    Ok(end)
+}
+
+/// Runs the job as long as the lease holds, which is extended until then. A job never begins after the stop was told,
+/// nor behind the end of its lease.
+#[unconfined]
+async fn run_leased(desk: &Desk, claimed: &ClaimedJob, lease: &Arc<Lease>, report: &Report) -> Result<Attempted> {
+    if desk.stopping.is_told() {
+        return Ok(Attempted::Cut);
+    }
+    let mut held = HeldLease(lease.clone());
+    hold_while(&desk.handle, &mut held, desk.lease, run_until_cut(desk, claimed, report)).await
+}
+
+/// Runs the job until the grace of the stop is over. Where both come at once, what the job gave counts.
+#[unconfined]
+async fn run_until_cut(desk: &Desk, claimed: &ClaimedJob, report: &Report) -> Attempted {
+    match race(desk.runner.run(claimed, report), desk.grace_over.wait()).await {
+        Either::First(Ok(Ok(outcome))) => Attempted::Ended(outcome),
+        Either::First(Ok(Err(error))) => Attempted::from(&error),
+        Either::First(Err(_)) => Attempted::TimedOut,
+        Either::Second(()) => Attempted::Cut,
+    }
+}
+
+/// How long a worker pauses after its store has failed, before it asks again.
+pub(crate) fn pause_of_store() -> Backoff {
+    Backoff::doubling(Duration::from_secs(1), Duration::from_secs(30))
+}
+
+/// The error of a store that took longer than the worker waits.
+#[unconfined]
+pub(crate) fn unanswered() -> Error {
+    Error::internal("the store of the queue did not answer in time")
+}
+
+/// Has the store write the end, once at least, and again and again until the lease is over, also during a stop.
+#[unconfined]
+async fn write_end(desk: &Desk, lease: &Lease, end: &End, now: DateTime, report: &Report) -> Result<()> {
+    let backoff = pause_of_store();
+    let mut tries = 0u32;
+    loop {
+        let left = lease.left();
+        // A store that does not answer leaves time for another try, and one asked late has a second.
+        let patience = (left / 2).max(Duration::from_secs(1));
+        let error = match timeout(&desk.handle, patience, desk.queue.store().finish(lease.claim(), end, now)).await {
+            Ok(Ok(true)) => return Ok(()),
+            // Nobody else gets the job within the lease, so a try before did it, whose answer was lost.
+            Ok(Ok(false)) if tries > 0 && !left.is_zero() => return Ok(()),
+            Ok(Ok(false)) => return Err(Error::internal("the job belongs to another worker")),
+            Ok(Err(error)) => error,
+            Err(_) => unanswered(),
+        };
+        let left = lease.left();
+        if left.is_zero() {
+            return Err(error);
+        }
+        tries = tries.saturating_add(1);
+        report.tell_unwritten(&error);
+        sleep(&desk.handle, backoff.pause_after(tries).min(left)).await;
+    }
+}

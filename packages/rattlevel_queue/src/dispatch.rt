@@ -1,0 +1,156 @@
+#![dialect(Rust)]
+
+//! A job on its way into a queue.
+
+use std::lang::rust::native::{Eq, Hash, Ord, PartialEq, PartialOrd};
+use std::time::Duration;
+
+use rattlebell__datetime::DateTime;
+use rattlebell__rattlevel_http::{Error, Result};
+use rattlebell__rattlevel_query::cut_instant;
+
+use crate::clock::later;
+use crate::id::JobId;
+use crate::job::Job;
+use crate::names::QueueName;
+use crate::payload;
+use crate::store::NewJob;
+use crate::unique::{JobKey, KeyLife, UniqueKey};
+
+/// A job with what its dispatch says of it. `Queue::dispatch` takes a job alone too.
+///
+/// ```
+/// let reminder = Dispatch::of(RemindGuest { guest: 7 }).on_queue(Emails).after(Duration::from_secs(3600));
+/// queue.dispatch(reminder).await?;
+/// ```
+pub struct Dispatch {
+    /// The one that the caller drew.
+    id: Option<JobId>,
+    name: &'static str,
+    /// What was wrong with the job waits for the dispatch, which can give an `Err`.
+    payload: Result<String>,
+    queue: &'static str,
+    due: Due,
+    unique: Option<(String, Option<Duration>)>,
+}
+
+/// When the job may begin.
+enum Due {
+    Now,
+    After(Duration),
+    At(DateTime),
+}
+
+/// What became of a dispatch that gave no `Err`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Dispatched {
+    /// The job stands in the store, or in the open transaction of `Queue::with`, where its store lives on the
+    /// connection of that.
+    Queued(JobId),
+    /// The job goes to its store once the open transaction of `Queue::with` is committed. Where that fails, the log
+    /// alone tells it.
+    AfterCommit(JobId),
+    /// Another job holds the key of this one, so there is no second one. That one may run already, and may have looked
+    /// before a change that this one was to tell of.
+    AlreadyThere,
+}
+
+impl<J: Job> From<J> for Dispatch {
+    fn from(job: J) -> Dispatch {
+        Dispatch {
+            id: None,
+            name: J::NAME,
+            payload: payload::write(&job),
+            queue: J::options().queue,
+            due: Due::Now,
+            unique: None,
+        }
+    }
+}
+
+impl Dispatch {
+    /// The job as its options say, as soon as a worker has a place for it.
+    pub fn of(job: impl Job) -> Dispatch {
+        Dispatch::from(job)
+    }
+
+    /// With an id that `Queue::draw_id` gave, in place of one that nobody knows before the answer. So a dispatch that
+    /// gave an `Err` can be made again without a second job:
+    ///
+    /// ```
+    /// let id = queue.draw_id()?;
+    /// let invoice = || Dispatch::of(SendInvoice { order: 7 }).id(id);
+    /// if queue.dispatch(invoice()).await.is_err() {
+    ///     queue.dispatch(invoice()).await?;
+    /// }
+    /// ```
+    ///
+    /// As long as the job of the first dispatch is in its store, waiting, running, or failed, the second one adds
+    /// nothing, and both answer `Dispatched::Queued` with the id. Once that job is done, the same id is a new job,
+    /// unless its key of `unique_for` still lives. An `AtOnceQueue` keeps no job, so there it runs again.
+    pub fn id(mut self, id: JobId) -> Dispatch {
+        self.id = Some(id);
+        self
+    }
+
+    /// On this queue in place of that of its options.
+    pub fn on_queue<N: QueueName>(mut self, _name: N) -> Dispatch {
+        self.queue = N::TEXT;
+        self
+    }
+
+    /// Not before so much time has passed.
+    pub fn after(mut self, pause: Duration) -> Dispatch {
+        self.due = Due::After(pause);
+        self
+    }
+
+    /// Not before the time. One that has passed is now.
+    pub fn at(mut self, time: DateTime) -> Dispatch {
+        self.due = Due::At(time);
+        self
+    }
+
+    /// Only where no other job of its name holds the key, which this one holds until it is done or has failed.
+    pub fn unique(mut self, key: impl ToString) -> Dispatch {
+        self.unique = Some((key.to_string(), None));
+        self
+    }
+
+    /// The same, but it holds the key for the time from now on, also once it is over. So of several dispatches within
+    /// that time the first one counts.
+    pub fn unique_for(mut self, key: impl ToString, life: Duration) -> Dispatch {
+        self.unique = Some((key.to_string(), Some(life)));
+        self
+    }
+
+    /// The job as a store keeps it, where it may go there, with the drawn id unless it has one of its own.
+    pub(crate) fn resolve(
+        self,
+        drawn: JobId,
+        queues: &[&'static str],
+        max_payload: usize,
+        now: DateTime,
+    ) -> Result<NewJob> {
+        let id = self.id.unwrap_or(drawn);
+        let refuse = |reason: &str| Error::internal(&format!("the job {} cannot be dispatched: {}", self.name, reason));
+        let payload = self.payload?;
+        if payload.len() > max_payload {
+            return Err(refuse(&format!("it has {} bytes, and the queue takes {}", payload.len(), max_payload)));
+        }
+        if !queues.contains(&self.queue) {
+            return Err(refuse(&format!("the queue {:?} is not declared", self.queue)));
+        }
+        let due_at = match self.due {
+            Due::Now => now,
+            Due::After(pause) => later(now, pause),
+            Due::At(time) => cut_instant(time).max(now),
+        };
+        let unique = self.unique.map(|(key, life)| UniqueKey {
+            key: JobKey::of(self.name, &key),
+            life: life.map_or(KeyLife::UntilOver, |life| KeyLife::Until(later(now, life))),
+        });
+        let (name, queue) = (self.name.to_string(), self.queue.to_string());
+        Ok(NewJob { id, name, queue, payload, due_at, dispatched_at: now, unique })
+    }
+}
