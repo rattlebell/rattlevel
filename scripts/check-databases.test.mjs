@@ -20,7 +20,12 @@ case $command in
     while [ "$1" != --cidfile ]; do shift; done
     printf '%s' "\${*: -1}" | tr ':/' '-.' >"$2"
     ;;
-  inspect) printf '%s\\n' "\${*: -1}" | sed 's/^postgis\\./postgis\\//; s/-/:/' ;;
+  inspect)
+    case $* in
+      *IPAddress*) printf '%s\\n' 172.17.0.2 172.18.0.2 ;;
+      *) printf '%s\\n' "\${*: -1}" | sed 's/^postgis\\./postgis\\//; s/-/:/' ;;
+    esac
+    ;;
   exec)
     [ -z "\${IS_SERVER_SILENT:-}" ] || exit 1
     input=$(cat)
@@ -39,15 +44,26 @@ const sqlite = `#!/usr/bin/env bash
 grep -v ';$'
 `;
 
+// A test program that writes its one case for each client, and adds to the file DOCKER_LOG on which server its driver
+// runs, and whether it was built before. The driver ends with DRIVER_STATUS.
 const runProgram = `#!/usr/bin/env bash
 set -eu
-[ "$1 $2" = "tests database-scripts" ]
-for dialect in postgres mysql mariadb sqlite; do
-  mkdir "$3/$dialect"
-  echo "create table notes (note text);" >"$3/$dialect/tables.sql"
-  printf '%s\\n' "select 1;" "== a case" "1" >"$3/$dialect/cases.sql"
-  printf '%s\\n' "== a case" "1" >"$3/$dialect/rows.txt"
-done
+case "$1 $2" in
+  "tests database-scripts")
+    for dialect in mysql mariadb sqlite; do
+      mkdir "$3/$dialect"
+      echo "create table notes (note text);" >"$3/$dialect/tables.sql"
+      printf '%s\\n' "select 1;" "== a case" "1" >"$3/$dialect/cases.sql"
+      printf '%s\\n' "== a case" "1" >"$3/$dialect/rows.txt"
+    done
+    ;;
+  "tests postgres-driver")
+    echo "driver $3 of $SERVER_CONTAINER, built: $IS_BUILT" >>"$DOCKER_LOG"
+    echo "what the driver says" >&2
+    exit "\${DRIVER_STATUS:-0}"
+    ;;
+  *) exit 1 ;;
+esac
 `;
 
 const workflow = `
@@ -106,7 +122,7 @@ const withDatabases = (environment, testRun) => withTestRepository(async (reposi
 
 describe('check-databases.sh', () =>
 {
-  it('starts the images of ci.yml, runs the cases in each mode, and removes the containers', async () =>
+  it('starts the images of ci.yml, runs the driver and the cases in each mode, and removes the containers', async () =>
   {
     await withDatabases({}, async ({ waitForExit, readCommands }) =>
     {
@@ -116,12 +132,13 @@ describe('check-databases.sh', () =>
 
       assert.deepEqual({ stderr, hasPassed }, { stderr: '', hasPassed: true });
       assert.equal(countPassed('sqlite 3.45.1'), 1);
-      assert.equal(countPassed('postgis/postgis:18-3.6 after set '), 2);
       assert.equal(countPassed('mysql:9 after set '), 3);
+      assert.match(stdout, /^postgis\/postgis:18-3\.6: what the driver says$/mu);
+      assert.deepEqual(readCommands('driver'), ['driver 172.17.0.2 of postgis.postgis-18-3.6, built: true']);
       assert.deepEqual(readCommands('run'), ['run postgis/postgis:18-3.6', 'run mysql:9']);
       assert.deepEqual(readCommands('rm').sort(), ['rm mysql-9', 'rm postgis.postgis-18-3.6']);
       // A sed of BSD would have written the line break between two statements as a letter.
-      assert.deepEqual(readCommands('create'), Array(2).fill('create database rattlevel_query;'));
+      assert.deepEqual(readCommands('create'), ['create database rattlevel_query;']);
     });
   });
 
@@ -143,6 +160,11 @@ describe('check-databases.sh', () =>
       name: 'on a container of another database',
       environment: { CONTAINERS: 'redis-8' },
       text: /redis:8: no database of rattlevel_query/u,
+    },
+    {
+      name: 'where the driver does not pass',
+      environment: { CONTAINERS: 'postgis.postgis-15-3.5', DRIVER_STATUS: '132' },
+      text: /a database did not pass/u,
     },
   ];
 

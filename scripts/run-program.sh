@@ -2,6 +2,11 @@
 # Builds the program in the folder $1, such as tests, and runs it with the other arguments, the same on a machine and in
 # CI. A program that writes files gets the folder it writes them into as WRITABLE_FOLDER too. The exit status is the one
 # of the program.
+#
+# Where the program speaks to a server in a container, SERVER_CONTAINER names that one: a program that runs in a
+# container itself then runs in its network, and so reaches the server at the same address as one that does not. A
+# caller that runs the program several times at once has the first run build it, and sets IS_BUILT for the others, since
+# two builds in one folder would run into each other.
 set -eu
 
 # Without the CDPATH of the caller, under which cd may find another folder and print it.
@@ -26,18 +31,22 @@ grep -Fq "$runner_image" "$root/node_modules/rattlebell/dist/bell.mjs" ||
 program="$root/$1"
 shift
 cd "$program"
-"$bell" toolchain install
-"$bell" install
-"$bell" build
+if [ -z "${IS_BUILT:-}" ]; then
+  "$bell" toolchain install
+  "$bell" install
+  "$bell" build
+fi
 
 build="$program/.rattlebell/build"
 name=$(node -p 'require(process.argv[1]).name' "$program/rattlebell.json")
-# The program is one for x86-64 Linux, so elsewhere it runs in a container. It reaches no host but the loopback
-# interface, which stands without a network too.
+# The program is one for x86-64 Linux, so elsewhere it runs in a container. Without a server it reaches no host but the
+# loopback interface, which stands without a network too.
 if [ "$(uname -s)" = Linux ] && [ "$(uname -m)" = x86_64 ]; then
   "$build/$name" "$@"
 else
-  docker run --rm --platform linux/amd64 --network none --volume "$build:/build:ro" \
+  network=none
+  [ -z "${SERVER_CONTAINER:-}" ] || network="container:$SERVER_CONTAINER"
+  docker run --rm --platform linux/amd64 --network "$network" --volume "$build:/build:ro" \
     ${WRITABLE_FOLDER:+--user "$(id -u):$(id -g)" --volume "$WRITABLE_FOLDER:$WRITABLE_FOLDER"} \
     "$runner_image" "/build/$name" "$@"
 fi
