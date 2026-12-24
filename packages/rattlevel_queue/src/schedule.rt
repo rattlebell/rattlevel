@@ -1,0 +1,190 @@
+#![dialect(Rust)]
+
+//! What an application does at set times, in one list, since nothing finds an entry by itself.
+
+use rattlebell__rattlevel_app::{Locks, ServiceArguments, ServiceKey, ServiceWork};
+use rattlebell__rattlevel_http::{AsyncFunction, Result};
+use rattlebell__timezone::TimeZone;
+
+use crate::dispatch::Dispatch;
+use crate::job::Job;
+use crate::times::Times;
+
+/// An entry of a schedule: a function that it calls, or a job that it dispatches.
+///
+/// ```
+/// Entry::call("prune-sessions", Times::hourly_at(17), prune_sessions).on_one_server()
+/// Entry::dispatch("weekly-report", Times::weekly_on(Weekday::Monday, 8, 0), || SendReport { week: 1 })
+/// ```
+///
+/// A time at which no scheduler runs is missed and does not come later, and one that was held up over several times
+/// runs the last of them alone. So an entry does what is to do by then, and not what one time stands for. What has to
+/// happen after all is a job, which waits in its store.
+pub struct Entry {
+    pub(crate) name: &'static str,
+    pub(crate) times: Times,
+    /// Its own, where it is not that of the schedule.
+    pub(crate) zone: Option<TimeZone>,
+    pub(crate) conditions: Vec<ServiceWork<bool>>,
+    pub(crate) act: Act,
+}
+
+/// What an entry does.
+pub(crate) enum Act {
+    /// It calls the function. Each promise beside it brings its own way to the locks it rests on, so that an entry
+    /// without one asks for no service that nobody registered.
+    Call {
+        work: ServiceWork<()>,
+        on_one_server: Option<ServiceWork<Locks>>,
+        without_overlap: Option<ServiceWork<Locks>>,
+    },
+    /// It dispatches the job. The start refuses one that is to run without overlap.
+    Dispatch { make: Box<dyn Fn() -> Dispatch + Send + Sync>, is_without_overlap: bool },
+}
+
+impl Entry {
+    /// Calls the function at the times. It takes services as a hook of an application does, and runs in the process of
+    /// the scheduler beside every other entry.
+    ///
+    /// The name goes into the log and into the keys of locks: 1 to 100 lower-case ASCII letters, digits, `.`, `-`, and
+    /// `_`.
+    #[unconfined]
+    pub fn call<Args, F>(name: &'static str, times: Times, function: F) -> Entry
+    where
+        Args: ServiceArguments,
+        F: AsyncFunction<Args, Output = Result<()>>,
+    {
+        let work = ServiceWork::new(name.to_string(), function);
+        Entry::new(name, times, Act::Call { work, on_one_server: None, without_overlap: None })
+    }
+
+    /// Dispatches the job that the function gives, at the times. However many servers run the schedule, there is one job
+    /// for each time, since it takes a unique key of the entry and the time.
+    #[unconfined]
+    pub fn dispatch<J: Job>(
+        name: &'static str,
+        times: Times,
+        make: impl Fn() -> J + Send + Sync + 'static,
+    ) -> Entry {
+        let make = Box::new(move || Dispatch::of(make()));
+        Entry::new(name, times, Act::Dispatch { make, is_without_overlap: false })
+    }
+
+    #[unconfined]
+    fn new(name: &'static str, times: Times, act: Act) -> Entry {
+        Entry { name, times, zone: None, conditions: Vec::new(), act }
+    }
+
+    /// Its times are those of a clock in the zone, in place of that of the schedule.
+    pub fn in_zone(mut self, zone: TimeZone) -> Entry {
+        self.zone = Some(zone);
+        self
+    }
+
+    /// It runs only where the function gives `true` at that time. Of several conditions each has to hold.
+    #[unconfined]
+    pub fn when<Args, F>(mut self, condition: F) -> Entry
+    where
+        Args: ServiceArguments,
+        F: AsyncFunction<Args, Output = Result<bool>>,
+    {
+        self.conditions.push(ServiceWork::new(self.name.to_string(), condition));
+        self
+    }
+
+    /// It does not begin while its run before still goes on, on this server or another one. For this it takes the
+    /// service `Locks`.
+    ///
+    /// The scheduler does not see the end of a job, so on an entry that dispatches one this is a fault of the start.
+    /// The handler of that job runs its work under `Locks::run` instead.
+    #[unconfined]
+    pub fn without_overlap(mut self) -> Entry {
+        match &mut self.act {
+            Act::Call { without_overlap, .. } => *without_overlap = Some(way_to_locks(self.name)),
+            Act::Dispatch { is_without_overlap, .. } => *is_without_overlap = true,
+        }
+        self
+    }
+
+    /// Of the servers that run the schedule one alone calls the function at each time. For this it takes the service
+    /// `Locks`, whose store has to be one that these servers share. A job is dispatched once for each time anyway, so
+    /// on an entry that dispatches one this changes nothing and takes nothing.
+    #[unconfined]
+    pub fn on_one_server(mut self) -> Entry {
+        if let Act::Call { on_one_server, .. } = &mut self.act {
+            *on_one_server = Some(way_to_locks(self.name));
+        }
+        self
+    }
+
+    /// Every service that it takes.
+    #[unconfined]
+    pub(crate) fn needs(&self) -> Vec<ServiceKey> {
+        let mut needs: Vec<ServiceKey> = Vec::new();
+        for condition in &self.conditions {
+            needs.extend_from_slice(condition.needs().1);
+        }
+        if let Act::Call { work, on_one_server, without_overlap } = &self.act {
+            needs.extend_from_slice(work.needs().1);
+            for locks in on_one_server.iter().chain(without_overlap) {
+                needs.extend_from_slice(locks.needs().1);
+            }
+        }
+        needs
+    }
+}
+
+#[unconfined]
+fn way_to_locks(entry: &'static str) -> ServiceWork<Locks> {
+    ServiceWork::new(entry.to_string(), take_locks)
+}
+
+#[unconfined]
+async fn take_locks(locks: Locks) -> Result<Locks> {
+    Ok(locks)
+}
+
+/// What an application does at set times:
+///
+/// ```
+/// fn schedule() -> Result<Schedule> {
+///     Ok(Schedule::new()
+///         .in_zone(time_zone("Europe/Berlin")?)
+///         .add(Entry::call("prune-exports", Times::daily_at(3, 30), prune_exports).without_overlap())
+///         .add(Entry::dispatch("remind-guests", Times::hourly_at(0), || RemindGuests {}).when(is_open)))
+/// }
+/// ```
+///
+/// `Scheduler::open` takes it.
+pub struct Schedule {
+    pub(crate) entries: Vec<Entry>,
+    pub(crate) zone: TimeZone,
+}
+
+impl Schedule {
+    /// A schedule without entries, in UTC.
+    #[unconfined]
+    pub fn new() -> Schedule {
+        Schedule { entries: Vec::new(), zone: TimeZone::utc() }
+    }
+
+    /// The times of every entry that names no zone itself are those of a clock in this one.
+    pub fn in_zone(mut self, zone: TimeZone) -> Schedule {
+        self.zone = zone;
+        self
+    }
+
+    /// Adds an entry.
+    #[unconfined]
+    pub fn add(mut self, entry: Entry) -> Schedule {
+        self.entries.push(entry);
+        self
+    }
+}
+
+impl Default for Schedule {
+    #[unconfined]
+    fn default() -> Schedule {
+        Schedule::new()
+    }
+}

@@ -1,9 +1,9 @@
 # @rattlebell/rattlevel_queue
 
-Work in the background for the web framework rattlevel: jobs that outlive the request that asked for them, and the
-worker that runs them. A job is a value that a store keeps until a worker hands it to a function of the application. The
-store is a trait: one over the database comes with the package, and so do one in memory for tests and one that runs each
-job at once.
+Work in the background for the web framework rattlevel: jobs that outlive the request that asked for them, the worker
+that runs them, and a schedule of what is to happen at set times. A job is a value that a store keeps until a worker
+hands it to a function of the application. The store is a trait: one over the database comes with the package, and so do
+one in memory for tests and one that runs each job at once.
 
 Built without proofs so far: its functions are partial, so a `#[total]` caller cannot call them yet. Under 0.x a minor
 version may break the API.
@@ -263,6 +263,54 @@ where the job comes again after an error, and `Error` where it failed.
 `QueueSettings::max_payload`, and its nesting, 64 deep, before a job is made of it. A row that does not read is a failed
 job and holds up no other.
 
+## The schedule
+
+What an application does at set times stands in one list:
+
+```rust
+fn schedule() -> Result<Schedule> {
+    Ok(Schedule::new()
+        .in_zone(time_zone("Europe/Berlin")?)
+        .add(Entry::call("prune-exports", Times::daily_at(3, 30), prune_exports).without_overlap().on_one_server())
+        .add(Entry::dispatch("weekly-report", Times::weekly_on(Weekday::Monday, 8, 0), || SendReport {}))
+        .add(Entry::call("refresh-rates", Times::cron("*/10 8-18 * * mon-fri"), refresh_rates).when(is_open)))
+}
+
+async fn open_scheduler(queue: Queue, caller: Caller, handle: Handle, log: Log) -> Result<Scheduler> {
+    Scheduler::open(schedule()?, queue, caller, handle, log)
+}
+
+application
+    .services(services.single(open_scheduler))
+    .commands(commands.join(schedule()?.commands()))
+    .on_start(schedule_beside_server) // or the command `schedule:work` in a process of its own
+```
+
+- **An entry calls a function** with services, as a hook of the application does, in the process of the scheduler. Or it
+  **dispatches a job**, which is the better way for what takes long or must not be lost: a call that fails is a line of
+  the log, and comes again at its next time alone.
+- **Times** are an expression of cron, or a word that builds one: `every_minutes`, `every_hours`, `hourly_at`, `daily_at`,
+  `weekly_on`, `monthly_on`. They are those of a clock on the wall in the zone of the entry, or of the schedule, or in
+  UTC. Where that clock is set forward or back, `daily_at(2, 30)` comes once on that day too, and `every_minutes(10)` as
+  often as the clock shows it.
+- **`time_zone(name)` reads the database of the system.** An image of a container often has none, and gets it by the
+  package `tzdata`.
+- **`when(condition)`** asks an async function with services each time. Of several each has to hold.
+- **`without_overlap()`** leaves a time out while the run before still goes on. The scheduler does not see the end of a
+  job, so on a dispatch it is a fault of the start, and the handler of that job runs its work under `Locks::run`.
+- **With several servers** each of them runs a call, unless it is `on_one_server()`. A dispatch gives one job for each
+  time by itself. `without_overlap` and `on_one_server` rest on the service `Locks` of `rattlevel_app`, whose store the
+  servers have to share.
+- **A time that is missed does not come later.** Where no scheduler runs at 3:30, nothing runs that day. One that was
+  held up runs the last time it slept through as soon as it goes on, where no other server has run that already. What
+  has to happen after all is a job.
+- `Scheduler::open` tells every `QueueFault` at once: an expression that does not read, a time that never comes such as
+  the 30th of February, steps such as `every_minutes(7)`, which would end each hour with a shorter one, and two entries
+  of one name.
+
+`schedule:work` runs the schedule until the process is told to stop, and `schedule:list` shows each entry with its next
+time in its zone. At the stop no entry begins, and those that run have half a minute.
+
 ## In a test
 
 ```rust
@@ -285,6 +333,14 @@ assert_eq!(worker.run_until_empty().await?.done(), 1);
 - `AtOnceQueue` runs each job within its dispatch, for an application in development without a worker. It makes one
   attempt, whose error is that of the dispatch. It keeps no job, so one that is dispatched again with its id runs again.
 - In a transaction of a test, `queue.with(&database)` over a `DatabaseQueue` leaves nothing behind either.
+- `scheduler.run_due(before)` runs what was due since a time, one entry after the other, by the `TestClock` of the queue
+  too, and gives the names of those that ran:
+
+  ```rust
+  let before = clock.now();
+  clock.move_by(Duration::from_secs(86_400));
+  assert_eq!(scheduler.run_due(before).await?, ["prune-exports"]);
+  ```
 
 ## For the packages built on it
 
@@ -330,9 +386,9 @@ Jobs::new().on(send_invoice).join(rattlevel_mail::jobs())
 - `wait` is a pause unless a store knows better, such as by a list of Redis that wakes who waits.
 - A payload in a store may come from anybody: `ClaimOrder::max_payload` says how much of one to give.
 
-`Queue`, `QueueSettings`, `Jobs`, `JobHandler`, `Queued`, `Worker`, `Dispatch`, the stores, and `TestClock` hold
-closures, connections, an error, or what a test changes, so they are no values and have neither a comparison nor a
-`Debug`. The `Debug` of `NewJob` and `ClaimedJob` shows the payload, so neither belongs into a log.
+`Queue`, `QueueSettings`, `Jobs`, `JobHandler`, `Queued`, `Worker`, `Dispatch`, `Schedule`, `Entry`, `Scheduler`, the
+stores, and `TestClock` hold closures, connections, an error, or what a test changes, so they are no values and have
+neither a comparison nor a `Debug`. The `Debug` of `NewJob` and `ClaimedJob` shows the payload, so neither belongs into a log.
 
 ## The tables
 
@@ -351,8 +407,7 @@ works on every dialect of `rattlevel_query`:
 ## Not here
 
 - No store over Redis: it comes with `rattlevel_redis`.
-- No chain, no batch, and no middleware yet, and neither the schedule nor the workflows: they come next into this
-  package.
+- No chain, no batch, no middleware, and no workflows yet: they come next into this package.
 - No list of the jobs that are done, no metrics, no command that shows how much waits, and no events of the queue.
 - No jitter in the pauses, and no job that puts off what was dispatched before it.
 - No order: a queue begins the jobs that are due first first, and runs several at a time.
