@@ -6,14 +6,13 @@ use std::future::Future;
 use std::sync::Arc;
 
 use beasync::{join_all, Handle};
-use rattlebell__net_async::Connector;
 use rattlebell__rattlevel_app::{SpanKind, Tracer};
 use rattlebell__rattlevel_http::{Error, Faults, Result};
-use rattlebell__redis_async::commands::ping;
-use rattlebell__redis_async::{Client, Error as RedisError, Request};
+use rattlebell__redis::commands::ping;
+use rattlebell__redis_async::{Client, Error as RedisError, FromReply, Reply, Request};
 
 use crate::config::{ConnectionConfig, RedisConfig, DEFAULT};
-use crate::connector::SharedConnector;
+use crate::connector::{AnswerFuture, RedisConnector, SharedConnector};
 use crate::fault::RedisFault;
 
 /// What the spans have as their target.
@@ -24,22 +23,24 @@ const TARGET: &str = "redis";
 ///
 /// ```
 /// sockets!(Listening, Stream);
-/// beasync_connector!(RedisConnector, Stream);
+/// redis_connector!(Connecting, Stream);
 ///
 /// async fn open_redis(handle: Handle, config: AppConfig, tracer: Tracer) -> Result<Redis> {
-///     Ok(Redis::open(&handle, RedisConnector, &config.redis, tracer).await?)
+///     Ok(Redis::open(&handle, Connecting, &config.redis, tracer).await?)
 /// }
 ///
 /// let services = Services::new().value(config).single(open_redis);
 /// Application::new(router).services(services).on_stop(Redis::close)
 /// ```
 ///
-/// Every command goes by the client, with the prefix and the span of this package around it:
+/// A program sends every command by the client, with the prefix and the span of this package around it:
 ///
 /// ```
 /// let key = redis.key("recent");
 /// let recent: Vec<String> = redis.traced("LRANGE", redis.client().run(lrange(&key, 0, 9))).await?;
 /// ```
+///
+/// A library sends it by `run`, since the verified build refuses one that awaits a call of the client.
 ///
 /// A clone is cheap and names the same connection. Commands that block, transactions, and `watch` take a connection of
 /// the pool of the client, and a subscriber has its own, so none of them holds up what the others share.
@@ -56,16 +57,18 @@ struct Connection {
     name: String,
     prefix: String,
     client: Client,
+    /// `RedisConnector::run` of the connector of the program.
+    run: for<'a> fn(&'a Client, Request<Reply>) -> AnswerFuture<'a>,
 }
 
 impl Redis {
     /// Opens every connection of the config side by side, and gives the default one. Before any opens, the names are
     /// judged. Each `Err` tells every fault at once, by the name of its connection and never with a password.
     ///
-    /// The connector is what `beasync_connector!` declares in the program. The tasks of the clients run on the runtime
-    /// of the handle.
+    /// The connector is what `redis_connector!` declares in the program. The tasks of the clients run on the runtime of
+    /// the handle.
     #[unconfined]
-    pub async fn open<C: Connector>(
+    pub async fn open<C: RedisConnector>(
         handle: &Handle,
         connector: C,
         config: &RedisConfig,
@@ -75,7 +78,7 @@ impl Redis {
         let connector = Arc::new(connector);
         let connect = |name: &str, connection: &ConnectionConfig| {
             let client = Client::new(handle, SharedConnector::new(&connector), connection.settings.clone());
-            Arc::new(Connection { name: name.to_string(), prefix: connection.prefix.clone(), client })
+            Arc::new(Connection { name: name.to_string(), prefix: connection.prefix.clone(), client, run: C::run })
         };
         let default = connect(DEFAULT, &config.default);
         let mut all = vec![default.clone()];
@@ -123,6 +126,19 @@ impl Redis {
         outcome
     }
 
+    /// The answer to the request, read as a `T`, in a span under the name of the command, as `traced` makes it. It is
+    /// the way of a library, whose calls of the client the verified build refuses, and serves a program as well. The
+    /// request takes a command of `rattlebell__redis`, or a script:
+    ///
+    /// ```
+    /// let request = Request::new(rpush(&redis.key("jobs"), &[job]));
+    /// let length: u64 = redis.run("RPUSH", request).await?;
+    /// ```
+    #[unconfined]
+    pub async fn run<T: FromReply>(&self, name: &'static str, request: Request<Reply>) -> Result<T, RedisError> {
+        self.traced(name, self.answer(request)).await
+    }
+
     /// The same connection with the spans of the tracer, such as that of a request, below whose span they lie then.
     #[unconfined]
     pub fn within(&self, tracer: &Tracer) -> Redis {
@@ -144,9 +160,18 @@ impl Redis {
 
     /// The answer to the request, in its span. The `Err` names the connection, and holds no key and no value.
     #[unconfined]
-    pub(crate) async fn ask<T>(&self, name: &'static str, request: Request<T>) -> Result<T> {
-        let answer = self.traced(name, self.client().run(request)).await;
+    pub(crate) async fn ask<T: FromReply>(&self, name: &'static str, request: Request<Reply>) -> Result<T> {
+        let answer = self.run(name, request).await;
         answer.map_err(|error| Error::internal(&format!("the Redis connection `{}`: {}", self.name(), error)))
+    }
+
+    /// The answer to the request, without a span. It is no block in `run`, since the verified build refuses a library
+    /// that awaits a function which hands a block of its own on.
+    #[unconfined]
+    async fn answer<T: FromReply>(&self, request: Request<Reply>) -> Result<T, RedisError> {
+        let connection = &self.connection;
+        let reply = (connection.run)(&connection.client, request).await?;
+        T::from_reply(reply).map_err(|error| RedisError::Answer(error.into()))
     }
 
     #[unconfined]
@@ -157,7 +182,7 @@ impl Redis {
     /// Asks the server for any answer, which opens the connection.
     #[unconfined]
     async fn ask_for_answer(self) -> Result<(), RedisFault> {
-        match self.traced("PING", self.client().run(ping())).await {
+        match self.run::<Reply>("PING", Request::new(ping())).await {
             Ok(_) => Ok(()),
             Err(error) => Err(RedisFault::Unopened { name: self.name().to_string(), error }),
         }
