@@ -12,6 +12,7 @@ use crate::error::DatabaseError;
 use crate::models::model::change::{with_key, RowChange, Write};
 use crate::models::model::Model;
 use crate::models::moment::Moment;
+use crate::transaction::Transaction;
 
 /// Writes the change, and gives the row as it is stored: `None` where the row is gone, and behind a delete. Where the
 /// row comes back by a second statement, a transaction makes both one write.
@@ -38,12 +39,23 @@ pub(crate) async fn create_row<M: Model>(database: &Database, row: Vec<Assignmen
     Ok(change_row(database, RowChange::Create(row)).await?.ok_or(DatabaseError::NoRow(M::type_name()))?)
 }
 
-/// What became of a row that another request may have inserted at the same time.
-pub(crate) enum Insertion<M> {
-    /// It is inserted, and stored like this.
-    Done(M),
-    /// A unique index has its value already. This is what the server said.
+/// What became of rows that another request may have inserted at the same time.
+pub(crate) enum Insertion<T> {
+    /// They are inserted, and this is what the write gives.
+    Done(T),
+    /// A unique index has a value already, and nothing is written. This is what the server said.
     Taken(Error),
+}
+
+/// Ends the transaction by the outcome of what ran in it, and tells the violation of a unique index from every other
+/// error.
+#[unconfined]
+pub(crate) async fn end_insertion<T>(transaction: Transaction, outcome: HttpResult<T>) -> HttpResult<Insertion<T>> {
+    let is_taken = outcome.is_err() && transaction.failure() == Some(FailureKind::UniqueViolation);
+    match transaction.end_by(outcome).await {
+        Err(violation) if is_taken => Ok(Insertion::Taken(violation)),
+        ended => Ok(Insertion::Done(ended?)),
+    }
 }
 
 /// Inserts the row in a transaction of its own, a savepoint within another one: PostgreSQL takes no statement more in a
@@ -57,11 +69,7 @@ pub(crate) async fn create_unless_taken<M: Model>(
     let transaction = database.begin().await?;
     let outcome =
         run_write(&transaction, write).await.and_then(|row| row.ok_or(DatabaseError::NoRow(M::type_name())));
-    let is_taken = matches!(&outcome, Err(error) if error.kind() == Some(FailureKind::UniqueViolation));
-    match transaction.end_by(outcome.map_err(Error::from)).await {
-        Err(violation) if is_taken => Ok(Insertion::Taken(violation)),
-        ended => Ok(Insertion::Done(ended?)),
-    }
+    end_insertion(transaction, outcome.map_err(Error::from)).await
 }
 
 /// The row with the key as it is stored now, whatever the scopes of the model say.

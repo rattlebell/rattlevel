@@ -618,8 +618,13 @@ Post::tags().attach_with(&database, &post, [(news, PostTag::position().set(1))])
   keys they attached, detached, and updated.
 - `attach_with` and `sync_with` write columns of the table between too, and change a link that is there only where a
   value differs.
-- Each locks the row of the parent first, so that two calls at once do not link one pair twice. **A unique index over
-  both columns belongs on the table all the same**, for whatever else writes there.
+- **A unique index over both columns belongs on the table.** Each call locks the row of its parent first, so calls from
+  one side wait for one another. Two from both sides, a post that gets a tag and the tag that gets the post, lock
+  different rows, and the index is what holds the pair: the later call finds the link of the other one. Without the
+  index the pair can stand twice. Within a transaction at repeatable read the later call cannot see that link, and gives
+  the violation as its error, as `first_or_create` does.
+- On MySQL and MariaDB a foreign key locks the rows it names too, so two calls from both sides can end in a deadlock.
+  `retry_transaction` calls anew after one.
 - **A key from a request is not looked up.** A foreign key refuses one that is no row, but knows no scope. So read the
   keys by `Tag::find_many` first where a client may not see every tag.
 - A relationship that `filter` or `limit` narrowed writes no links, and says so by an error: whether a link that it does
