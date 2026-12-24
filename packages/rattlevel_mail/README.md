@@ -257,15 +257,22 @@ assert_eq!(sent.with_text("Look around").count(), 1);
 
 ## What an application has to know
 
+- **A panic ends the process**, with every request in it. A `Mailable` runs within the request that sends it, and so does
+  a `Transport` of your own: neither calls `unwrap` on what a request brought or takes an index without a check.
 - **A provider that took a mail has not delivered it.** What comes later, such as a bounce, it tells by its own ways.
 - A header in ASCII goes out as it is, so a text such as `=?utf-8?…?=` in one is read as an encoded word.
 - `Resend` needs a recipient in `to`. A mail with a body the provider makes, such as a `ResendTemplate`, is one that no
   other transport can send, so a failover to another provider does not help it.
 - `Attachment::read` takes a path the application chose. One that a request brought leads to any file of the machine.
 - What an upload holds nobody compared with its name.
+- The `Debug` of an `Address`, an `Attachment`, a `Message`, and an `Email` shows nothing personal, so a test compares
+  values and prints none. `AwsCredentials`, `ContainerEndpoint`, and `MailConfig` hold secrets, so they have no
+  comparison, and the first two have no `Debug` either. The types that hold a client, a log, a transport, or parsed
+  templates, such as `Mailer`, `Outbox`, and `MailTemplates`, are no values, so they have neither.
 
 ## Not here
 
+- No send in the background yet, which takes a task that the application waits for at its end.
 - No SMTP: a transport over it is a package of its own, over the trait above.
 - No attachment from an address on the network, since a URL that came with a request would reach what lies within.
 - No address beyond ASCII and no conversion to `xn--`, since no published package holds it.
