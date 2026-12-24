@@ -10,3 +10,4 @@ What changed for a user of `rattlebell__rattlevel_query` in each release, the ne
 - add the schema builder (#13)
 - tell what the runner of a statement asks, and drop everything in a schema (#26)
 - write a struct as a row, read an assignment, and hold a ULID (#56)
+- compare a text of a column by its bytes (#57)
