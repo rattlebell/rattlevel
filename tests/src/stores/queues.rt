@@ -1,0 +1,394 @@
+//! What `QueueStore` promises, held through the store itself. A store takes the time as an argument, so no case waits.
+
+use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use rattlebell__datetime::DateTime;
+use rattlebell__rattlevel_query::Uuid;
+use rattlebell__rattlevel_queue::{
+    Claim, ClaimOrder, ClaimToken, ClaimedJob, Counts, End, FailedJob, JobId, JobKey, KeyLife, NewJob, Pushed,
+    QueueStore, UniqueKey,
+};
+
+/// Holds the store to each promise of `QueueStore`. It has no failed job before, and afterwards it holds nothing of the
+/// cases but keys that are held for a time. So it can be held again, and beside other jobs.
+pub async fn hold_queue_store(store: Arc<dyn QueueStore>) {
+    let bench = Bench::new(store);
+    nothing(&bench).await;
+    claimed_in_order(&bench).await;
+    kept_as_it_is(&bench).await;
+    pushed_again(&bench).await;
+    too_large(&bench).await;
+    leased(&bench).await;
+    comes_later(&bench).await;
+    failed(&bench).await;
+    run_again(&bench).await;
+    forgotten(&bench).await;
+    held_until_over(&bench).await;
+    held_for_a_time(&bench).await;
+    key_of_a_failed_job(&bench).await;
+}
+
+/// The store, with names that no run before had.
+struct Bench {
+    store: Arc<dyn QueueStore>,
+    run: u64,
+}
+
+impl Bench {
+    fn new(store: Arc<dyn QueueStore>) -> Bench {
+        let since = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+        Bench { store, run: u64::try_from(since.as_micros()).unwrap() }
+    }
+
+    /// The id with the number, which sorts by it.
+    fn id(&self, number: u8) -> JobId {
+        let [a, b, c, d, e, f, g, h] = self.run.to_be_bytes();
+        JobId::from_uuid(Uuid::from_bytes([a, b, c, d, e, f, g, h, 0, 0, 0, 0, 0, 0, 0, number]))
+    }
+
+    /// The name of the queue of a case.
+    fn queue(&self, case: &str) -> String {
+        format!("{}-{}", case, self.run)
+    }
+
+    fn key(&self, text: &str) -> JobKey {
+        JobKey::of("greet", &format!("{} {}", text, self.run))
+    }
+
+    /// A job that is due from the start on.
+    fn job(&self, number: u8, case: &str) -> NewJob {
+        NewJob {
+            id: self.id(number),
+            name: String::from("greet"),
+            queue: self.queue(case),
+            payload: format!("{{\"guest\":{}}}", number),
+            due_at: at(0),
+            dispatched_at: at(0),
+            unique: None,
+        }
+    }
+
+    fn unique_job(&self, number: u8, case: &str, life: KeyLife) -> NewJob {
+        NewJob { unique: Some(UniqueKey { key: self.key(case), life }), ..self.job(number, case) }
+    }
+
+    async fn push(&self, jobs: &[NewJob], seconds: i64) -> Vec<Pushed> {
+        self.store.push(jobs, at(seconds)).await.unwrap()
+    }
+
+    /// Claims as the worker does whose token has the number, with a lease of ten seconds.
+    async fn claim(&self, case: &str, limit: u32, token: u8, seconds: i64) -> Vec<ClaimedJob> {
+        let queue = self.queue(case);
+        let order = ClaimOrder { queue, limit, lease_end: at(seconds + 10), token: token_of(token), max_payload: 1_000 };
+        self.store.claim(&order, at(seconds)).await.unwrap()
+    }
+
+    /// Claims the one job that is due.
+    async fn claim_one(&self, case: &str, token: u8, seconds: i64) -> ClaimedJob {
+        let mut claimed = self.claim(case, 10, token, seconds).await;
+        assert_eq!(claimed.len(), 1, "the jobs that are due in {}", case);
+        claimed.pop().unwrap()
+    }
+
+    async fn is_empty(&self, case: &str, seconds: i64) -> bool {
+        self.claim(case, 1, 200, seconds).await.is_empty()
+    }
+
+    async fn finish(&self, claim: Claim, end: End, seconds: i64) -> bool {
+        self.store.finish(claim, &end, at(seconds)).await.unwrap()
+    }
+
+    /// Claims the one job that is due, and ends it.
+    async fn end_one(&self, case: &str, token: u8, end: End, seconds: i64) {
+        let claimed = self.claim_one(case, token, seconds).await;
+        assert!(self.finish(claimed.claim, end, seconds).await);
+    }
+
+    async fn failed(&self, before: Option<JobId>, limit: u32) -> Vec<FailedJob> {
+        self.store.failed(before, limit).await.unwrap()
+    }
+
+    async fn retry(&self, ids: &[JobId], seconds: i64) -> u64 {
+        self.store.retry(ids, at(seconds)).await.unwrap()
+    }
+
+    async fn forget(&self, ids: &[JobId]) -> u64 {
+        self.store.forget(ids).await.unwrap()
+    }
+}
+
+/// The time so many seconds after the start of a case, with a fraction as fine as a store has to keep.
+fn at(seconds: i64) -> DateTime {
+    DateTime::from_unix(1_800_000_000 + seconds, 123_456_000).unwrap()
+}
+
+fn token_of(number: u8) -> ClaimToken {
+    ClaimToken::from_uuid(Uuid::from_bytes([number; 16]))
+}
+
+fn counts(attempts: u32, errors: u32) -> Counts {
+    Counts { attempts, errors }
+}
+
+fn fail(text: &str) -> End {
+    End::Failed { counts: counts(1, 1), error: text.to_string() }
+}
+
+fn ids_of(claimed: &[ClaimedJob]) -> Vec<JobId> {
+    claimed.iter().map(|job| job.claim.id).collect()
+}
+
+async fn nothing(bench: &Bench) {
+    assert_eq!(bench.push(&[], 0).await, []);
+    assert!(bench.is_empty("nothing", 0).await);
+    assert_eq!(bench.failed(None, 10).await, []);
+    assert_eq!(bench.retry(&[], 0).await, 0);
+    assert_eq!(bench.forget(&[]).await, 0);
+    let claim = Claim { id: bench.id(1), token: token_of(1) };
+    assert_eq!(bench.finish(claim, End::Done, 0).await, false);
+    assert_eq!(bench.store.extend(claim, at(9)).await.unwrap(), false);
+}
+
+/// Those due first come first, of these the one of the lower id, and none before its time or of another queue.
+async fn claimed_in_order(bench: &Bench) {
+    let soon = |number: u8, seconds: i64| NewJob { due_at: at(seconds), ..bench.job(number, "order") };
+    let jobs = [soon(1, 3), soon(2, 1), soon(3, 1), soon(4, 5), bench.job(5, "other")];
+    assert_eq!(bench.push(&jobs, 0).await, [Pushed::Written; 5]);
+
+    assert!(bench.is_empty("order", 0).await);
+    assert_eq!(bench.claim("order", 0, 1, 4).await, []);
+    let first = bench.claim("order", 2, 1, 4).await;
+    assert_eq!(ids_of(&first), [bench.id(2), bench.id(3)]);
+    let second = bench.claim("order", 2, 2, 4).await;
+    assert_eq!(ids_of(&second), [bench.id(1)]);
+    // A job is due at its time, not only after it.
+    let third = bench.claim("order", 2, 3, 5).await;
+    assert_eq!(ids_of(&third), [bench.id(4)]);
+
+    for claimed in first.iter().chain(&second).chain(&third) {
+        assert!(bench.finish(claimed.claim, End::Done, 5).await);
+        assert_eq!(bench.finish(claimed.claim, End::Done, 5).await, false);
+    }
+    bench.end_one("other", 1, End::Done, 0).await;
+    assert!(bench.is_empty("order", 1_000).await);
+}
+
+async fn kept_as_it_is(bench: &Bench) {
+    let payload = String::from("{\"text\":\"it's 100% \\\"é\\\" \\\\ \\u0000 ? $1 🦀\"}");
+    let job = NewJob { payload: payload.clone(), dispatched_at: at(-7), ..bench.job(1, "whole") };
+    bench.push(&[job], 0).await;
+    let claimed = bench.claim_one("whole", 1, 0).await;
+    let expected = ClaimedJob {
+        claim: Claim { id: bench.id(1), token: token_of(1) },
+        name: String::from("greet"),
+        queue: bench.queue("whole"),
+        payload: Some(payload),
+        counts: counts(1, 0),
+        dispatched_at: at(-7),
+    };
+    assert_eq!(claimed, expected);
+    assert!(bench.finish(claimed.claim, End::Done, 0).await);
+}
+
+/// A push whose answer was lost comes again, and changes nothing, wherever its jobs are by then.
+async fn pushed_again(bench: &Bench) {
+    let jobs = [bench.job(1, "again"), bench.unique_job(2, "again", KeyLife::Until(at(100)))];
+    assert_eq!(bench.push(&jobs, 0).await, [Pushed::Written; 2]);
+    assert_eq!(bench.push(&jobs, 0).await, [Pushed::Written; 2]);
+    let claimed = bench.claim("again", 10, 1, 0).await;
+    assert_eq!(ids_of(&claimed), [bench.id(1), bench.id(2)]);
+    assert_eq!(bench.push(&jobs, 1).await, [Pushed::Written; 2]);
+    assert!(bench.is_empty("again", 1).await);
+    for claimed in claimed {
+        assert!(bench.finish(claimed.claim, End::Done, 1).await);
+    }
+    // The key tells of its job, also once that is done.
+    assert_eq!(bench.push(&jobs[1..], 1).await, [Pushed::Written]);
+    assert!(bench.is_empty("again", 1).await);
+}
+
+/// The size counts in bytes. A job past it is told without its payload, so that it can be ended.
+async fn too_large(bench: &Bench) {
+    let fits = NewJob { payload: format!("\"{}\"", "é".repeat(499)), ..bench.job(1, "large") };
+    let is_over = NewJob { payload: format!("\"{}x\"", "é".repeat(499)), ..bench.job(2, "large") };
+    bench.push(&[fits.clone(), is_over], 0).await;
+    let claimed = bench.claim("large", 10, 1, 0).await;
+    let payloads: Vec<Option<String>> = claimed.iter().map(|job| job.payload.clone()).collect();
+    assert_eq!(payloads, [Some(fits.payload), None]);
+    for claimed in claimed {
+        assert!(bench.finish(claimed.claim, End::Done, 0).await);
+    }
+}
+
+/// A job belongs to its worker until another one has it, which can be once the lease is over.
+async fn leased(bench: &Bench) {
+    bench.push(&[bench.job(1, "lease")], 0).await;
+    let first = bench.claim_one("lease", 1, 0).await.claim;
+    assert!(bench.is_empty("lease", 9).await);
+    assert!(bench.store.extend(first, at(20)).await.unwrap());
+    assert!(bench.is_empty("lease", 19).await);
+    // Nobody has it yet, so it is still that of the first one.
+    assert!(bench.store.extend(first, at(30)).await.unwrap());
+
+    let second = bench.claim_one("lease", 2, 30).await;
+    assert_eq!(second.counts, counts(2, 0));
+    assert_eq!(bench.store.extend(first, at(90)).await.unwrap(), false);
+    assert_eq!(bench.finish(first, End::Done, 31).await, false);
+    assert_eq!(bench.finish(first, fail("late"), 31).await, false);
+    assert!(bench.is_empty("lease", 39).await);
+    assert!(bench.finish(second.claim, End::Done, 31).await);
+    assert!(bench.is_empty("lease", 1_000).await);
+}
+
+/// The counts of a job that comes again are those that its worker told, and not what the store counted.
+async fn comes_later(bench: &Bench) {
+    bench.push(&[bench.job(1, "later")], 0).await;
+    let claimed = bench.claim_one("later", 1, 0).await.claim;
+    let error = Some(String::from("the mail server is away"));
+    assert!(bench.finish(claimed, End::Later { due_at: at(50), counts: counts(4, 2), error }, 1).await);
+    assert_eq!(bench.store.extend(claimed, at(90)).await.unwrap(), false);
+    assert_eq!(bench.finish(claimed, End::Done, 1).await, false);
+    assert!(bench.is_empty("later", 49).await);
+    assert_eq!(bench.failed(None, 10).await, []);
+
+    let claimed = bench.claim_one("later", 1, 50).await;
+    assert_eq!((claimed.counts, claimed.dispatched_at), (counts(5, 2), at(0)));
+    let end = End::Later { due_at: at(51), counts: counts(0, 0), error: None };
+    assert!(bench.finish(claimed.claim, end, 50).await);
+    let claimed = bench.claim_one("later", 1, 51).await;
+    assert_eq!(claimed.counts, counts(1, 0));
+    assert!(bench.finish(claimed.claim, End::Done, 51).await);
+}
+
+async fn failed(bench: &Bench) {
+    let jobs = [bench.job(1, "failed"), bench.job(2, "failed"), bench.job(3, "failed"), bench.job(4, "failed")];
+    bench.push(&jobs, 0).await;
+    for claimed in bench.claim("failed", 3, 1, 0).await {
+        let error = format!("it's \"{}\"", claimed.claim.id);
+        assert!(bench.finish(claimed.claim, End::Failed { counts: counts(3, 2), error }, 7).await);
+        assert_eq!(bench.finish(claimed.claim, End::Done, 7).await, false);
+    }
+    // The last one still waits.
+    assert_eq!(ids_of(&bench.claim("failed", 10, 1, 1_000).await), [bench.id(4)]);
+
+    let all = bench.failed(None, 10).await;
+    assert_eq!(all.iter().map(|job| job.id).collect::<Vec<_>>(), [bench.id(3), bench.id(2), bench.id(1)]);
+    let expected = FailedJob {
+        id: bench.id(3),
+        name: String::from("greet"),
+        queue: bench.queue("failed"),
+        counts: counts(3, 2),
+        error: format!("it's \"{}\"", bench.id(3)),
+        dispatched_at: at(0),
+        failed_at: at(7),
+    };
+    assert_eq!(all[0], expected);
+    assert_eq!(bench.failed(None, 2).await, all[..2]);
+    assert_eq!(bench.failed(Some(bench.id(3)), 1).await, all[1..2]);
+    assert_eq!(bench.failed(Some(bench.id(1)), 10).await, []);
+    assert_eq!(bench.failed(None, 0).await, []);
+
+    assert_eq!(bench.forget(&[bench.id(1), bench.id(2), bench.id(3), bench.id(4)]).await, 3);
+    assert_eq!(bench.failed(None, 10).await, []);
+    bench.end_one("failed", 2, End::Done, 2_000).await;
+}
+
+/// A failed job that is run again is as new.
+async fn run_again(bench: &Bench) {
+    bench.push(&[bench.job(1, "retried"), bench.job(2, "retried")], 0).await;
+    let claimed = bench.claim("retried", 1, 1, 0).await;
+    assert!(bench.finish(claimed[0].claim, fail("away"), 0).await);
+
+    // The second one waits, and nobody knows the third one.
+    let ids = [bench.id(1), bench.id(2), bench.id(3)];
+    assert_eq!(bench.retry(&ids, 60).await, 1);
+    assert_eq!(bench.retry(&ids, 60).await, 0);
+    assert_eq!(bench.failed(None, 10).await, []);
+    let claimed = bench.claim("retried", 10, 2, 60).await;
+    assert_eq!(ids_of(&claimed), [bench.id(2), bench.id(1)]);
+    assert_eq!((claimed[1].counts, claimed[1].dispatched_at), (counts(1, 0), at(60)));
+    assert_eq!(claimed[1].payload, Some(bench.job(1, "retried").payload));
+    // Not one that runs either.
+    assert_eq!(bench.retry(&ids, 61).await, 0);
+    for claimed in claimed {
+        assert!(bench.finish(claimed.claim, End::Done, 61).await);
+    }
+}
+
+async fn forgotten(bench: &Bench) {
+    bench.push(&[bench.job(1, "forgotten"), bench.job(2, "forgotten")], 0).await;
+    let claimed = bench.claim("forgotten", 1, 1, 0).await;
+    assert_eq!(bench.forget(&[bench.id(1), bench.id(2)]).await, 0);
+    assert!(bench.finish(claimed[0].claim, fail("away"), 0).await);
+    assert_eq!(bench.forget(&[bench.id(1), bench.id(1), bench.id(3)]).await, 1);
+    assert_eq!(bench.retry(&[bench.id(1)], 0).await, 0);
+    bench.end_one("forgotten", 1, End::Done, 0).await;
+}
+
+/// A key that a job holds until it is over is held while it waits, runs, and comes again.
+async fn held_until_over(bench: &Bench) {
+    let job = |number: u8| bench.unique_job(number, "over", KeyLife::UntilOver);
+    // The first one of a push holds it against the others.
+    let other = NewJob { unique: Some(UniqueKey { key: bench.key("else"), life: KeyLife::UntilOver }), ..job(3) };
+    let pushed = bench.push(&[job(1), job(2), other, bench.job(4, "over")], 0).await;
+    assert_eq!(pushed, [Pushed::Written, Pushed::KeyHeld, Pushed::Written, Pushed::Written]);
+    let claimed = bench.claim("over", 10, 1, 0).await;
+    assert_eq!(ids_of(&claimed), [bench.id(1), bench.id(3), bench.id(4)]);
+    assert_eq!(bench.push(&[job(5)], 0).await, [Pushed::KeyHeld]);
+    let later = End::Later { due_at: at(5), counts: counts(1, 0), error: None };
+    assert!(bench.finish(claimed[0].claim, later, 0).await);
+    assert_eq!(bench.push(&[job(5)], 0).await, [Pushed::KeyHeld]);
+
+    bench.end_one("over", 2, End::Done, 5).await;
+    assert_eq!(bench.push(&[job(5)], 5).await, [Pushed::Written]);
+    bench.end_one("over", 2, fail("away"), 5).await;
+    assert_eq!(bench.push(&[job(6)], 5).await, [Pushed::Written]);
+    bench.end_one("over", 2, End::Done, 5).await;
+
+    assert_eq!(bench.forget(&[bench.id(5)]).await, 1);
+    for claimed in &claimed[1..] {
+        assert!(bench.finish(claimed.claim, End::Done, 5).await);
+    }
+}
+
+/// A key that is held for a time is held until then, whatever becomes of its job.
+async fn held_for_a_time(bench: &Bench) {
+    let job = |number: u8, end: i64| bench.unique_job(number, "time", KeyLife::Until(at(end)));
+    assert_eq!(bench.push(&[job(1, 60)], 0).await, [Pushed::Written]);
+    bench.end_one("time", 1, End::Done, 0).await;
+    assert_eq!(bench.push(&[job(2, 90)], 59).await, [Pushed::KeyHeld]);
+    // Its job still waits when the time is over.
+    assert_eq!(bench.push(&[job(3, 90)], 60).await, [Pushed::Written]);
+    assert_eq!(bench.push(&[job(4, 120)], 90).await, [Pushed::Written]);
+    let claimed = bench.claim("time", 10, 1, 90).await;
+    assert_eq!(ids_of(&claimed), [bench.id(3), bench.id(4)]);
+    // The end of the one before takes nothing from the one that holds the key now.
+    for claimed in claimed {
+        assert!(bench.finish(claimed.claim, End::Done, 90).await);
+        assert_eq!(bench.push(&[job(5, 150)], 91).await, [Pushed::KeyHeld]);
+    }
+}
+
+/// A failed job that is run again takes its key again, unless another one has it.
+async fn key_of_a_failed_job(bench: &Bench) {
+    let job = |number: u8| bench.unique_job(number, "taken", KeyLife::UntilOver);
+    bench.push(&[job(1)], 0).await;
+    bench.end_one("taken", 1, fail("away"), 0).await;
+    bench.push(&[job(2)], 0).await;
+    assert_eq!(bench.retry(&[bench.id(1)], 1).await, 0);
+    assert_eq!(bench.failed(None, 10).await.len(), 1);
+    bench.end_one("taken", 1, End::Done, 1).await;
+
+    assert_eq!(bench.retry(&[bench.id(1)], 2).await, 1);
+    assert_eq!(bench.push(&[job(3)], 2).await, [Pushed::KeyHeld]);
+    bench.end_one("taken", 1, End::Done, 2).await;
+    assert_eq!(bench.push(&[job(3)], 2).await, [Pushed::Written]);
+    bench.end_one("taken", 1, End::Done, 2).await;
+
+    // One of a time holds it until then, also while it has failed, so it runs again without another look.
+    bench.push(&[bench.unique_job(4, "taken for a time", KeyLife::Until(at(60)))], 2).await;
+    bench.end_one("taken for a time", 1, fail("away"), 2).await;
+    assert_eq!(bench.retry(&[bench.id(4)], 3).await, 1);
+    bench.end_one("taken for a time", 1, End::Done, 3).await;
+}
