@@ -1,14 +1,13 @@
 //! `MailConfig`: which mailers the variables define, and what is wrong with them.
 
-use std::future::Future;
-
+use beasync::{block_on, Runtime};
 use rattlebell__rattlevel_app::{config, Env, FromEnv};
 use rattlebell__rattlevel_mail::rattlebell__http_client_async::{Client, Fake, Reply, Settings};
 use rattlebell__rattlevel_mail::{Brand, MailConfig, MailTemplates, Mailer, Outbox};
 
 use super::mailer::note;
 use super::support::address;
-use crate::support::{with_runtime, Output};
+use crate::support::Output;
 
 pub fn run() {
     defined_mailers();
@@ -36,15 +35,13 @@ fn faults(pairs: &[(&str, &str)]) -> String {
 }
 
 /// What `test` finds of the mailer that the variables describe, where every provider answers with a 500.
-fn with_mailer<F: Future, T: FnOnce(Mailer) -> F>(pairs: &[(&str, &str)], output: &Output, test: T) -> F::Output {
+fn with_mailer<T, F: FnOnce(&Mailer) -> T>(pairs: &[(&str, &str)], output: &Output, test: F) -> T {
     let config = read(pairs).unwrap();
     let log = output.logger().log();
-    with_runtime(|handle| async move {
-        let fake = Fake::new(|_| Reply::new(500));
-        let client = Client::fake(&handle, Settings::default(), &fake).unwrap();
-        let templates = MailTemplates::new(config.brand(), &[]).unwrap();
-        test(config.mailers(&client, &log, templates).build(&log).unwrap()).await
-    })
+    let runtime = Runtime::new().unwrap();
+    let client = Client::fake(runtime.handle(), Settings::default(), &Fake::new(|_| Reply::new(500))).unwrap();
+    let templates = MailTemplates::new(config.brand(), &[]).unwrap();
+    test(&config.mailers(&client, &log, templates).build(&log).unwrap())
 }
 
 fn defined_mailers() {
@@ -65,7 +62,7 @@ fn defined_mailers() {
         ),
     ];
     for (pairs, default, defined) in cases {
-        let found = with_mailer(pairs, &Output::new(), |mailer| async move {
+        let found = with_mailer(pairs, &Output::new(), |mailer| {
             let names = ["failover", "log", "resend", "ses"];
             let defined: Vec<&str> = names.into_iter().filter(|name| mailer.via(name).is_ok()).collect();
             (mailer.name().to_string(), defined)
@@ -78,9 +75,7 @@ fn defined_mailers() {
 fn default_mailer() {
     for environment in ["local", "testing", "staging"] {
         let output = Output::new();
-        with_mailer(&[("APP_ENV", environment)], &output, |mailer| async move {
-            mailer.send(&note("Hi")).await.unwrap();
-        });
+        with_mailer(&[("APP_ENV", environment)], &output, |mailer| block_on(mailer.send(&note("Hi")))).unwrap();
         let lines = output.lines();
         assert!(lines[0].contains("from=\"Shop <shop@example.com>\" subject=Hi"), "{:?}", lines);
     }
@@ -96,9 +91,7 @@ fn failover() {
         ("MAIL_FAILOVER", "resend,log"),
     ];
     let output = Output::new();
-    with_mailer(&pairs, &output, |mailer| async move {
-        mailer.send(&note("Hi")).await.unwrap();
-    });
+    with_mailer(&pairs, &output, |mailer| block_on(mailer.send(&note("Hi")))).unwrap();
     let lines = output.lines();
     assert!(lines[0].starts_with("WARN  mail: the mailer `resend` is passed over for `log`: "), "{:?}", lines);
     assert!(lines[1].starts_with("INFO  mail: a mail, written here and not sent"), "{:?}", lines);
@@ -107,14 +100,13 @@ fn failover() {
 /// A name that the package does not know is one that the application adds, and a fault of the build where it does not.
 fn own_mailers() {
     let config = read(&[("MAIL_MAILER", "failover"), ("MAIL_FAILOVER", "smtp,sesame")]).unwrap();
-    let faults = with_runtime(|handle| async move {
-        let client = Client::fake(&handle, Settings::default(), &Fake::new(|_| Reply::new(500))).unwrap();
-        let log = Output::new().logger().log();
-        let templates = MailTemplates::new(config.brand(), &[]).unwrap();
-        let mailers = || config.mailers(&client, &log, templates.clone()).with("smtp", Outbox::new());
-        assert_eq!(mailers().with("sesame", Outbox::new()).build(&log).unwrap().name(), "failover");
-        mailers().build(&log).err().unwrap().to_string()
-    });
+    let runtime = Runtime::new().unwrap();
+    let client = Client::fake(runtime.handle(), Settings::default(), &Fake::new(|_| Reply::new(500))).unwrap();
+    let log = Output::new().logger().log();
+    let templates = MailTemplates::new(config.brand(), &[]).unwrap();
+    let mailers = || config.mailers(&client, &log, templates.clone()).with("smtp", Outbox::new());
+    assert_eq!(mailers().with("sesame", Outbox::new()).build(&log).unwrap().name(), "failover");
+    let faults = mailers().build(&log).err().unwrap().to_string();
     assert_eq!(faults, "the failover `failover` names the mailer `sesame`, which nothing defines");
 }
 
@@ -137,7 +129,7 @@ fn credentials() {
     ];
     for source in sources {
         let pairs = [&[("AWS_REGION", "eu-central-1"), ("MAIL_MAILER", "ses")], source].concat();
-        let name = with_mailer(&pairs, &Output::new(), |mailer| async move { mailer.name().to_string() });
+        let name = with_mailer(&pairs, &Output::new(), |mailer| mailer.name().to_string());
         assert_eq!(name, "ses");
     }
     let mailer = ("MAIL_MAILER", "smtp");
@@ -159,7 +151,25 @@ fn each_fault() {
     let log_fault = |key: &str| format!("{}: {}", key, LOG_REASON);
     let empty_name = "MAIL_FAILOVER: a name between the commas is empty";
     let resend = ("MAIL_MAILER", "resend");
-    let cases: [(&[(&str, &str)], String); 11] = [
+    let ses = ("MAIL_MAILER", "ses");
+    let region = ("AWS_REGION", "eu-central-1");
+    let region_fault = "the region of SES is none, such as `eu-central-1` is one";
+    let host_fault = "no URL of a host that AWS gives credentials from";
+    let cases: [(&[(&str, &str)], String); 15] = [
+        (&[ses, ("AWS_REGION", "eu.example/")], format!("AWS_REGION: {}", region_fault)),
+        (
+            &[("MAIL_MAILER", "smtp"), ("AWS_DEFAULT_REGION", "-")],
+            format!("AWS_DEFAULT_REGION: {}", region_fault),
+        ),
+        (
+            &[ses, region, ("AWS_CONTAINER_CREDENTIALS_FULL_URI", "http://example.com/")],
+            format!("AWS_CONTAINER_CREDENTIALS_FULL_URI: {}", host_fault),
+        ),
+        // The path goes behind a host, and may not become a part of it.
+        (
+            &[ses, region, ("AWS_CONTAINER_CREDENTIALS_RELATIVE_URI", ".example.com/")],
+            format!("AWS_CONTAINER_CREDENTIALS_RELATIVE_URI: {}", host_fault),
+        ),
         (&[resend, ("MAIL_FROM", "")], "MAIL_FROM: not set\nRESEND_API_KEY: not set".to_string()),
         (&[resend], "RESEND_API_KEY: not set".to_string()),
         (&[resend, ("RESEND_API_KEY", "")], "RESEND_API_KEY: not set".to_string()),
