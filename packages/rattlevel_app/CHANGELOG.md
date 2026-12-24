@@ -13,4 +13,4 @@ What changed for a user of `rattlebell__rattlevel_app` in each release, the newe
 - add the rate limit (#22)
 - add events and their listeners (#24)
 - add the console (#29)
-- give on the stopwatch and the text of an error in a log to the packages built on it (#34)
+- write an error of the program into the log by `Log::with_error`, and a line behind one that broke off whole (#34)
