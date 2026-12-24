@@ -155,7 +155,7 @@ impl Session {
                 return Ok(visit);
             };
             let step = self.roll_back_step(depth);
-            if let Err(error) = visit.loan.step(caller, step).await {
+            if let Err(error) = visit.step(caller, step).await {
                 // Nobody knows any more what is open.
                 self.end();
                 return Err(error);
@@ -183,7 +183,7 @@ impl Session {
         } else {
             TransactionStep::Begin(options)
         };
-        visit.loan.step(caller, step).await?;
+        visit.step(caller, step).await?;
         let mut state = self.state();
         // One further out was dropped in the meantime, whose rollback takes this one with it.
         if state.open.len() + 1 != depth {
@@ -205,12 +205,9 @@ impl Session {
         let depth = visit.open_count;
         let step =
             if self.is_savepoint(depth) { TransactionStep::Release(depth) } else { TransactionStep::Commit };
-        let outcome = visit.loan.step(caller, step).await;
-        let mut state = self.state();
-        state.keep_failure(outcome.as_ref().err());
-        outcome?;
+        visit.step(caller, step).await?;
         // It is gone where one further out was dropped in the meantime.
-        state.close_innermost(transaction).ok_or(DatabaseError::Ended)
+        self.state().close_innermost(transaction).ok_or(DatabaseError::Ended)
     }
 
     /// Rolls the transaction back, and those within it.
@@ -448,7 +445,7 @@ impl Visit {
         let is_ground = self.home.as_ref().is_some_and(|home| home.is_ground);
         if is_ground && fails_whole(caller.connection.dialect) {
             let depth = self.open_count + 1;
-            self.loan.step(caller, TransactionStep::Savepoint(depth)).await?;
+            self.step(caller, TransactionStep::Savepoint(depth)).await?;
             self.guard = Some(depth);
         }
         Ok(())
@@ -466,15 +463,28 @@ impl Visit {
             return Ok(());
         };
         if error.is_none() {
-            match self.loan.step(caller, TransactionStep::Release(depth)).await {
+            match self.step(caller, TransactionStep::Release(depth)).await {
                 // A statement failed that nobody told of, such as on a raw connection.
                 Err(error) if error.kind() == Some(FailureKind::TransactionFailed) => {}
                 released => return released,
             }
         }
-        self.loan.step(caller, TransactionStep::RollBackTo(depth)).await
+        self.step(caller, TransactionStep::RollBackTo(depth)).await
     }
 
+    /// Takes a step of the transactions, and notes in the session where it fails. One that goes through leaves the
+    /// failure that is kept: the way back to a savepoint is no answer to why a statement failed.
+    #[unconfined]
+    async fn step(&mut self, caller: &Caller, step: TransactionStep) -> Result<(), DatabaseError> {
+        let outcome = self.loan.step(caller, step).await;
+        if let Err(error) = &outcome {
+            self.note_end(Some(error));
+        }
+        outcome
+    }
+
+    /// Keeps why the last call failed, where it did, and takes the transactions off the stack that the server ended
+    /// with it.
     #[unconfined]
     fn note_end(&self, error: Option<&DatabaseError>) {
         let Some(home) = &self.home else {
