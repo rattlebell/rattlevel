@@ -7,7 +7,7 @@ use rattlebell__rattlevel_app::Log;
 use rattlebell__rattlevel_http::{Cookies, Result};
 use rattlebell__serialize::{Deserialize, Serialize};
 
-use crate::busy::busy;
+use crate::busy::{busy, MAX_TRIES};
 use crate::clock::UnixMillis;
 use crate::cookies::ProtectedCookie;
 use crate::keys::AppKeys;
@@ -21,9 +21,6 @@ use crate::session::values::SessionValues;
 
 /// The kind of the records of sessions.
 const KIND: &str = "session";
-
-/// How often a request tries to write a session that others write too.
-const MAX_TRIES: usize = 8;
 
 /// Where the session of a request stands, and what the request brought of it.
 pub(crate) enum Carrier {
@@ -54,8 +51,6 @@ enum Target {
     Same,
     /// A new record.
     New { record: Held<StoredSession>, tie: Tie },
-    /// Nothing.
-    None,
 }
 
 impl Carrier {
@@ -125,6 +120,7 @@ fn save_in_cookie(
             Saved { cookie: Some(cookie.write_until(keys, &snapshot, now, draft.ends_at(now))?), stands: true }
         }
         Step::End(()) => Saved { cookie: Some(cookie.removal()?), stands: false },
+        Step::Drop(()) => Saved { cookie: None, stands: false },
         Step::Over => Saved { cookie: None, stands: drop_changes(draft, log) },
     })
 }
@@ -163,8 +159,12 @@ async fn save_in_records(
             Saved { cookie: if stands { Some(cookie_of(draft, now)?) } else { None }, stands }
         }
         Step::End(held) => {
-            settle(held, &mut Target::None, draft, now, log).await?;
+            held.remove_newest(now).await?;
             Saved { cookie: Some(draft.rules.policy.remove(&draft.rules.cookie)?), stands: false }
+        }
+        Step::Drop(held) => {
+            held.remove_newest(now).await?;
+            Saved { cookie: None, stands: false }
         }
         Step::Over => Saved { cookie: None, stands: drop_changes(draft, log) },
     })
@@ -177,9 +177,9 @@ async fn insert(ledger: &Ledger<StoredSession>, draft: &Draft, now: UnixMillis) 
     ledger.insert(secret, owner.clone(), stored(draft, draft.values.clone()), draft.ends_at(now)).await
 }
 
-/// Brings the record that the request brought to where the draft left it: it holds the new values, or it is gone. Where
-/// another request wrote it first, the changes run again on what that one left. `false` says that the session has ended
-/// in the meantime, and the changes with it.
+/// Brings the record that the request brought to where the draft left it: it holds the new values, or another one has
+/// taken its place. Where another request wrote it first, the changes run again on what that one left. `false` says that
+/// the session has ended in the meantime, and the changes with it.
 #[unconfined]
 async fn settle(
     mut held: Held<StoredSession>,
@@ -193,7 +193,7 @@ async fn settle(
     for _ in 0..MAX_TRIES {
         let is_settled = match target {
             Target::Same => held.replace(stored(draft, values.clone()), ends_at).await?,
-            Target::New { .. } | Target::None => held.remove().await?,
+            Target::New { .. } => held.remove().await?,
         };
         if is_settled {
             return Ok(true);
@@ -213,7 +213,7 @@ async fn settle(
                 }
                 held = newer;
             }
-            (Target::New { tie: Tie::None, .. } | Target::None, Some(newer)) => held = newer,
+            (Target::New { tie: Tie::None, .. }, Some(newer)) => held = newer,
             (Target::Same | Target::New { tie: Tie::Same, .. }, None) => return Ok(drop_changes(draft, log)),
             (Target::New { record, tie: Tie::Values }, None) => {
                 let own = SessionValues::default().merge(&SessionValues::default(), &draft.changes, draft.rules.bound)?;
@@ -222,7 +222,7 @@ async fn settle(
                 }
                 return Ok(true);
             }
-            (Target::New { tie: Tie::None, .. } | Target::None, None) => return Ok(true),
+            (Target::New { tie: Tie::None, .. }, None) => return Ok(true),
         }
     }
     Err(busy("other requests of the session wrote it each time this one tried"))

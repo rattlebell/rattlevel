@@ -7,6 +7,7 @@ use std::marker::PhantomData;
 use rattlebell__rattlevel_http::{Error, Result};
 use rattlebell__serialize::{json, Deserialize, Serialize};
 
+use crate::busy::{busy, MAX_TRIES};
 use crate::clock::UnixMillis;
 use crate::records::{Owner, Record, RecordId, RecordKind, Records};
 use crate::secret::SecretBytes;
@@ -68,6 +69,13 @@ impl<D: Serialize + Deserialize> Ledger<D> {
         self.read(RecordId::of(&self.kind, secret.as_bytes()), now).await
     }
 
+    /// Every record of the owner that ends after `now`.
+    #[unconfined]
+    pub(crate) async fn list(&self, owner: Owner, now: UnixMillis) -> Result<Vec<Held<D>>> {
+        let found = self.records.store.list(self.kind.clone(), owner).await?;
+        Ok(found.into_iter().filter(|record| record.ends_at > now).filter_map(|record| self.hold(record)).collect())
+    }
+
     #[unconfined]
     async fn read(&self, id: RecordId, now: UnixMillis) -> Result<Option<Held<D>>> {
         let found = self.records.store.find(id).await?;
@@ -82,6 +90,11 @@ impl<D: Serialize + Deserialize> Ledger<D> {
 }
 
 impl<D: Serialize + Deserialize> Held<D> {
+    /// Its name, which opens nothing.
+    pub(crate) fn id(&self) -> RecordId {
+        self.id
+    }
+
     /// Whose record it is.
     pub(crate) fn owner(&self) -> Option<&Owner> {
         self.owner.as_ref()
@@ -119,6 +132,22 @@ impl<D: Serialize + Deserialize> Held<D> {
     #[unconfined]
     pub(crate) async fn remove(&self) -> Result<bool> {
         self.ledger.records.store.remove(self.id, self.version).await
+    }
+
+    /// Removes the record, whatever another request wrote into it in the meantime.
+    #[unconfined]
+    pub(crate) async fn remove_newest(self, now: UnixMillis) -> Result<()> {
+        let mut held = self;
+        for _ in 0..MAX_TRIES {
+            if held.remove().await? {
+                return Ok(());
+            }
+            match held.find_again(now).await? {
+                Some(newer) => held = newer,
+                None => return Ok(()),
+            }
+        }
+        Err(busy("others wrote a record each time this request tried to remove it"))
     }
 
     /// Writes what it holds as the next version.

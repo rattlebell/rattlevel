@@ -4,8 +4,9 @@ use std::collections::BTreeMap;
 use std::future::Future;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
-use beasync::{block_on, Handle, Runtime};
+use beasync::{block_on, yield_now, Handle, Runtime};
 use rattlebell__rattlevel_app::Application;
 use rattlebell__rattlevel_auth::{MemoryRecords, Owner, Record, RecordId, RecordKind, RecordStore, UnixMillis};
 use rattlebell__rattlevel_http::{Client, Error, Method, Reply, Request, RequestBuilder, Result};
@@ -65,6 +66,11 @@ impl Browser {
         self.send(Request::builder(Method::Get, target)).await
     }
 
+    /// The reply to a `POST` of the form.
+    pub async fn post(&self, target: &str, fields: &[(&str, &str)]) -> Reply {
+        self.send(Request::builder(Method::Post, target).form(fields)).await
+    }
+
     /// The text of the page, which has to be there. That of a handler without a value is empty.
     pub async fn read(&self, target: &str) -> String {
         let reply = self.get(target).await;
@@ -75,6 +81,11 @@ impl Browser {
     /// The value of the cookie.
     pub fn cookie(&self, name: &str) -> Option<String> {
         self.cookies.lock().unwrap().get(name).cloned()
+    }
+
+    /// Forgets the cookie, as a browser does with one whose time is over.
+    pub fn drop_cookie(&self, name: &str) {
+        self.cookies.lock().unwrap().remove(name);
     }
 
     /// Sets the cookie by hand, as whoever stole it would.
@@ -143,6 +154,35 @@ impl Spy {
         self.records.find(id).await.unwrap().is_some()
     }
 
+    /// How many records of the kind stand.
+    pub async fn count_of(&self, kind: &str) -> usize {
+        self.standing().await.iter().filter(|record| record.kind().as_str() == kind).count()
+    }
+
+    /// Lets so much time pass for all that stands: every time that a record holds moves back by as much.
+    pub async fn let_pass(&self, time: Duration) {
+        let millis = time.as_millis() as u64;
+        for record in self.standing().await {
+            let ends_at = UnixMillis::new(record.ends_at().as_u64() - millis);
+            let (kind, owner) = (record.kind().clone(), record.owner().cloned());
+            let data = move_times_back(record.data(), millis);
+            let aged = Record::new(record.id(), kind, owner, record.version() + 1, ends_at, data);
+            assert!(self.records.save(aged).await.unwrap());
+        }
+    }
+
+    /// The records that stand, each as it was written last.
+    async fn standing(&self) -> Vec<Record> {
+        let mut ids: Vec<RecordId> = self.saved.lock().unwrap().iter().map(|record| record.id()).collect();
+        ids.sort();
+        ids.dedup();
+        let mut records = Vec::new();
+        for id in ids {
+            records.extend(self.records.find(id).await.unwrap());
+        }
+        records
+    }
+
     /// Lets every call from now on fail.
     pub fn break_down(&self) {
         self.is_broken.store(true, Ordering::SeqCst);
@@ -166,10 +206,28 @@ impl Spy {
     }
 }
 
+/// The JSON with each time in it so many milliseconds earlier. A time is a number of 13 digits after a colon, which
+/// nothing else in a record of a test is.
+fn move_times_back(data: &str, millis: u64) -> String {
+    let parts: Vec<String> = data.split(':').map(|part| move_time_back(part, millis)).collect();
+    parts.join(":")
+}
+
+fn move_time_back(part: &str, millis: u64) -> String {
+    let rest = part.trim_start_matches(|part: char| part.is_ascii_digit());
+    match part[..part.len() - rest.len()].parse::<u64>() {
+        Ok(time) if part.len() - rest.len() == 13 => format!("{}{}", time - millis, rest),
+        _ => part.to_string(),
+    }
+}
+
 impl RecordStore for Spy {
     async fn find(&self, id: RecordId) -> Result<Option<Record>> {
         self.judge()?;
-        self.records.find(id).await
+        let record = self.records.find(id).await;
+        // Another request gets its turn between a read and what follows it, as with a store at the end of a network.
+        yield_now().await;
+        record
     }
 
     async fn save(&self, record: Record) -> Result<bool> {
