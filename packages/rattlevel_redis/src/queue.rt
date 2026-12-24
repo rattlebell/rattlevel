@@ -4,7 +4,9 @@
 
 mod scripts;
 mod texts;
+mod wakes;
 
+use std::borrow::Cow;
 use std::time::Duration;
 
 use beasync::time::sleep;
@@ -14,15 +16,17 @@ use rattlebell__rattlevel_app::{Retry, StoreFuture};
 use rattlebell__rattlevel_http::{BoxedIn, Result};
 use rattlebell__rattlevel_queue::{Claim, ClaimOrder, ClaimedJob, End, FailedJob, JobId, NewJob, Pushed, QueueStore};
 use rattlebell__redis::commands::{blpop, Wait};
-use rattlebell__redis_async::{Reply, Request, Script};
+use rattlebell__redis_async::{FromReply, Request};
 
 use crate::policy::LastingRedis;
 use crate::queue::scripts::{wake_key, Scripts, START};
-use crate::queue::texts::{text_below, text_of_time, texts_of_end, texts_of_order, FailedPage, JobTexts, Taken};
+use crate::queue::texts::{
+    limit_of, read_claimed, text_below, text_of_time, texts_of_end, texts_of_job, texts_of_order, FailedPage, Taken,
+    MAX_JOBS,
+};
+use crate::queue::wakes::{Wake, Wakes};
 use crate::redis::{Redis, MAX_ANSWER_BYTES};
-
-/// The most jobs of one claim, and of one page of the failed ones, so that others go on between two.
-const MAX_JOBS: u32 = 1_000;
+use crate::step::Step;
 
 /// How many bytes one step sends at most, 64 MiB.
 const MAX_STEP_BYTES: usize = 64 * 1024 * 1024;
@@ -61,9 +65,10 @@ const WAIT_MARGIN_MILLIS: u64 = 250;
 /// each.
 ///
 /// One push takes some 124,000 jobs at most, and 64 MiB of them together. A larger one is an `Err` with `Retry::Never`
-/// and writes nothing. The same holds for a `retry` or a `forget` of more than a million ids. A payload of more than
-/// 32 MiB counts as too large, whatever the settings of the queue allow. A claim gives fewer jobs than it was asked for
-/// where their payloads together could have more than that, and a thousand at most.
+/// and writes nothing. The same holds for a `retry` or a `forget` of more than a million ids, and for a push with a job
+/// whose payload has more than 32 MiB, whatever the settings of the queue allow: such a job is an `Err` at its
+/// dispatch. One that somebody else wrote there fails as too large. A claim gives fewer jobs than it was asked for
+/// where their payloads together could have more than 32 MiB, and a thousand at most.
 ///
 /// The server holds the payloads as they are, so it is as private as the jobs.
 #[derive(Clone)]
@@ -72,6 +77,8 @@ pub struct RedisQueue {
     /// What the name of each key starts with, the prefix of the connection in front.
     start: Vec<u8>,
     scripts: Scripts,
+    /// What `listen` took and no claim has looked for yet.
+    wakes: Wakes,
 }
 
 impl RedisQueue {
@@ -79,12 +86,13 @@ impl RedisQueue {
     #[unconfined]
     pub fn new(redis: LastingRedis) -> RedisQueue {
         let redis = redis.into_redis();
-        RedisQueue { start: redis.key(START), scripts: Scripts::new(), redis }
+        RedisQueue { start: redis.key(START), scripts: Scripts::new(), wakes: Wakes::default(), redis }
     }
 
-    /// The request that runs the script. One that is too large is an `Err`, since the server would end the connection
-    /// that all commands of the process share.
-    fn request<T: AsRef<[u8]>>(&self, script: &Script, arguments: &[T]) -> Result<Request<Reply>> {
+    /// The answer of the step to the arguments. One that is too large is an `Err` and does not go out, since the server
+    /// would end the connection that all commands of the process share.
+    #[unconfined]
+    async fn ask<T: FromReply, A: AsRef<[u8]>>(&self, step: &Step, arguments: &[A]) -> Result<T> {
         let arguments: Vec<&[u8]> = arguments.iter().map(|argument| argument.as_ref()).collect();
         let bytes = arguments.iter().fold(0usize, |sum, argument| sum.saturating_add(argument.len()));
         if arguments.len() > MAX_STEP_VALUES || bytes > MAX_STEP_BYTES {
@@ -98,26 +106,44 @@ impl RedisQueue {
             );
             return Err(self.redis.explain(Retry::Never, reason));
         }
-        Ok(Request::of_script(script, &[&self.start], &arguments))
+        self.redis.ask_step(step, &[&self.start], &arguments).await
+    }
+
+    /// Claims jobs once, and hands the wake-ups of other queues on where the worker has no free seat left then. After
+    /// an `Err` all of them stay noted, since nobody knows whether the server has looked.
+    ///
+    /// It never goes out twice: the second one would take further jobs, and nobody would run those of the first.
+    #[unconfined]
+    async fn claim_once(&self, order: &ClaimOrder, now: DateTime) -> Result<Taken> {
+        let (own, mut others): (Vec<Wake>, Vec<Wake>) =
+            self.wakes.all().into_iter().partition(|wake| wake.queue == order.queue);
+        let limit = limit_of(order);
+        if limit < order.limit {
+            // The worker has further seats, and asks again.
+            others.clear();
+        }
+        let mut arguments = texts_of_order(order, now).to_vec();
+        arguments.extend(others.iter().map(|wake| wake.queue.clone()));
+        let taken: Taken = self.ask(&self.scripts.claim, &arguments).await?;
+        self.wakes.settle(&own);
+        if u32::try_from(taken.jobs.len()) == Ok(limit) {
+            self.wakes.settle(&others);
+        }
+        Ok(taken)
     }
 
     /// Claims jobs until one reads or none is due, and has those fail that do not read.
     #[unconfined]
     async fn take(&self, order: &ClaimOrder, now: DateTime) -> Result<Vec<ClaimedJob>> {
-        let max_payload = max_payload_of(order);
-        let limit = limit_of(order.limit, max_payload);
-        if limit == 0 {
+        if order.limit == 0 {
             return Ok(Vec::new());
         }
-        let arguments = texts_of_order(order, limit, max_payload, now);
         loop {
-            // It never goes out twice: the second one would take further jobs, and nobody would run those of the first.
-            let request = self.request(&self.scripts.claim, &arguments)?;
-            let Taken { looked, jobs } = self.redis.ask("EVALSHA claim", request).await?;
+            let Taken { looked, jobs } = self.claim_once(order, now).await?;
             let mut claimed = Vec::new();
             let mut failure = None;
             for fields in jobs {
-                match fields.into_job(order) {
+                match read_claimed(fields, order) {
                     Ok(job) => claimed.push(job),
                     // One that does not end now comes again after its lease.
                     Err(broken) => failure = self.finish(broken.claim, &broken.end, now).await.err().or(failure),
@@ -132,17 +158,25 @@ impl RedisQueue {
         }
     }
 
-    /// Takes what wakes a worker of one of the queues, or waits for it. After an `Err` it is a pause, so that no worker
-    /// asks a server that is gone again and again.
+    /// Takes what wakes a worker of one of the queues, or waits for it, and notes the queue. After an `Err` it is a
+    /// pause, so that no worker asks a server that is gone again and again.
     #[unconfined]
     async fn listen(&self, handle: &Handle, queues: &[String], longest: Duration) {
-        let keys: Vec<Vec<u8>> = queues.iter().map(|queue| wake_key(&self.start, queue)).collect();
-        let keys: Vec<&[u8]> = keys.iter().map(Vec::as_slice).collect();
+        let names: Vec<Vec<u8>> = queues.iter().map(|queue| wake_key(&self.start, queue)).collect();
+        let keys: Vec<&[u8]> = names.iter().map(Vec::as_slice).collect();
         // The answer has to come within `longest`, since a wait that is dropped costs its connection.
         let most = longest.saturating_sub(Duration::from_millis(WAIT_MARGIN_MILLIS)).max(longest / 2);
         let wait = Wait::Milliseconds(u64::try_from(most.as_millis()).unwrap_or(u64::MAX));
-        if self.redis.run::<Reply>("BLPOP", Request::new(blpop(&keys, wait))).await.is_err() {
-            sleep(handle, longest).await;
+        // The answer is the key and its element, or nothing after a wait in vain.
+        match self.redis.run::<Option<Vec<Vec<u8>>>>("BLPOP", Request::new(blpop(&keys, wait))).await {
+            Ok(popped) => {
+                let key = popped.and_then(|parts| parts.into_iter().next());
+                let woken = queues.iter().zip(names).find(|(_, name)| Some(name) == key.as_ref());
+                if let Some((queue, _)) = woken {
+                    self.wakes.note(queue);
+                }
+            }
+            Err(_) => sleep(handle, longest).await,
         }
     }
 }
@@ -155,14 +189,14 @@ impl QueueStore for RedisQueue {
             if jobs.is_empty() {
                 return Ok(Vec::new());
             }
-            let now = text_of_time(now);
-            let texts: Vec<JobTexts> = jobs.iter().map(JobTexts::of).collect();
-            let mut arguments: Vec<&[u8]> = vec![now.as_bytes()];
-            for (job, texts) in jobs.iter().zip(&texts) {
-                arguments.extend(texts.arguments(job));
+            // No claim could give its payload out, so it would only ever fail.
+            if jobs.iter().any(|job| job.payload.len() > MAX_ANSWER_BYTES) {
+                let reason = format!("a job with a payload of more than {} bytes is not written", MAX_ANSWER_BYTES);
+                return Err(self.redis.explain(Retry::Never, reason));
             }
-            let request = self.request(&self.scripts.push, &arguments)?.repeatable();
-            let pushed: Vec<bool> = self.redis.ask("EVALSHA push", request).await?;
+            let mut arguments = vec![Cow::Owned(text_of_time(now).into_bytes())];
+            arguments.extend(jobs.iter().flat_map(texts_of_job));
+            let pushed: Vec<bool> = self.ask(&self.scripts.push, &arguments).await?;
             let told = |is_written| if is_written { Pushed::Written } else { Pushed::KeyHeld };
             Ok(pushed.into_iter().map(told).collect())
         })
@@ -177,8 +211,7 @@ impl QueueStore for RedisQueue {
     fn extend<'a>(&'a self, claim: Claim, lease_end: DateTime) -> StoreFuture<'a, bool> {
         Box::pin(async move {
             let arguments = [claim.id.to_string(), claim.token.to_string(), text_of_time(lease_end)];
-            let request = self.request(&self.scripts.extend, &arguments)?.repeatable();
-            self.redis.ask("EVALSHA extend", request).await
+            self.ask(&self.scripts.extend, &arguments).await
         })
     }
 
@@ -186,10 +219,7 @@ impl QueueStore for RedisQueue {
     /// worker. The worker, which asks again after an `Err`, knows how to read that.
     #[unconfined]
     fn finish<'a>(&'a self, claim: Claim, end: &'a End, now: DateTime) -> StoreFuture<'a, bool> {
-        Box::pin(async move {
-            let request = self.request(&self.scripts.finish, &texts_of_end(claim, end, now))?;
-            self.redis.ask("EVALSHA finish", request).await
-        })
+        Box::pin(async move { self.ask(&self.scripts.finish, &texts_of_end(claim, end, now)).await })
     }
 
     /// It reads up to 1,000 jobs in one step. Between two steps, one that is run again or forgotten can be missed.
@@ -201,8 +231,7 @@ impl QueueStore for RedisQueue {
             let mut next = Some(text_below(before));
             while let Some(below) = next.filter(|_| left > 0) {
                 let arguments = [below, left.min(MAX_JOBS).to_string().into_bytes()];
-                let request = self.request(&self.scripts.failed, &arguments)?.repeatable();
-                let page: FailedPage = self.redis.ask("EVALSHA failed", request).await?;
+                let page: FailedPage = self.ask(&self.scripts.failed, &arguments).await?;
                 left = left.saturating_sub(u32::try_from(page.jobs.len()).unwrap_or(u32::MAX));
                 failed.extend(page.jobs);
                 next = page.next;
@@ -220,7 +249,7 @@ impl QueueStore for RedisQueue {
             }
             let mut arguments = vec![text_of_time(now)];
             arguments.extend(ids.iter().map(JobId::to_string));
-            self.redis.ask("EVALSHA retry", self.request(&self.scripts.retry, &arguments)?).await
+            self.ask(&self.scripts.retry, &arguments).await
         })
     }
 
@@ -232,7 +261,7 @@ impl QueueStore for RedisQueue {
                 return Ok(0);
             }
             let arguments: Vec<String> = ids.iter().map(JobId::to_string).collect();
-            self.redis.ask("EVALSHA forget", self.request(&self.scripts.forget, &arguments)?).await
+            self.ask(&self.scripts.forget, &arguments).await
         })
     }
 
@@ -244,15 +273,4 @@ impl QueueStore for RedisQueue {
             race(self.listen(handle, queues, longest), sleep(handle, longest)).await;
         })
     }
-}
-
-/// How many bytes a payload of the order has at most, such that an answer has a place for it.
-fn max_payload_of(order: &ClaimOrder) -> u32 {
-    order.max_payload.min(u32::try_from(MAX_ANSWER_BYTES).unwrap_or(u32::MAX))
-}
-
-/// How many jobs one claim takes of so many, such that their payloads fit into the answer.
-fn limit_of(limit: u32, max_payload: u32) -> u32 {
-    let most = u32::try_from(MAX_ANSWER_BYTES).unwrap_or(u32::MAX);
-    limit.min(most.checked_div(max_payload).unwrap_or(MAX_JOBS).clamp(1, MAX_JOBS))
 }

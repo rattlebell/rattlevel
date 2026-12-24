@@ -13,14 +13,13 @@ use rattlebell__rattlevel_http::Result;
 use rattlebell__rattlevel_query::schema::{big_integer, create, id, string};
 use rattlebell__rattlevel_query::{col, set, table};
 use rattlebell__rattlevel_queue::{
-    Attempt, DatabaseQueue, Dispatch, Dispatched, Job, Jobs, Queue, QueueSettings, Worker, WorkerSettings,
+    Attempt, DatabaseQueue, Dispatch, Dispatched, Jobs, Queue, QueueSettings, Worker, WorkerSettings,
 };
-use rattlebell__serialize::{Deserialize, Serialize};
 
 use crate::database_tests::{raw, until_answered, DatabaseProcess, DEATH};
 use crate::rattlevel_queue::support::{count, queued_id};
-use crate::stores::queues::worker_services;
-use crate::support::{bare_application, hour, service_of, start_with_caller, until_async, Output};
+use crate::stores::queues::{start_worker, worker_services, Outlive, Share};
+use crate::support::{hour, until_async};
 
 /// Far more than both workers take at once.
 const SHARED_JOBS: u64 = 200;
@@ -37,24 +36,6 @@ pub fn create_worker_tables(steps: &mut Steps) {
     steps.change(create("worker_processes").add(id("id")).add(string("part", 20)));
     let runs = create("worker_runs").add(id("id")).add(big_integer("process"));
     steps.change(runs.add(string("job", 20)).add(big_integer("attempt")));
-}
-
-/// A job of which each twin wants to run some.
-#[derive(Serialize, Deserialize)]
-struct Share {
-    number: u64,
-}
-
-impl Job for Share {
-    const NAME: &'static str = "share";
-}
-
-/// A job in which the first process that runs it dies.
-#[derive(Serialize, Deserialize)]
-struct Outlive {}
-
-impl Job for Outlive {
-    const NAME: &'static str = "outlive";
 }
 
 /// One of the processes, as its jobs know it.
@@ -96,7 +77,7 @@ async fn run_part(handle: Handle, databases: Databases, part: String) {
     let arrive = table("worker_processes").insert([set! { part: part.as_str() }]);
     let number = database.insert_for_key(&arrive, "id").await.unwrap().unwrap();
     let process = Process { handle: handle.clone(), database, number, dies: part == "dying" };
-    let (started, queue, worker) = start_worker(&handle, databases, process.clone()).await;
+    let (started, queue, worker) = open_worker(&handle, databases, process.clone()).await;
     match part.as_str() {
         "twin" => work_as_twin(&process, &queue, &worker).await,
         "dying" => {
@@ -111,17 +92,16 @@ async fn run_part(handle: Handle, databases: Databases, part: String) {
 }
 
 /// A worker whose lease is short, so that its heir has not long to wait.
-async fn start_worker(handle: &Handle, databases: Databases, process: Process) -> (Started, Queue, Worker) {
+async fn open_worker(handle: &Handle, databases: Databases, process: Process) -> (Started, Queue, Worker) {
     let queue = Queue::open(QueueSettings::new(DatabaseQueue::new(databases))).unwrap();
     let settings = WorkerSettings::new().lease(Duration::from_secs(1));
     let services = worker_services(settings, Jobs::new().on(share).on(outlive), queue.clone()).value(process);
-    let application = bare_application(&Output::new()).services(services);
-    let (started, caller) = start_with_caller(handle, application).await;
-    (started, queue, service_of(&caller).await)
+    let (started, worker) = start_worker(handle, services).await;
+    (started, queue, worker)
 }
 
-/// Both twins dispatch every job under its key within a transaction, and both work until none is left. Each job is there
-/// once and runs once, and one whose transaction was rolled back never.
+/// Both twins dispatch every job under its key within a transaction, and both work until none is left. Each job is
+/// there once and runs once, and one whose transaction was rolled back never.
 async fn work_as_twin(process: &Process, queue: &Queue, worker: &Worker) {
     let share = |number| Dispatch::of(Share { number }).unique_for(number, hour());
     let undone = process.database.begin().await.unwrap();
