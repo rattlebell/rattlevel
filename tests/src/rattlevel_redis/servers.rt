@@ -9,9 +9,9 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use beasync::{block_on, join, Handle, Runtime};
+use beasync::{block_on, join, race, Either, Handle, Runtime};
 use rattlebell__rattlevel_app::{
-    sockets, Background, Cache, Counters, EndedSpan, Held, Limit, Locks, RateLimiter, SpanKind, Tracer, Value,
+    sockets, Background, Cache, Counters, EndedSpan, Held, Limit, Locks, RateLimiter, SpanKind, Stopper, Tracer, Value,
 };
 use rattlebell__rattlevel_auth::{Record, RecordId, RecordStore, UnixMillis};
 use rattlebell__rattlevel_http::{Error, Result};
@@ -44,6 +44,7 @@ pub fn run() {
     with_server(too_long);
     with_server(late);
     with_server(beside_a_wait);
+    with_server(beside_a_stop);
     with_server(two_applications);
     with_server(many_records);
     with_server(broken_records);
@@ -364,11 +365,40 @@ async fn beside_a_wait(bench: Bench) {
     let all = join(join(popping, listening), working);
     let ((popped, event), _) = soon(&bench.handle, "the job and the message", all).await;
     assert_eq!(popped.unwrap().unwrap().value, b"a job");
+    assert_eq!(payload_of(event), b"some news");
+    assert!(steps.text().starts_with("stored "), "{}", steps.text());
+}
+
+/// What the message brought that a subscriber heard.
+fn payload_of(event: Option<SubscriberEvent>) -> Vec<u8> {
     match event {
-        Some(SubscriberEvent::Message(message)) => assert_eq!(message.payload, b"some news"),
+        Some(SubscriberEvent::Message(message)) => message.payload,
         _ => panic!("the subscriber hears no message"),
     }
-    assert!(steps.text().starts_with("stored "), "{}", steps.text());
+}
+
+/// The loop that the README shows ends once it is told, also where the next messages wait already, so a busy channel
+/// holds up no stop.
+async fn beside_a_stop(bench: Bench) {
+    let redis = bench.open(config("stop:")).await;
+    let (client, channel) = (redis.client(), redis.key("news"));
+    let (subscriber, stopper) = (client.subscriber(), Stopper::new());
+    soon(&bench.handle, "the subscription", subscriber.subscribe(&[&channel])).await.unwrap();
+    for text in [b"one", b"two"] {
+        client.run(publish(&channel, text)).await.unwrap();
+    }
+    // The server confirms it behind both messages, so they wait in the subscriber by then.
+    soon(&bench.handle, "the end of the subscription", subscriber.unsubscribe(&[&channel])).await.unwrap();
+
+    stopper.tell();
+    let stopping = stopper.stopping();
+    while let Either::Second(Some(event)) = race(stopping.wait(), subscriber.next()).await {
+        panic!("heard {:?} after the stop", String::from_utf8(payload_of(Some(event))));
+    }
+    // A `next` that the stop drops loses nothing.
+    for text in [b"one", b"two"] {
+        assert_eq!(payload_of(soon(&bench.handle, "a message that waits", subscriber.next()).await), text);
+    }
 }
 
 async fn two_applications(bench: Bench) {
