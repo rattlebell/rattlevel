@@ -534,6 +534,130 @@ async fn database_of_tenant(
 let services = Services::new().value(databases).scoped(database_of_tenant);
 ```
 
+### Relationships
+
+What the rows of one model have to do with those of another is a function of the model:
+
+```rust
+impl Post {
+    pub fn author() -> BelongsTo<Post, User> {
+        belongs_to(Post::user_id())
+    }
+
+    pub fn comments() -> HasMany<Post, Comment> {
+        has_many(Comment::post_id())
+    }
+
+    pub fn tags() -> ManyToMany<Post, Tag, PostTag> {
+        many_to_many(PostTag::post_id(), PostTag::tag_id())
+    }
+}
+
+let posts = Post::query().with((Post::author(), Post::comments())).limit(20).all(&database).await?;
+for (post, (author, comments)) in &posts {
+    …
+}
+```
+
+**Nothing loads by itself.** A model has no field for what is related to it, so one that nobody loaded does not
+compile. `with` asks once for each relationship, however many rows there are, and gives each row beside what it loaded.
+A tuple takes up to eight of them.
+
+| Made by | A row gets | Its rows hold |
+| --- | --- | --- |
+| `has_many(Comment::post_id())` | `Vec<Comment>` | the related row the key of the parent |
+| `has_one(..)` | `Option<Comment>`, with an order the first of many | the same |
+| `belongs_to(Post::user_id())` | `Option<User>`; with `required()` a `User`, and an error where there is none | the row itself the key of the related one |
+| `many_to_many(PostTag::post_id(), PostTag::tag_id())` | `Vec<(Tag, PostTag)>` | the table between holds both keys |
+| `through::<Post>().has_many(Post::user_id(), Comment::post_id())`, or `has_one` | as above | the related row the key of a `Post`, and that one the key of the parent |
+| `belongs_to_kind(..)` | `Option` of an enum of models, see below | the row itself a kind and a key |
+
+A column whose type is not that of the key it stands for does not compile.
+
+- **Whatever narrows a relationship adds to it**: `filter`, `order_by`, `limit`, `without`, `with_deleted`, and `with`
+  for what is related to the related rows. `Post::comments().order_by(Comment::id().desc()).limit(3)` gives each post
+  its three last comments, and not three over all posts.
+- The scopes of the related model hold, and those of a table between. So a deleted comment is left out, and so are the
+  comments of a deleted post on the way from a user.
+- `load(&database, posts, Post::comments())` does the same for rows that are there already, such as those of a portion.
+  A query with `with` has no `chunks`, so load for each portion.
+- **`Post::comments().of(&post)` is the query for one parent**, with every call that a query of a model has.
+  `Post::comments().create(&database, &post, Comment::text().set("Well said"))` writes a row with the key of the parent.
+- A query in a loop stays possible, since `of(&post).all(&database)` is one. But it is there to be read.
+
+**Numbers in place of rows.** `count()` loads how many related rows there are, and `aggregate` a sum, a minimum, or
+another aggregate over them, which is `None` where there are none:
+
+```rust
+let comments = Post::comments();
+let numbers = (comments.count(), comments.aggregate(Comment::votes().sum()));
+let posts = Post::query().with(numbers).all(&database).await?;
+```
+
+**A condition over related rows.** `exists()` goes into `filter`, and `!`, `&`, and `|` join it with any other:
+
+```rust
+let liked = Post::query().filter(Post::comments().filter(Comment::votes().gt(3)).exists());
+let quiet = Post::query().filter(!Post::comments().exists() | Post::votes().lt(1));
+```
+
+**The links of many to many** are written by the relationship, each call in one transaction:
+
+```rust
+let synced = Post::tags().sync(&database, &post, [rattle, web]).await?;
+Post::tags().attach_with(&database, &post, [(news, PostTag::position().set(1))]).await?;
+```
+
+| Call | Leaves |
+| --- | --- |
+| `attach`, `attach_with` | these links beside those that were there |
+| `detach` | every link but these |
+| `toggle` | those of these that were missing, and not the others of them |
+| `sync`, `sync_with` | these links alone. With no key it takes all of them away |
+
+- **They write links and never a row of the related model.** All but `detach`, which counts, give a `Synced` with the
+  keys they attached, detached, and updated.
+- `attach_with` and `sync_with` write columns of the table between too, and change a link that is there only where a
+  value differs.
+- Each locks the row of the parent first, so that two calls at once do not link one pair twice. **A unique index over
+  both columns belongs on the table all the same**, for whatever else writes there.
+- **A key from a request is not looked up.** A foreign key refuses one that is no row, but knows no scope. So read the
+  keys by `Tag::find_many` first where a client may not see every tag.
+- A relationship that `filter` or `limit` narrowed writes no links, and says so by an error: whether a link that it does
+  not show is to go would be a guess.
+
+**A parent of several kinds.** The enum of the models and the one of their names are declared together:
+
+```rust
+kinds! {
+    /// What a comment can stand under.
+    pub enum Subject by SubjectKind {
+        Post(Post) = "post",
+        Video(Video) = "video",
+    }
+}
+
+impl Comment {
+    pub fn subject() -> BelongsToKind<Comment, SubjectKind> {
+        belongs_to_kind(Comment::subject_type(), Comment::subject_id())
+    }
+}
+
+impl Video {
+    pub fn comments() -> HasMany<Video, Comment> {
+        has_many_as(Comment::subject_type(), Comment::subject_id())
+    }
+}
+```
+
+`subject_type` is a field of the type `SubjectKind`. **The names stand in the rows for good**, and renaming a struct
+changes none of them. A name that is not declared is an error of the row, and never the name of a type. All models of
+one enum have one type of key. No foreign key can hold such a column, so what deletes a video has to see to its
+comments.
+
+A type of your own with the trait `Related` loads something else beside the rows, such as what another service knows of
+them, and goes into `with` as a relationship does.
+
 ### Encrypted values
 
 An `Encrypted<T>` is a `T` that its column holds as an encrypted text. This package has no cryptography: the
@@ -596,6 +720,19 @@ impl PathModel for PostBySlug {
 async fn read_article(Found(post): Found<PostBySlug>) -> Json<PostView> { … }
 ```
 
+`FoundIn` reads two of them, the second within the first, so that a comment of another post is a 404 as well:
+
+```rust
+impl ChildOf<Post> for Comment {
+    fn within(post: &Post) -> ModelQuery<Comment> {
+        Post::comments().of(post)
+    }
+}
+
+// routes.get("/posts/{post}/comments/{comment}", show_comment);
+async fn show_comment(FoundIn(post, comment): FoundIn<Post, Comment>) -> Json<CommentView> { … }
+```
+
 A route without the parameter and an application without a `Service<Database>` are faults of the start.
 
 ### Pages of models
@@ -610,7 +747,8 @@ async fn list_posts(Service(database): Service<Database>, list: ListRequest) -> 
 }
 ```
 
-The key stands last in the order, since two posts can have one time. All else is as "Lists of pages" says.
+The key stands last in the order, since two posts can have one time. With `with` before it, each item of the page is a
+row beside what was loaded for it. All else is as "Lists of pages" says.
 
 ## Rules for an input
 
@@ -895,8 +1033,7 @@ names: a `ScopeEntry` holds a function, `Stamps` hold expressions, which have no
 ## Not here
 
 - No driver: each is a package of its own.
-- No relationships between models yet: a `join`, or a condition with the query of another model, `is_in_query`, does it
-  by hand.
+- No relationship that loads at its first use, and none over several columns.
 - No key of a model over several columns.
 - No commands of a console: a migrator and the seeders give values that such a command prints.
 - No HTML for the links of a list: `page_links` gives what a template shows.
