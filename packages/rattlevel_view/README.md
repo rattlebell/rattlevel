@@ -54,8 +54,9 @@ fn build_application() -> Result<Application> {
 
 `Views` are the templates of an application, read and checked once at the start. The name of one is its path below the
 folder without `.html`, such as `products/list`, and `view_names!` makes each name a type, so a misspelled one does not
-compile, and one without a template is a fault of the start. All faults come at once, but for those within the
-templates, of which `template` tells the first, and only once every file and folder can be read.
+compile. A declared one without a template is a fault of the start, as an empty one is and one that stands twice, each
+a `NameFault` like those of the routes. All faults come at once, but for those within the templates, of which
+`template` tells the first, and only once every file and folder can be read.
 
 A template has layouts, components, and slots, which the README of [`template`][template] explains:
 
