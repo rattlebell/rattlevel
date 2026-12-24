@@ -1,0 +1,365 @@
+//! `Events` and `Listeners`: who hears an event, in which order, what a fault does, and what another package can build
+//! on it.
+
+use std::marker::PhantomData;
+use std::sync::{Arc, Mutex};
+
+use rattlebell__rattlevel_app::{
+    listener, Application, Available, Background, Caller, Context, EventRecorder, Events, LeadingArguments, Listener,
+    Listeners, Log, Service, ServiceArguments, ServiceKey, Services,
+};
+use rattlebell__rattlevel_http::{AsyncFunction, Boxed, Error, Path, Result, Status};
+
+use crate::support::{application, client_of, get, refuse, replies_of, with_runtime, Output, Steps};
+
+pub fn run() {
+    in_order();
+    fault_for_the_caller();
+    fault_in_the_log();
+    types();
+    log_of_the_request();
+    outside_of_a_request();
+    before_the_services();
+    faults_of_the_start();
+    recorded();
+    queued_and_broadcast();
+    after_the_application();
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct Paid {
+    order: u64,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct Sent {
+    order: u64,
+}
+
+/// A listener that leaves its name and the order.
+macro_rules! hear {
+    ($name:literal) => {
+        |event: Paid, steps: Steps| async move {
+            steps.add(&format!("{}:{}", $name, event.order));
+            Ok(())
+        }
+    };
+}
+
+/// A listener that leaves its name and fails.
+macro_rules! fail {
+    ($name:literal) => {
+        |_: Paid, steps: Steps| async move {
+            steps.add($name);
+            Err(Error::of(Status::CONFLICT).with_detail(concat!($name, " broke")))
+        }
+    };
+}
+
+/// An application that fires the event at `/pay/{order}`.
+fn paying(output: &Output, steps: &Steps, listeners: Listeners) -> Application {
+    application(output, |routes| {
+        routes.get("/pay/{order}", pay);
+    })
+    .services(Services::new().value(steps.clone()))
+    .listeners(listeners)
+}
+
+async fn pay(Service(events): Service<Events>, Path(order): Path<u64>, Service(steps): Service<Steps>) -> Result<()> {
+    events.fire(Paid { order }).await?;
+    steps.add("answer");
+    Ok(())
+}
+
+/// The statuses of the answers to an order that is paid, one for each of the numbers.
+fn pay_for(application: Application, orders: &[u64]) -> Vec<u16> {
+    let requests = orders.iter().map(|order| get(&format!("/pay/{}", order))).collect();
+    replies_of(application, requests).iter().map(|reply| reply.status().code()).collect()
+}
+
+fn in_order() {
+    let (output, steps) = (Output::new(), Steps::new());
+    // It takes a while, and the next one waits for it all the same.
+    let slow = |event: Paid, steps: Steps| async move {
+        beasync::yield_now().await;
+        steps.add(&format!("slow:{}", event.order));
+        Ok(())
+    };
+    let other = |event: Sent, steps: Steps| async move {
+        steps.add(&format!("sent:{}", event.order));
+        Ok(())
+    };
+    let listeners = Listeners::new().on(slow).on(other).on_or_log(hear!("second")).on(hear!("third"));
+    assert_eq!(pay_for(paying(&output, &steps, listeners), &[7, 8]), [204, 204]);
+    assert_eq!(steps.text(), "slow:7 second:7 third:7 answer slow:8 second:8 third:8 answer");
+
+    // Nobody has to hear an event.
+    let steps = Steps::new();
+    assert_eq!(pay_for(paying(&output, &steps, Listeners::default()), &[1]), [204]);
+    assert_eq!(steps.text(), "answer");
+}
+
+fn fault_for_the_caller() {
+    let (output, steps) = (Output::new(), Steps::new());
+    let listeners = Listeners::new().on(hear!("first")).on(fail!("second")).on_or_log(hear!("third"));
+    assert_eq!(pay_for(paying(&output, &steps, listeners), &[7]), [409]);
+    assert_eq!(steps.text(), "first:7 second");
+    assert!(!output.text().contains("a listener failed"));
+}
+
+fn fault_in_the_log() {
+    let (output, steps) = (Output::new(), Steps::new());
+    let listeners = Listeners::new().on(hear!("first")).on_or_log(fail!("second")).on(hear!("third"));
+    assert_eq!(pay_for(paying(&output, &steps, listeners), &[7]), [204]);
+    assert_eq!(steps.text(), "first:7 second third:7 answer");
+    let line = output.lines().remove(0);
+    assert!(line.starts_with("ERROR events: a listener failed {listener=\"listener 2 of "), "{}", line);
+    assert!(line.contains("Paid\"") && line.contains("error=\"second broke\"") && line.contains("trace_id="));
+}
+
+/// A listener with a parameter.
+struct Repeat {
+    times: usize,
+}
+
+impl Listener for Repeat {
+    type Event = Paid;
+    type Services = (Steps, Log);
+
+    async fn hear(&self, event: Paid, (steps, log): (Steps, Log)) -> Result<()> {
+        for _ in 0..self.times {
+            beasync::yield_now().await;
+            steps.add(&event.order.to_string());
+        }
+        log.info("repeated");
+        Ok(())
+    }
+}
+
+/// One that needs nothing.
+struct Refuse;
+
+impl Listener for Refuse {
+    type Event = Paid;
+    type Services = ();
+
+    async fn hear(&self, event: Paid, _: ()) -> Result<()> {
+        if event.order == 0 {
+            return Err(Error::of(Status::BAD_REQUEST));
+        }
+        Ok(())
+    }
+}
+
+fn types() {
+    let (output, steps) = (Output::new(), Steps::new());
+    let listeners = Listeners::new().on(listener(Refuse)).on_or_log(listener(Repeat { times: 3 }));
+    assert_eq!(pay_for(paying(&output, &steps, listeners), &[0, 5]), [400, 204]);
+    assert_eq!(steps.text(), "5 5 5 answer");
+}
+
+/// What a listener logs in a request, itself or through a service of the package, belongs to that request.
+fn log_of_the_request() {
+    let output = Output::new();
+    let fire = |context: Context, Service(events): Service<Events>| async move {
+        context.add("user", 8);
+        events.fire(Paid { order: 1 }).await
+    };
+    let hear = |_: Paid, log: Log, background: Background, events: Events| async move {
+        log.info("heard");
+        background.run("mail", async { Err(Error::internal("no mail")) }).await;
+        events.fire(Sent { order: 1 }).await
+    };
+    let nested = |_: Sent, log: Log| async move {
+        log.info("nested");
+        Ok(())
+    };
+    let application = application(&output, |routes| {
+        routes.get("/", fire);
+    })
+    .listeners(Listeners::new().on(hear).on(nested));
+    with_runtime(|handle| async move {
+        let started = application.start(&handle).await.unwrap();
+        assert_eq!(client_of(&started).get("/").await.unwrap().status(), Status::NO_CONTENT);
+        started.stop().await.unwrap();
+    });
+    let lines = output.lines();
+    assert_eq!(lines.len(), 4, "{:?}", lines);
+    let trace = lines[0].split("trace_id=").nth(1).unwrap().split(' ').next().unwrap();
+    assert!(lines.iter().all(|line| line.contains("user=8") && line.contains(trace)), "{:?}", lines);
+}
+
+fn outside_of_a_request() {
+    let (output, steps) = (Output::new(), Steps::new());
+    let fire = |events: Events| async move { events.fire(Paid { order: 1 }).await };
+    let listeners = Listeners::new().on(hear!("heard")).on_or_log(fail!("failed"));
+    let application = paying(&output, &steps, listeners).on_start(fire).on_stop(fire);
+    with_runtime(|handle| async move {
+        let started = application.start(&handle).await.unwrap();
+        started.stop().await.unwrap();
+    });
+    assert_eq!(steps.text(), "heard:1 failed heard:1 failed");
+    assert!(output.lines().iter().all(|line| line.starts_with("ERROR events: a listener failed {listener=")));
+    assert_eq!(output.lines().len(), 2);
+}
+
+#[derive(Clone)]
+struct Eager;
+
+/// An event that a factory fires comes before the services of its listeners, so it is refused and not lost.
+fn before_the_services() {
+    let (output, steps) = (Output::new(), Steps::new());
+    let services = Services::new().value(steps.clone()).single(|events: Events| async move {
+        events.fire(Paid { order: 1 }).await?;
+        Ok(Eager)
+    });
+    let fault = refuse(paying(&output, &steps, Listeners::new().on(hear!("heard"))).services(services));
+    assert!(fault.to_string().ends_with("the services are not built yet"), "{}", fault);
+    assert_eq!(steps.text(), "");
+}
+
+#[derive(Clone)]
+struct Missing;
+
+fn faults_of_the_start() {
+    let missing = |_: Paid, _: Steps, _: Missing| async { Ok(()) };
+    let scoped = |_: Paid, _: Context| async { Ok(()) };
+    let listeners = Listeners::new().on(missing).on_or_log(scoped).on(queued(missing));
+    let fault = refuse(paying(&Output::new(), &Steps::new(), listeners)).to_string();
+    let lines: Vec<&str> = fault.lines().skip(1).collect();
+    assert_eq!(lines.len(), 4, "{}", fault);
+    assert!(lines[0].contains("Missing") && lines[0].contains("listener 1 of ") && lines[0].contains("Paid"));
+    assert!(lines[1].contains("Context") && lines[1].contains("listener 2 of "));
+    // What the package needs, and what the listener behind it does.
+    assert!(lines[2].contains("Queue") && lines[2].contains("listener 3 of "));
+    assert!(lines[3].contains("Missing") && lines[3].contains("listener 3 of "));
+}
+
+fn recorded() {
+    let (output, steps, recorder) = (Output::new(), Steps::new(), EventRecorder::new());
+    let listeners = || Listeners::new().on(fail!("failed"));
+    let recorded = paying(&output, &steps, listeners()).record_events(&recorder);
+    assert_eq!(pay_for(recorded, &[7, 8]), [204, 204]);
+    assert_eq!(recorder.of::<Paid>(), [Paid { order: 7 }, Paid { order: 8 }]);
+    assert_eq!(recorder.clone().of::<Sent>(), []);
+    assert_eq!(steps.text(), "answer answer");
+
+    // A listener that lacks a service is a fault of the start in a test too.
+    let lacking = application(&output, |_| {}).listeners(listeners()).record_events(&EventRecorder::default());
+    assert!(refuse(lacking).to_string().contains("Steps"));
+}
+
+/// A queue as a package of its own brings one: a listener in it runs once a worker comes to it.
+#[derive(Clone)]
+struct Queue {
+    waiting: Arc<Mutex<Vec<Work>>>,
+}
+
+type Work = Box<dyn FnOnce(&Caller) -> Result<Boxed<Result<()>>> + Send>;
+
+impl Queue {
+    async fn work(&self, caller: &Caller) -> Result<()> {
+        let waiting = std::mem::take(&mut *self.waiting.lock().unwrap());
+        for work in waiting {
+            work(caller)?.await?;
+        }
+        Ok(())
+    }
+}
+
+fn queued<L>(listener: L) -> Queued<L> {
+    Queued { listener: Arc::new(listener) }
+}
+
+struct Queued<L> {
+    listener: Arc<L>,
+}
+
+/// What puts the event into the queue, with the arguments of the listener for its needs alone.
+struct QueuedArguments<Event, Args> {
+    event: Event,
+    queue: Queue,
+    arguments: PhantomData<fn(Args)>,
+}
+
+impl<Event: 'static, Args: LeadingArguments<Event>> LeadingArguments<Event> for QueuedArguments<Event, Args> {
+    fn needs() -> Vec<ServiceKey> {
+        let mut needs = <(Queue,) as ServiceArguments>::needs();
+        needs.extend(Args::needs());
+        needs
+    }
+
+    fn take(event: Event, services: &Available<'_>) -> Result<QueuedArguments<Event, Args>> {
+        let (queue,) = <(Queue,) as ServiceArguments>::take(services)?;
+        Ok(QueuedArguments { event, queue, arguments: PhantomData })
+    }
+}
+
+impl<Event, Args, L> AsyncFunction<QueuedArguments<Event, Args>> for Queued<L>
+where
+    Event: Send + 'static,
+    Args: LeadingArguments<Event>,
+    L: AsyncFunction<Args, Output = Result<()>>,
+{
+    type Output = Result<()>;
+
+    fn run_with(&self, arguments: QueuedArguments<Event, Args>) -> Boxed<Result<()>> {
+        let (event, listener) = (arguments.event, self.listener.clone());
+        let work: Work = Box::new(move |caller| caller.call(&*listener, event));
+        arguments.queue.waiting.lock().unwrap().push(work);
+        Box::pin(async { Ok(()) })
+    }
+}
+
+/// What an event is on a channel, which a package of its own sends to browsers.
+trait Broadcast {
+    fn channel(&self) -> String;
+}
+
+impl Broadcast for Paid {
+    fn channel(&self) -> String {
+        format!("orders.{}", self.order)
+    }
+}
+
+async fn broadcast<Event: Broadcast>(event: Event, steps: Steps) -> Result<()> {
+    steps.add(&event.channel());
+    Ok(())
+}
+
+fn queued_and_broadcast() {
+    let (output, steps) = (Output::new(), Steps::new());
+    let queue = Queue { waiting: Arc::new(Mutex::new(Vec::new())) };
+    let listeners = Listeners::new()
+        .on(queued(hear!("queued")))
+        .on(queued(listener(Repeat { times: 2 })))
+        .on(broadcast::<Paid>)
+        .on(hear!("at once"));
+    let application = paying(&output, &steps, listeners)
+        .services(Services::new().value(steps.clone()).value(queue))
+        .on_stop(|queue: Queue, caller: Caller| async move { queue.work(&caller).await });
+    with_runtime(|handle| async move {
+        let started = application.start(&handle).await.unwrap();
+        client_of(&started).get("/pay/7").await.unwrap();
+        started.stop().await.unwrap();
+    });
+    assert_eq!(steps.text(), "orders.7 at once:7 answer queued:7 7 7");
+}
+
+/// A service that somebody keeps longer than the application calls nothing any more.
+fn after_the_application() {
+    let kept = Arc::new(Mutex::new(None));
+    let slot = kept.clone();
+    let application = application(&Output::new(), |_| {}).on_start(move |events: Events, caller: Caller| {
+        *slot.lock().unwrap() = Some((events, caller));
+        async { Ok(()) }
+    });
+    with_runtime(|handle| async move {
+        application.start(&handle).await.unwrap().stop().await.unwrap();
+        let (events, caller) = kept.lock().unwrap().take().unwrap();
+        assert!(events.fire(Paid { order: 1 }).await.is_err());
+        let ignore = |_: Paid| async { Ok(()) };
+        let called: Result<Boxed<Result<()>>> = caller.call(&ignore, Paid { order: 1 });
+        assert!(called.is_err());
+    });
+}
