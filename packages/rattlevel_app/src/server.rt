@@ -6,13 +6,12 @@
 //! over a listener that gives that one socket. The loop around it has the rules of the one in `http_async`. A `serve`
 //! there that hands the peer to its handler makes this module needless.
 
-use std::future::{pending, Future};
+use std::future::Future;
 use std::io;
 use std::net::SocketAddr;
 use std::sync::Mutex;
 use std::time::Duration;
 
-use beasync::sync::oneshot;
 use beasync::time::sleep;
 use beasync::{race, yield_now, Either, Handle};
 use rattlebell__http_async::accepting::{judge_accept_error, Retry};
@@ -22,6 +21,7 @@ use rattlebell__rattlevel_http::{AnySocket, Boxed, Dispatcher, Request};
 use crate::log::Log;
 use crate::seats::{Seat, Seats};
 use crate::sockets::AppListener;
+use crate::stopping::{Stopper, Stopping};
 use crate::tasks::Tasks;
 use crate::trace::HTTP;
 use crate::word::Word;
@@ -32,9 +32,10 @@ const ACCEPT_PAUSE_MILLIS: u64 = 100;
 
 /// Answers the requests of all connections by the dispatcher until `stop` is ready.
 ///
-/// It then takes no new connection, and has each connection finish the request that runs or arrives, for at most
-/// `Deadlines::stop`. It cancels the rest, and returns once every request has ended or is dropped. It does the same and
-/// gives the error where the listener breaks. Dropped before it is ready, it cancels every connection.
+/// It then tells the `Stopper`, takes no new connection, and has each connection finish the request that runs or
+/// arrives, for at most `Deadlines::stop`. It cancels the rest, and returns once every request has ended or is dropped.
+/// It does the same and gives the error where the listener breaks. Dropped before it is ready, it cancels every
+/// connection.
 ///
 /// `Limits::body` of the settings does not count, since the body of a request has a limit of its own, which a route can
 /// raise.
@@ -45,10 +46,11 @@ pub(crate) async fn serve_connections<L: AppListener, P: Future>(
     listener: L,
     dispatcher: &Dispatcher,
     log: &Log,
+    stopper: &Stopper,
     stop: P,
 ) -> io::Result<()> {
     let mut site =
-        Site { handle: handle.clone(), settings, dispatcher: dispatcher.clone(), stopping: Word::new() };
+        Site { handle: handle.clone(), settings, dispatcher: dispatcher.clone(), stopping: stopper.stopping() };
     site.settings.limits.body = u64::MAX;
     let mut connections = Tasks::new();
     let log = log.named(HTTP);
@@ -57,7 +59,7 @@ pub(crate) async fn serve_connections<L: AppListener, P: Future>(
         Either::Second(error) => Err(error),
     };
     // In this order a client whose connection is refused knows that every later answer says `Connection: close`.
-    site.stopping.give();
+    stopper.tell();
     drop(listener);
     // The `serve` of each connection holds the deadline, and cancels its request there.
     connections.join().await;
@@ -70,8 +72,7 @@ struct Site {
     handle: Handle,
     settings: Settings,
     dispatcher: Dispatcher,
-    /// Tells every connection that the server stops.
-    stopping: Word,
+    stopping: Stopping,
 }
 
 /// Accepts until the listener breaks, and gives its error.
@@ -102,24 +103,23 @@ async fn accept_all<L: AppListener>(site: &Site, listener: &L, log: &Log, connec
 }
 
 /// Serves one connection until it ends or the server stops. The seat comes first, so it is free only once the socket is
-/// closed.
+/// closed and its handler has ended, also one that took the connection over.
 #[unconfined]
 async fn run_connection<S: Socket>(_seat: Seat, site: Site, socket: S, peer: SocketAddr) {
-    let (ended, ending) = oneshot::channel::<()>();
-    let word = StopWord { given: site.stopping.clone(), passed_on: Word::new() };
-    // The drop of `ended` tells the end, also where a handler has the socket by then.
-    let socket = AnySocket::new(socket).keeping(ended);
-    let single = Single { socket: Mutex::new(Some(socket)), word: word.clone() };
+    // With one seat, `serve` asks `Single` for a second connection only once the first has given its seat back.
+    let settings = Settings { connections: 1, ..site.settings };
+    let word = StopWord { stopping: site.stopping.clone(), passed_on: Word::new() };
+    let single = Single { socket: Mutex::new(Some(AnySocket::new(socket))), word: word.clone() };
     let dispatcher = site.dispatcher;
     let answer = move |request: http_async::Request<Incoming>| answer(dispatcher.clone(), request, peer, word.clone());
     let stopping = site.stopping;
     let stop = async move {
         // `serve` polls `stop` before it accepts, so one that is ready at once would drop the socket unread.
         yield_now().await;
-        race(ending, stopping.wait()).await;
+        stopping.wait().await;
     };
-    // Its error is that of the listener, which has none.
-    let _ = serve(&site.handle, site.settings, single, answer, stop).await;
+    // Its error is the one by which `Single` ends it.
+    let _ = serve(&site.handle, settings, single, answer, stop).await;
 }
 
 #[unconfined]
@@ -136,27 +136,26 @@ fn answer(
     })
 }
 
-/// The word that the server stops, on its way to the `serve` of one connection.
+/// The word that the application stops, on its way to the `serve` of one connection.
 #[derive(Clone)]
 struct StopWord {
-    /// Given once the server stops.
-    given: Word,
+    stopping: Stopping,
     /// Given once the `serve` of the connection knows it.
     passed_on: Word,
 }
 
 impl StopWord {
-    /// Once the server stops, waits until the `serve` of the connection knows it, which may have had no turn since. It
-    /// writes `Connection: close` only then, and a client without it would send a next request into the end.
+    /// Once the application stops, waits until the `serve` of the connection knows it, which may have had no turn
+    /// since. It writes `Connection: close` only then, and a client without it would send a next request into the end.
     #[unconfined]
     async fn settle(&self) {
-        if self.given.is_given() {
+        if self.stopping.is_told() {
             self.passed_on.wait().await;
         }
     }
 }
 
-/// A listener that gives its one connection, and then none.
+/// A listener that gives its one connection, and then an error that ends its server.
 struct Single {
     socket: Mutex<Option<AnySocket>>,
     word: StopWord,
@@ -176,9 +175,7 @@ impl Listener for Single {
     #[unconfined]
     async fn accept(&self) -> io::Result<AnySocket> {
         let socket = self.socket.lock().ok().and_then(|mut socket| socket.take());
-        match socket {
-            Some(socket) => Ok(socket),
-            None => pending().await,
-        }
+        // An error without a number of the kernel is the one that `judge_accept_error` takes for the end of a listener.
+        socket.ok_or_else(|| io::Error::from(io::ErrorKind::NotConnected))
     }
 }

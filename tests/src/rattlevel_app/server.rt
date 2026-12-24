@@ -13,11 +13,14 @@ use beasync::net::TcpStream;
 use beasync::sync::oneshot;
 use beasync::time::sleep;
 use beasync::{block_on, join, Handle, Runtime};
-use rattlebell__rattlevel_app::rattlebell__http_async::Listener;
-use rattlebell__rattlevel_app::{sockets, AppListener, Application, RunError, Service, Services, Settings};
-use rattlebell__rattlevel_http::{BodyLimit, Bytes, RequestParts, Result, Router};
+use rattlebell__rattlevel_app::rattlebell__http_async::{Answer, Listener, Socket, Upgraded};
+use rattlebell__rattlevel_app::{sockets, AppListener, Application, RunError, Service, Services, Settings, Stopping};
+use rattlebell__rattlevel_http::{AnySocket, BodyLimit, Bytes, Headers, RequestParts, Result, Router};
 
-use crate::support::{application, soon, until, until_async, wait_for_ever, Gate, Output, Steps};
+use crate::support::{
+    application, hour, say_goodbye, soon, stopping_within, until, until_async, wait_for_ever, work_until_told, Gate,
+    Output, Steps,
+};
 
 sockets!(Listening, Stream);
 
@@ -31,6 +34,10 @@ pub fn run() {
     request_under_way_at_the_stop();
     request_without_a_turn_at_the_stop();
     past_the_deadline();
+    connection_that_hears_of_the_stop();
+    connection_that_does_not();
+    handler_that_outlives_its_connection();
+    tick_while_a_request_ends();
     accept_that_fails();
     accept_that_breaks();
     fault_of_the_start();
@@ -103,6 +110,11 @@ impl Visit {
 fn get(path: &str, is_last: bool) -> String {
     let connection = if is_last { "connection: close\r\n" } else { "" };
     format!("GET {} HTTP/1.1\r\nhost: localhost\r\n{}\r\n", path, connection)
+}
+
+/// A request that lets a handler take its connection over.
+fn offer(path: &str) -> String {
+    format!("GET {} HTTP/1.1\r\nhost: localhost\r\nconnection: upgrade\r\nupgrade: own\r\n\r\n", path)
 }
 
 /// Serves the application over `wrap` of a listener while the client visits it, and gives how the application ended.
@@ -217,16 +229,44 @@ async fn never_answer(steps: Service<Steps>) {
     wait_for_ever(&steps.0, "cut").await;
 }
 
+/// Takes its connection over, and says goodbye there once the application stops.
+async fn take_over(stopping: Service<Stopping>, steps: Service<Steps>) -> Result<Answer<AnySocket>> {
+    Ok(Answer::upgrade("own", Headers::new(), move |upgraded: Upgraded<AnySocket>| async move {
+        steps.0.add("begin");
+        stopping.0.wait().await;
+        upgraded.socket.write(b"goodbye").await.unwrap();
+        upgraded.socket.flush().await.unwrap();
+        upgraded.socket.shutdown().await.unwrap();
+        steps.0.add("end");
+    })?)
+}
+
+/// Takes its connection over for ever.
+async fn never_leave(steps: Service<Steps>) -> Result<Answer<AnySocket>> {
+    Ok(Answer::upgrade("own", Headers::new(), move |upgraded: Upgraded<AnySocket>| async move {
+        let _upgraded = upgraded;
+        wait_for_ever(&steps.0, "cut").await;
+    })?)
+}
+
+/// Takes its connection over, closes it, and goes on until the gate lets it through.
+async fn go_on_without(gate: Service<Gate>, steps: Service<Steps>) -> Result<Answer<AnySocket>> {
+    Ok(Answer::upgrade("own", Headers::new(), move |upgraded: Upgraded<AnySocket>| async move {
+        drop(upgraded);
+        gate.0.pass(&steps.0).await.unwrap();
+    })?)
+}
+
 fn gated(output: &Output, steps: &Steps, gate: &Gate) -> Application {
     application(output, |routes| {
         routes.get("/", pass_gate);
         routes.get("/never", never_answer);
+        routes.get("/goodbye", take_over);
+        routes.get("/deaf", never_leave);
+        routes.get("/alone", go_on_without);
     })
     .services(Services::new().value(steps.clone()).value(gate.clone()))
-    .on_stop(|steps: Steps| async move {
-        steps.add("stop");
-        Ok(())
-    })
+    .on_stop(say_goodbye)
 }
 
 /// With one seat, the second connection waits until the first has ended.
@@ -248,7 +288,7 @@ fn connections_in_turn() {
         assert!(visit.read_all(&second).await.ends_with("passed"));
     })
     .unwrap();
-    assert_eq!(steps.text(), "begin end begin end stop");
+    assert_eq!(steps.text(), "begin end begin end goodbye");
 }
 
 /// More connections than the server looks through at once.
@@ -281,7 +321,7 @@ fn client_that_leaves() {
         until(&visit.handle, "the end of the handler", || seen.count() == 2).await;
     })
     .unwrap();
-    assert_eq!(steps.text(), "begin end stop");
+    assert_eq!(steps.text(), "begin end goodbye");
 }
 
 fn request_under_way_at_the_stop() {
@@ -302,7 +342,7 @@ fn request_under_way_at_the_stop() {
         assert!(answer.to_ascii_lowercase().contains("connection: close"));
     })
     .unwrap();
-    assert_eq!(steps.text(), "begin end stop");
+    assert_eq!(steps.text(), "begin end goodbye");
     assert!(output.lines()[0].contains("http.response.status_code=200"));
 }
 
@@ -372,24 +412,84 @@ fn request_without_a_turn_at_the_stop() {
     .unwrap();
 }
 
+/// All that the client of a request gets where the application stops once its handler has begun.
+fn answer_at_the_stop(output: &Output, steps: &Steps, path: &str, deadline: Duration) -> String {
+    let application = gated(output, steps, &Gate::new()).server(stopping_within(deadline));
+    let (request, seen) = (offer(path), steps.clone());
+    let answer = Arc::new(Mutex::new(String::new()));
+    let heard = answer.clone();
+    serve(application, |visit| async move {
+        let stream = visit.connect().await;
+        stream.write_all(request.as_bytes()).await.unwrap();
+        until(&visit.handle, "the handler", || seen.count() == 1).await;
+        let visit = visit.send_stop();
+        *heard.lock().unwrap() = visit.read_all(&stream).await;
+    })
+    .unwrap();
+    let answer = answer.lock().unwrap().clone();
+    answer
+}
+
 fn past_the_deadline() {
     let (output, steps) = (Output::new(), Steps::new());
-    let mut settings = Settings::default();
-    settings.deadlines.stop = Duration::from_millis(20);
-    let application = gated(&output, &steps, &Gate::new()).server(settings);
+    assert_eq!(answer_at_the_stop(&output, &steps, "/never", Duration::from_millis(20)), "");
+    // The handler is gone before a hook takes away what it uses.
+    assert_eq!(steps.text(), "begin cut goodbye");
+    // Nothing answered the request, so it has no line.
+    assert_eq!(output.text(), "");
+}
+
+fn connection_that_hears_of_the_stop() {
+    let steps = Steps::new();
+    let answer = answer_at_the_stop(&Output::new(), &steps, "/goodbye", hour());
+    assert!(answer.starts_with("HTTP/1.1 101 ") && answer.ends_with("\r\n\r\ngoodbye"), "{:?}", answer);
+    assert_eq!(steps.text(), "begin end goodbye");
+}
+
+fn connection_that_does_not() {
+    let steps = Steps::new();
+    let answer = answer_at_the_stop(&Output::new(), &steps, "/deaf", Duration::from_millis(20));
+    assert!(answer.starts_with("HTTP/1.1 101 ") && answer.ends_with("\r\n\r\n"), "{:?}", answer);
+    assert_eq!(steps.text(), "begin cut goodbye");
+}
+
+/// The deadline of the stop does not count for it while the application goes on.
+fn handler_that_outlives_its_connection() {
+    let (steps, gate) = (Steps::new(), Gate::new());
+    let application = gated(&Output::new(), &steps, &gate).server(stopping_within(Duration::from_millis(20)));
     let seen = steps.clone();
     serve(application, |visit| async move {
         let stream = visit.connect().await;
-        stream.write_all(get("/never", false).as_bytes()).await.unwrap();
-        until(&visit.handle, "the request", || seen.count() == 1).await;
-        let visit = visit.send_stop();
-        assert_eq!(visit.read_all(&stream).await, "");
+        stream.write_all(offer("/alone").as_bytes()).await.unwrap();
+        assert!(visit.read_all(&stream).await.starts_with("HTTP/1.1 101 "));
+        sleep(&visit.handle, Duration::from_millis(60)).await;
+        gate.open(1);
+        until(&visit.handle, "the end of the handler", || seen.count() == 2).await;
     })
     .unwrap();
-    // The handler is gone before a hook takes away what it uses.
-    assert_eq!(steps.text(), "begin cut stop");
-    // Nothing answered the request, so it has no line.
-    assert_eq!(output.text(), "");
+    assert_eq!(steps.text(), "begin end goodbye");
+}
+
+/// A tick that ends by the stop has its last run once the last request has ended, and none in between.
+fn tick_while_a_request_ends() {
+    let (steps, runs, gate) = (Steps::new(), Steps::new(), Gate::new());
+    let own = runs.clone();
+    let tick = move |stopping: Stopping| work_until_told(stopping, own.clone());
+    let application = gated(&Output::new(), &steps, &gate).every("work", Duration::ZERO, tick);
+    let (seen, ran) = (steps.clone(), runs.clone());
+    serve(application, |visit| async move {
+        let stream = visit.connect().await;
+        stream.write_all(get("/", false).as_bytes()).await.unwrap();
+        until(&visit.handle, "the request and the tick", || (seen.count(), ran.count()) == (1, 1)).await;
+        let visit = visit.send_stop();
+        until(&visit.handle, "the end of the run", || ran.count() > 1).await;
+        sleep(&visit.handle, Duration::from_millis(5)).await;
+        assert_eq!(ran.text(), "begin told");
+        gate.open(1);
+        assert!(visit.read_all(&stream).await.ends_with("passed"));
+    })
+    .unwrap();
+    assert_eq!(runs.text(), "begin told begin told");
 }
 
 const EMFILE: i32 = 24;
@@ -423,7 +523,7 @@ fn accept_that_breaks() {
         until(&visit.handle, "the end", || visit.stop.is_closed()).await;
     });
     assert!(matches!(outcome, Err(RunError::Accept(io::ErrorKind::BrokenPipe))));
-    assert_eq!(steps.text(), "stop");
+    assert_eq!(steps.text(), "goodbye");
 }
 
 fn fault_of_the_start() {

@@ -26,6 +26,7 @@ use crate::log::{describe_error, Log, Logger};
 use crate::server::serve_connections;
 use crate::services::{Caller, Container, Job, ServiceArguments, ServiceFault, ServiceKey, Services};
 use crate::sockets::AppListener;
+use crate::stopping::Stopper;
 use crate::ticks::{Tick, Ticking};
 use crate::trace::{OnSpan, Trace};
 
@@ -197,11 +198,10 @@ impl Application {
     #[unconfined]
     pub async fn start(self, handle: &Handle) -> Result<Started, StartFault> {
         let (log, settings) = (self.logger.log(), self.settings);
-        let Prepared { dispatcher, container, background, steps, ticks, on_span } = self.prepare(handle, &log).await?;
-        let mut hooks = Hooks { steps, container: container.clone(), background, log: log.named(APPLICATION) };
+        let Prepared { dispatcher, mut hooks, ticks, on_span } = self.prepare(handle, &log).await?;
         hooks.start().await?;
         let dispatcher = dispatcher.wrapped_in(Trace { log: log.clone(), on_span });
-        let ticking = Ticking::start(handle, ticks, &container, &log);
+        let ticking = Ticking::start(handle, ticks, &hooks.container, &log, &hooks.stopper.stopping());
         Ok(Started { dispatcher, ticking, hooks, settings })
     }
 
@@ -212,11 +212,12 @@ impl Application {
         let hooks_and_ticks = self.steps.iter().map(|step| &step.job).chain(self.ticks.iter().map(|tick| &tick.job));
         let users: Vec<(&str, &[ServiceKey])> =
             hooks_and_ticks.map(Job::needs).chain(listeners.needs()).chain(self.commands.needs()).collect();
-        let background = BackgroundWork::new(handle);
+        let (background, stopper) = (BackgroundWork::new(handle), Stopper::new());
         let caller = Caller::new(log);
         let events = Events::new(caller.clone(), listeners.clone(), self.recorder);
         let given = Services::new()
             .value(handle.clone())
+            .value(stopper.stopping())
             .given(log.clone(), |_, log| log.clone())
             .given(background.service(log), Background::within)
             .given(caller.clone(), Caller::within)
@@ -233,11 +234,12 @@ impl Application {
         };
         if let Err((step, error)) = container.build_singles().await {
             // A factory may have left some.
-            background.close().await;
+            background.close(&stopper).await;
             return Err(StartFault::Failed { step, error });
         }
         let Application { steps, ticks, on_span, .. } = self;
-        Ok(Prepared { dispatcher, container, background, steps, ticks, on_span })
+        let hooks = Hooks { steps, container, background, stopper, log: log.named(APPLICATION) };
+        Ok(Prepared { dispatcher, hooks, ticks, on_span })
     }
 
     /// Starts the application, answers the connections of `listener` until `stop` is ready, and stops it. `run` does
@@ -259,9 +261,7 @@ impl Application {
 /// An application whose faults are checked, and whose single services are built.
 struct Prepared {
     dispatcher: Dispatcher,
-    container: Container,
-    background: BackgroundWork,
-    steps: Vec<Step>,
+    hooks: Hooks,
     ticks: Vec<Tick>,
     on_span: Option<OnSpan>,
 }
@@ -272,6 +272,7 @@ struct Hooks {
     steps: Vec<Step>,
     container: Container,
     background: BackgroundWork,
+    stopper: Stopper,
     log: Log,
 }
 
@@ -303,7 +304,7 @@ impl Hooks {
             if step.moment == Moment::Start {
                 continue;
             }
-            self.background.finish().await;
+            self.background.finish(&self.stopper).await;
             if let Err(error) = step.job.run(&self.container).await {
                 let name = step.job.name();
                 self.log.with("hook", name).with_error(&error).error("a hook of the stop failed");
@@ -312,7 +313,7 @@ impl Hooks {
                 }
             }
         }
-        self.background.close().await;
+        self.background.close(&self.stopper).await;
         first_fault
     }
 }
@@ -332,11 +333,13 @@ impl Started {
         &self.dispatcher
     }
 
-    /// Runs each tick a last time, then the hooks of the stop, the last one first, each once no work runs in the
-    /// background. One that fails is logged, the others run all the same, and the first fault is given back.
+    /// Tells every `Stopping`, runs each tick a last time, then the hooks of the stop, the last one first, each once no
+    /// work runs in the background. One that fails is logged, the others run all the same, and the first fault is given
+    /// back.
     #[unconfined]
     pub async fn stop(self) -> Result<(), StopFault> {
         let mut hooks = self.hooks;
+        hooks.stopper.tell();
         self.ticking.stop().await;
         hooks.stop().await
     }
@@ -349,8 +352,8 @@ impl Started {
         listener: L,
         stop: P,
     ) -> Result<(), RunError> {
-        let served =
-            serve_connections(handle, self.settings, listener, &self.dispatcher, &self.hooks.log, stop).await;
+        let Hooks { stopper, log, .. } = &self.hooks;
+        let served = serve_connections(handle, self.settings, listener, &self.dispatcher, log, stopper, stop).await;
         let stopped = self.stop().await;
         served.map_err(|error| RunError::Accept(error.kind()))?;
         stopped.map_err(RunError::Stop)
