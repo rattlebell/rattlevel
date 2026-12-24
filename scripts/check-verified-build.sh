@@ -6,15 +6,10 @@
 # the one of the first bell check that fails, which https://rattlebell.com/docs/checking explains under "Exit status",
 # or 0.
 #
-# The test program is checked a package at a time, each time with another main, since the proofs of all its tests at
-# once take more than the 16 GB of memory a runner of CI has. So its own main, which picks a task by its arguments, is
-# the one part this build leaves out.
+# The test program is checked a package at a time, each time without the lines of its main.rt that name another package,
+# since the proofs of all its tests at once outgrow the 16 GB of memory a runner of CI has.
 set -eu
-# Without an example, the loop below has the test program alone.
-shopt -s nullglob
-
-# Without the CDPATH of the caller, under which cd may find another folder and print it.
-root=$(CDPATH= cd -- "$(dirname "$0")/.." && pwd)
+. "$(dirname "$0")/shared.sh"
 
 # The digest the tag 0.1.2 of ghcr.io/rattlebell/checker names, as docker pull ghcr.io/rattlebell/checker:0.1.2 prints
 # it. No page names the digest the registry pins, so this copy can lag the image of the platform: renew it with each
@@ -33,10 +28,7 @@ for program in tests examples/*/; do
     --entrypoint sh "$checker_image" -euc '
       mkdir project
       # With no condition, so a checkout the container cannot read fails here in place of passing with nothing checked.
-      cp -R /checkout/tests project/
-      for folder in packages examples; do
-        [ ! -d "/checkout/$folder" ] || cp -R "/checkout/$folder" project/
-      done
+      cp -R /checkout/tests /checkout/packages /checkout/examples project/
       # Without what an earlier build on the machine left behind, the copy starts as a fresh checkout does.
       find project -name .rattlebell -prune -exec rm -rf {} +
       cd "project/$PROGRAM"
@@ -45,20 +37,13 @@ for program in tests examples/*/; do
       if [ "$PROGRAM" != tests ]; then
         exec bell check "$@"
       fi
-      # The modules the tests of several packages share: each one but main that has not the name of a package.
-      shared=""
-      for file in src/*.rt; do
-        module=$(basename "$file" .rt)
-        [ "$module" = main ] || [ -d "../packages/$module" ] || shared="$shared $module"
-      done
-      for folder in ../packages/*/; do
-        package=$(basename "$folder")
-        echo "The tests of $package:"
-        {
-          echo "#![dialect(Rust)]"
-          printf "mod %s;\n" $shared "$package"
-          printf "fn main() {\n    %s::run();\n}\n" "$package"
-        } > src/main.rt
+      mv src/main.rt ../main.rt
+      for package in ../packages/*/; do
+        echo "The tests of $(basename "$package"):"
+        cp ../main.rt src/main.rt
+        for other in ../packages/*/; do
+          [ "$other" = "$package" ] || sed -i "/\b$(basename "$other")\b/d" src/main.rt
+        done
         bell check "$@"
       done
     ' sh "$@"

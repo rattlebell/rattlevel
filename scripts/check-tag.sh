@@ -5,16 +5,10 @@
 # the package merged up to that commit that the changelog reads. The clone has to be whole and to
 # stand on the tagged commit. Every complaint goes to stderr.
 set -eu
-
-fail() {
-  echo "check-tag.sh: $1" >&2
-  exit 1
-}
+. "$(dirname "$0")/shared.sh"
 
 [ "$#" -eq 1 ] || fail "usage: scripts/check-tag.sh <name>-v<version>"
 tag=$1
-# Without the CDPATH of the caller, under which cd may find another folder and print it.
-root=$(CDPATH= cd -- "$(dirname "$0")/.." && pwd)
 
 case "$tag" in
   *-v*) ;;
