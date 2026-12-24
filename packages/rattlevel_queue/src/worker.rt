@@ -2,64 +2,57 @@
 
 //! The worker, which takes jobs from a store and runs them.
 
-use std::lang::rust::native::{Eq, Hash, Ord, PartialEq, PartialOrd};
-use std::time::Duration;
+mod attempt;
+mod lease;
+mod order;
+mod settings;
+mod shift;
+
+use std::sync::{Arc, Mutex};
 
 use beasync::Handle;
-use rattlebell__rattlevel_app::{Background, Caller, Log, Stopping};
-use rattlebell__rattlevel_http::Result;
+use rattlebell__rattlevel_app::{Background, Caller, Log, Seats, Stopper, Stopping, Tasks};
+use rattlebell__rattlevel_http::{Faults, Result};
 
 use crate::handlers::Jobs;
 use crate::queue::Queue;
+use crate::runner::Runner;
 
-/// How a worker works, a value among the services.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct WorkerSettings {
-    lease: Duration,
-    stop_within: Duration,
-    jobs_at_once: u32,
-    look_every: Duration,
-}
+pub use attempt::Worked;
+pub use order::WorkOrder;
+pub use settings::WorkerSettings;
 
-impl WorkerSettings {
-    /// 8 jobs at a time, with a lease of a minute, a look each second, and half a minute at the stop.
-    pub fn new() -> WorkerSettings {
-        WorkerSettings {
-            lease: Duration::from_secs(60),
-            stop_within: Duration::from_secs(30),
-            jobs_at_once: 8,
-            look_every: Duration::from_secs(1),
-        }
-    }
-}
+pub(crate) use order::open_connection;
 
-impl Default for WorkerSettings {
-    fn default() -> WorkerSettings {
-        WorkerSettings::new()
-    }
-}
+use attempt::Desk;
+use shift::{end_grace, Shift};
 
-/// What one run of a worker is about.
-#[derive(Debug, Clone, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct WorkOrder {}
-
-/// How many jobs a worker brought to an end.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct Worked {}
-
-/// Takes jobs from the store of a queue and runs them.
+/// Takes jobs from the store of a queue and runs them, as the command `queue:work` in a process of its own, or beside
+/// the server by `work_beside_server`. `Worker::open` is its factory:
+///
+/// ```
+/// Services::new().value(WorkerSettings::new()).value(jobs()).single(open_queue).single(Worker::open)
+/// ```
+///
+/// It holds a lease of each job that it runs, and extends it as long as the job runs. Where it loses one, such as after
+/// a time without its store, it drops the job, since another worker may have it by then. A store that fails never ends
+/// it. The log gets one line for each attempt, under the target `queue`, and each line of a handler names its job.
+///
+/// A job shares its thread with others, so one that computes for long hands that to `Handle::spawn_blocking`. Neither
+/// its deadline nor the stop can drop one that waits for nothing.
+///
+/// A clone is the same worker.
 #[derive(Clone)]
 pub struct Worker {
     settings: WorkerSettings,
     queue: Queue,
-    jobs: Jobs,
-    caller: Caller,
+    runner: Runner,
     handle: Handle,
     log: Log,
 }
 
 impl Worker {
-    /// The worker, or every fault of the jobs.
+    /// The worker, or every fault of the jobs and of the settings.
     #[unconfined]
     pub async fn open(
         settings: WorkerSettings,
@@ -69,12 +62,86 @@ impl Worker {
         handle: Handle,
         log: Log,
     ) -> Result<Worker> {
-        Ok(Worker { settings, queue, jobs, caller, handle, log })
+        let mut faults = jobs.find_faults(queue.names());
+        faults.extend(settings.find_faults());
+        Faults::check(faults)?;
+        let runner = Runner::new(jobs, caller, handle.clone(), log.clone());
+        Ok(Worker { settings, queue, runner, handle, log })
+    }
+
+    /// Runs the jobs of the order until it is told to stop. Then no further job begins, those that run have as long as
+    /// `WorkerSettings::stop_within` says, and what still runs after that goes back into its queue without the attempt.
+    /// It returns once the store has every end. An `Err` says that the order names what the queue does not have.
+    ///
+    /// Dropped, it drops what runs, and those jobs come again once their leases are over.
+    #[unconfined]
+    pub async fn run(&self, order: &WorkOrder, stopping: &Stopping) -> Result<()> {
+        self.work(order, stopping, false).await?;
+        Ok(())
+    }
+
+    /// Runs every job of the default connection that is due by the clock of the queue, those that these dispatch among
+    /// them, until none is due and none runs. So a test runs its queue, and moves its `TestClock` for the jobs that
+    /// wait:
+    ///
+    /// ```
+    /// queue.dispatch(SendInvoice { order: 7 }).await?;
+    /// assert_eq!(worker.run_until_empty().await?.done, 1);
+    /// ```
+    ///
+    /// It is an `Err` where the store gives no jobs, once those that run have ended. A job that comes again each time
+    /// without a pause and without its attempt, by `Outcome::NotNow`, keeps it from its end.
+    #[unconfined]
+    pub async fn run_until_empty(&self) -> Result<Worked> {
+        self.work(&WorkOrder::default(), &Stopper::new().stopping(), true).await
+    }
+
+    /// Both of them, and what came of the attempts.
+    #[unconfined]
+    pub(crate) async fn work(&self, order: &WorkOrder, stopping: &Stopping, ends_when_empty: bool) -> Result<Worked> {
+        let order = order.open(&self.queue, self.settings.jobs_at_once)?;
+        let grace_over = Stopper::new();
+        let desk = Desk {
+            handle: self.handle.clone(),
+            queue: order.queue,
+            runner: self.runner.clone(),
+            lease: self.settings.lease,
+            stopping: stopping.clone(),
+            grace_over: grace_over.stopping(),
+            worked: Mutex::new(Worked::default()),
+        };
+        // It ends with this call, and nobody waits for it.
+        let mut watch = Tasks::new();
+        let grace = end_grace(self.handle.clone(), stopping.clone(), self.settings.stop_within, grace_over);
+        watch.add(self.handle.spawn(grace));
+        let count = usize::try_from(order.jobs_at_once).unwrap_or(usize::MAX);
+        let shift = Shift {
+            desk: Arc::new(desk),
+            names: order.names,
+            seats: Seats::new(count),
+            count,
+            look_every: self.settings.look_every,
+            ends_when_empty,
+            log: self.log.clone(),
+        };
+        shift.work().await
     }
 }
 
-/// Runs the worker beside the server, as a hook of `Application::on_start`.
+/// Runs the worker with every queue of the default connection beside the server, as a hook of `Application::on_start`:
+///
+/// ```
+/// application.on_start(work_beside_server)
+/// ```
+///
+/// It ends with the stop of the application, which waits for the jobs that run as `Worker::run` does.
 #[unconfined]
-pub async fn work_beside_server(_worker: Worker, _background: Background, _stopping: Stopping) -> Result<()> {
+pub async fn work_beside_server(worker: Worker, background: Background, stopping: Stopping) -> Result<()> {
+    background.run("the worker of the queue", run_owned(worker, stopping)).await;
     Ok(())
+}
+
+#[unconfined]
+async fn run_owned(worker: Worker, stopping: Stopping) -> Result<()> {
+    worker.run(&WorkOrder::default(), &stopping).await
 }

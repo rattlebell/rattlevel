@@ -1,0 +1,184 @@
+#![dialect(Rust)]
+
+//! One run of a worker: it claims jobs as long as it has free seats, starts an attempt for each, and lets them end.
+
+use std::sync::{Arc, Weak};
+use std::time::Duration;
+
+use beasync::time::sleep;
+use beasync::{race, yield_now, Either, Handle};
+use rattlebell__datetime::DateTime;
+use rattlebell__rattlevel_app::{Backoff, Log, Seat, Seats, Stopper, Stopping, StoreFuture, Stopwatch, Tasks};
+use rattlebell__rattlevel_http::{Error, Result};
+
+use crate::clock::later;
+use crate::id::ClaimToken;
+use crate::runner::QUEUE;
+use crate::store::{ClaimOrder, ClaimedJob};
+use crate::worker::attempt::{attempt, Desk, Worked};
+use crate::worker::lease::Lease;
+
+/// A run of a worker that is about to begin.
+pub(crate) struct Shift {
+    pub desk: Arc<Desk>,
+    /// The names of its queues, the one whose jobs come first in front.
+    pub names: Vec<String>,
+    pub seats: Seats,
+    /// How many seats there are.
+    pub count: usize,
+    pub look_every: Duration,
+    /// Whether it ends once nothing is due and nothing runs, in place of waiting for more.
+    pub ends_when_empty: bool,
+    pub log: Log,
+}
+
+/// What a run holds while it claims.
+struct Hands {
+    /// The seats that no attempt has.
+    free: Vec<Seat>,
+    /// Those of the attempts, each gone with its attempt.
+    leases: Vec<Weak<Lease>>,
+}
+
+/// Tells `grace_over` once the stop was told and the grace after it is over.
+#[unconfined]
+pub(crate) async fn end_grace(handle: Handle, stopping: Stopping, grace: Duration, grace_over: Stopper) {
+    stopping.wait().await;
+    sleep(&handle, grace).await;
+    grace_over.tell();
+}
+
+impl Shift {
+    /// Works until the stop, or until nothing is due where it ends then, and gives what came of the attempts once every
+    /// end is written. Dropped, it drops the attempts, whose jobs come again once their leases are over.
+    #[unconfined]
+    pub(crate) async fn work(&self) -> Result<Worked> {
+        let mut tasks = Tasks::new();
+        let taken = self.take_jobs(&mut tasks).await;
+        tasks.join().await;
+        taken?;
+        Ok(self.desk.worked())
+    }
+
+    /// Claims and starts jobs until no more are to begin. It is an `Err` where a store fails and nobody waits for more,
+    /// so that a test and a single run hear of it. Else the log does, and the store is asked again after a pause.
+    #[unconfined]
+    async fn take_jobs(&self, tasks: &mut Tasks) -> Result<()> {
+        let backoff = Backoff::doubling(Duration::from_secs(1), Duration::from_secs(30));
+        let mut hands = Hands { free: Vec::new(), leases: Vec::new() };
+        let mut failures = 0u32;
+        while !self.desk.stopping.is_told() {
+            // A store that always answers at once would hold the thread.
+            yield_now().await;
+            while let Some(seat) = self.seats.try_take() {
+                hands.free.push(seat);
+            }
+            let free = hands.free.len();
+            if free == 0 {
+                self.wait_for_seat(&mut hands).await;
+                continue;
+            }
+            match self.look(&mut hands, tasks).await {
+                Ok(()) => failures = 0,
+                Err(error) if self.ends_when_empty => return Err(error),
+                Err(error) => {
+                    failures = failures.saturating_add(1);
+                    self.log.named(QUEUE).with_error(&error).error("the store of the queue gives no jobs");
+                    self.pause(sleep(&self.desk.handle, backoff.pause_after(failures))).await;
+                    continue;
+                }
+            }
+            if hands.free.len() < free {
+                // Only a look that finds nothing says that nothing more is due.
+                continue;
+            }
+            if !self.ends_when_empty {
+                let store = self.desk.queue.store();
+                self.pause(store.wait(&self.desk.handle, &self.names, self.look_every)).await;
+            } else if hands.free.len() == self.count {
+                return Ok(());
+            } else {
+                // What runs can leave a job that is due.
+                self.wait_for_seat(&mut hands).await;
+            }
+        }
+        Ok(())
+    }
+
+    /// Waits for the future, or for the stop where that comes first.
+    #[unconfined]
+    async fn pause<F: Future<Output = ()>>(&self, waiting: F) {
+        race(self.desk.stopping.wait(), waiting).await;
+    }
+
+    #[unconfined]
+    async fn wait_for_seat(&self, hands: &mut Hands) {
+        if let Either::Second(seat) = race(self.desk.stopping.wait(), self.seats.take()).await {
+            hands.free.push(seat);
+        }
+    }
+
+    /// Asks each queue in the order of their priority for as many jobs as there are free seats, and starts them. Those
+    /// that a queue gave run, also where the next one fails.
+    #[unconfined]
+    async fn look(&self, hands: &mut Hands, tasks: &mut Tasks) -> Result<()> {
+        for name in &self.names {
+            if hands.free.is_empty() || self.desk.stopping.is_told() {
+                break;
+            }
+            self.claim(name, hands, tasks).await?;
+        }
+        Ok(())
+    }
+
+    /// Puts off each own lease that is over at `now`, as after a clock was set. Else a claim at that time would give
+    /// this worker a job that it runs already.
+    #[unconfined]
+    async fn renew(&self, leases: &mut Vec<Weak<Lease>>, now: DateTime) -> Result<()> {
+        leases.retain(|lease| lease.strong_count() > 0);
+        let own: Vec<Arc<Lease>> = leases.iter().filter_map(|lease| lease.upgrade()).collect();
+        for lease in own.into_iter().filter(|lease| lease.is_due(now)) {
+            self.answer(Box::pin(async move { lease.extend(self.desk.lease).await })).await?;
+        }
+        Ok(())
+    }
+
+    #[unconfined]
+    async fn claim(&self, name: &str, hands: &mut Hands, tasks: &mut Tasks) -> Result<()> {
+        let (desk, since) = (&self.desk, Stopwatch::start());
+        // One time for both. Were the clock set between two, the claim would see a lease as over that `renew` did not.
+        let now = desk.queue.now()?;
+        self.renew(&mut hands.leases, now).await?;
+        let order = ClaimOrder {
+            queue: name.to_string(),
+            limit: u32::try_from(hands.free.len()).unwrap_or(u32::MAX),
+            lease_end: later(now, desk.lease),
+            token: ClaimToken::draw()?,
+            max_payload: desk.queue.max_payload(),
+        };
+        let claimed: Vec<ClaimedJob> = self.answer(desk.queue.store().claim(&order, now)).await?;
+        for claimed in claimed {
+            // A store gives no more than were asked for. Of one that does, the rest comes again.
+            let Some(seat) = hands.free.pop() else {
+                break;
+            };
+            let lease = Lease::new(desk.queue.clone(), claimed.claim, since, desk.lease, order.lease_end);
+            let lease = Arc::new(lease);
+            hands.leases.push(Arc::downgrade(&lease));
+            tasks.add(desk.handle.spawn(attempt(desk.clone(), claimed, lease, seat)));
+        }
+        Ok(())
+    }
+
+    /// The answer of the store, which has as long as a lease lasts, and at the stop as long as a job has. A claim is
+    /// awaited over the stop, since its jobs go back by a write of their own. One that is given up leaves its jobs to
+    /// the end of their leases.
+    #[unconfined]
+    async fn answer<T>(&self, asked: StoreFuture<'_, T>) -> Result<T> {
+        let patience = race(sleep(&self.desk.handle, self.desk.lease), self.desk.grace_over.wait());
+        match race(asked, patience).await {
+            Either::First(answer) => answer,
+            Either::Second(_) => Err(Error::internal("the store of the queue did not answer in time")),
+        }
+    }
+}

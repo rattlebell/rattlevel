@@ -1,0 +1,371 @@
+//! The worker over a store in memory: which jobs it takes, how it holds them, and what it does where the store fails.
+
+use std::time::Duration;
+
+use beasync::time::sleep;
+use rattlebell__datetime::DateTime;
+use rattlebell__rattlevel_app::Stopper;
+use rattlebell__rattlevel_database::connection_names;
+use rattlebell__rattlevel_queue::{
+    Counts, Dispatch, JobId, Jobs, NewJob, QueueStore, WorkOrder, Worked, Worker, WorkerSettings,
+};
+use rattlebell__rattlevel_query::Uuid;
+
+use crate::lawful::holds_laws;
+use crate::rattlevel_queue::support::{claim_from, queued_id, start, Emails, SendMail, Urgent};
+use crate::rattlevel_queue::workplace::{play, work, Mood, Place, Play};
+use crate::support::{hour, soon, until, with_runtime};
+
+pub fn run() {
+    faults_of_the_start();
+    orders();
+    in_their_order();
+    no_more_than_seats();
+    again_by_the_clock();
+    idle();
+    fewer_than_asked();
+    lease_held();
+    lease_lost();
+    clock_that_moves_within_a_look();
+    clock_that_moves();
+    claims_that_fail();
+    ends_that_fail();
+    hostile_jobs();
+    lines_of_the_log();
+    laws();
+}
+
+connection_names! {
+    names Connections {
+        Reports = "reports";
+    }
+}
+
+fn worked(done: u64, again: u64, failed: u64) -> Worked {
+    Worked { done, again, failed }
+}
+
+/// Settings with a lease so short that it is extended while a test looks on.
+fn short_lease() -> WorkerSettings {
+    WorkerSettings::new().lease(Duration::from_millis(60)).look_every(Duration::from_millis(1))
+}
+
+fn faults_of_the_start() {
+    with_runtime(|handle| async move {
+        let place = Place::open(&handle, WorkerSettings::new()).await;
+        let settings = WorkerSettings::new().lease(Duration::ZERO).look_every(Duration::ZERO).jobs_at_once(0);
+        let (queue, caller, log) = (place.queue.clone(), place.caller.clone(), place.output.logger().log());
+        let jobs = Jobs::new().on(play).on(play);
+        let error = Worker::open(settings, queue, jobs, caller, handle.clone(), log).await.err().unwrap();
+        let text = error.log_text();
+        assert_eq!(text.lines().count(), 4, "{}", text);
+        for part in ["\"play\"", "`lease`", "`look_every`", "a worker runs 1 to 10000 jobs at once, not 0"] {
+            assert!(text.contains(part), "{} in {}", part, text);
+        }
+    });
+}
+
+fn orders() {
+    with_runtime(|handle| async move {
+        let place = Place::open(&handle, WorkerSettings::new()).await;
+        let stopping = Stopper::new().stopping();
+        let refused = place.worker.run(&WorkOrder::default().on(Reports), &stopping).await.unwrap_err();
+        assert_eq!(refused.log_text(), "the connection \"reports\" is not declared, only default");
+        let refused = place.worker.run(&WorkOrder::default().jobs_at_once(10_001), &stopping).await.unwrap_err();
+        assert_eq!(refused.log_text(), "a worker runs 1 to 10000 jobs at once, not 10001");
+    });
+}
+
+/// The queue that is declared first comes first, and with an order the one that is named first.
+fn in_their_order() {
+    with_runtime(|handle| async move {
+        let place = Place::open(&handle, WorkerSettings::new().jobs_at_once(1)).await;
+        let named = |act: &str| Dispatch::of(Play { act: act.to_string() });
+        let jobs = || {
+            vec![named("default"), named("emails").on_queue(Emails), named("urgent").on_queue(Urgent), named("second")]
+        };
+        place.queue.dispatch_all(jobs()).await.unwrap();
+        assert_eq!(place.worker.run_until_empty().await.unwrap(), worked(4, 0, 0));
+        assert_eq!(place.steps.take(), ["urgent", "emails", "default", "second"]);
+
+        place.queue.dispatch_all(jobs()).await.unwrap();
+        let order = WorkOrder::default().queue(Emails).queue(Urgent);
+        let working = handle.spawn(work(place.worker.clone(), order, place.store.stopper.stopping()));
+        until(&handle, "the two jobs", || place.steps.count() == 2).await;
+        place.store.stopper.tell();
+        soon(&handle, "the stop", working).await.unwrap().unwrap();
+        assert_eq!(place.steps.take(), ["emails", "urgent"]);
+    });
+}
+
+/// The next one begins as soon as a seat is free, though the worker would look again in an hour alone.
+fn no_more_than_seats() {
+    with_runtime(|handle| async move {
+        let place = Place::open(&handle, WorkerSettings::new().jobs_at_once(2).look_every(hour())).await;
+        for _ in 0..5 {
+            place.dispatch("gate").await;
+        }
+        let working = place.work();
+        until(&handle, "the first two", || place.steps.count() == 2).await;
+        for count in [4, 6, 8] {
+            place.gate.open(1);
+            until(&handle, "the next one", || place.steps.count() == count).await;
+        }
+        assert_eq!(place.steps.text(), "begin begin end begin end begin end begin");
+        place.gate.open(2);
+        until(&handle, "the last ones", || place.steps.count() == 10).await;
+        place.store.stopper.tell();
+        soon(&handle, "the stop", working).await.unwrap().unwrap();
+        assert!(place.store.limits().iter().all(|limit| (1..=2).contains(limit)));
+    });
+}
+
+fn again_by_the_clock() {
+    with_runtime(|handle| async move {
+        let place = Place::open(&handle, WorkerSettings::new()).await;
+        let id = queued_id(place.dispatch("fail").await);
+        assert_eq!(place.worker.run_until_empty().await.unwrap(), worked(0, 1, 0));
+        place.clock.move_by(Duration::from_secs(9));
+        assert_eq!(place.worker.run_until_empty().await.unwrap(), worked(0, 0, 0));
+        place.clock.move_by(Duration::from_secs(1));
+        assert_eq!(place.worker.run_until_empty().await.unwrap(), worked(0, 1, 0));
+        place.clock.move_by(Duration::from_secs(20));
+        assert_eq!(place.worker.run_until_empty().await.unwrap(), worked(0, 0, 1));
+        let failed = place.queue.failed(None, 10).await.unwrap();
+        assert_eq!((failed.len(), failed[0].id), (1, id));
+        assert_eq!((failed[0].counts, failed[0].failed_at), (Counts { attempts: 3, errors: 3 }, place.clock.now()));
+        // One that is due at once is run in the same call.
+        place.dispatch("again 0").await;
+        assert_eq!(place.worker.run_until_empty().await.unwrap(), worked(0, 4, 1));
+    });
+}
+
+/// One look at each queue, and no more until the time is over.
+fn idle() {
+    with_runtime(|handle| async move {
+        let place = Place::open(&handle, WorkerSettings::new().look_every(hour())).await;
+        let working = place.work();
+        until(&handle, "the first look", || place.store.limits().len() == 3).await;
+        sleep(&handle, Duration::from_millis(20)).await;
+        assert_eq!(place.store.limits(), [8, 8, 8]);
+        place.store.stopper.tell();
+        soon(&handle, "the stop", working).await.unwrap().unwrap();
+    });
+}
+
+/// The store gives one job of two, and the worker asks for the other one before the time is over.
+fn fewer_than_asked() {
+    with_runtime(|handle| async move {
+        let place = Place::open(&handle, WorkerSettings::new().look_every(hour())).await;
+        place.dispatch("one").await;
+        place.dispatch("two").await;
+        place.store.claims(&[Mood::Works, Mood::Works, Mood::GivesOne]);
+        let working = place.work();
+        until(&handle, "both jobs", || place.steps.count() == 2).await;
+        place.store.stopper.tell();
+        soon(&handle, "the stop", working).await.unwrap().unwrap();
+    });
+}
+
+/// The clock of the queue stands still, and the lease is extended all the same.
+fn lease_held() {
+    with_runtime(|handle| async move {
+        let settings = WorkerSettings::new().lease(Duration::from_millis(600));
+        let place = Place::open(&handle, settings).await;
+        place.dispatch("gate").await;
+        let working = place.work();
+        until(&handle, "the extends", || place.store.extends() >= 2).await;
+        place.gate.open(1);
+        until(&handle, "the end", || place.store.ends().len() == 1).await;
+        place.store.stopper.tell();
+        soon(&handle, "the stop", working).await.unwrap().unwrap();
+        assert_eq!(place.lines_with("the job is done").len(), 1);
+    });
+}
+
+/// Another worker took the job, so this one drops it and writes nothing.
+fn lease_lost() {
+    with_runtime(|handle| async move {
+        let place = Place::open(&handle, short_lease().look_every(hour())).await;
+        place.dispatch("hang").await;
+        let working = place.work();
+        until(&handle, "the begin", || place.steps.count() == 1).await;
+        let late = DateTime::from_unix(start().unix_seconds() + 9, 0).unwrap();
+        assert_eq!(claim_from(&place.store.memory, "default", late).await.len(), 1);
+        until(&handle, "the drop", || place.lines_with("the lease of the job was lost").len() == 1).await;
+        assert_eq!(place.steps.text(), "begin dropped");
+        assert!(place.lines_with("the lease of the job was lost")[0].starts_with("WARN"));
+        assert!(place.store.ends().is_empty());
+        place.store.stopper.tell();
+        soon(&handle, "the stop", working).await.unwrap().unwrap();
+    });
+}
+
+/// By the clock of the queue the lease of the first job is over, and the worker keeps it and does not run it twice.
+fn clock_that_moves() {
+    with_runtime(|handle| async move {
+        let place = Place::open(&handle, WorkerSettings::new().look_every(Duration::from_millis(1))).await;
+        place.dispatch("gate").await;
+        let working = place.work();
+        until(&handle, "the begin", || place.steps.count() == 1).await;
+        place.clock.move_by(Duration::from_secs(1800));
+        place.dispatch("other").await;
+        until(&handle, "the other one", || place.steps.count() == 2).await;
+        place.gate.open(1);
+        until(&handle, "both ends", || place.store.ends().len() == 2).await;
+        place.store.stopper.tell();
+        soon(&handle, "the stop", working).await.unwrap().unwrap();
+        assert_eq!(place.steps.text(), "begin other end");
+        assert_eq!(place.lines_with("the job is done").len(), 2);
+    });
+}
+
+/// The same where the clock moves between two claims of one look, the later of which asks the queue of the first job.
+fn clock_that_moves_within_a_look() {
+    with_runtime(|handle| async move {
+        let place = Place::open(&handle, WorkerSettings::new()).await;
+        place.dispatch("gate").await;
+        place.dispatch("one").await;
+        // One look takes both jobs, and the next one follows at once, while the first job runs.
+        place.store.claims(&[Mood::Works, Mood::Works, Mood::Works, Mood::MovesClock]);
+        let worker = place.worker.clone();
+        let working = handle.spawn(async move { worker.run_until_empty().await });
+        until(&handle, "the second look", || place.store.limits().len() >= 6).await;
+        place.gate.open(1);
+        assert_eq!(soon(&handle, "the end", working).await.unwrap().unwrap(), worked(2, 0, 0));
+        assert_eq!(place.steps.count(), 3);
+    });
+}
+
+/// The worker asks again after a pause. A run that waits for nothing gives the error.
+fn claims_that_fail() {
+    with_runtime(|handle| async move {
+        let place = Place::open(&handle, WorkerSettings::new()).await;
+        place.store.claims(&[Mood::Fails]);
+        place.dispatch("one").await;
+        let working = place.work();
+        until(&handle, "the job", || place.steps.count() == 1).await;
+        place.store.stopper.tell();
+        soon(&handle, "the stop", working).await.unwrap().unwrap();
+        let lines = place.lines_with("the store of the queue gives no jobs");
+        assert!(lines.len() == 1 && lines[0].starts_with("ERROR queue: "), "{:?}", lines);
+
+        // The job of the first queue runs, though the second one fails.
+        let urgent = |act: &str| Dispatch::of(Play { act: act.to_string() }).on_queue(Urgent);
+        place.queue.dispatch(urgent("two")).await.unwrap();
+        place.store.claims(&[Mood::Works, Mood::Fails]);
+        assert!(place.worker.run_until_empty().await.is_err());
+        assert_eq!(place.steps.text(), "one two");
+
+        // A claim whose answer was lost holds its job until the end of the lease, which costs it an attempt.
+        place.queue.dispatch(urgent("three")).await.unwrap();
+        place.store.claims(&[Mood::LosesAnswer]);
+        assert!(place.worker.run_until_empty().await.is_err());
+        assert_eq!(place.worker.run_until_empty().await.unwrap(), worked(0, 0, 0));
+        place.clock.move_by(Duration::from_secs(60));
+        let claimed = claim_from(&place.store.memory, "urgent", place.clock.now()).await;
+        assert_eq!(claimed[0].counts, Counts { attempts: 2, errors: 0 });
+    });
+}
+
+fn ends_that_fail() {
+    with_runtime(|handle| async move {
+        // The first is written at the second try. The other one was written before, and nobody heard of it.
+        for mood in [Mood::Fails, Mood::LosesAnswer] {
+            let place = Place::open(&handle, WorkerSettings::new()).await;
+            place.store.finishes(&[mood]);
+            place.dispatch("one").await;
+            assert_eq!(place.worker.run_until_empty().await.unwrap(), worked(1, 0, 0));
+            assert_eq!(place.lines_with("the end of a job is not written yet").len(), 1);
+            assert_eq!(place.lines_with("the job is done").len(), 1);
+            assert!(claim_from(&place.store.memory, "default", start()).await.is_empty());
+        }
+        // Behind the end of the lease the job is let go, and the worker goes on.
+        let place = Place::open(&handle, short_lease()).await;
+        place.store.finishes(&[Mood::Fails; 1_000]);
+        place.dispatch("one").await;
+        assert_eq!(place.worker.run_until_empty().await.unwrap(), worked(0, 0, 0));
+        let lines = place.lines_with("the lease of the job was lost");
+        assert!(lines.len() == 1 && lines[0].contains("the store is gone"), "{:?}", lines);
+    });
+}
+
+/// Whatever somebody else wrote fails with its reason, and the job behind it runs.
+fn hostile_jobs() {
+    with_runtime(|handle| async move {
+        let place = Place::open(&handle, WorkerSettings::new().jobs_at_once(1)).await;
+        let long_name = format!("play\n{}", "é".repeat(5_000));
+        let deep = format!("{}{}", "[".repeat(500), "]".repeat(500));
+        let large = format!("{{\"act\":\"{}\"}}", "secret".repeat(200));
+        let cases = [
+            ("unknown", "{}", "the job \"unknown\" has no handler here"),
+            (long_name.as_str(), "{}", "has no handler here"),
+            ("play", "secret", "the payload of the job play is no JSON, or nests too deep"),
+            ("play", "", "the payload of the job play is no JSON, or nests too deep"),
+            ("play", deep.as_str(), "the payload of the job play is no JSON, or nests too deep"),
+            ("play", "{\"act\":[\"secret\"]}", "the payload of the job play does not fit the type of the job"),
+            ("play", large.as_str(), "the job \"play\" has a larger payload than the queue takes"),
+        ];
+        for (number, (name, payload, _)) in (0u8..).zip(cases.iter()) {
+            let job = NewJob {
+                id: JobId::from_uuid(Uuid::from_bytes([number; 16])),
+                name: name.to_string(),
+                queue: "default".to_string(),
+                payload: payload.to_string(),
+                due_at: start(),
+                dispatched_at: DateTime::MIN,
+                unique: None,
+            };
+            place.store.memory.push(&[job], start()).await.unwrap();
+        }
+        place.dispatch("behind").await;
+        assert_eq!(place.worker.run_until_empty().await.unwrap(), worked(1, 0, 7));
+        assert_eq!(place.steps.text(), "behind");
+        let mut failed = place.queue.failed(None, 100).await.unwrap();
+        failed.reverse();
+        for (failed, (_, _, reason)) in failed.iter().zip(cases.iter()) {
+            assert!(failed.error.contains(reason), "{} in {}", reason, failed.error);
+        }
+        let lines = place.output.lines();
+        assert_eq!(lines.len(), 8);
+        assert!(lines.iter().all(|line| line.len() < 1_000 && !line.contains("secret")), "{:?}", lines);
+    });
+}
+
+fn lines_of_the_log() {
+    with_runtime(|handle| async move {
+        let place = Place::open(&handle, WorkerSettings::new().jobs_at_once(1)).await;
+        // Together, since the ids of one dispatch alone keep their order while the clock stands still.
+        let acts = ["log", "again 30", "fail", "fail-for-good"];
+        let jobs = acts.iter().map(|act| Dispatch::of(Play { act: act.to_string() })).collect();
+        place.queue.dispatch_all(jobs).await.unwrap();
+        let mail = SendMail { text: "secret".to_string() };
+        let id = queued_id(place.queue.dispatch(mail).await.unwrap());
+        place.worker.run_until_empty().await.unwrap();
+        let lines = place.output.lines();
+        let begins = [
+            "ERROR queue: the job failed {job=send-mail ",
+            "INFO  app: a line of the handler {job=play ",
+            "INFO  queue: the job is done {job=play ",
+            "INFO  queue: the job comes again {job=play ",
+            "WARN  queue: the job comes again after an error {job=play ",
+            "ERROR queue: the job failed {job=play ",
+        ];
+        assert_eq!(lines.len(), begins.len(), "{:?}", lines);
+        for (line, begin) in lines.iter().zip(begins) {
+            assert!(line.starts_with(begin) && line.contains(" attempt=1 queue="), "{}", line);
+            assert!(!line.contains("secret") && !line.contains("fail-for-good"), "{}", line);
+            assert_eq!(line.contains(" duration_ms="), line.contains(" queue: "), "{}", line);
+        }
+        assert!(lines[0].contains(&format!(" id={} ", id)) && lines[0].contains(" queue=emails "));
+        assert!(lines[4].contains("error=\"the mail server is away\""));
+    });
+}
+
+fn laws() {
+    let settings = WorkerSettings::new();
+    assert!(holds_laws(&settings, &WorkerSettings::default(), &settings.clone().lease(hour())));
+    let order = || WorkOrder::default().queue(Emails).queue(Urgent);
+    assert!(holds_laws(&order(), &order().queue(Emails), &order().on(Reports)));
+    assert!(holds_laws(&worked(0, 0, 0), &Worked::default(), &worked(0, 0, 1)));
+}
