@@ -1,0 +1,108 @@
+#![dialect(Rust)]
+
+//! The one place that writes a row with a key: it reads the moment, runs what `change` decides, and gives the row as it
+//! is stored.
+
+use rattlebell__rattlevel_http::{Error, Result as HttpResult};
+use rattlebell__rattlevel_query::{Assignment, Dynamic, Operand, RowLock, Value};
+
+use crate::database::{found_or_404, Database};
+use crate::driver::FailureKind;
+use crate::error::DatabaseError;
+use crate::models::model::change::{with_key, RowChange, Write};
+use crate::models::model::Model;
+use crate::models::moment::Moment;
+
+/// Writes the change, and gives the row as it is stored: `None` where the row is gone, and behind a delete. Where the
+/// row comes back by a second statement, a transaction makes both one write.
+#[unconfined]
+pub(crate) async fn change_row<M: Model>(database: &Database, change: RowChange<M>) -> HttpResult<Option<M>> {
+    let write = change.into_write(&Moment::read()?, database.dialect())?;
+    if !write.has_two_statements() {
+        return Ok(run_write(database, write).await?);
+    }
+    let transaction = database.begin().await?;
+    let outcome = run_write(&transaction, write).await;
+    transaction.end_by(outcome.map_err(Error::from)).await
+}
+
+/// The same for a change that needs the row: one that is gone is a 404 for the client.
+#[unconfined]
+pub(crate) async fn change_or_404<M: Model>(database: &Database, change: RowChange<M>) -> HttpResult<M> {
+    found_or_404(change_row(database, change).await?)
+}
+
+/// Inserts the row, and gives it as it is stored.
+#[unconfined]
+pub(crate) async fn create_row<M: Model>(database: &Database, row: Vec<Assignment>) -> HttpResult<M> {
+    Ok(change_row(database, RowChange::Create(row)).await?.ok_or(DatabaseError::NoRow(M::type_name()))?)
+}
+
+/// What became of a row that another request may have inserted at the same time.
+pub(crate) enum Insertion<M> {
+    /// It is inserted, and stored like this.
+    Done(M),
+    /// A unique index has its value already. This is what the server said.
+    Taken(Error),
+}
+
+/// Inserts the row in a transaction of its own, a savepoint within another one: PostgreSQL takes no statement more in a
+/// transaction in which a unique index refused one.
+#[unconfined]
+pub(crate) async fn create_unless_taken<M: Model>(
+    database: &Database,
+    row: Vec<Assignment>,
+) -> HttpResult<Insertion<M>> {
+    let write = RowChange::Create(row).into_write(&Moment::read()?, database.dialect())?;
+    let transaction = database.begin().await?;
+    let outcome =
+        run_write(&transaction, write).await.and_then(|row| row.ok_or(DatabaseError::NoRow(M::type_name())));
+    let is_taken = matches!(&outcome, Err(error) if error.kind() == Some(FailureKind::UniqueViolation));
+    match transaction.end_by(outcome.map_err(Error::from)).await {
+        Err(violation) if is_taken => Ok(Insertion::Taken(violation)),
+        ended => Ok(Insertion::Done(ended?)),
+    }
+}
+
+/// The row with the key as it is stored now, whatever the scopes of the model say.
+#[unconfined]
+pub(crate) async fn read_row<M: Model>(
+    database: &Database,
+    key: impl Operand<Dynamic>,
+) -> Result<Option<M>, DatabaseError> {
+    let query = with_key::<M>(key).select(M::columns());
+    database.first(&query).await
+}
+
+#[unconfined]
+async fn run_write<M: Model>(database: &Database, write: Write<M>) -> Result<Option<M>, DatabaseError> {
+    let key = match write {
+        Write::Unneeded(row) => return Ok(Some(row)),
+        Write::Unread(statement) => {
+            database.run(&statement).await?;
+            return Ok(None);
+        }
+        Write::Answered(statement) => return database.first(&statement).await,
+        Write::UpdateAndRead { update, key, has_new_key } => {
+            // How many rows it changed says nothing of a row that had the values already, so the read tells. A row that
+            // is found always differs in a new key: without one, the row with that key is another one.
+            if database.run(&update).await? == 0 && has_new_key {
+                return Ok(None);
+            }
+            // The update saw the latest rows, and a plain read would see those of the snapshot of the transaction.
+            let latest = with_key::<M>(key).lock(RowLock::for_update());
+            return database.first(&latest.select(M::columns())).await;
+        }
+        Write::InsertAndRead { insert, key } => {
+            database.run(&insert).await?;
+            key
+        }
+        Write::InsertForKey(insert) => {
+            let column = M::key_column();
+            let key = database.insert_for_key(&insert, column.as_column()?.last()).await?;
+            Value::BigInt(key.ok_or(DatabaseError::UnknownKey(M::type_name()))?)
+        }
+    };
+    // Without its row the insert is taken back, so this is an error of the transaction.
+    read_row(database, key).await?.map(Some).ok_or(DatabaseError::NoRow(M::type_name()))
+}

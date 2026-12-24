@@ -1,0 +1,373 @@
+//! What a query of a model writes into the rows it finds.
+
+use rattlebell__rattlevel_app::Service;
+use rattlebell__rattlevel_database::{Database, FailureKind, Model, ModelQuery};
+use rattlebell__rattlevel_http::{Result as HttpResult, Routes, Status};
+use rattlebell__rattlevel_query::{Assignment, Dialect, IntoAssignments, PostgresParameter, Table};
+
+use crate::database_tests::{changed, quote, DIALECTS};
+use crate::rattlevel_database::models::fixture::{
+    at, bound, time_of_now, Note, OfTenant, Post, PostTag, State, Tenant, User,
+};
+use crate::rattlevel_database::support::{failed, on_bench};
+
+pub fn run() {
+    changes_of_rows();
+    time_of_the_change();
+    changes_without_a_column();
+    counted_in_the_database();
+    deleted_rows();
+    deleted_rows_of_a_model_that_keeps_them();
+    rows_brought_back();
+    rows_removed_for_good();
+    rows_of_the_tenant();
+    nothing_without_a_tenant();
+    limits();
+    joins();
+    clauses_without_a_place();
+    failure_of_the_server();
+    in_a_handler();
+}
+
+/// The changes that a request can name.
+#[derive(Default, IntoAssignments)]
+#[database(columns = Post)]
+struct PostChanges {
+    #[database(optional)]
+    votes: Option<i64>,
+    #[database(optional)]
+    state: Option<State>,
+}
+
+fn popular() -> ModelQuery<Post> {
+    Post::query().filter(Post::votes().gt(10))
+}
+
+fn changes_of_rows() {
+    for dialect in DIALECTS {
+        on_bench(dialect, |bench| async move {
+            bench.fake.reply(changed(3));
+            let changes = [Post::title().set("New"), Post::state().set(State::Published)];
+            assert_eq!(popular().update(&bench.database(), changes).await.unwrap(), 3);
+            let due = "update `posts` set `headline` = ?, `state` = ?, `updated_at` = ? \
+                       where `posts`.`votes` > ? and `posts`.`deleted_at` is null";
+            assert_eq!(bench.fake.texts(), [quote(dialect, due)]);
+        });
+    }
+    // A model without such a time, and a row without a key.
+    on_bench(Dialect::Postgres, |bench| async move {
+        let database = bench.database();
+        bench.fake.reply(changed(1));
+        bench.fake.reply(changed(0));
+        assert_eq!(User::query().update(&database, User::name().set("Ada")).await.unwrap(), 1);
+        let first = ModelQuery::<PostTag>::new().filter(PostTag::position().eq(1));
+        assert_eq!(first.update(&database, PostTag::position().set(2)).await.unwrap(), 0);
+        let due = [
+            "update \"users\" set \"name\" = $1",
+            "update \"post_tag\" set \"position\" = $1 where \"post_tag\".\"position\" = $2",
+        ];
+        assert_eq!(bench.fake.texts(), due);
+    });
+}
+
+fn time_of_the_change() {
+    on_bench(Dialect::Postgres, |bench| async move {
+        let database = bench.database();
+        bench.fake.reply(changed(1));
+        Post::query().update(&database, Post::votes().set(1)).await.unwrap();
+        let values = bound(&bench, 0);
+        assert_eq!(values.len(), 2);
+        time_of_now(&values[1]);
+        // One that the caller names wins.
+        bench.fake.reply(changed(1));
+        Post::query().update(&database, Post::updated_at().set(at(5))).await.unwrap();
+        let text = "update \"posts\" set \"updated_at\" = $1 where \"posts\".\"deleted_at\" is null";
+        assert_eq!(bench.fake.texts()[1], text);
+        assert!(bound(&bench, 1) == [PostgresParameter::Timestamptz(at(5))]);
+    });
+}
+
+fn changes_without_a_column() {
+    on_bench(Dialect::Postgres, |bench| async move {
+        let database = bench.database();
+        assert_eq!(Post::query().update(&database, PostChanges::default()).await.unwrap(), 0);
+        assert_eq!(Post::query().update(&database, Vec::<Assignment>::new()).await.unwrap(), 0);
+        assert!(bench.fake.asked().is_empty());
+        bench.fake.reply(changed(2));
+        let changes = PostChanges { votes: Some(1), state: None };
+        assert_eq!(Post::query().update(&database, changes).await.unwrap(), 2);
+        assert!(bench.fake.texts()[0].starts_with("update \"posts\" set \"votes\" = $1, \"updated_at\" = $2 where "));
+    });
+}
+
+fn counted_in_the_database() {
+    for dialect in DIALECTS {
+        on_bench(dialect, |bench| async move {
+            let database = bench.database();
+            bench.fake.reply(changed(4));
+            bench.fake.reply(changed(5));
+            assert_eq!(popular().increment(&database, Post::votes(), 2).await.unwrap(), 4);
+            assert_eq!(popular().decrement(&database, Post::votes(), 3).await.unwrap(), 5);
+            let due = [
+                "update `posts` set `votes` = `posts`.`votes` + ?, `updated_at` = ? \
+                 where `posts`.`votes` > ? and `posts`.`deleted_at` is null",
+                "update `posts` set `votes` = `posts`.`votes` - ?, `updated_at` = ? \
+                 where `posts`.`votes` > ? and `posts`.`deleted_at` is null",
+            ];
+            assert_eq!(bench.fake.texts(), due.map(|text| quote(dialect, text)));
+        });
+    }
+}
+
+fn deleted_rows() {
+    for dialect in DIALECTS {
+        on_bench(dialect, |bench| async move {
+            bench.fake.reply(changed(2));
+            let ada = User::query().filter(User::name().eq("Ada"));
+            assert_eq!(ada.delete(&bench.database()).await.unwrap(), 2);
+            let due = "delete from `users` where `users`.`name` = ?";
+            assert_eq!(bench.fake.texts(), [quote(dialect, due)]);
+        });
+    }
+}
+
+fn deleted_rows_of_a_model_that_keeps_them() {
+    for dialect in DIALECTS {
+        on_bench(dialect, |bench| async move {
+            bench.fake.reply(changed(2));
+            assert_eq!(popular().delete(&bench.database()).await.unwrap(), 2);
+            let due = "update `posts` set `deleted_at` = ?, `updated_at` = ? \
+                       where `posts`.`votes` > ? and `posts`.`deleted_at` is null";
+            assert_eq!(bench.fake.texts(), [quote(dialect, due)]);
+        });
+    }
+    on_bench(Dialect::Postgres, |bench| async move {
+        bench.fake.reply(changed(2));
+        Post::query().delete(&bench.database()).await.unwrap();
+        let values = bound(&bench, 0);
+        assert_eq!(values.len(), 2);
+        assert_eq!(time_of_now(&values[0]), time_of_now(&values[1]));
+    });
+}
+
+fn rows_brought_back() {
+    for dialect in DIALECTS {
+        on_bench(dialect, |bench| async move {
+            bench.fake.reply(changed(2));
+            assert_eq!(popular().restore(&bench.database()).await.unwrap(), 2);
+            let due = "update `posts` set `deleted_at` = ?, `updated_at` = ? \
+                       where `posts`.`votes` > ? and `posts`.`deleted_at` is not null";
+            assert_eq!(bench.fake.texts(), [quote(dialect, due)]);
+        });
+    }
+    on_bench(Dialect::Postgres, |bench| async move {
+        bench.fake.reply(changed(1));
+        Post::query().restore(&bench.database()).await.unwrap();
+        assert!(matches!(bound(&bench, 0)[..], [PostgresParameter::Null, PostgresParameter::Timestamptz(_)]));
+    });
+}
+
+fn rows_removed_for_good() {
+    for dialect in DIALECTS {
+        on_bench(dialect, |bench| async move {
+            let database = bench.database();
+            for count in 1..4 {
+                bench.fake.reply(changed(count));
+            }
+            let old = Post::query().only_deleted().filter(Post::deleted_at().lt(at(0)));
+            assert_eq!(old.delete_for_good(&database).await.unwrap(), 1);
+            assert_eq!(Post::query().delete_for_good(&database).await.unwrap(), 2);
+            assert_eq!(Post::query().with_deleted().delete_for_good(&database).await.unwrap(), 3);
+            let due = [
+                "delete from `posts` where `posts`.`deleted_at` is not null and `posts`.`deleted_at` < ?",
+                "delete from `posts` where `posts`.`deleted_at` is null",
+                "delete from `posts`",
+            ];
+            assert_eq!(bench.fake.texts(), due.map(|text| quote(dialect, text)));
+        });
+    }
+}
+
+/// What each call that writes by a query gives for the notes.
+async fn write_notes(database: &Database, notes: &ModelQuery<Note>) -> Vec<HttpResult<u64>> {
+    vec![
+        notes.update(database, Note::text().set("b")).await,
+        notes.increment(database, Note::id(), 1).await,
+        notes.decrement(database, Note::id(), 1).await,
+        notes.delete(database).await,
+        notes.restore(database).await,
+        notes.delete_for_good(database).await,
+    ]
+}
+
+fn rows_of_the_tenant() {
+    for dialect in DIALECTS {
+        on_bench(dialect, |bench| async move {
+            for _ in 0..6 {
+                bench.fake.reply(changed(1));
+            }
+            // Another choice of the caller does not reach around the tenant.
+            let notes = Note::query().filter(Note::id().eq(1) | Note::id().eq(2));
+            let written = write_notes(&bench.database().with(Tenant { id: 7 }), &notes).await;
+            assert!(written.iter().all(|count| matches!(count, Ok(1))));
+            let texts: Vec<String> =
+                bench.fake.texts().iter().map(|text| text.replace(['"', '`'], "")).collect();
+            assert_eq!(texts.len(), 6);
+            for text in texts {
+                let (_, condition) = text.split_once(" where (").unwrap();
+                assert!(condition.contains(") and ") && condition.contains(" and notes.tenant_id = "), "{}", text);
+            }
+        });
+    }
+    on_bench(Dialect::Postgres, |bench| async move {
+        bench.fake.reply(changed(1));
+        Note::query().delete_for_good(&bench.database().with(Tenant { id: 7 })).await.unwrap();
+        assert!(bound(&bench, 0) == [PostgresParameter::Int8(7)]);
+    });
+}
+
+fn nothing_without_a_tenant() {
+    on_bench(Dialect::Postgres, |bench| async move {
+        let database = bench.database();
+        for written in write_notes(&database, &Note::query()).await {
+            assert_eq!(written.unwrap_err().status(), Status::INTERNAL_SERVER_ERROR);
+        }
+        assert!(Note::query().update(&database, Vec::<Assignment>::new()).await.is_err());
+        assert!(bench.fake.asked().is_empty());
+        bench.fake.reply(changed(1));
+        assert_eq!(Note::query().without::<OfTenant>().delete_for_good(&database).await.unwrap(), 1);
+        assert_eq!(bench.fake.texts(), ["delete from \"notes\" where \"notes\".\"deleted_at\" is null"]);
+    });
+}
+
+/// A limit narrows what is written or is an error, and never falls away.
+fn limits() {
+    for dialect in DIALECTS {
+        on_bench(dialect, |bench| async move {
+            let database = bench.database();
+            let first = User::query().order_by(User::id()).limit(1);
+            if !matches!(dialect, Dialect::MySql | Dialect::MariaDb) {
+                for query in [first, User::query().limit(1), User::query().order_by(User::id())] {
+                    assert!(query.update(&database, User::name().set("Ada")).await.is_err());
+                    assert!(query.delete(&database).await.is_err());
+                }
+                assert!(popular().limit(1).delete(&database).await.is_err());
+                assert!(bench.fake.asked().is_empty());
+                return;
+            }
+            for _ in 0..3 {
+                bench.fake.reply(changed(1));
+            }
+            assert_eq!(first.update(&database, User::name().set("Ada")).await.unwrap(), 1);
+            assert_eq!(first.delete(&database).await.unwrap(), 1);
+            assert_eq!(popular().limit(1).delete(&database).await.unwrap(), 1);
+            let texts = bench.fake.texts();
+            assert_eq!(texts[0], "update `users` set `name` = ? order by `users`.`id` asc limit ?");
+            assert_eq!(texts[1], "delete from `users` order by `users`.`id` asc limit ?");
+            assert!(texts[2].ends_with(" and `posts`.`deleted_at` is null limit ?"), "{}", texts[2]);
+        });
+    }
+}
+
+fn joins() {
+    let of_ada = || Post::query().join(User::table(), Post::user_id().eq(User::id())).filter(User::name().eq("Ada"));
+    let users_with_posts = || User::query().join(Post::table(), Post::user_id().eq(User::id()));
+    let users_and_posts = || User::query().left_join(Post::table(), Post::user_id().eq(User::id()));
+    on_bench(Dialect::Postgres, |bench| async move {
+        let database = bench.database();
+        bench.fake.reply(changed(1));
+        bench.fake.reply(changed(1));
+        of_ada().increment(&database, Post::votes(), 1).await.unwrap();
+        users_with_posts().delete(&database).await.unwrap();
+        let due = [
+            "update \"posts\" set \"votes\" = \"posts\".\"votes\" + $1, \"updated_at\" = $2 from \"users\" \
+             where \"posts\".\"user_id\" = \"users\".\"id\" and \"users\".\"name\" = $3 \
+             and \"posts\".\"deleted_at\" is null",
+            "delete from \"users\" using \"posts\" where \"posts\".\"user_id\" = \"users\".\"id\"",
+        ];
+        assert_eq!(bench.fake.texts(), due);
+        assert!(users_and_posts().update(&database, User::name().set("Ada")).await.is_err());
+        assert!(users_and_posts().delete(&database).await.is_err());
+        assert_eq!(bench.fake.texts().len(), 2);
+    });
+    on_bench(Dialect::MySql, |bench| async move {
+        let database = bench.database();
+        bench.fake.reply(changed(1));
+        bench.fake.reply(changed(1));
+        of_ada().increment(&database, Post::votes(), 1).await.unwrap();
+        users_and_posts().delete(&database).await.unwrap();
+        let due = [
+            "update `posts` inner join `users` on `posts`.`user_id` = `users`.`id` \
+             set `posts`.`votes` = `posts`.`votes` + ?, `posts`.`updated_at` = ? \
+             where `users`.`name` = ? and `posts`.`deleted_at` is null",
+            "delete `users` from `users` left join `posts` on `posts`.`user_id` = `users`.`id`",
+        ];
+        assert_eq!(bench.fake.texts(), due);
+        assert!(of_ada().limit(1).delete(&database).await.is_err());
+        assert!(users_with_posts().limit(1).delete(&database).await.is_err());
+        assert_eq!(bench.fake.texts().len(), 2);
+    });
+    on_bench(Dialect::Sqlite, |bench| async move {
+        let database = bench.database();
+        assert!(users_with_posts().delete(&database).await.is_err());
+        assert!(bench.fake.asked().is_empty());
+        // The deletion of a post is an update, which can have a join.
+        bench.fake.reply(changed(1));
+        assert_eq!(of_ada().delete(&database).await.unwrap(), 1);
+    });
+}
+
+fn clauses_without_a_place() {
+    for dialect in DIALECTS {
+        on_bench(dialect, |bench| async move {
+            let database = bench.database();
+            let queries = [
+                User::query().group_by(User::name()),
+                User::query().having(User::id().gt(1)),
+                User::query().distinct(),
+                User::query().offset(1),
+            ];
+            for query in queries {
+                let fault = query.update(&database, User::name().set("Ada")).await.unwrap_err();
+                assert_eq!((fault.status(), fault.message()), (Status::INTERNAL_SERVER_ERROR, "Internal Server Error"));
+                assert!(fault.detail().unwrap().contains("has no place in `update`"));
+                let fault = query.delete(&database).await.unwrap_err();
+                assert!(fault.detail().unwrap().contains("has no place in `delete`"));
+            }
+            assert!(bench.fake.asked().is_empty());
+        });
+    }
+}
+
+fn failure_of_the_server() {
+    on_bench(Dialect::Postgres, |bench| async move {
+        bench.fake.reply(failed(FailureKind::Other));
+        let ada = User::query().filter(User::name().eq("hunter2"));
+        let fault = ada.delete(&bench.database()).await.unwrap_err();
+        assert_eq!(fault.status(), Status::INTERNAL_SERVER_ERROR);
+        assert!(!fault.detail().unwrap().contains("hunter2"));
+    });
+}
+
+async fn publish(Service(database): Service<Database>) -> HttpResult<String> {
+    let published = popular().update(&database, Post::state().set(State::Published)).await?;
+    let counted = popular().increment(&database, Post::votes(), 1).await?;
+    let deleted = popular().delete(&database).await?;
+    let restored = popular().restore(&database).await?;
+    let removed = popular().delete_for_good(&database).await?;
+    Ok(format!("{} {} {} {} {}", published, counted, deleted, restored, removed))
+}
+
+fn define(routes: &mut Routes) {
+    routes.get("/publish", publish);
+}
+
+fn in_a_handler() {
+    on_bench(Dialect::Postgres, |bench| async move {
+        let client = bench.client(define).await;
+        for count in 1..6 {
+            bench.fake.reply(changed(count));
+        }
+        assert_eq!(client.get("/publish").await.unwrap().text().unwrap(), "1 2 3 4 5");
+    });
+}

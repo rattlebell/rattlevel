@@ -1,0 +1,190 @@
+//! A model from the path of a request: the row it names, each way in which it names none, and what the start says.
+
+use rattlebell__rattlevel_app::Services;
+use rattlebell__rattlevel_database::{Database, FailureKind, Found, Model, PathModel, TableRow};
+use rattlebell__rattlevel_http::{Client, Status};
+use rattlebell__rattlevel_query::{table, Dialect, Expr, Table};
+
+use crate::rattlevel_database::models::fixture::{
+    germany, post, post_id, rows, user, Country, Note, Post, Tag, User,
+};
+use crate::rattlevel_database::support::{failed, is_asked, on_bench, Bench};
+use crate::support::{application, refuse, Output};
+
+pub fn run() {
+    names_of_parameters();
+    by_key();
+    by_another_column();
+    texts_that_name_no_row();
+    with_every_scope();
+    failures();
+    faults_of_the_start();
+}
+
+#[derive(Debug, Clone, Model)]
+#[database(table = "blog_posts")]
+struct BlogPost {
+    #[database(key)]
+    id: i64,
+}
+
+#[derive(Debug, Clone, Model)]
+#[database(table = "http_logs")]
+struct HTTPLog {
+    #[database(key)]
+    id: i64,
+}
+
+#[derive(Debug, Clone, Model)]
+#[database(table = "pages")]
+struct Html5PageV2 {
+    #[database(key)]
+    id: i64,
+}
+
+#[derive(Debug, Clone, Model)]
+#[database(table = "urls")]
+struct URL {
+    #[database(key)]
+    id: i64,
+}
+
+#[derive(Debug, Clone, Model)]
+#[database(table = "counters")]
+struct Counter {
+    #[database(key)]
+    id: u64,
+}
+
+struct PostByTitle;
+
+impl PathModel for PostByTitle {
+    type Model = Post;
+
+    fn parameter() -> String {
+        "title".to_string()
+    }
+
+    fn condition(text: &str) -> Option<Expr<bool>> {
+        Some(Post::title().eq(text.to_string()))
+    }
+}
+
+async fn client(bench: &Bench) -> Client {
+    bench
+        .client(|routes| {
+            routes.get("/users/{user}", |Found(user): Found<User>| async move { user.name });
+            routes.get("/posts/{post}", |Found(post): Found<Post>| async move { post.title });
+            routes.get("/articles/{title}", |Found(post): Found<PostByTitle>| async move { post.title });
+            routes.get("/countries/{country}", |Found(country): Found<Country>| async move { country.name });
+            routes.get("/tags/{tag}", |Found(tag): Found<Tag>| async move { tag.name });
+            routes.get("/notes/{note}", |Found(note): Found<Note>| async move { note.text });
+            routes.get("/counters/{counter}", |_: Found<Counter>| async {});
+            routes.get("/maybe/{user?}", |Found(user): Found<User>| async move { user.name });
+        })
+        .await
+}
+
+fn names_of_parameters() {
+    assert_eq!(<User as PathModel>::parameter(), "user");
+    assert_eq!(<BlogPost as PathModel>::parameter(), "blog_post");
+    // A run of capitals is one word.
+    assert_eq!(<HTTPLog as PathModel>::parameter(), "http_log");
+    assert_eq!(<URL as PathModel>::parameter(), "url");
+    // A digit belongs to the word before it.
+    assert_eq!(<Html5PageV2 as PathModel>::parameter(), "html5_page_v2");
+}
+
+fn by_key() {
+    on_bench(Dialect::Postgres, |bench| async move {
+        let client = client(&bench).await;
+        bench.fake.reply(rows(&[user(7)]));
+        assert_eq!(client.get("/users/7").await.unwrap().status(), Status::OK);
+        let due = table("users").select(User::columns()).filter(User::id().eq(7)).limit(1);
+        assert!(is_asked(&bench, due.build(Dialect::Postgres).unwrap()));
+        bench.fake.reply(rows(&[post(3)]));
+        assert_eq!(client.get(&format!("/posts/{}", post_id(3))).await.unwrap().status(), Status::OK);
+        bench.fake.reply(rows(&[germany()]));
+        assert_eq!(client.get("/countries/DE").await.unwrap().status(), Status::OK);
+        assert_eq!(bench.fake.texts().len(), 3);
+    });
+}
+
+fn by_another_column() {
+    on_bench(Dialect::Postgres, |bench| async move {
+        let client = client(&bench).await;
+        bench.fake.reply(rows(&[post(1)]));
+        assert_eq!(client.get("/articles/first").await.unwrap().status(), Status::OK);
+        let due = table("posts").select(Post::columns()).filter(Post::title().eq("first"));
+        let due = due.filter(Post::deleted_at().is_null()).limit(1);
+        assert!(is_asked(&bench, due.build(Dialect::Postgres).unwrap()));
+    });
+}
+
+/// Each is the same 404, and only the missing row is a question for the database.
+fn texts_that_name_no_row() {
+    on_bench(Dialect::Postgres, |bench| async move {
+        let client = client(&bench).await;
+        bench.fake.reply(rows::<User>(&[]));
+        let missing = client.get("/users/7").await.unwrap();
+        assert_eq!(missing.status(), Status::NOT_FOUND);
+        assert_eq!(bench.fake.texts().len(), 1);
+        let told = format!("{:?}", missing.error().unwrap());
+        let no_keys = ["/users/ada", "/users/99999999999999999999", "/posts/7", "/tags/7", "/notes/3000000000"];
+        for path in no_keys.into_iter().chain(["/maybe"]) {
+            let reply = client.get(path).await.unwrap();
+            assert_eq!(reply.status(), Status::NOT_FOUND, "{}", path);
+            assert_eq!(format!("{:?}", reply.error().unwrap()), told, "{}", path);
+        }
+        assert_eq!(bench.fake.texts().len(), 1);
+    });
+    // A key of the type that is beyond the integers of SQLite.
+    on_bench(Dialect::Sqlite, |bench| async move {
+        let client = client(&bench).await;
+        assert_eq!(client.get("/counters/18446744073709551615").await.unwrap().status(), Status::NOT_FOUND);
+        assert!(bench.fake.texts().is_empty());
+    });
+}
+
+/// A deleted post is not there, and a model whose scope lacks its value is an error in place of a row.
+fn with_every_scope() {
+    on_bench(Dialect::Postgres, |bench| async move {
+        let client = client(&bench).await;
+        bench.fake.reply(rows::<Post>(&[]));
+        assert_eq!(client.get(&format!("/posts/{}", post_id(1))).await.unwrap().status(), Status::NOT_FOUND);
+        let text = &bench.fake.texts()[0];
+        let conditions = "where \"posts\".\"id\" = $1 and \"posts\".\"deleted_at\" is null limit $2";
+        assert!(text.ends_with(conditions), "{}", text);
+        assert_eq!(client.get("/notes/1").await.unwrap().status(), Status::INTERNAL_SERVER_ERROR);
+        assert_eq!(bench.fake.texts().len(), 1);
+    });
+}
+
+fn failures() {
+    on_bench(Dialect::Postgres, |bench| async move {
+        let client = client(&bench).await;
+        bench.fake.reply(failed(FailureKind::Other));
+        assert_eq!(client.get("/users/7").await.unwrap().status(), Status::INTERNAL_SERVER_ERROR);
+    });
+}
+
+fn faults_of_the_start() {
+    let service = "nobody registered the service rattlebell__rattlevel_database::database::Database";
+    let parameter = "the path has no parameter \"user\", which names a row for an argument";
+    let fault = refuse(application(&Output::new(), |routes| {
+        routes.get("/users/{id}", |_: Found<User>| async {});
+        routes.get("/people/{user}", |_: Found<User>| async {});
+    }));
+    let text = fault.to_string();
+    // The first route has both faults, and the second one the missing service alone.
+    assert_eq!(text.matches(service).count(), 2, "{}", text);
+    assert_eq!(text.matches(parameter).count(), 1, "{}", text);
+    on_bench(Dialect::Postgres, |bench| async move {
+        let services = Services::new().value(bench.databases.clone()).scoped(Database::for_request);
+        let wrong = application(&bench.output, |routes| {
+            routes.get("/users/{id}", |_: Found<User>| async {});
+        });
+        let fault = wrong.services(services).start(&bench.handle).await.err().unwrap().to_string();
+        assert!(fault.contains(parameter) && !fault.contains(service), "{}", fault);
+    });
+}

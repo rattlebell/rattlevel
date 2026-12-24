@@ -1,0 +1,138 @@
+#![dialect(Rust)]
+
+//! What a write does to one row: which columns differ, the statement, and how the row comes back. It asks nothing.
+
+use rattlebell__rattlevel_query::{
+    table, Assignment, Dialect, Dynamic, Expr, Feature, Insert, Operand, Query, Statement, ToValue, Value,
+};
+
+use crate::error::DatabaseError;
+use crate::models::model::Model;
+use crate::models::moment::Moment;
+use crate::models::table_row::TableRow;
+use crate::models::written::{assignment_to, complete_new, set_deleted, touch};
+
+/// What a write does to one row. A row that is there is the one with the key of the model.
+pub(crate) enum RowChange<M> {
+    /// Inserts a row with these values, beside which the program writes its own.
+    Create(Vec<Assignment>),
+    /// Writes those of the changes that differ from the row.
+    Update { row: M, changes: Vec<Assignment> },
+    /// Sets the time at which the row was deleted.
+    SoftDelete(M),
+    /// Clears that time.
+    Restore(M),
+    /// Removes the row from its table.
+    Delete(M),
+}
+
+/// What a change asks the server, and how the row comes back.
+pub(crate) enum Write<M> {
+    /// Nothing differs, so nothing is asked and the row is as it was.
+    Unneeded(M),
+    /// A statement, behind which nobody needs the row.
+    Unread(Statement),
+    /// A statement that answers the row.
+    Answered(Statement),
+    /// An update, and a second statement that reads the row by the key it has then, which may be one that the update
+    /// gives it.
+    UpdateAndRead { update: Statement, key: Value, has_new_key: bool },
+    /// An insert, and a second statement that reads the row by its key.
+    InsertAndRead { insert: Statement, key: Value },
+    /// The same for a key that the server makes and tells.
+    InsertForKey(Insert),
+}
+
+impl<M: Model> RowChange<M> {
+    /// The one that `Model::delete` makes: the row of a model with the mark `deleted` stays in its table.
+    pub(crate) fn delete(row: M) -> RowChange<M> {
+        if M::stamps().deleted.is_some() { RowChange::SoftDelete(row) } else { RowChange::Delete(row) }
+    }
+
+    /// What it asks a server of the dialect at the moment.
+    pub(crate) fn into_write(self, moment: &Moment, dialect: Dialect) -> Result<Write<M>, DatabaseError> {
+        match self {
+            RowChange::Create(row) => write_new(complete_new::<M>(row, moment)?, dialect),
+            RowChange::Update { row, changes } => {
+                if differing(&row, changes.clone()).is_empty() {
+                    return Ok(Write::Unneeded(row));
+                }
+                // `touch` sees all of them, so that a time the caller names wins also where the row has it already.
+                write_change(&row, differing(&row, touch::<M>(changes, moment)), dialect)
+            }
+            RowChange::SoftDelete(row) => {
+                let changes = set_deleted::<M>(Some(moment.time()), moment);
+                Ok(Write::Unread(with_key::<M>(row.key()).update(changes).build(dialect)?))
+            }
+            RowChange::Restore(row) => write_change(&row, set_deleted::<M>(None, moment), dialect),
+            RowChange::Delete(row) => Ok(Write::Unread(with_key::<M>(row.key()).delete().build(dialect)?)),
+        }
+    }
+}
+
+impl<M> Write<M> {
+    /// Whether only a transaction makes it one write.
+    pub(crate) fn has_two_statements(&self) -> bool {
+        matches!(self, Write::UpdateAndRead { .. } | Write::InsertAndRead { .. } | Write::InsertForKey(_))
+    }
+}
+
+/// The assignments whose value is another one than that of the row. An expression, whose value nobody knows, always is.
+pub(crate) fn differing<T: TableRow>(row: &T, assignments: Vec<Assignment>) -> Vec<Assignment> {
+    assignments.into_iter().filter(|assignment| !is_stored(row, assignment)).collect()
+}
+
+/// Whether the row has the value of the assignment. One to a column of another table stays, for the build to refuse it.
+fn is_stored<T: TableRow>(row: &T, assignment: &Assignment) -> bool {
+    let (Ok(column), Some(value)) = (assignment.column().as_column(), assignment.value()) else {
+        return false;
+    };
+    let is_own = column.table().is_none_or(|table| table == T::table());
+    is_own && matches!(row.value_of(column.last()), Some(Ok(stored)) if stored.is_stored_as(value))
+}
+
+/// The row with the key, whatever the scopes of the model say: whoever has the row has found it.
+pub(crate) fn with_key<M: Model>(key: impl Operand<Dynamic>) -> Query {
+    let column: Expr = M::key_column().as_type();
+    table(M::table()).filter(column.eq(key))
+}
+
+fn write_new<M: Model>(row: Vec<Assignment>, dialect: Dialect) -> Result<Write<M>, DatabaseError> {
+    let key = assigned_key::<M>(&row);
+    let insert = table(M::table()).insert([row]);
+    if dialect.supports(Feature::InsertReturning) {
+        return Ok(Write::Answered(insert.returning(M::columns()).build(dialect)?));
+    }
+    // It is built before the key is judged, since a value that cannot be written is no known key either.
+    let statement = insert.build(dialect)?;
+    Ok(match key? {
+        // A server that counts takes NULL for no key.
+        None | Some(Value::Null) => Write::InsertForKey(insert),
+        Some(key) => Write::InsertAndRead { insert: statement, key },
+    })
+}
+
+fn write_change<M: Model>(row: &M, changes: Vec<Assignment>, dialect: Dialect) -> Result<Write<M>, DatabaseError> {
+    let new_key = assigned_key::<M>(&changes);
+    let update = with_key::<M>(row.key()).update(changes);
+    if dialect.supports(Feature::UpdateReturning) {
+        return Ok(Write::Answered(update.returning(M::columns()).build(dialect)?));
+    }
+    let update = update.build(dialect)?;
+    let new_key = new_key?;
+    let has_new_key = new_key.is_some();
+    let key = match new_key {
+        Some(key) => key,
+        None => row.key().to_value()?,
+    };
+    Ok(Write::UpdateAndRead { update, key, has_new_key })
+}
+
+/// The key that the assignments give the row, or `None` where they name none. That of an expression is an error, since
+/// the database alone computes it.
+fn assigned_key<M: Model>(assignments: &[Assignment]) -> Result<Option<Value>, DatabaseError> {
+    let Some(assignment) = assignment_to(assignments, &M::key_column()) else {
+        return Ok(None);
+    };
+    assignment.value().cloned().map(Some).ok_or(DatabaseError::UnknownKey(M::type_name()))
+}

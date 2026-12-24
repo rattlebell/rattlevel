@@ -66,11 +66,15 @@ assert_eq!(raw.build(Dialect::Postgres).unwrap().text(), "votes * $1 > 10 and se
     `group_by`, `having`, `order_by`, `limit`, `offset`, `lock(RowLock)`, `with`, `with_recursive`, `union`,
     `union_all`, `intersect`, `except`, `when(is_wanted, change)`, and
     `build(dialect) -> Result<Statement, BuildError>`;
-  - `take_orders()` and `take_limit()`, which take out what stands in the query, for who wraps it;
+  - `is_distinct()`, `take_orders()`, and `take_limit()`, which tell and take out what stands in the query, for who
+    wraps it;
   - `count()`, `aggregate(..)`, and `exists()`, the queries of these answers. Where one has to read the query as a table,
     as a limited one or a union with a condition around it, the table keeps the name of its first source without the
     schema, so typed columns still name its rows, also those with the schema: `log.entries.number` is written as
     `entries.number` there. In a query within it that has another source with the alias `entries`, the name is an `Err`;
+  - `name_own_rows()`, by which `log.entries.number` around a union of `log.entries` means a row of the union also
+    within another query of `log.entries`, where it means the row of that query else, and beside a join of raw SQL. A
+    join of `log.entries` itself needs an alias there, since the database refuses the ambiguous name;
   - `named(alias)`, the query as a `Source` of another, which `lateral()` lets see the tables before it;
   - `insert(rows)`, `insert_from(columns, query)`, `update(assignments)`, `increment`, `decrement`, `delete()`, and
     `truncate()`, which start the statements of the same names, each with a `build`;
