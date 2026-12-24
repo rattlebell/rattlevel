@@ -4,8 +4,8 @@ import { setTimeout as sleep } from 'node:timers/promises';
 
 import { withTestScript } from './release/test-repository.mjs';
 
-// A docker whose containers are named by their image, and whose clients answer a ping, and each line they read that is
-// no statement. It logs what the clients read beside a case too.
+// A docker whose containers are named by their image, and in which the one command that a check runs, the ping of
+// Redis, is answered.
 const docker = `#!/usr/bin/env bash
 set -eu
 command=$1
@@ -24,16 +24,8 @@ case $command in
     ;;
   exec)
     [ -z "\${IS_SERVER_SILENT:-}" ] || exit 1
-    if [ "\${*: -1}" = ping ]; then
-      echo "ping $2 $3" >>"$COMMAND_LOG"
-      echo PONG
-      exit 0
-    fi
-    input=$(cat)
-    case $input in
-      *"create database"*) printf '%s\\n' "$input" >>"$COMMAND_LOG" ;;
-    esac
-    printf '%s\\n' "$input" | grep -v ';$' || true
+    echo "ping $2 $3" >>"$COMMAND_LOG"
+    echo PONG
     ;;
 esac
 `;
