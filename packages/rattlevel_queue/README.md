@@ -232,6 +232,43 @@ likely its worker died within it each time, or no worker had a place for it befo
 - **A store that fails** does not end the worker, which asks again after a pause that doubles from a second up to half a
   minute.
 
+## Middleware of a job
+
+`through` puts something around the handler of a job, the first one outermost:
+
+```rust
+fn jobs() -> Jobs {
+    let of_partner = |job: &CallPartner| job.partner.to_string();
+    Jobs::new().on(send_invoice).add(
+        handler(call_partner)
+            .through(NoOverlap::by(of_partner))
+            .through(RateLimited::by(move |job| Limit::new("partner", 60, MINUTE).by(&of_partner(job)))),
+    )
+}
+```
+
+| Middleware | What it does | Service it takes |
+| --- | --- | --- |
+| `NoOverlap::by(key)` | runs one job at a time of those with one key, `shared()` also across types of jobs | `Locks` |
+| `RateLimited::by(limit)` | lets no more jobs through than the limit | `RateLimiter` |
+| `PauseAfterErrors::by(limit)` | holds jobs back once so many of them ended with an error | `RateLimiter` |
+
+A job that one of them holds back was not tried: it comes again after a pause, and the attempt does not count. So one
+that was never tried is held back for as long as it takes, while one that was tried before fails behind the window of
+its `JobOptions`.
+
+- **Put `NoOverlap` before `RateLimited`.** Each job that comes to a limit takes one of it, also one that something
+  behind it holds back.
+- **The deadline of a job covers its middleware too.** A job that is dropped there tells nobody: `PauseAfterErrors` does
+  not count it, so give the call of a service a shorter limit of its own, and the lock of `NoOverlap` stays for up to a
+  minute.
+- A cache store may lose any entry, and more jobs pass then. What must never happen twice needs a guard of its own.
+- An `AtOnceQueue` makes one attempt, so a job that is held back there is an error of its dispatch.
+
+One of your own is a `JobMiddleware<J>`, for one type of job or by `impl<J: Job>` for each. It reads the job, takes
+services as a handler does, and decides whether `next.run()` is called: without that no handler runs. `commands(&jobs)`
+has the start tell a service that it lacks.
+
 ## Failed jobs
 
 A failed job stays in the store with its error until somebody runs it again or forgets it. `queue.failed(before, limit)`
