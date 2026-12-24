@@ -7,7 +7,6 @@ use std::time::Duration;
 
 use rattlebell__rattlevel_app::{ConfigErrors, Env, FieldReader, FromEnv, Secret};
 use rattlebell__rattlevel_http::check_names;
-use rattlebell__rattlevel_http::rattlebell__serialize::Deserialize;
 use rattlebell__redis_async::{Deadlines, PoolLimits, Settings};
 use rattlebell__url::parse;
 
@@ -16,8 +15,8 @@ use crate::fault::RedisFault;
 /// The name of the connection that stands without one.
 pub(crate) const DEFAULT: &str = "default";
 
-/// What the variables of the default connection start with. Those of a further one have its name behind it.
-const DEFAULT_START: &str = "REDIS_";
+/// What each variable starts with, before a `_`. Those of a further connection have its name behind it.
+const START: &str = "REDIS";
 
 /// The server of the default connection where no variable names one.
 const DEFAULT_HOST: &str = "127.0.0.1";
@@ -77,7 +76,8 @@ const DEFAULT_PORT: u16 = 6379;
 /// - The database, the prefix, and each limit are inherited one by one, also by a connection with a server of its own.
 ///   The database in its own URL is one of its own.
 ///
-/// An empty variable is one that is not set, so it takes no inherited prefix away.
+/// An empty variable is one that is not set, so it takes no inherited prefix away. Read from an `Env::prefixed`, all of
+/// them stand behind its prefix.
 #[derive(Clone)]
 pub struct RedisConfig {
     pub(crate) default: ConnectionConfig,
@@ -101,19 +101,21 @@ impl RedisConfig {
     /// names share a variable. For one that is not, no variable is read, and `Redis::open` refuses it, as it refuses a
     /// name that stands twice.
     pub fn read(env: &Env, names: &[&str]) -> Result<RedisConfig, ConfigErrors> {
-        let mut reader = FieldReader::new(env);
+        let env = env.prefixed(START);
+        let mut of_default = FieldReader::new(&env);
         // The default one comes first, so its faults do, and a further one that reads its variables again adds none.
-        let default = Variables::of_default(&mut reader).read_connection();
-        let others = names.iter().map(|name| {
-            let mut variables = if is_name(name) {
-                Variables::of_further(&mut reader, name)
-            } else {
-                Variables::of_default(&mut reader)
-            };
-            (name.to_string(), variables.read_connection())
-        });
-        let others = others.collect();
-        reader.finish(Some(RedisConfig { default, others }))
+        let default = Variables { own: None, of_default: &mut of_default }.read_connection();
+        let mut others = Vec::new();
+        for name in names {
+            let own_env = is_name(name).then(|| env.prefixed(&name.to_ascii_uppercase()));
+            let mut own = own_env.as_ref().map(FieldReader::new);
+            let connection = Variables { own: own.as_mut(), of_default: &mut of_default }.read_connection();
+            if let Some(own) = own {
+                of_default.keep(own.finish(Some(())));
+            }
+            others.push((name.to_string(), connection));
+        }
+        of_default.finish(Some(RedisConfig { default, others }))
     }
 
     /// The default connection alone, for an application that reads no variables.
@@ -202,29 +204,21 @@ fn is_name(name: &str) -> bool {
         && name.as_bytes().iter().all(|byte| is_letter(byte) || byte.is_ascii_digit() || *byte == b'_')
 }
 
-/// The variables of one connection.
-struct Variables<'r, 'e> {
-    reader: &'r mut FieldReader<'e>,
-    /// What they start with: what those of one start leave open is looked up at the next one.
-    starts: Vec<String>,
+/// The variables of one connection, each by what stands behind the start that they have in common.
+struct Variables<'r, 'o, 'd> {
+    /// Its own, where it is a further one with a name that `open` takes.
+    own: Option<&'r mut FieldReader<'o>>,
+    /// Those of the default connection, for what its own leave open.
+    of_default: &'r mut FieldReader<'d>,
 }
 
-impl<'r, 'e> Variables<'r, 'e> {
-    fn of_default(reader: &'r mut FieldReader<'e>) -> Variables<'r, 'e> {
-        Variables { reader, starts: vec![DEFAULT_START.to_string()] }
-    }
-
-    fn of_further(reader: &'r mut FieldReader<'e>, name: &str) -> Variables<'r, 'e> {
-        let own = [DEFAULT_START, &name.to_ascii_uppercase(), "_"].concat();
-        Variables { reader, starts: vec![own, DEFAULT_START.to_string()] }
-    }
-
+impl Variables<'_, '_, '_> {
     /// The connection, with the default of the client for what no variable says.
     fn read_connection(&mut self) -> ConnectionConfig {
         let (deadlines, pool) = (Deadlines::default(), PoolLimits::default());
-        let server = self.first(read_server).unwrap_or_else(|| Settings::new(DEFAULT_HOST, DEFAULT_PORT));
+        let server = self.read_server();
         let database = self.first(read_database).unwrap_or(0);
-        let prefix = self.first(|reader, start| read(reader, start, "PREFIX")).unwrap_or_default();
+        let prefix = self.first(|reader| reader.read_optional("PREFIX")).unwrap_or_default();
         let deadlines = Deadlines {
             connect: self.first_millis("CONNECT_MILLIS").unwrap_or(deadlines.connect),
             answer: self.first_millis("ANSWER_MILLIS").unwrap_or(deadlines.answer),
@@ -238,78 +232,84 @@ impl<'r, 'e> Variables<'r, 'e> {
         ConnectionConfig { settings, prefix }
     }
 
-    /// The first value that `read` finds, which takes the reader and one of the starts.
-    fn first<T>(&mut self, mut read: impl FnMut(&mut FieldReader<'_>, &str) -> Option<T>) -> Option<T> {
-        self.starts.iter().find_map(|start| read(&mut *self.reader, start))
+    /// The server as one group: what its own variables say of it never joins what those of the default connection say.
+    /// Where a URL or a host has a fault, what stands beside it is no fault of its own.
+    fn read_server(&mut self) -> Settings {
+        if let Some(own) = &mut self.own {
+            if let Some(server) = find_server(own) {
+                return server;
+            }
+            if !has_server_fault(own) {
+                refuse_without_server(own);
+            }
+        }
+        if let Some(server) = find_server(self.of_default) {
+            return server;
+        }
+        if has_server_fault(self.of_default) {
+            return Settings::new(DEFAULT_HOST, DEFAULT_PORT);
+        }
+        read_named_server(self.of_default, DEFAULT_HOST)
     }
 
-    fn first_millis(&mut self, variable: &str) -> Option<Duration> {
-        self.first_limit(variable).map(Duration::from_millis)
+    /// The first value that `read` finds.
+    fn first<T>(&mut self, read: impl Fn(&mut FieldReader<'_>) -> Option<T>) -> Option<T> {
+        self.own.as_mut().and_then(|own| read(own)).or_else(|| read(self.of_default))
     }
 
-    fn first_limit(&mut self, variable: &str) -> Option<u64> {
-        self.first(|reader, start| read_limit(reader, start, variable))
+    fn first_millis(&mut self, key: &str) -> Option<Duration> {
+        self.first_limit(key).map(Duration::from_millis)
+    }
+
+    fn first_limit(&mut self, key: &str) -> Option<u64> {
+        self.first(|reader| read_limit(reader, key))
     }
 }
 
-fn key_of(start: &str, variable: &str) -> String {
-    [start, variable].concat()
-}
-
-fn read<T: Deserialize>(reader: &mut FieldReader<'_>, start: &str, variable: &str) -> Option<T> {
-    reader.read_optional(&key_of(start, variable))
-}
-
-/// The server that the variables with the start name, as one group: its URL, or its host with what stands beside it.
-/// Only the default connection has one without either.
-fn read_server(reader: &mut FieldReader<'_>, start: &str) -> Option<Settings> {
-    let (url_key, host_key) = (key_of(start, "URL"), key_of(start, "HOST"));
-    if let Some(url) = reader.read_optional::<Secret<String>>(&url_key) {
-        return reader.accept(&url_key, Settings::from_url(url.expose()));
+/// The server of the URL, or else that of the host with what stands beside it.
+fn find_server(reader: &mut FieldReader<'_>) -> Option<Settings> {
+    if let Some(url) = reader.read_optional::<Secret<String>>("URL") {
+        return reader.accept("URL", Settings::from_url(url.expose()));
     }
-    // A URL or a host with a fault is there, so what stands beside it is no fault of its own.
-    if reader.has_fault(&url_key) {
+    if reader.has_fault("URL") {
         return None;
     }
-    let host: Option<String> = reader.read_optional(&host_key);
-    if let Some(host) = host.or_else(|| (start == DEFAULT_START).then(|| DEFAULT_HOST.to_string())) {
-        return Some(read_named_server(reader, start, &host));
-    }
-    if !reader.has_fault(&host_key) {
-        refuse_without_host(reader, start, &host_key);
-    }
-    None
+    let host: String = reader.read_optional("HOST")?;
+    Some(read_named_server(reader, &host))
+}
+
+fn has_server_fault(reader: &FieldReader<'_>) -> bool {
+    reader.has_fault("URL") || reader.has_fault("HOST")
 }
 
 /// The server at the host, by the variables that stand beside that of the host.
-fn read_named_server(reader: &mut FieldReader<'_>, start: &str, host: &str) -> Settings {
-    let port = read(reader, start, "PORT").unwrap_or(DEFAULT_PORT);
-    let user: Option<String> = read(reader, start, "USERNAME");
-    let password: Option<Secret<String>> = read(reader, start, "PASSWORD");
+fn read_named_server(reader: &mut FieldReader<'_>, host: &str) -> Settings {
+    let port = reader.read_optional("PORT").unwrap_or(DEFAULT_PORT);
+    let user: Option<String> = reader.read_optional("USERNAME");
+    let password: Option<Secret<String>> = reader.read_optional("PASSWORD");
     let mut server = Settings::new(host, port);
     match (user, password) {
         (Some(user), Some(password)) => server = server.with_user(&user, password.expose()),
         (None, Some(password)) => server = server.with_password(password.expose()),
-        (Some(_), None) => reader.miss(&key_of(start, "PASSWORD")),
+        (Some(_), None) => reader.miss("PASSWORD"),
         (None, None) => {}
     }
-    if read(reader, start, "TLS").unwrap_or(false) { server.with_tls() } else { server }
+    if reader.read_optional("TLS").unwrap_or(false) { server.with_tls() } else { server }
 }
 
 /// Refuses each variable that would count for nothing, since the whole server is that of the default connection.
-fn refuse_without_host(reader: &mut FieldReader<'_>, start: &str, host_key: &str) {
-    for variable in ["PORT", "USERNAME", "PASSWORD", "TLS"] {
-        if read::<Secret<String>>(reader, start, variable).is_some() {
-            let reason = format!("without {} the server is that of the default connection, with its login", host_key);
-            reader.refuse(&key_of(start, variable), reason);
+fn refuse_without_server(reader: &mut FieldReader<'_>) {
+    for key in ["PORT", "USERNAME", "PASSWORD", "TLS"] {
+        if reader.read_optional::<Secret<String>>(key).is_some() {
+            reader.refuse(key, "without a host or a URL of its own the connection has the server of the default one");
         }
     }
 }
 
 /// The number of the database, which has its own variable before the URL. It is read beside the server, since
 /// `Settings` does not tell whether a URL named one.
-fn read_database(reader: &mut FieldReader<'_>, start: &str) -> Option<u32> {
-    read(reader, start, "DB").or_else(|| find_database(read::<Secret<String>>(reader, start, "URL")?.expose()))
+fn read_database(reader: &mut FieldReader<'_>) -> Option<u32> {
+    reader.read_optional("DB").or_else(|| find_database(reader.read_optional::<Secret<String>>("URL")?.expose()))
 }
 
 /// The number of the database in a URL, where it names one.
@@ -318,10 +318,10 @@ fn find_database(url: &str) -> Option<u32> {
 }
 
 /// A limit, which is a fault at 0: a pool without a connection, or no time to wait, answers no call at all.
-fn read_limit(reader: &mut FieldReader<'_>, start: &str, variable: &str) -> Option<u64> {
-    let limit = read(reader, start, variable)?;
+fn read_limit(reader: &mut FieldReader<'_>, key: &str) -> Option<u64> {
+    let limit = reader.read_optional(key)?;
     if limit == 0 {
-        reader.refuse(&key_of(start, variable), "it has to be at least 1");
+        reader.refuse(key, "it has to be at least 1");
         return None;
     }
     Some(limit)
