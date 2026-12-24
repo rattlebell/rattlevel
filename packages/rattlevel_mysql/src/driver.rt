@@ -7,16 +7,17 @@ use std::sync::{Arc, OnceLock};
 use beasync::time::timeout;
 use beasync::Handle;
 use rattlebell__mysql_async::{ConnectError, Settings};
-use rattlebell__rattlevel_database::driver::{Connection, Driver, DriverError, DriverFuture, FailureKind};
+use rattlebell__rattlevel_database::driver::{Connection, Driver, DriverError, DriverFuture};
 use rattlebell__rattlevel_database::ConnectionSettings;
 use rattlebell__rattlevel_http::AnyConnector;
 use rattlebell__rattlevel_query::Dialect;
 
-use crate::config::MySqlConfig;
+use crate::completion::complete;
+use crate::config::{MySqlConfig, MySqlLogin};
 use crate::connection::MySqlConnection;
 use crate::connector::{Client, ClientCalls, MySqlConnector};
 use crate::failure::{read_connect_error, read_setup_error};
-use crate::server::{ServerKind, ServerVersion};
+use crate::server::{check_greeting, ServerKind};
 
 /// The driver of one server and one login. It holds the password with the settings.
 struct MySql {
@@ -31,13 +32,10 @@ struct MySql {
 
 impl MySql {
     #[unconfined]
-    fn new(
-        handle: &Handle,
-        kind: ServerKind,
-        calls: ClientCalls,
-        connector: AnyConnector,
-        settings: Settings,
-    ) -> MySql {
+    fn new(handle: &Handle, calls: ClientCalls, connector: AnyConnector, login: MySqlLogin) -> MySql {
+        let MySqlLogin { kind, server } = login;
+        // By the host of this server, which can be one that is only read.
+        let settings = complete(server);
         MySql { handle: handle.clone(), kind, calls, connector, settings, client: OnceLock::new() }
     }
 
@@ -62,7 +60,8 @@ impl MySql {
         }
         let (handle, connector, settings) = (self.handle.clone(), self.connector.clone(), self.settings.clone());
         let making = self.handle.spawn_blocking(move || Client::new(&handle, connector, settings));
-        let made = making.await.map_err(|_| unreachable_by("the runtime ended before the connection was made"))?;
+        let made = making.await;
+        let made = made.map_err(|_| DriverError::unreachable("the runtime ended before the connection was made"))?;
         let client = Arc::new(made.map_err(read_setup_error)?);
         // Another connect may have made one meanwhile, which is kept then. Both serve.
         let _ = self.client.set(client.clone());
@@ -85,18 +84,6 @@ impl Driver for MySql {
     }
 }
 
-/// Whether the server is the one of the configuration, by the version that it greets with.
-fn check_greeting(kind: ServerKind, greeting: &str) -> Result<(), DriverError> {
-    match ServerVersion::read(greeting) {
-        Some(version) => version.check(kind),
-        None => Err(unreachable_by("the server greets with no version of MySQL or MariaDB")),
-    }
-}
-
-fn unreachable_by(detail: &'static str) -> DriverError {
-    DriverError::new(FailureKind::Unreachable).with_detail(detail)
-}
-
 impl MySqlConfig {
     /// The connection of `rattlevel_database` to the servers of this configuration. Nothing connects before its first
     /// use, or the `check` of `Databases`, and until then no file is read that the configuration names.
@@ -104,13 +91,8 @@ impl MySqlConfig {
     /// `mysql_connector!` declares the connector.
     #[unconfined]
     pub fn connection<C: MySqlConnector>(&self, handle: &Handle, connector: C) -> ConnectionSettings {
-        let calls = C::calls();
+        let calls = ClientCalls::of::<C>();
         let connector = AnyConnector::new(connector);
-        let writer = MySql::new(handle, self.kind(), calls, connector.clone(), self.server());
-        let mut settings = ConnectionSettings::new(writer).limits(self.pool_limits());
-        for reader in self.readers() {
-            settings = settings.reader(MySql::new(handle, self.kind(), calls, connector.clone(), reader));
-        }
-        settings
+        self.servers.connection(|login| MySql::new(handle, calls, connector.clone(), login))
     }
 }

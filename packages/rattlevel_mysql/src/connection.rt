@@ -5,18 +5,16 @@
 use std::any::Any;
 use std::sync::Arc;
 
-use rattlebell__mysql_async::{Error, ResultSet, Results, Value};
+use rattlebell__mysql_async::{Error, Value};
 use rattlebell__rattlevel_database::driver::{
-    split_verb, Answer, Canceller, Connection, DriverError, DriverFuture, Portions, TransactionEffect,
-    TransactionState, TransactionWatch,
+    split_verb, Answer, Canceller, Connection, DriverError, DriverFuture, Portions, TransactionState, TransactionWatch,
 };
 use rattlebell__rattlevel_database::RawConnection;
-use rattlebell__rattlevel_http::AnySocket;
 use rattlebell__rattlevel_query::{Row, Statement};
 
 use crate::answer::read_answer;
 use crate::completion::session_statement;
-use crate::connector::{Client, ClientCalls, ClientConnection};
+use crate::connector::{Client, ClientCalls, ClientConnection, ClientResults};
 use crate::failure::{read_connect_error, read_error};
 use crate::server::ServerKind;
 use crate::statement_kind::StatementKind;
@@ -55,12 +53,9 @@ pub(crate) struct MySqlConnection {
     /// What a canceller connects by.
     client: Arc<Client>,
     calls: ClientCalls,
-    kind: ServerKind,
+    server: ServerKind,
     connection: ClientConnection,
     watch: TransactionWatch,
-    /// Whether the server said that no transaction is open where no statement was seen to end one. It holds until the
-    /// next one begins.
-    is_gone: bool,
 }
 
 impl MySqlConnection {
@@ -68,16 +63,16 @@ impl MySqlConnection {
     pub(crate) fn new(
         client: Arc<Client>,
         calls: ClientCalls,
-        kind: ServerKind,
+        server: ServerKind,
         connection: ClientConnection,
     ) -> MySqlConnection {
-        MySqlConnection { client, calls, kind, connection, watch: TransactionWatch::default(), is_gone: false }
+        MySqlConnection { client, calls, server, connection, watch: TransactionWatch::default() }
     }
 
     /// Sets what the client leaves to the server: the collation and the language of its errors.
     #[unconfined]
     pub(crate) async fn state_session(&mut self) -> Result<(), Error> {
-        (self.calls.run_text)(&mut self.connection, session_statement(self.kind)).await?;
+        (self.calls.run_text)(&mut self.connection, session_statement(self.server)).await?;
         Ok(())
     }
 
@@ -86,42 +81,25 @@ impl MySqlConnection {
     #[unconfined]
     async fn run_one(&mut self, statement: &Statement, values: &[Value]) -> Result<Answer, DriverError> {
         let text = statement.text();
-        let (verb, kind) = classify(text, self.kind);
+        let (verb, kind) = classify(text, self.server);
         self.watch.begin([text].into_iter());
-        match self.send(kind, text, values).await {
+        let sent = if kind.is_prepared(!values.is_empty()) {
+            (self.calls.fetch_results)(&mut self.connection, text, values).await
+        } else {
+            (self.calls.run_text)(&mut self.connection, text).await
+        };
+        match sent {
             Ok(results) => {
-                self.note_success(kind, text);
-                read_answer(&verb, results)
+                self.watch.succeed([text].into_iter());
+                if kind.may_end_transaction(text) {
+                    self.watch.doubt();
+                }
+                read_answer(&verb, text, results)
             }
             Err(error) => {
                 self.watch.doubt();
-                Err(read_error(self.kind, error))
+                Err(read_error(self.server, error))
             }
-        }
-    }
-
-    /// Sends the statement in the way of its kind. MySQL does not prepare every statement, and one that binds values
-    /// has to be prepared.
-    #[unconfined]
-    async fn send(&mut self, kind: StatementKind, text: &str, values: &[Value]) -> Result<Vec<ResultSet>, Error> {
-        match kind {
-            StatementKind::Other if values.is_empty() => (self.calls.run_text)(&mut self.connection, text).await,
-            StatementKind::Rows | StatementKind::Other => {
-                (self.calls.fetch_results)(&mut self.connection, text, values).await
-            }
-        }
-    }
-
-    fn note_success(&mut self, kind: StatementKind, text: &str) {
-        self.watch.succeed([text].into_iter());
-        match kind {
-            StatementKind::Rows => {}
-            // Such as a change of the schema, or a procedure that commits.
-            StatementKind::Other if TransactionEffect::of(text).is_none() => self.watch.doubt(),
-            StatementKind::Other => {}
-        }
-        if self.watch.state() != TransactionState::None {
-            self.is_gone = false;
         }
     }
 
@@ -130,11 +108,11 @@ impl MySqlConnection {
     #[unconfined]
     async fn ask_for_transaction(&mut self) -> Result<bool, DriverError> {
         let set = (self.calls.run_text)(&mut self.connection, "savepoint rattlevel_probe").await;
-        set.map_err(|error| read_error(self.kind, error))?;
+        set.map_err(|error| read_error(self.server, error))?;
         match (self.calls.run_text)(&mut self.connection, "release savepoint rattlevel_probe").await {
             Ok(_) => Ok(true),
             Err(Error::Server(error)) if error.code == UNKNOWN_SAVEPOINT => Ok(false),
-            Err(error) => Err(read_error(self.kind, error)),
+            Err(error) => Err(read_error(self.server, error)),
         }
     }
 }
@@ -169,23 +147,29 @@ impl Connection for MySqlConnection {
         Box::pin(async move {
             let values = read_parameters(statement)?;
             let text = statement.text();
-            let MySqlConnection { calls, kind, connection, watch, .. } = self;
-            let (calls, kind) = (*calls, *kind);
+            let (_, kind) = classify(text, self.server);
+            if !kind.is_prepared(!values.is_empty()) {
+                // The client streams no answer to a text, so all of it is there at once.
+                let rows = self.run_one(statement, &values).await?.into_rows().into_iter();
+                let portions: Box<dyn Portions + 'a> = Box::new(BufferedPortions { rows, portion });
+                return Ok(portions);
+            }
+            let MySqlConnection { calls, server, connection, watch, .. } = self;
             watch.begin([text].into_iter());
-            match classify(text, kind).1 {
-                StatementKind::Rows => {}
-                StatementKind::Other => watch.doubt(),
+            // Before it goes, since its end may never be read.
+            if kind.may_end_transaction(text) {
+                watch.doubt();
             }
             let results = match (calls.stream)(connection, text, values).await {
                 Ok(results) => results,
                 Err(error) => {
                     watch.doubt();
-                    return Err(read_error(kind, error));
+                    return Err(read_error(*server, error));
                 }
             };
             let reader = RowReader::new(results.columns());
             let portions: Box<dyn Portions + 'a> =
-                Box::new(MySqlPortions { calls, kind, results, reader, portion, watch });
+                Box::new(MySqlPortions { calls: *calls, server: *server, results, reader, portion, watch });
             Ok(portions)
         })
     }
@@ -198,16 +182,15 @@ impl Connection for MySqlConnection {
             if self.watch.state() == TransactionState::Unsure {
                 let is_open = self.ask_for_transaction().await?;
                 self.watch.settle(is_open);
-                self.is_gone = !is_open;
             }
-            Ok(self.is_gone)
+            Ok(self.watch.is_gone())
         })
     }
 
     #[unconfined]
     fn canceller(&self) -> Option<Arc<dyn Canceller>> {
         let number = self.connection.connection_id();
-        Some(Arc::new(MySqlCanceller { client: self.client.clone(), calls: self.calls, kind: self.kind, number }))
+        Some(Arc::new(MySqlCanceller { client: self.client.clone(), calls: self.calls, server: self.server, number }))
     }
 
     #[unconfined]
@@ -215,7 +198,7 @@ impl Connection for MySqlConnection {
         Box::pin(async move {
             // The client first reads the rest of an answer that was left, and keeps an error in it to itself.
             self.watch.doubt();
-            (self.calls.ping)(&mut self.connection).await.map_err(|error| read_error(self.kind, error))
+            (self.calls.ping)(&mut self.connection).await.map_err(|error| read_error(self.server, error))
         })
     }
 
@@ -223,10 +206,9 @@ impl Connection for MySqlConnection {
     #[unconfined]
     fn reset(&mut self) -> DriverFuture<'_, ()> {
         Box::pin(async move {
-            (self.calls.reset)(&mut self.connection).await.map_err(|error| read_error(self.kind, error))?;
-            self.state_session().await.map_err(|error| read_error(self.kind, error))?;
+            (self.calls.reset)(&mut self.connection).await.map_err(|error| read_error(self.server, error))?;
+            self.state_session().await.map_err(|error| read_error(self.server, error))?;
             self.watch = TransactionWatch::default();
-            self.is_gone = false;
             Ok(())
         })
     }
@@ -245,10 +227,11 @@ impl Connection for MySqlConnection {
     }
 }
 
+/// The rows of a statement whose answer is on its way.
 struct MySqlPortions<'a> {
     calls: ClientCalls,
-    kind: ServerKind,
-    results: Results<'a, AnySocket>,
+    server: ServerKind,
+    results: ClientResults<'a>,
     reader: RowReader,
     portion: usize,
     watch: &'a mut TransactionWatch,
@@ -258,13 +241,24 @@ impl MySqlPortions<'_> {
     #[unconfined]
     async fn read_portion(&mut self) -> Result<Vec<Row>, DriverError> {
         let mut rows = Vec::new();
-        while rows.len() < self.portion.max(1) {
-            match (self.calls.next_row)(&mut self.results).await.map_err(|error| read_error(self.kind, error))? {
+        while rows.len() < self.portion {
+            match (self.calls.next_row)(&mut self.results).await.map_err(|error| read_error(self.server, error))? {
                 Some(row) => rows.push(self.reader.read(row)?),
                 None => break,
             }
         }
+        if rows.is_empty() {
+            self.read_to_end().await?;
+        }
         Ok(rows)
+    }
+
+    /// Reads what a procedure does behind its first query, whose rows alone are those of the statement: an error there
+    /// is one of the statement too.
+    #[unconfined]
+    async fn read_to_end(&mut self) -> Result<(), DriverError> {
+        while (self.calls.next_result)(&mut self.results).await.map_err(|error| read_error(self.server, error))? {}
+        Ok(())
     }
 }
 
@@ -282,11 +276,24 @@ impl Portions for MySqlPortions<'_> {
     }
 }
 
+/// The rows of an answer that is there as a whole.
+struct BufferedPortions {
+    rows: std::vec::IntoIter<Row>,
+    portion: usize,
+}
+
+impl Portions for BufferedPortions {
+    #[unconfined]
+    fn next(&mut self) -> DriverFuture<'_, Vec<Row>> {
+        Box::pin(async move { Ok(self.rows.by_ref().take(self.portion).collect()) })
+    }
+}
+
 /// Ends what runs on the connection of the number, over a connection of its own.
 struct MySqlCanceller {
     client: Arc<Client>,
     calls: ClientCalls,
-    kind: ServerKind,
+    server: ServerKind,
     number: u32,
 }
 
@@ -295,14 +302,14 @@ impl Canceller for MySqlCanceller {
     fn cancel(&self) -> DriverFuture<'_, ()> {
         Box::pin(async move {
             let connected = (self.calls.connect)(&self.client).await;
-            let mut beside = connected.map_err(|error| read_connect_error(self.kind, error))?;
+            let mut beside = connected.map_err(|error| read_connect_error(self.server, error))?;
             let killed = (self.calls.run_text)(&mut beside, &format!("kill query {}", self.number)).await;
             (self.calls.close)(beside).await;
             match killed {
                 Ok(_) => Ok(()),
                 // The connection has ended, and its statement with it.
                 Err(Error::Server(error)) if error.code == UNKNOWN_CONNECTION => Ok(()),
-                Err(error) => Err(read_error(self.kind, error)),
+                Err(error) => Err(read_error(self.server, error)),
             }
         })
     }
