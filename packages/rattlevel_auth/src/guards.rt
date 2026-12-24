@@ -6,7 +6,7 @@ use std::marker::PhantomData;
 
 use rattlebell__rattlevel_app::{Log, Service};
 use rattlebell__rattlevel_http::{
-    Cookies, Error, Extract, IntoResponse, Middleware, Next, Request, Response, Result, RouteFacts, Status,
+    Arguments, Cookies, Error, Extract, IntoResponse, Middleware, Next, Request, Response, Result, RouteFacts, Status,
 };
 
 use crate::api_tokens::ApiTokens;
@@ -18,7 +18,7 @@ use crate::remember::{Remembering, Turn};
 use crate::session::draft::SignIn;
 use crate::session::Session;
 use crate::signed_session::{find_session_user, SessionUser};
-use crate::users::{check_users, find_with_stamp, id_among, owner_of, replace_stamp, Account, Users};
+use crate::users::{check_name, find_with_stamp, id_among, owner_of, replace_stamp, Account, Users};
 
 /// Finds out which of the users `U` sends each request behind it, for `SignedIn`, `Identity`, and `Authorize`.
 ///
@@ -69,8 +69,7 @@ impl<U: Users> Guard<U> {
 
     #[unconfined]
     async fn answer(&self, mut request: Request, next: Next) -> Result<Response> {
-        let Service(users) = <Service<U>>::extract(&mut request).await?;
-        let Service(records) = <Service<Records>>::extract(&mut request).await?;
+        let (Service(users), Service(records)) = <Parts<U>>::take(&mut request).await?;
         let takes_tokens = self.ways != Ways::Session;
         let token = bearer_token(&request).filter(|_| takes_tokens).map(|token| token.to_vec());
         if let Some(token) = token {
@@ -95,7 +94,7 @@ impl<U: Users> Guard<U> {
         put_user(&mut request, recalled, takes_tokens);
         let response = next.run(request).await;
         if is_recalled {
-            end_unless_remembered(&remembering, &session).await?;
+            drop_unless_remembered(&remembering, &session).await?;
         }
         Ok(response)
     }
@@ -117,7 +116,8 @@ fn put_user<U: Users>(request: &mut Request, found: Option<SessionUser<U>>, take
     }
 }
 
-/// Signs in the user whom the browser remembers, where nobody else is signed in.
+/// Signs in the user whom the browser remembers, where nobody else is signed in. A request that came late begins no
+/// session, which would take the place of the one that the browser has by now.
 #[unconfined]
 async fn recall<U: Users>(
     users: &U,
@@ -125,7 +125,7 @@ async fn recall<U: Users>(
     session: &Session,
     request: &mut Request,
 ) -> Result<Option<SessionUser<U>>> {
-    if session.sign_in()?.is_some() {
+    if session.sign_in()?.is_some() || session.came_late()? {
         return Ok(None);
     }
     let now = now()?;
@@ -156,24 +156,32 @@ async fn recall<U: Users>(
     }
 }
 
-/// Ends the session that rests on nothing but a remembered browser, where that is remembered no more: another request
-/// of it has signed out while this one ran, and a sign in after that would undo it. Where nobody knows, it ends too.
+/// Lets go of the session that rests on nothing but a remembered browser, where that is remembered no more: another
+/// request of it has signed out while this one ran, and a sign in after that would undo it. Where nobody knows, the
+/// session goes too, and the browser gets the cookie, which is the good one if the series still stands.
 #[unconfined]
-async fn end_unless_remembered(remembering: &Remembering, session: &Session) -> Result<()> {
+async fn drop_unless_remembered(remembering: &Remembering, session: &Session) -> Result<()> {
     if !session.sign_in()?.is_some_and(|sign_in| sign_in.proven_at.is_none()) {
         return Ok(());
     }
     let remembered = remembering.find(now()?).await;
-    if !matches!(remembered, Ok(Some(_))) {
-        session.end()?;
+    match &remembered {
+        Ok(Some(_)) => return Ok(()),
+        Ok(None) => remembering.withdraw()?,
+        Err(_) => {}
     }
+    session.drop_session()?;
     remembered.map(|_| ())
 }
 
+/// The services that it takes.
+type Parts<U> = (Service<U>, Service<Records>);
+
 impl<U: Users> Middleware for Guard<U> {
+    #[unconfined]
     fn check(&self, facts: &mut RouteFacts<'_>) -> Vec<String> {
-        let mut reasons: Vec<String> =
-            [check_users::<U>(facts), <Service<Records>>::check(facts)].into_iter().filter_map(|it| it.err()).collect();
+        let mut reasons = <Parts<U>>::check(facts);
+        reasons.extend(check_name::<U::User>().err());
         if self.ways != Ways::Token {
             reasons.extend(Session::check(facts).err());
         }

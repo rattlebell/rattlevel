@@ -1,5 +1,6 @@
 //! `Sessions` and `Session`, one request after the other: the cookie, the values, and every end of a session.
 
+use std::collections::BTreeMap;
 use std::future::Future;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -7,9 +8,11 @@ use std::time::Duration;
 use beasync::time::{sleep, timeout};
 use rattlebell__rattlevel_app::{Application, Service, Services};
 use rattlebell__rattlevel_auth::{
-    session_keys, AppKey, AppKeys, CookiePolicy, Csrf, Records, Session, SessionFault, Sessions,
+    session_keys, AppKey, AppKeys, CookiePolicy, Csrf, RecordId, RecordStore, Records, Session, SessionFault, Sessions,
+    UnixMillis,
 };
 use rattlebell__rattlevel_http::{Error, IntoResponse, Path, Reply, Response, Result, Routes, Status};
+use rattlebell__serialize::json;
 
 use super::encryption::new_keys;
 use super::support::{assert_tells, changes_of, is_success, on_site, start_fault, take, Browser, Site, Spy, SESSION};
@@ -22,6 +25,7 @@ pub fn run() {
     values_stay();
     unknown_cookies();
     new_ids();
+    late_requests();
     ends();
     ends_and_begins();
     idle_time();
@@ -322,10 +326,51 @@ fn new_ids() {
         let reply = browser.get("/renew").await;
         assert_eq!(changes_of(&reply).len(), 1);
         assert!(cookie_of(&browser) != cookie_of(&thief));
-        assert!(!store.holds(before.id()).await);
+        // The record of the old id says where the session goes on and nothing else, and ends within a minute.
+        let left = store.last();
+        assert_eq!(left.id(), before.id());
+        assert!(left.ends_at() < UnixMillis::new(before.ends_at().as_u64() - 100 * 60 * 1000));
+        let next = json::from_str::<BTreeMap<String, RecordId>>(left.data()).unwrap()["Moved"];
+        let after = store.find(next).await.unwrap().unwrap();
         // The lifetime does not begin again.
-        assert!(store.last().data().contains(before.data().split("lifetime_ends_at").nth(1).unwrap()));
+        assert!(after.data().contains(before.data().split("lifetime_ends_at").nth(1).unwrap()));
         assert_eq!(thief.read("/show").await, "none");
+        assert_eq!(browser.read("/count").await, "2");
+    });
+}
+
+/// A request with the id from before is that of a guest, and leaves the session and the cookie of the browser alone.
+fn late_requests() {
+    let (spy, output) = (Spy::new(), Output::new());
+    let (store, log) = (spy.clone(), output.clone());
+    on_site(in_records(Sessions::in_records(), &spy, &output), |site| async move {
+        let browser = site.browser();
+        browser.read("/count").await;
+        let late = browser.copy();
+        // Also where the session has moved twice since then.
+        browser.read("/renew").await;
+        browser.read("/renew").await;
+        for (path, text) in [("/show", "none"), ("/count", "1"), ("/renew", "")] {
+            let reply = late.get(path).await;
+            assert_eq!((reply.text().unwrap(), changes_of(&reply).len()), (text, 0), "{}", path);
+        }
+        assert_eq!(log.text().matches("a session ended or got a new id").count(), 1, "{}", log.text());
+        assert_eq!(browser.read("/show").await, "1");
+
+        // An end is one under whatever id the session has by now.
+        let copy = late.copy();
+        assert_eq!(late.read("/end-and-begin").await, "new");
+        assert_eq!((browser.read("/show").await, late.read("/text").await), ("none".to_string(), "new".to_string()));
+        assert_eq!(changes_of(&copy.get("/end").await).len(), 1);
+        assert_eq!((late.read("/text").await, store.count_of("session").await), ("none".to_string(), 0));
+
+        // After a minute nobody knows the id any more, as one that was never given.
+        let browser = site.browser();
+        browser.read("/count").await;
+        let late = browser.copy();
+        browser.read("/renew").await;
+        store.let_pass(Duration::from_secs(60)).await;
+        assert_eq!((late.read("/count").await, late.read("/count").await), ("1".to_string(), "2".to_string()));
         assert_eq!(browser.read("/count").await, "2");
     });
 }
