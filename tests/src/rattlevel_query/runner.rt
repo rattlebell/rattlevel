@@ -1,22 +1,55 @@
-//! The cases over a driver of `rattlevel_database`, in place of the client of the server.
+//! The cases on a server over its driver, which binds the values of a statement as an application has them bound.
 //!
-//! The rows due are texts, so what is compared here is the text of each value. That a value comes back with its type is
-//! for the tests of the driver.
+//! The rows due are texts, so what is compared here is the text of each value. That a value comes back as the type it
+//! went in with is for the tests of the driver.
 
 use rattlebell__hex as hex;
-use rattlebell__rattlevel_database::{Database, DatabaseError, Transaction};
+use rattlebell__rattlevel_database::{Database, DatabaseError};
+use rattlebell__rattlevel_postgres::PostgresConfig;
 use rattlebell__rattlevel_query::{Dialect, Raw, Row, Statement, Value};
 
+use crate::postgres_server::{open, PostgresServer};
 use crate::rattlevel_query::case::{Case, ChangeRun, Run};
 use crate::rattlevel_query::fixture;
+use crate::support::{with_runtime, Output};
 
-/// Fills an empty database, runs each case in a transaction that is rolled back, and gives their number. Every case
-/// with another answer than the due one is told at once.
-pub async fn run_cases(cases: &[Case], database: &Database) -> usize {
-    let dialect = database.dialect();
-    for statement in fixture::script(dialect).split(";\n").filter(|statement| !statement.trim().is_empty()) {
+/// The database of the cases, which has the tables of the fixture and nothing else.
+const DATABASE: &str = "rattlevel_query";
+
+/// The setting by which PostgreSQL reads a backslash in a quoted text as itself or as an escape.
+const QUOTES: &str = "standard_conforming_strings";
+
+/// Runs the cases in each mode in which PostgreSQL reads a quoted text.
+pub fn run_on_postgres(cases: &[Case], server: &PostgresServer) {
+    server.make_anew(DATABASE);
+    let config = PostgresConfig::new(server.login_to(DATABASE));
+    with_runtime(|handle| async move { fill(&open(&handle, &Output::new(), &config).database()).await });
+    for mode in ["on", "off"] {
+        let mut login = server.login_to(DATABASE);
+        login.parameters.push((QUOTES.to_string(), mode.to_string()));
+        // Many cases make a table of the same name with columns of its own. A statement that is kept from one of them
+        // fails in the transaction of the next, as it does behind a migration.
+        login.cached_statements = 0;
+        let config = PostgresConfig::new(login);
+        with_runtime(|handle| async move {
+            let database = open(&handle, &Output::new(), &config).database();
+            let shown: Option<String> = database.value(&Raw::from_trusted(&["show ", QUOTES].concat())).await.unwrap();
+            assert_eq!(shown.as_deref(), Some(mode));
+            println!("{} {}: {} cases passed", QUOTES, mode, run_cases(cases, &database).await);
+        });
+    }
+}
+
+async fn fill(database: &Database) {
+    for statement in fixture::script(database.dialect()).split(";\n").filter(|text| !text.trim().is_empty()) {
         database.run(&Raw::from_trusted(statement)).await.unwrap();
     }
+}
+
+/// Runs each case in a transaction that is rolled back, and gives their number. Every case with another answer than the
+/// due one is told at once.
+async fn run_cases(cases: &[Case], database: &Database) -> usize {
+    let dialect = database.dialect();
     let mut count = 0;
     let mut misses = Vec::new();
     for case in cases {
@@ -24,43 +57,46 @@ pub async fn run_cases(cases: &[Case], database: &Database) -> usize {
             continue;
         };
         count += 1;
+        let due: String = case.rows_due(dialect).unwrap_or("").lines().map(end_line).collect();
         let transaction = database.begin().await.unwrap();
-        let found = answer(&transaction, &run).await;
-        transaction.roll_back().await.unwrap();
-        let due = case.rows_due(dialect).unwrap_or("").trim_end();
-        match found {
+        match answer(&transaction, &list_statements(&run, dialect)).await {
             Ok(found) if found == due => {}
-            Ok(found) => misses.push(format!("{} answers\n{}\nin place of\n{}", case.name, found, due)),
+            Ok(found) => misses.push(format!("{} answers\n{}in place of\n{}", case.name, found, due)),
             Err(error) => misses.push(format!("{} fails: {}", case.name, error)),
         }
+        transaction.roll_back().await.unwrap();
     }
     assert!(misses.is_empty(), "{}", misses.join("\n"));
     count
 }
 
-/// The rows that the statements of the case answer, a line for each.
-async fn answer(transaction: &Transaction, run: &Run) -> Result<String, DatabaseError> {
-    let mut lines: Vec<String> = Vec::new();
-    for statement in &list_statements(run) {
-        let rows: Vec<Row> = transaction.all(statement).await?;
-        lines.extend(rows.iter().map(write_row));
+/// The rows that the statements answer, a line for each. A text of more lines takes as many.
+async fn answer(database: &Database, statements: &[Statement]) -> Result<String, DatabaseError> {
+    let mut lines = String::new();
+    for statement in statements {
+        let rows: Vec<Row> = database.all(statement).await?;
+        lines.extend(rows.iter().map(|row| end_line(&write_row(row))));
     }
-    Ok(lines.join("\n"))
+    Ok(lines)
 }
 
-fn list_statements(run: &Run) -> Vec<Statement> {
+fn end_line(line: &str) -> String {
+    format!("{}\n", line)
+}
+
+/// The statements of a case. Those of a change run in a schema that goes with the transaction, as does the second one
+/// beside it, `other`.
+fn list_statements(run: &Run, dialect: Dialect) -> Vec<Statement> {
     match run {
         Run::Statements(statements) => statements.clone(),
         Run::Change(ChangeRun { given, plan, then, .. }) => {
-            // A schema that is gone with the transaction, and a second one beside it.
             let schemas = [
                 "create schema rattlevel_schema",
                 "create schema other",
                 "set local search_path to rattlevel_schema, public",
             ];
-            let build = |text: &str| Raw::from_trusted(text).build(Dialect::Postgres);
-            let schemas = schemas.iter().map(|text| build(text).unwrap()).collect();
-            [schemas, given.clone(), plan.statements().to_vec(), plan.checks().to_vec(), then.clone()].concat()
+            let schemas = schemas.map(|text| Raw::from_trusted(text).build(dialect).unwrap());
+            [&schemas, given.as_slice(), plan.statements(), plan.checks(), then.as_slice()].concat()
         }
     }
 }
