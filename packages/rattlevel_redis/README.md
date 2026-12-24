@@ -379,7 +379,8 @@ its own for tests.
   let length: u64 = outcome.map_err(|error| retry_of(&error).into_error(&error.to_string(), error))?;
   ```
 
-  `Later` does not say that nothing happened: after `Error::FateUnknown` the command may have run.
+  `Later` does not say that nothing happened: after `Error::FateUnknown` the command may have run, and after
+  `Error::Separated` those of the transaction did.
 - While `beasync` or a package of `rattlebell` is younger than 72 hours, bell installs it only for a project that says
   so in its own `rattlebell.json`: `"minimumReleaseAgeExclude": ["rattlebell__*", "beasync"]`.
 
