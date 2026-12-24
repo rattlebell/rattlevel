@@ -1,0 +1,129 @@
+#![dialect(Rust)]
+
+//! The values of a session, and how the changes of two requests come together. Nothing here does IO.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::lang::rust::native::{Eq, PartialEq};
+use std::sync::Arc;
+
+use rattlebell__serialize::{json, Deserialize, Serialize};
+
+use crate::clock::UnixMillis;
+use crate::session::fault::SessionFault;
+
+/// The values under their names. Each stands as a text of JSON, so that one is read as its type only where a handler
+/// asks for it.
+#[derive(Clone, Default, Serialize, Deserialize)]
+pub(crate) struct SessionValues(BTreeMap<String, Entry>);
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct Entry {
+    json: String,
+    /// The time from which the value counts as gone.
+    ends_at: Option<UnixMillis>,
+}
+
+/// Makes the JSON of a value from the one that stands there.
+pub(crate) type Rewrite = Arc<dyn Fn(Option<&str>) -> Result<String, SessionFault> + Send + Sync>;
+
+/// What a request does to one value.
+#[derive(Clone)]
+pub(crate) enum Change {
+    Put { name: &'static str, json: String, ends_at: Option<UnixMillis> },
+    Forget { name: &'static str },
+    /// Runs again on the newer value where another request wrote first, so neither of the two is lost. An end stays.
+    Update { name: &'static str, rewrite: Rewrite },
+}
+
+/// The values after the changes of two requests.
+pub(crate) struct Merged {
+    pub values: SessionValues,
+    /// The names under which the other request wrote a value that a change here put away.
+    pub overwritten: BTreeSet<&'static str>,
+}
+
+impl SessionValues {
+    /// Whether there is none.
+    pub(crate) fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    /// The JSON of a value.
+    pub(crate) fn get(&self, name: &str) -> Option<&str> {
+        self.0.get(name).map(|entry| entry.json.as_str())
+    }
+
+    /// The same values without those that are over.
+    pub(crate) fn without_ended(mut self, now: UnixMillis) -> SessionValues {
+        self.0.retain(|_, entry| entry.ends_at.is_none_or(|ends_at| ends_at > now));
+        self
+    }
+
+    /// The values after one more change, which fails where they would take more bytes of JSON than the bound.
+    pub(crate) fn with(&self, change: &Change, bound: usize) -> Result<SessionValues, SessionFault> {
+        let mut values = self.clone();
+        values.apply(change)?;
+        values.judge_size(bound)?;
+        Ok(values)
+    }
+
+    /// The values with the JSON that an update made, under the same bound.
+    pub(crate) fn with_json(&self, name: &str, json: String, bound: usize) -> Result<SessionValues, SessionFault> {
+        let mut values = self.clone();
+        values.write(name, json);
+        values.judge_size(bound)?;
+        Ok(values)
+    }
+
+    /// Runs the changes again on these values, which another request left, where `known` are those from before both.
+    pub(crate) fn merge(
+        &self,
+        known: &SessionValues,
+        changes: &[Change],
+        bound: usize,
+    ) -> Result<Merged, SessionFault> {
+        let mut values = self.clone();
+        let mut overwritten = BTreeSet::new();
+        for change in changes {
+            if let Change::Put { name, .. } | Change::Forget { name } = change {
+                let other = self.0.get(*name);
+                if other.is_some() && other != known.0.get(*name) {
+                    overwritten.insert(*name);
+                }
+            }
+            values.apply(change)?;
+        }
+        values.judge_size(bound)?;
+        Ok(Merged { values, overwritten })
+    }
+
+    fn apply(&mut self, change: &Change) -> Result<(), SessionFault> {
+        match change {
+            Change::Put { name, json, ends_at } => {
+                self.0.insert(name.to_string(), Entry { json: json.clone(), ends_at: *ends_at });
+            }
+            Change::Forget { name } => {
+                self.0.remove(*name);
+            }
+            Change::Update { name, rewrite } => {
+                let json = rewrite(self.get(name))?;
+                self.write(name, json);
+            }
+        }
+        Ok(())
+    }
+
+    /// Puts the JSON in the place of the one before it, whose end stays.
+    fn write(&mut self, name: &str, json: String) {
+        let ends_at = self.0.get(name).and_then(|entry| entry.ends_at);
+        self.0.insert(name.to_string(), Entry { json, ends_at });
+    }
+
+    fn judge_size(&self, bound: usize) -> Result<(), SessionFault> {
+        let length = json::to_string(self).map_err(|_| SessionFault::Unwritable)?.len();
+        if length > bound {
+            return Err(SessionFault::TooLarge { bound });
+        }
+        Ok(())
+    }
+}

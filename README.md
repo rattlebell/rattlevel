@@ -21,7 +21,7 @@ it stand six packages, released together under one version:
 | [`rattlevel_app`](packages/rattlevel_app/README.md)     | application, configuration, services, log, cache, events, console |
 | [`rattlevel_query`](packages/rattlevel_query/README.md) | statements and schema for each dialect                            |
 | `rattlevel_database`                                    | connections, transactions, migrations, models                     |
-| `rattlevel_auth`                                        | session, CSRF, authentication, authorization, hashing, encryption |
+| [`rattlevel_auth`](packages/rattlevel_auth/README.md)   | session, CSRF, authentication, authorization, hashing, encryption |
 | `rattlevel_queue`                                       | jobs, schedule, workflows                                         |
 
 What an application can do without is a package of its own, which it adds:

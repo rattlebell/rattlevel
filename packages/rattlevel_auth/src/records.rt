@@ -1,0 +1,370 @@
+#![dialect(Rust)]
+
+//! What the server keeps under the hash of a secret, such as a session or a token, and the store that keeps it.
+
+pub(crate) mod ledger;
+mod memory;
+
+pub use memory::MemoryRecords;
+
+use std::fmt;
+use std::future::Future;
+use std::lang::rust::native::{Eq, Hash, Ord, PartialEq, PartialOrd};
+use std::str::FromStr;
+use std::sync::Arc;
+
+use rattlebell__hex as hex;
+use rattlebell__rattlevel_app::Log;
+use rattlebell__rattlevel_http::{impl_display, impl_fault, Boxed, Result};
+use rattlebell__serialize::{self as serialize, Deserialize, Serialize, Sink, Source};
+use rattlebell__sha2::{Digest, Sha256};
+
+use crate::clock::{now, UnixMillis};
+
+/// The length of a hash of SHA-256 in bytes.
+const HASH_LEN: usize = 32;
+
+/// The most bytes that the text of a kind has.
+const MAX_KIND_LEN: usize = 32;
+
+/// The most bytes that the text of an owner has.
+const MAX_OWNER_LEN: usize = 255;
+
+/// The name of a record: the hash of its kind and of the secret that opens it.
+///
+/// Whoever reads a store learns no secret from it, so a stolen copy signs nobody in. It is written as 64 hexadecimal
+/// digits and read back by `parse`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct RecordId {
+    hash: [u8; HASH_LEN],
+}
+
+impl RecordId {
+    /// The id of the record of the kind that the secret opens. No kind holds a colon, so no two pairs read the same.
+    fn of(kind: &RecordKind, secret: &[u8]) -> RecordId {
+        let hash = <Sha256 as Digest>::digest(&[kind.name.as_bytes(), b":", secret].concat());
+        RecordId { hash }
+    }
+}
+
+impl fmt::Display for RecordId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&hex::encode(&self.hash))
+    }
+}
+
+impl FromStr for RecordId {
+    type Err = RecordFault;
+
+    fn from_str(text: &str) -> Result<RecordId, RecordFault> {
+        let bytes = hex::decode(text).map_err(|_| RecordFault::Id)?;
+        Ok(RecordId { hash: bytes.try_into().map_err(|_| RecordFault::Id)? })
+    }
+}
+
+/// What a record is for, such as `session`: at most 32 lower-case letters, digits, and underscores.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct RecordKind {
+    name: String,
+}
+
+impl RecordKind {
+    /// The kind as its text, which `parse` reads back.
+    pub fn as_str(&self) -> &str {
+        &self.name
+    }
+}
+
+impl fmt::Display for RecordKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.name)
+    }
+}
+
+impl FromStr for RecordKind {
+    type Err = RecordFault;
+
+    fn from_str(text: &str) -> Result<RecordKind, RecordFault> {
+        let is_plain = text.bytes().all(|byte| matches!(byte, b'a'..=b'z' | b'0'..=b'9' | b'_'));
+        if text.is_empty() || text.len() > MAX_KIND_LEN || !is_plain {
+            return Err(RecordFault::Kind);
+        }
+        Ok(RecordKind { name: text.to_string() })
+    }
+}
+
+/// Whose record it is: the name of the users an application has, and the id of one of them, such as `users:7`.
+///
+/// The name stands in it so that the customer 7 and the member of the staff 7 are two owners. It is at most 255 bytes
+/// long without a control character, and the name holds no colon.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Owner {
+    text: String,
+}
+
+impl Owner {
+    /// The user `id` of the users `provider`.
+    pub fn new(provider: &str, id: &str) -> Result<Owner, RecordFault> {
+        if provider.contains(':') {
+            return Err(RecordFault::Owner);
+        }
+        [provider, ":", id].concat().parse()
+    }
+
+    /// The name of the users.
+    pub fn provider(&self) -> &str {
+        self.text.split_once(':').map_or("", |(provider, _)| provider)
+    }
+
+    /// The id of the user among them.
+    pub fn id(&self) -> &str {
+        self.text.split_once(':').map_or("", |(_, id)| id)
+    }
+
+    /// The owner as its text, which `parse` reads back.
+    pub fn as_str(&self) -> &str {
+        &self.text
+    }
+}
+
+impl fmt::Display for Owner {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.text)
+    }
+}
+
+impl FromStr for Owner {
+    type Err = RecordFault;
+
+    fn from_str(text: &str) -> Result<Owner, RecordFault> {
+        let is_whole = text.split_once(':').is_some_and(|(provider, id)| !provider.is_empty() && !id.is_empty());
+        if !is_whole || text.len() > MAX_OWNER_LEN || text.chars().any(|part| part.is_control()) {
+            return Err(RecordFault::Owner);
+        }
+        Ok(Owner { text: text.to_string() })
+    }
+}
+
+/// Writes the text of the owner.
+impl Serialize for Owner {
+    fn serialize<K: Sink>(&self, sink: &mut K) -> Result<(), serialize::Error> {
+        sink.write_text(&self.text)
+    }
+}
+
+/// Reads the text of an owner.
+impl Deserialize for Owner {
+    fn deserialize<S: Source>(source: S) -> Result<Owner, serialize::Error> {
+        let owner = String::deserialize(source)?.parse();
+        owner.map_err(|fault: RecordFault| serialize::Error::custom(&fault.to_string()))
+    }
+}
+
+/// Why a text is no part of a record. It holds nothing of the text.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum RecordFault {
+    /// It is no `RecordId`.
+    Id,
+    /// It is no `RecordKind`.
+    Kind,
+    /// It is no `Owner`.
+    Owner,
+}
+
+impl_display!(RecordFault {
+    Id => "the id of a record is not 64 hexadecimal digits";
+    Kind => "the kind of a record is not 1 to 32 lower-case letters, digits, and underscores";
+    Owner => "the owner of a record is not a name and an id with a colon between them";
+});
+
+impl_fault!(RecordFault);
+
+/// One thing the server keeps, as a store sees it.
+///
+/// Its `Debug` shows neither the owner nor the data, which belong to a user.
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Record {
+    id: RecordId,
+    kind: RecordKind,
+    owner: Option<Owner>,
+    version: u64,
+    ends_at: UnixMillis,
+    data: String,
+}
+
+impl Record {
+    /// The record that a store reads back, from the parts it wrote.
+    pub fn new(
+        id: RecordId,
+        kind: RecordKind,
+        owner: Option<Owner>,
+        version: u64,
+        ends_at: UnixMillis,
+        data: String,
+    ) -> Record {
+        Record { id, kind, owner, version, ends_at, data }
+    }
+
+    /// The name of the record, one of its own.
+    pub fn id(&self) -> RecordId {
+        self.id
+    }
+
+    /// What it is for.
+    pub fn kind(&self) -> &RecordKind {
+        &self.kind
+    }
+
+    /// Whose it is, or `None` for that of a guest.
+    pub fn owner(&self) -> Option<&Owner> {
+        self.owner.as_ref()
+    }
+
+    /// How often it was written, 1 for a new one.
+    pub fn version(&self) -> u64 {
+        self.version
+    }
+
+    /// The time from which it counts as gone.
+    pub fn ends_at(&self) -> UnixMillis {
+        self.ends_at
+    }
+
+    /// What it holds, as a text of JSON.
+    pub fn data(&self) -> &str {
+        &self.data
+    }
+}
+
+impl fmt::Debug for Record {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Record")
+            .field("id", &self.id)
+            .field("kind", &self.kind)
+            .field("version", &self.version)
+            .field("ends_at", &self.ends_at)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Where the records of an application are kept, such as a table or a Redis.
+///
+/// Every write names the version it replaces, so that of two at once one wins and the other learns of it. A store does
+/// this in one step of its own, such as an `UPDATE … WHERE id = … AND version = …`, never by a read and a write.
+///
+/// The package judges the end of a record at each read, so a store may give one that is over, and keeps it until
+/// `remove_ended`. An `Err` is the answer of the request, so its detail names what went wrong and holds no personal
+/// value.
+pub trait RecordStore: Send + Sync + 'static {
+    /// The record of the id.
+    #[unconfined]
+    fn find(&self, id: RecordId) -> impl Future<Output = Result<Option<Record>>> + Send;
+
+    /// Writes the record: a new one where its version is 1 and none has its id, and one in place of the version before
+    /// it otherwise. `false` says that nothing was written, since another write came first.
+    #[unconfined]
+    fn save(&self, record: Record) -> impl Future<Output = Result<bool>> + Send;
+
+    /// Removes the record of the id in this version alone. `false` says that there is none.
+    #[unconfined]
+    fn remove(&self, id: RecordId, version: u64) -> impl Future<Output = Result<bool>> + Send;
+
+    /// Every record of the kind that belongs to the owner, in any order.
+    #[unconfined]
+    fn list(&self, kind: RecordKind, owner: Owner) -> impl Future<Output = Result<Vec<Record>>> + Send;
+
+    /// Removes the records whose end is not after `now`, and gives how many they were.
+    #[unconfined]
+    fn remove_ended(&self, now: UnixMillis) -> impl Future<Output = Result<u64>> + Send;
+}
+
+/// The service that holds the store of an application, whatever its type is.
+///
+/// ```
+/// Services::new().value(Records::in_memory())
+/// ```
+///
+/// A clone is cheap and names the same store.
+#[derive(Clone)]
+pub struct Records {
+    store: Arc<dyn AnyStore>,
+}
+
+impl Records {
+    /// The records of the store.
+    #[unconfined]
+    pub fn new<S: RecordStore>(store: S) -> Records {
+        Records { store: Arc::new(Shared(Arc::new(store))) }
+    }
+
+    /// Records in the memory of this process, see `MemoryRecords`. They are gone once it ends.
+    #[unconfined]
+    pub fn in_memory() -> Records {
+        Records::new(MemoryRecords::new())
+    }
+}
+
+/// Removes what is over from the store. An application lets it recur:
+///
+/// ```
+/// application.every("ended records", Duration::from_secs(600), remove_ended_records)
+/// ```
+#[unconfined]
+pub async fn remove_ended_records(records: Records, log: Log) -> Result<()> {
+    let count = records.store.remove_ended(now()?).await?;
+    log.with("count", count).debug("removed ended records");
+    Ok(())
+}
+
+/// A `RecordStore` without its type.
+trait AnyStore: Send + Sync {
+    #[unconfined]
+    fn find(&self, id: RecordId) -> Boxed<Result<Option<Record>>>;
+
+    #[unconfined]
+    fn save(&self, record: Record) -> Boxed<Result<bool>>;
+
+    #[unconfined]
+    fn remove(&self, id: RecordId, version: u64) -> Boxed<Result<bool>>;
+
+    #[unconfined]
+    fn list(&self, kind: RecordKind, owner: Owner) -> Boxed<Result<Vec<Record>>>;
+
+    #[unconfined]
+    fn remove_ended(&self, now: UnixMillis) -> Boxed<Result<u64>>;
+}
+
+/// A store that each of its futures holds, since a boxed one borrows nothing.
+struct Shared<S>(Arc<S>);
+
+impl<S: RecordStore> AnyStore for Shared<S> {
+    #[unconfined]
+    fn find(&self, id: RecordId) -> Boxed<Result<Option<Record>>> {
+        let store = self.0.clone();
+        Box::pin(async move { store.find(id).await })
+    }
+
+    #[unconfined]
+    fn save(&self, record: Record) -> Boxed<Result<bool>> {
+        let store = self.0.clone();
+        Box::pin(async move { store.save(record).await })
+    }
+
+    #[unconfined]
+    fn remove(&self, id: RecordId, version: u64) -> Boxed<Result<bool>> {
+        let store = self.0.clone();
+        Box::pin(async move { store.remove(id, version).await })
+    }
+
+    #[unconfined]
+    fn list(&self, kind: RecordKind, owner: Owner) -> Boxed<Result<Vec<Record>>> {
+        let store = self.0.clone();
+        Box::pin(async move { store.list(kind, owner).await })
+    }
+
+    #[unconfined]
+    fn remove_ended(&self, now: UnixMillis) -> Boxed<Result<u64>> {
+        let store = self.0.clone();
+        Box::pin(async move { store.remove_ended(now).await })
+    }
+}

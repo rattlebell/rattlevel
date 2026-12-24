@@ -1,0 +1,221 @@
+#![dialect(Rust)]
+
+//! Cookies that a browser keeps close, and cookies whose value the client cannot change.
+
+use std::lang::rust::native::{Eq, Hash, Ord, PartialEq, PartialOrd};
+use std::marker::PhantomData;
+use std::time::Duration;
+
+use rattlebell__cookie::{Attributes, SameSite, SetCookie, SetCookieError, Verified};
+use rattlebell__rattlevel_http::{Cookies, Error, Result};
+use rattlebell__serialize::{json, Deserialize, Serialize};
+
+use crate::clock::{now, UnixMillis};
+use crate::keys::{AppKeys, Purpose};
+
+/// What the keys of the signed cookies are derived for.
+const SIGNED: &str = "signed cookies";
+
+/// Whom a browser gives a cookie, and how.
+///
+/// The default is as narrow as a browser allows: over HTTPS alone, to the host that set it alone, not to a script, and
+/// from another site only with a link that opens a page. The name gets the prefix `__Host-`, by which the browser holds
+/// all of it, so that no other host of the domain can set a cookie in its place.
+#[derive(Debug, Clone, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct CookiePolicy {
+    reach: Reach,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+enum Reach {
+    #[default]
+    OwnHost,
+    Domain(String),
+    PlainHttp,
+}
+
+impl CookiePolicy {
+    /// The default.
+    pub fn new() -> CookiePolicy {
+        CookiePolicy::default()
+    }
+
+    /// Gives the cookie to every host of `domain`, such as `example.com`, for an application whose parts stand on
+    /// several of them. Each of these hosts can read it and set one in its place. The prefix is `__Secure-` then.
+    pub fn for_domain(domain: &str) -> CookiePolicy {
+        CookiePolicy { reach: Reach::Domain(domain.to_string()) }
+    }
+
+    /// Gives the cookie over HTTP without TLS too, for the machine of a developer. The name has no prefix then. A
+    /// browser takes `localhost` for secure, so it needs this only under another name or address.
+    pub fn for_plain_http() -> CookiePolicy {
+        CookiePolicy { reach: Reach::PlainHttp }
+    }
+
+    /// The name by which a browser knows the cookie `name`.
+    pub(crate) fn full_name(&self, name: &str) -> String {
+        let prefix = match &self.reach {
+            Reach::OwnHost => "__Host-",
+            Reach::Domain(_) => "__Secure-",
+            Reach::PlainHttp => "",
+        };
+        [prefix, name].concat()
+    }
+
+    /// Sets the cookie `name` for the seconds, which are at least one.
+    pub(crate) fn set(&self, name: &str, value: &str, seconds: u64) -> Result<SetCookie, SetCookieError> {
+        let attributes = Attributes { max_age: Some(seconds), ..self.attributes() };
+        SetCookie::new(&self.full_name(name), value, &attributes)
+    }
+
+    /// Takes the cookie `name` away.
+    pub(crate) fn remove(&self, name: &str) -> Result<SetCookie, SetCookieError> {
+        SetCookie::removal(&self.full_name(name), &self.attributes())
+    }
+
+    /// Sets a cookie that a script of the page reads, for as long as the browser runs. Its name has no prefix, since
+    /// the script knows it as it stands here.
+    pub(crate) fn set_readable(&self, name: &str, value: &str) -> Result<SetCookie, SetCookieError> {
+        SetCookie::new(name, value, &Attributes { http_only: false, ..self.attributes() })
+    }
+
+    /// Whether a browser takes a cookie `name` under this policy.
+    pub(crate) fn check(&self, name: &str) -> Result<(), SetCookieError> {
+        self.remove(name).map(|_| ())
+    }
+
+    fn attributes(&self) -> Attributes {
+        Attributes {
+            path: Some("/".to_string()),
+            domain: match &self.reach {
+                Reach::Domain(domain) => Some(domain.clone()),
+                Reach::OwnHost | Reach::PlainHttp => None,
+            },
+            secure: !matches!(&self.reach, Reach::PlainHttp),
+            http_only: true,
+            same_site: Some(SameSite::Lax),
+            ..Attributes::default()
+        }
+    }
+}
+
+/// A cookie with a value of the type `T` that the client cannot change.
+///
+/// ```
+/// let seen = <ProtectedCookie<Seen>>::encrypted("seen", Duration::from_secs(86_400), CookiePolicy::new())?;
+/// let response = page.into_response().with_cookie(&seen.write(&keys, &Seen { offer: 7 })?)?;
+/// // In a later request.
+/// let offer = seen.read(&keys, &cookies)?;
+/// ```
+///
+/// The value is bound to the name of the cookie, so it opens in no other one, and it holds its own end, since a client
+/// can send a cookie longer than a browser keeps it. Within its time it is good for any number of requests and for
+/// whoever has it: what must end earlier belongs into a session.
+#[derive(Clone)]
+pub struct ProtectedCookie<T> {
+    name: String,
+    protection: Protection,
+    lifetime: Duration,
+    policy: CookiePolicy,
+    value: PhantomData<fn() -> T>,
+}
+
+#[derive(Clone, Copy)]
+enum Protection {
+    Encrypted,
+    Signed,
+}
+
+impl<T: Serialize + Deserialize> ProtectedCookie<T> {
+    /// A cookie whose value the client can neither read nor change. The `Err` names what a browser refuses about the
+    /// name or the policy.
+    pub fn encrypted(name: &str, lifetime: Duration, policy: CookiePolicy) -> Result<Self, SetCookieError> {
+        ProtectedCookie::new(name, Protection::Encrypted, lifetime, policy)
+    }
+
+    /// A cookie whose value the client can read and not change. The `Err` is that of `encrypted`.
+    pub fn signed(name: &str, lifetime: Duration, policy: CookiePolicy) -> Result<Self, SetCookieError> {
+        ProtectedCookie::new(name, Protection::Signed, lifetime, policy)
+    }
+
+    fn new(
+        name: &str,
+        protection: Protection,
+        lifetime: Duration,
+        policy: CookiePolicy,
+    ) -> Result<Self, SetCookieError> {
+        policy.check(name)?;
+        Ok(ProtectedCookie { name: name.to_string(), protection, lifetime, policy, value: PhantomData })
+    }
+
+    /// The change that sets the cookie to `value` until its lifetime from now is over. A value whose cookie would have
+    /// more than 4096 bytes is an `Err`, since a browser drops such a one.
+    #[unconfined]
+    pub fn write(&self, keys: &AppKeys, value: &T) -> Result<SetCookie> {
+        let now = now()?;
+        self.write_until(keys, value, now, now.after(self.lifetime))
+    }
+
+    /// The same until `ends_at`.
+    #[unconfined]
+    pub(crate) fn write_until(
+        &self,
+        keys: &AppKeys,
+        value: &T,
+        now: UnixMillis,
+        ends_at: UnixMillis,
+    ) -> Result<SetCookie> {
+        let Some(seconds) = now.seconds_until(ends_at) else {
+            return Err(Error::internal("a cookie would end before it is set"));
+        };
+        let name = self.policy.full_name(&self.name);
+        let content = (ends_at, value);
+        let text = match self.protection {
+            Protection::Encrypted => keys.seal_value(Purpose::Package(&purpose_of(&name)), &content)?,
+            Protection::Signed => keys.signer(SIGNED)?.sign(&name, json::to_string(&content)?.as_bytes()),
+        };
+        Ok(self.policy.set(&self.name, &text, seconds)?)
+    }
+
+    /// The value of the cookie in the request, or `None` where there is none, where it was changed, where no key of the
+    /// application made it, and where it is over.
+    #[unconfined]
+    pub fn read(&self, keys: &AppKeys, cookies: &Cookies) -> Result<Option<T>> {
+        Ok(self.read_at(keys, cookies, now()?)?.map(|(value, _)| value))
+    }
+
+    /// The value and its end, where that comes after `now`.
+    pub(crate) fn read_at(
+        &self,
+        keys: &AppKeys,
+        cookies: &Cookies,
+        now: UnixMillis,
+    ) -> Result<Option<(T, UnixMillis)>> {
+        let name = self.policy.full_name(&self.name);
+        let Some(text) = cookies.get(&name) else {
+            return Ok(None);
+        };
+        let content: Option<(UnixMillis, T)> = match self.protection {
+            Protection::Encrypted => {
+                let opened = keys.open_value(Purpose::Package(&purpose_of(&name)), text);
+                opened.ok().map(|opened| opened.into_value())
+            }
+            Protection::Signed => keys.signer(SIGNED)?.verify(&name, text).ok().and_then(read_signed),
+        };
+        Ok(content.filter(|(ends_at, _)| *ends_at > now).map(|(ends_at, value)| (value, ends_at)))
+    }
+
+    /// The change that takes the cookie away.
+    pub fn removal(&self) -> Result<SetCookie, SetCookieError> {
+        self.policy.remove(&self.name)
+    }
+}
+
+fn read_signed<T: Deserialize>(verified: Verified) -> Option<T> {
+    json::from_str(std::str::from_utf8(verified.value()).ok()?).ok()
+}
+
+/// What the text of an encrypted cookie is bound to.
+fn purpose_of(name: &str) -> String {
+    ["cookie ", name].concat()
+}
