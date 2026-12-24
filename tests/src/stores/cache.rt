@@ -7,11 +7,11 @@
 use std::future::Future;
 use std::time::Duration;
 
-use beasync::{join_all, Handle};
-use rattlebell__rattlevel_app::{Background, Cache, CacheStore, Counters, Held, Life};
+use beasync::{block_on, join_all, Handle, Runtime};
+use rattlebell__rattlevel_app::{Cache, CacheStore, Counters, Held, Life};
 
-use super::noted::NotedCache;
-use crate::support::{hour, until_async, with_background, Output};
+use super::spy::Spy;
+use crate::support::{bare_application, hour, start_with_services, until_async, Output};
 
 /// More entries than one step of a scan of a server gives.
 const MANY: usize = 2500;
@@ -19,7 +19,9 @@ const MANY: usize = 2500;
 /// How many of them a case asks for at the same time.
 const AT_ONCE: usize = 100;
 
-pub fn run<S: CacheStore, F: Future<Output = S>, M: Fn(Handle) -> F>(make: M) {
+/// Holds the stores that `make` gives to each promise of `CacheStore`. It is asked for a store without an entry for
+/// each case, on the runtime of the case.
+pub fn hold_cache_store<S: CacheStore, F: Future<Output = S>, M: Fn(Handle) -> F>(make: M) {
     with_store(&make, values);
     with_store(&make, ends);
     with_store(&make, replaced);
@@ -35,29 +37,24 @@ pub fn run<S: CacheStore, F: Future<Output = S>, M: Fn(Handle) -> F>(make: M) {
     with_store(&make, counters_apart);
 }
 
-/// Runs the case with a new store, whose cache has nothing to log.
+/// Runs the case with a new store, whose cache has nothing to log. It does not stand on `with_background`, since the
+/// verified build cannot prove a generic function that hands another one a closure around its own.
 fn with_store<S, F, M, R, T>(make: &M, case: T)
 where
     S: CacheStore,
     F: Future<Output = S>,
     M: Fn(Handle) -> F,
     R: Future<Output = ()>,
-    T: FnOnce(Handle, Cache, NotedCache) -> R,
+    T: FnOnce(Handle, Cache, Spy) -> R,
 {
     let output = Output::new();
-    with_background(&output, |handle, background| run_case(make(handle.clone()), case, handle, background));
+    let runtime = Runtime::new().unwrap();
+    let handle = runtime.handle().clone();
+    let (started, background, _) = block_on(start_with_services(handle.clone(), bare_application(&output)));
+    let store = Spy::over(block_on(make(handle.clone())));
+    block_on(case(handle, Cache::new(store.clone(), background), store));
+    block_on(started.stop()).unwrap();
     assert_eq!(output.text(), "");
-}
-
-async fn run_case<S, F, R, T>(making: F, case: T, handle: Handle, background: Background)
-where
-    S: CacheStore,
-    F: Future<Output = S>,
-    R: Future<Output = ()>,
-    T: FnOnce(Handle, Cache, NotedCache) -> R,
-{
-    let store = NotedCache::new(making.await);
-    case(handle, Cache::new(store.clone(), background), store).await;
 }
 
 async fn text_of(cache: &Cache, key: &str) -> Option<String> {
@@ -73,7 +70,7 @@ async fn wait_for_end(handle: &Handle, cache: &Cache, key: &str) {
     until_async(handle, "the end of a value", || async { cache.get::<u8>(key).await.unwrap().is_none() }).await;
 }
 
-async fn values(_: Handle, cache: Cache, _: NotedCache) {
+async fn values(_: Handle, cache: Cache, _: Spy) {
     assert_eq!(text_of(&cache, "name").await, None);
     put_text(&cache, "name", "Ada").await;
     put_text(&cache, "name", "Bea \u{e4}\n\"").await;
@@ -93,7 +90,7 @@ async fn values(_: Handle, cache: Cache, _: NotedCache) {
 }
 
 /// An entry past its end counts for nothing, whichever function is the first to meet it.
-async fn ends(handle: Handle, cache: Cache, _: NotedCache) {
+async fn ends(handle: Handle, cache: Cache, _: Spy) {
     let short = Duration::from_millis(2);
     let counters = cache.counters("visits");
     cache.put("unread", &1u8, short).await.unwrap();
@@ -112,7 +109,7 @@ async fn ends(handle: Handle, cache: Cache, _: NotedCache) {
 }
 
 /// A later value takes the place of the end of an earlier one too, be it sooner or later than its own.
-async fn replaced(handle: Handle, cache: Cache, _: NotedCache) {
+async fn replaced(handle: Handle, cache: Cache, _: Spy) {
     let short = Duration::from_millis(20);
     cache.put("longer", &1u8, short).await.unwrap();
     cache.put("longer", &2u8, hour()).await.unwrap();
@@ -125,7 +122,7 @@ async fn replaced(handle: Handle, cache: Cache, _: NotedCache) {
     assert_eq!(cache.get::<u8>("shorter").await.unwrap(), Some(3));
 }
 
-async fn time_left(handle: Handle, cache: Cache, store: NotedCache) {
+async fn time_left(handle: Handle, cache: Cache, store: Spy) {
     cache.put("k", &1u8, hour()).await.unwrap();
     let key = store.last_key();
     let first = store.read(&key).await.unwrap().unwrap();
@@ -139,7 +136,7 @@ async fn time_left(handle: Handle, cache: Cache, store: NotedCache) {
     assert!(later.left() <= hour() * 4 && later.left() > hour() * 2);
 }
 
-async fn views(_: Handle, cache: Cache, _: NotedCache) {
+async fn views(_: Handle, cache: Cache, _: Spy) {
     let (users, posts) = (cache.prefixed("users"), cache.prefixed("posts"));
     let (nested, longer) = (users.prefixed("a"), cache.prefixed("users2"));
     for view in [&cache, &users, &posts, &nested, &longer] {
@@ -163,7 +160,7 @@ async fn views(_: Handle, cache: Cache, _: NotedCache) {
     assert_eq!(visits.look("k").await.unwrap().unwrap().into_value(), 1);
 }
 
-async fn many_cleared(_: Handle, cache: Cache, _: NotedCache) {
+async fn many_cleared(_: Handle, cache: Cache, _: Spy) {
     let (many, beside) = (cache.prefixed("many"), cache.prefixed("many2"));
     for view in [&cache, &beside] {
         put_text(view, "many", "v").await;
@@ -185,7 +182,7 @@ async fn many_cleared(_: Handle, cache: Cache, _: NotedCache) {
     many.clear().await.unwrap();
 }
 
-async fn tags(_: Handle, cache: Cache, _: NotedCache) {
+async fn tags(_: Handle, cache: Cache, _: Spy) {
     let (both, one, other) = (cache.tagged(&["a", "b"]), cache.tagged(&["a"]), cache.tagged(&["c"]));
     for view in [&both, &one, &other, &cache] {
         put_text(view, "k", "v").await;
@@ -229,7 +226,7 @@ async fn look(counters: &Counters, key: &str) -> Option<i64> {
 }
 
 /// A counter is an entry as any other, so the store reads and removes it too.
-async fn counted(_: Handle, cache: Cache, store: NotedCache) {
+async fn counted(_: Handle, cache: Cache, store: Spy) {
     let counters = cache.counters("visits");
     assert_eq!(look(&counters, "k").await, None);
     for (by, sum) in [(1, 1), (41, 42), (0, 42), (-50, -8), (3, -5)] {
@@ -246,7 +243,7 @@ async fn counted(_: Handle, cache: Cache, store: NotedCache) {
 }
 
 /// No two of those who count get the same sum.
-async fn counted_at_once(handle: Handle, cache: Cache, _: NotedCache) {
+async fn counted_at_once(handle: Handle, cache: Cache, _: Spy) {
     let tasks = (0..200).map(|_| {
         let counters = cache.counters("visits");
         handle.spawn(async move { counters.add("k", 1, hour()).await.map(Held::into_value) })
@@ -258,7 +255,7 @@ async fn counted_at_once(handle: Handle, cache: Cache, _: NotedCache) {
 }
 
 /// The first addition sets the end, and no later one moves it.
-async fn end_of_a_counter(handle: Handle, cache: Cache, _: NotedCache) {
+async fn end_of_a_counter(handle: Handle, cache: Cache, _: Spy) {
     let counters = cache.counters("visits");
     let first = counters.add("long", 1, hour()).await.unwrap();
     let second = counters.add("long", 1, hour() * 24).await.unwrap();
@@ -274,7 +271,7 @@ async fn end_of_a_counter(handle: Handle, cache: Cache, _: NotedCache) {
     assert!(anew.left() > hour() / 2);
 }
 
-async fn sums_out_of_range(_: Handle, cache: Cache, _: NotedCache) {
+async fn sums_out_of_range(_: Handle, cache: Cache, _: Spy) {
     let counters = cache.counters("visits");
     for (key, start, by) in [("high", i64::MAX, 1), ("low", i64::MIN, -1)] {
         counters.add(key, start, hour()).await.unwrap();
@@ -284,7 +281,7 @@ async fn sums_out_of_range(_: Handle, cache: Cache, _: NotedCache) {
 }
 
 /// A text that an addition would not write itself is no number, and stays as it is.
-async fn texts_of_a_counter(_: Handle, cache: Cache, store: NotedCache) {
+async fn texts_of_a_counter(_: Handle, cache: Cache, store: Spy) {
     let counters = cache.counters("visits");
     counters.add("k", 1, hour()).await.unwrap();
     let (key, life) = (store.last_key(), store.last_life());
@@ -300,7 +297,7 @@ async fn texts_of_a_counter(_: Handle, cache: Cache, store: NotedCache) {
     }
 }
 
-async fn counters_apart(_: Handle, cache: Cache, _: NotedCache) {
+async fn counters_apart(_: Handle, cache: Cache, _: Spy) {
     let views = [
         cache.counters("a"),
         cache.counters("b"),
