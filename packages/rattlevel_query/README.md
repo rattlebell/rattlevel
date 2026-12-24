@@ -369,7 +369,8 @@ The modifiers are `nullable`, `default`, `default_now`, `generated_stored`, `gen
   it (`InlineConstraint`); a name the table does not have (`NotInPresentTable`); and a step that builds the table anew
   behind a `rename_column`, whose new name the kept definitions do not know. Put the new name last.
 - `drop` on SQLite deletes no row that points to the table. The check of its plan finds such a row, where the others
-  refuse the drop.
+  refuse the drop. With `cascade()` no database refuses it: PostgreSQL drops what rests on the table with it, such as a
+  view or the foreign key of another table, and on the others such a key points nowhere from then on.
 
 ## For `rattlevel_database`
 
@@ -398,9 +399,9 @@ What the package that runs the statements and holds the models can rest on, and 
 - A `Plan` runs on one connection: the statements of `before()`; in one transaction those of `statements()` and of
   `checks()`, where a row in the answer of a check is a fault that rolls the transaction back; and at the end, also
   after a failure, those of `after()`. PostgreSQL has `statements()` alone. A plan of SQLite that builds a table anew or
-  drops one, and `drop_objects` on MySQL and MariaDB too, switch the foreign keys off for the change and leave them on,
-  so a runner that wants them off sets them again. SQLite does that in no transaction. Its check reads the whole
-  schema, so it also answers a row that pointed nowhere before the change.
+  drops one, and `drop_objects` and `cascade` on MySQL and MariaDB too, switch the foreign keys off for the change and
+  leave them on, so a runner that wants them off sets them again. SQLite does that in no transaction. Its check reads
+  the whole schema, so it also answers a row that pointed nowhere before the change.
 - `Plan::has_new_name()` tells that the table or a column has another name behind the change. The database writes it
   into every other table that points there, so a present table that was read before counts no longer.
 - A runner that puts several changes into one transaction asks each by `Change::should_switch_foreign_keys(dialect)`
