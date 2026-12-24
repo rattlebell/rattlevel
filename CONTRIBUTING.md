@@ -194,6 +194,9 @@ leaves a crate undecided, and so fails, at forms that `bell build` takes. `rattl
   `S: Any, F: AsyncFunction<Args, Output = Result<S>>` in `rattlevel_app`.
 - **A program that spawns the future of a large generic `async fn`**, such as `Application::serve`: "no proof can be
   generated yet for sending this future". Await or `join` it, and say so in its doc.
+- **A value that an `async fn` lends over an `await` and moves afterwards**, such as the names of the keys of a request
+  that the reader of its answer then takes: "no proof can be generated yet for sending this future", at the place that
+  boxes it. Let the value end where it stands, and read what you need from the answer.
 - **A function without `#[unconfined]` that drops a value whose `Drop` does IO**, also one it takes by value and passes
   on: `bell build` does not notice it. Mark each function such a value ends in, or hold the value behind a `Box<dyn Fn>`
   that a function with the mark makes, as `rattlevel_view` holds its `Client` of `http_client_async`.
