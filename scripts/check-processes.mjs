@@ -6,15 +6,17 @@ import { dirname, resolve } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 
 // How a process with an application starts and ends: the example hello, and the applications that the test program is
-// with an argument. No program of Rattle can hold it, since none can start a process or send a signal. It needs Linux,
-// for /proc.
+// with an argument. No program of Rattle can hold it, since none can start a process, send a signal, or open a terminal.
+// It needs Linux, for /proc, and the program script of util-linux, for the terminal.
 
 const CASE_DEADLINE_MS = 10_000;
 const POLL_PAUSE_MS = 5;
 const SIGTERM_NUMBER = 15;
+// 128 and the number of the signal, as a shell tells it.
+const SIGNALLED_EXIT_CODE = 128 + SIGTERM_NUMBER;
 // What RunError::Cut shows, so that a program which fails for another reason does not pass.
-const CUT_MESSAGE = 'a second signal cut the stop short';
-const FAILED_START_MESSAGE = 'on_start hook 2 failed at the start: the disk is full';
+const cutPattern = /a second signal cut the stop short/u;
+const failedStartPattern = /on_start hook 2 failed at the start: the disk is full/u;
 
 const waitUntil = async (isReached, abortSignal) =>
 {
@@ -43,12 +45,13 @@ const startProgram = (path, programArguments, variables) =>
   const child = spawn(path, programArguments, {
     cwd: dirname(path),
     env: variables,
-    stdio: ['ignore', 'pipe', 'pipe'],
   });
   const program = { child, output: '', ending: once(child, 'close') };
 
   // The case awaits it later, or never where it fails before.
   program.ending.catch(() => {});
+  // A program may end before it reads what is typed.
+  child.stdin.on('error', () => {});
 
   for (const stream of [child.stdout, child.stderr])
   {
@@ -86,35 +89,74 @@ const isSignalPending = ({ child }) =>
   return ((BigInt(`0x${pendingMask}`) >> BigInt(SIGTERM_NUMBER - 1)) & 1n) === 1n;
 };
 
+const sendSignal = async (program, abortSignal) =>
+{
+  program.child.kill('SIGTERM');
+  await waitUntil(() => !isRunning(program) || !isSignalPending(program), abortSignal);
+};
+
 // Two signals that are pending at one time are one, so the second waits until the program took the first.
 const sendTwoSignals = async (program, abortSignal) =>
 {
-  program.child.kill('SIGTERM');
-  await waitUntil(() => !isSignalPending(program), abortSignal);
+  await sendSignal(program, abortSignal);
   program.child.kill('SIGTERM');
 };
 
-const expectExitCode = async (program, expected) =>
+const typeLine = (line) => (program) =>
+{
+  program.child.stdin.write(`${line}\n`);
+};
+
+// Types the line behind each prompt, as soon as it stands there.
+const answerEach = (prompt, line) => (program) =>
+{
+  let answeredCount = 0;
+  const answerPrompts = () =>
+  {
+    const promptCount = program.output.split(prompt).length - 1;
+
+    for (; answeredCount < promptCount; answeredCount += 1)
+    {
+      typeLine(line)(program);
+    }
+  };
+
+  answerPrompts();
+  program.child.stdout.on('data', answerPrompts);
+};
+
+const expectEnd = async (program, expectedCode, ...patterns) =>
 {
   const [exitCode, signalName] = await program.ending;
 
-  if (exitCode !== expected)
+  if (exitCode !== expectedCode)
   {
-    throw new Error(`it ended with ${signalName ?? exitCode}, not with ${expected}`);
+    throw new Error(`it ended with ${signalName ?? exitCode}, not with ${expectedCode}`);
+  }
+
+  for (const pattern of patterns)
+  {
+    if (!pattern.test(program.output))
+    {
+      throw new Error(`what it wrote does not match ${pattern}`);
+    }
   }
 };
 
-const expectFailure = async (program, message) =>
-{
-  await expectExitCode(program, 1);
+// The judges of most cases: the program ends by itself, or after what is done to it once it wrote a text.
+const endByItself =
+  (exitCode, ...patterns) =>
+  (program) =>
+    expectEnd(program, exitCode, ...patterns);
 
-  if (!program.output.includes(message))
+const endAfter =
+  (text, act, exitCode, ...patterns) =>
+  async (program, _port, abortSignal) =>
   {
-    throw new Error(`it did not say "${message}"`);
-  }
-};
-
-const expectCut = (program) => expectFailure(program, CUT_MESSAGE);
+    await waitForOutput(program, text, abortSignal);
+    await act(program, abortSignal);
+    await expectEnd(program, exitCode, ...patterns);
+  };
 
 const openConnection = async (port, abortSignal) =>
 {
@@ -184,7 +226,7 @@ const stopHello = async (program, port, abortSignal) =>
   }
 
   program.child.kill('SIGTERM');
-  await expectExitCode(program, 0);
+  await expectEnd(program, 0);
 };
 
 const cutRequestOfHello = async (program, port, abortSignal) =>
@@ -199,14 +241,7 @@ const cutRequestOfHello = async (program, port, abortSignal) =>
   await readUntil(socket, '100 Continue', abortSignal);
   socket.write('name=');
   await sendTwoSignals(program, abortSignal);
-  await expectCut(program);
-};
-
-const cutBlockedFactory = async (program, _port, abortSignal) =>
-{
-  await waitForOutput(program, 'the factory blocks', abortSignal);
-  await sendTwoSignals(program, abortSignal);
-  await expectCut(program);
+  await expectEnd(program, SIGNALLED_EXIT_CODE, cutPattern);
 };
 
 const cutGreedyTask = async (program, _port, abortSignal) =>
@@ -216,40 +251,119 @@ const cutGreedyTask = async (program, _port, abortSignal) =>
   // From here on only the task is left, which never gives its worker back.
   await waitForOutput(program, 'the application is gone', abortSignal);
   program.child.kill('SIGTERM');
-  await expectCut(program);
+  await expectEnd(program, 1, cutPattern);
 };
 
-// Nobody sends a signal to a program whose start failed, so it ends although its task never gives its worker back.
-const endFailedStart = async (program) =>
-{
-  await expectFailure(program, FAILED_START_MESSAGE);
+// The program behind a pseudo terminal, which `script` of util-linux opens. It ends as the program does.
+const onTerminal = (path, word) => ({
+  path: '/usr/bin/script',
+  programArguments: ['--quiet', '--return', '--flush', '--command', `'${path}' ${word}`, '/dev/null'],
+});
 
-  if (!program.output.includes('the task runs'))
+const buildCases = (hello, tests) => [
+  { name: 'hello ends at a signal', path: hello, judge: stopHello },
+  { name: 'hello with a request under way', path: hello, judge: cutRequestOfHello },
   {
-    throw new Error('it did not run its task');
-  }
-};
-
-// The start has failed before the signals come, so the program tells that fault and not the cut.
-const cutFailedStart = async (program, _port, abortSignal) =>
-{
-  await waitForOutput(program, 'the application is gone', abortSignal);
-  await sendTwoSignals(program, abortSignal);
-  await expectFailure(program, FAILED_START_MESSAGE);
-};
-
-// The port is bound after the start, and the hooks of the stop run all the same.
-const refuseTakenPort = async (program) =>
-{
-  await expectFailure(program, 'the server cannot listen on 127.0.0.1:');
-
-  if (!program.output.startsWith('the start\nthe stop\n'))
+    name: 'a word that is no UTF-8',
+    path: '/bin/sh',
+    programArguments: ['-c', String.raw`exec "$0" "$(printf '\377')"`, hello],
+    judge: endByItself(2, /^a word is no UTF-8\n$/u),
+  },
   {
-    throw new Error('it did not run its hooks');
-  }
-};
+    name: 'a blocked factory',
+    path: tests,
+    programArguments: ['blocked-factory'],
+    judge: endAfter('the factory blocks', sendTwoSignals, 1, cutPattern),
+  },
+  { name: 'a greedy task', path: tests, programArguments: ['greedy-task'], judge: cutGreedyTask },
+  {
+    // Nobody sends it a signal, so it ends although its task never gives its worker back.
+    name: 'a failed start',
+    path: tests,
+    programArguments: ['failed-start'],
+    judge: endByItself(1, failedStartPattern, /the task runs/u),
+  },
+  {
+    // The start has failed before the signals come, so the program tells that fault and not the cut.
+    name: 'a failed start that is cut',
+    path: tests,
+    programArguments: ['failed-start-cut'],
+    judge: endAfter('the application is gone', sendTwoSignals, 1, failedStartPattern),
+  },
+  {
+    // The port is bound after the start, and the hooks of the stop run all the same.
+    name: 'a taken port',
+    path: tests,
+    programArguments: ['taken-port'],
+    judge: endByItself(1, /^the start\nthe stop\n/u, /the server cannot listen on 127\.0\.0\.1:/u),
+  },
+  {
+    name: 'a command at a signal',
+    path: tests,
+    programArguments: ['wait'],
+    judge: endAfter('the command runs', sendSignal, SIGNALLED_EXIT_CODE),
+  },
+  {
+    // The factory goes on at the line, behind the signal, so the command does nothing.
+    name: 'a command whose services come late',
+    path: tests,
+    programArguments: ['late'],
+    judge: endAfter(
+      'the factory waits',
+      async (program, abortSignal) =>
+      {
+        await sendSignal(program, abortSignal);
+        typeLine('')(program);
+      },
+      SIGNALLED_EXIT_CODE,
+      /^the factory waits\n$/u,
+    ),
+  },
+  {
+    // It takes `Stopping`, so it ends itself, with an exit code of its own.
+    name: 'a command that is told to stop',
+    path: tests,
+    programArguments: ['work'],
+    judge: endAfter('the command runs', sendSignal, 3, /the command ends/u),
+  },
+  {
+    name: 'a command that is cut',
+    path: tests,
+    programArguments: ['deaf'],
+    judge: endAfter('the command runs', sendTwoSignals, SIGNALLED_EXIT_CODE, cutPattern),
+  },
+  {
+    // No terminal is there, so the safe answer stands and the command waits for nobody.
+    name: 'a question to nobody',
+    path: tests,
+    programArguments: ['ask'],
+    judge: endByItself(0, /Go on\? \[yes\] \(nobody is asked\)/u, /true\n/u),
+  },
+  {
+    name: 'a question on a terminal',
+    ...onTerminal(tests, 'ask'),
+    judge: endAfter('Go on? [yes] ', typeLine('no'), 0, /false\r\n$/u),
+  },
+  {
+    // Each line belongs to the question that waits for it, not to the one before that was given up.
+    name: 'a question behind one that was given up',
+    ...onTerminal(tests, 'ask-again'),
+    judge: endAfter(
+      'Which color? [red] ',
+      answerEach('Which color? [red] ', 'blue'),
+      0,
+      /200 days are unanswered, 200 colors are blue\r\n$/u,
+    ),
+  },
+  {
+    name: 'words that do not fit',
+    path: tests,
+    programArguments: ['ask', '--loud'],
+    judge: endByItself(2, /^--loud: no such option\n/u),
+  },
+];
 
-const runCase = async ({ name, path, programArguments, judge }, port) =>
+const runCase = async ({ name, path, programArguments = [], judge }, port) =>
 {
   const program = startProgram(path, programArguments, { APP_PORT: String(port) });
   const abortController = new AbortController();
@@ -298,15 +412,7 @@ const checkProcesses = async () =>
 
   // Absolute, since each program runs in its own folder.
   const [hello, tests] = process.argv.slice(2).map((path) => resolve(path));
-  const cases = [
-    { name: 'hello ends at a signal', path: hello, programArguments: [], judge: stopHello },
-    { name: 'hello with a request under way', path: hello, programArguments: [], judge: cutRequestOfHello },
-    { name: 'a blocked factory', path: tests, programArguments: ['blocked-factory'], judge: cutBlockedFactory },
-    { name: 'a greedy task', path: tests, programArguments: ['greedy-task'], judge: cutGreedyTask },
-    { name: 'a failed start', path: tests, programArguments: ['failed-start'], judge: endFailedStart },
-    { name: 'a failed start that is cut', path: tests, programArguments: ['failed-start-cut'], judge: cutFailedStart },
-    { name: 'a taken port', path: tests, programArguments: ['taken-port'], judge: refuseTakenPort },
-  ];
+  const cases = buildCases(hello, tests);
   const ports = await findFreePorts(cases.length);
   const outcomes = await Promise.all(cases.map((processCase, index) => runCase(processCase, ports[index])));
   const faults = outcomes.filter((outcome) => outcome !== undefined);

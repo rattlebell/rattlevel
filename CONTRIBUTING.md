@@ -76,8 +76,8 @@ does not compile, write text that a database reads, and have so many modules tha
    which error the compiler gives there. `scripts/check-refused.mjs` holds each program to exactly these errors.
 
    **Differs:** `scripts/check-processes.mjs`, which `scripts/check.sh` runs on x86-64 Linux, starts programs as
-   processes, sends them signals, and judges their end, since `std` can do neither of the first two. It starts the
-   example `hello`, and the test program with an argument, which is then one application of
+   processes, sends them signals, answers them on a terminal, and judges their end, since `std` can do none of the
+   first three. It starts the example `hello`, and the test program with an argument, which is then one application of
    `tests/src/rattlevel_app/processes.rt`.
 8. **`proofs/Lib.antt` and nothing else of proofs.** Safe code that calls the kernel or awaits a future leaves goals, so
    each package carries this one file, a copy of `proofs/Lib.antt` at the root, which has the default tactic of Rattle
@@ -187,6 +187,9 @@ leaves a crate undecided, and so fails, at forms that `bell build` takes. `rattl
   in a helper of the tests: "no proof can be generated yet for a closure or a future that outlives a borrow in its
   type", or "for a call that needs a bound between lifetimes which the function's trait doesn't have". Make the closure
   in a function of its own that has neither.
+- **An `async` block or a closure that captures a slice of borrowed texts**, a `&[&str]` that the function around it
+  takes: "no proof can be generated yet for a call that needs a bound between lifetimes which the function's trait
+  doesn't have". Let it own a `Vec<String>`, and borrow the texts inside.
 - **An `async` block that holds the futures of a whole application beside type parameters**, as a helper of the tests
   does that starts one and awaits what a test gave it: "compiler bug: the proof generated for" the block "doesn't check,
   unless it needs a larger `--max-type-depth`". Await the parts in one `block_on` each.

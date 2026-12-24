@@ -1,21 +1,26 @@
-//! Applications that need a process of their own, since `Application::run` takes the signals before any thread starts.
-//! `scripts/check-processes.mjs` starts each by its name, waits for the lines it prints, and judges its end.
+//! Applications that need a process of their own, since `Application::run` and `Application::main` take the signals
+//! before any thread starts. `scripts/check-processes.mjs` starts each by its name, waits for the lines it prints, and
+//! judges its end.
 
 use std::error::Error;
+use std::future::pending;
+use std::io;
 use std::net::{Ipv4Addr, SocketAddr, TcpListener};
+use std::process::ExitCode;
 use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
 
 use beasync::sync::oneshot;
+use beasync::time::timeout;
 use beasync::Handle;
-use rattlebell__rattlevel_app::{sockets, Application, Services, Settings};
+use rattlebell__rattlevel_app::{sockets, Application, Commands, Console, Exit, Services, Settings, Stopping};
 use rattlebell__rattlevel_http::{Error as RequestError, Result, Router};
 
 sockets!(Listening, Stream);
 
 /// Runs the application of the name until a signal or a fault ends it.
-pub fn run(name: &str) -> std::result::Result<(), Box<dyn Error>> {
+pub fn run(name: &str) -> std::result::Result<ExitCode, Box<dyn Error>> {
     // It stays bound until the end, so an application on its address finds it taken.
     let taken = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
     let any_port = SocketAddr::from((Ipv4Addr::LOCALHOST, 0));
@@ -28,13 +33,52 @@ pub fn run(name: &str) -> std::result::Result<(), Box<dyn Error>> {
         }
         "failed-start-cut" => (until_second_signal(failing_behind_task(application)), any_port),
         "taken-port" => (application.on_start(tell_start).on_stop(tell_stop), taken.local_addr()?),
+        // The name is the first word of the process, so `main` reads it as a command.
         _ => {
-            let names = "blocked-factory | greedy-task | failed-start | failed-start-cut | taken-port";
-            return Err(format!("usage: rattlevel_tests [{}]", names).into());
+            let services = Services::new().single(connect_at_a_line);
+            let application = if name == "late" { application.services(services) } else { application };
+            return Ok(application.commands(commands()).main::<Listening>(any_port));
         }
     };
     application.run::<Listening>(address)?;
-    Ok(())
+    Ok(ExitCode::SUCCESS)
+}
+
+fn commands() -> Commands {
+    let run_at_once = |console: Console| async move { console.line("the command runs") };
+    Commands::new()
+        .add("late", "Runs once a slow factory is done.", run_at_once)
+        .add("wait", "Runs until a signal drops it.", |console: Console| async move {
+            console.line("the command runs")?;
+            pending::<()>().await;
+            Ok(())
+        })
+        .add("work", "Runs until it is told to stop.", |console: Console, stopping: Stopping| async move {
+            console.line("the command runs")?;
+            stopping.wait().await;
+            console.line("the command ends")?;
+            Ok(Exit::new(3))
+        })
+        .add("deaf", "Takes the word to stop, and does not hear it.", |console: Console, _: Stopping| async move {
+            console.line("the command runs")?;
+            pending::<()>().await;
+            Ok(())
+        })
+        .add("ask", "Asks a question.", |console: Console| async move {
+            console.show(&console.confirm("Go on?", true).await?)
+        })
+        .add("ask-again", "Gives questions up, and asks another one behind each.", ask_again)
+}
+
+/// Often, since a line that comes together with a prompt is lost only now and then where it can be lost.
+async fn ask_again(handle: Handle, console: Console) -> Result<()> {
+    let (mut unanswered, mut blue) = (0, 0);
+    for _ in 0..200 {
+        let day = timeout(&handle, Duration::from_millis(1), console.ask("Which day?", "today")).await;
+        unanswered += usize::from(day.is_err());
+        blue += usize::from(console.ask("Which color?", "red").await? == "blue");
+    }
+    console.line(&format!("{} days are unanswered, {} colors are blue", unanswered, blue))
 }
 
 /// The start fails while a task holds its worker.
@@ -67,6 +111,13 @@ struct Database;
 async fn block_thread() -> Result<Database> {
     println!("the factory blocks");
     hold_thread()
+}
+
+/// It holds the start until the standard input gives a line, so a signal can come before the services stand.
+async fn connect_at_a_line() -> Result<Database> {
+    println!("the factory waits");
+    io::stdin().read_line(&mut String::new())?;
+    Ok(Database)
 }
 
 /// It ends once the task runs, since one that never ran is dropped with the runtime and holds nothing.

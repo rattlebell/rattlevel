@@ -3,13 +3,14 @@
 //! The log: where its lines go, and what writes them.
 
 use std::io::{self, Write};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use rattlebell__rattlevel_http::{Error, Extract, Request, Result};
 use rattlebell__tracing::{Attributes, Filter, Level, Limits, LogRecord, Value};
 
 use crate::clock;
 use crate::context::Context;
+use crate::stream::Stream;
 
 /// Where the lines of the log go, in which form, and which of them. `Application::log` takes one.
 ///
@@ -22,60 +23,70 @@ use crate::context::Context;
 /// A clone writes to the same output.
 #[derive(Clone)]
 pub struct Logger {
-    output: Arc<Mutex<Box<dyn Write + Send>>>,
+    /// None where the application chose none.
+    output: Option<Stream>,
+    lines: Lines,
+}
+
+/// Which lines are written, and in which form.
+#[derive(Clone)]
+struct Lines {
     filter: Filter,
     is_json: bool,
 }
 
 impl Logger {
-    /// Lines for a terminal on the standard output, of the level `Info` and above.
+    /// Lines for a terminal, of the level `Info` and above, on the standard output. Those of a command go to the
+    /// standard error, since the standard output is for its results.
     #[unconfined]
     pub fn new() -> Logger {
-        Logger::to(io::stdout())
+        Logger { output: None, lines: Lines { filter: Filter::at(Level::Info), is_json: false } }
     }
 
-    /// The same to another output, such as a file, or a buffer of a test.
+    /// The same to an output that takes the lines of the server and those of a command alike, such as a file, or a
+    /// buffer of a test.
     #[unconfined]
     pub fn to(output: impl Write + Send + 'static) -> Logger {
-        Logger { output: Arc::new(Mutex::new(Box::new(output))), filter: Filter::at(Level::Info), is_json: false }
+        Logger { output: Some(Stream::to(output)), ..Logger::new() }
     }
 
     /// Writes the lines that `filter` lets through, by their level and their target. The lines of the package itself
     /// have the targets `http`, `events`, `ticks`, `background`, `cache`, and `application`, and those of an
     /// application `app` where it names no other.
     pub fn with_filter(mut self, filter: Filter) -> Logger {
-        self.filter = filter;
+        self.lines.filter = filter;
         self
     }
 
     /// Writes each line as an object of JSON, for a program that collects them.
     pub fn as_json(mut self) -> Logger {
-        self.is_json = true;
+        self.lines.is_json = true;
         self
     }
 
     /// What writes lines here, outside of any request.
     #[unconfined]
     pub fn log(&self) -> Log {
+        self.log_or_to(&Stream::to(io::stdout()))
+    }
+
+    /// The same, to `output` where the application chose none.
+    #[unconfined]
+    pub(crate) fn log_or_to(&self, output: &Stream) -> Log {
+        let output = self.output.as_ref().unwrap_or(output).clone();
         Log {
-            logger: Arc::new(self.clone()),
+            sink: Arc::new(Sink { output, lines: self.lines.clone() }),
             target: Arc::from("app"),
             attributes: Arc::new(Attributes::new()),
             context: None,
         }
     }
+}
 
-    #[unconfined]
-    fn write(&self, record: &LogRecord) {
-        let mut line = if self.is_json { record.to_json_line() } else { record.to_line() };
-        line.push('\n');
-        let Ok(mut output) = self.output.lock() else {
-            return;
-        };
-        if output.write_all(line.as_bytes()).is_ok() {
-            let _ = output.flush();
-        }
-    }
+/// Where the lines of a `Log` go.
+struct Sink {
+    output: Stream,
+    lines: Lines,
 }
 
 impl Default for Logger {
@@ -95,7 +106,7 @@ impl Default for Logger {
 /// escaped, so no text can write a line of its own.
 #[derive(Clone)]
 pub struct Log {
-    logger: Arc<Logger>,
+    sink: Arc<Sink>,
     target: Arc<str>,
     attributes: Arc<Attributes>,
     context: Option<Context>,
@@ -135,7 +146,8 @@ impl Log {
     /// Writes a line of the level.
     #[unconfined]
     pub fn at(&self, level: Level, message: &str) {
-        if !self.logger.filter.enabled(&self.target, level) {
+        let Sink { output, lines } = &*self.sink;
+        if !lines.filter.enabled(&self.target, level) {
             return;
         }
         let mut record = LogRecord::new(clock::now(), level, &*self.target, message);
@@ -149,7 +161,7 @@ impl Log {
             record.context = Some(context.span().clone());
         }
         record.attributes = record.attributes.limited(&Limits::default());
-        self.logger.write(&record);
+        let _ = output.write_line(&if lines.is_json { record.to_json_line() } else { record.to_line() });
     }
 
     /// The same log with a value on each of its lines, in place of an earlier one of the key and of one the `Context`

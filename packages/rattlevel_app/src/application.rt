@@ -2,25 +2,29 @@
 
 //! An application from its start to its stop.
 
+mod process;
+
 use std::fmt;
 use std::future::Future;
 use std::io;
 use std::net::SocketAddr;
-use std::sync::{mpsc, Arc};
-use std::thread;
+use std::signal::Signal;
+use std::sync::Arc;
 use std::time::Duration;
 
-use beasync::{block_on, Handle, Runtime};
+use beasync::Handle;
 use rattlebell__http_async::Settings;
 use rattlebell__rattlevel_http::{impl_display, impl_fault, AsyncFunction, BuildFault, Dispatcher, Error, Router};
 use rattlebell__tracing::EndedSpan;
 
 use crate::background::{Background, BackgroundWork};
+use crate::command_line::CommandFault;
+use crate::commands::Commands;
 use crate::events::{EventRecorder, Events, Listeners};
+use crate::exit::Exit;
 use crate::log::{describe_error, Log, Logger};
 use crate::server::serve_connections;
 use crate::services::{Caller, Container, Job, ServiceArguments, ServiceFault, ServiceKey, Services};
-use crate::shutdown::Shutdown;
 use crate::sockets::AppListener;
 use crate::ticks::{Tick, Ticking};
 use crate::trace::{OnSpan, Trace};
@@ -49,6 +53,7 @@ const APPLICATION: &str = "application";
 pub struct Application {
     router: Router,
     services: Services,
+    commands: Commands,
     logger: Logger,
     steps: Vec<Step>,
     ticks: Vec<Tick>,
@@ -72,13 +77,14 @@ struct Step {
 }
 
 impl Application {
-    /// An application that answers with the routes of `router`, without services, hooks, and ticks. Its log goes to the
-    /// standard output.
+    /// An application that answers with the routes of `router`, without services, hooks, ticks, and commands, and with
+    /// the log of `Logger::new`.
     #[unconfined]
     pub fn new(router: Router) -> Application {
         Application {
             router,
             services: Services::new(),
+            commands: Commands::new(),
             logger: Logger::new(),
             steps: Vec::new(),
             ticks: Vec::new(),
@@ -96,7 +102,14 @@ impl Application {
         self
     }
 
-    /// Where the log goes, in place of the standard output.
+    /// What the binary runs beside the server, in place of what an earlier call gave. `main` reads which.
+    #[unconfined]
+    pub fn commands(mut self, commands: Commands) -> Application {
+        self.commands = commands;
+        self
+    }
+
+    /// Where the log goes, that of the server and that of a command.
     #[unconfined]
     pub fn log(mut self, logger: Logger) -> Application {
         self.logger = logger;
@@ -183,37 +196,48 @@ impl Application {
     /// socket, so a test starts an application this way and asks its `Started::dispatcher` by a `Client`.
     #[unconfined]
     pub async fn start(self, handle: &Handle) -> Result<Started, StartFault> {
-        let log = self.logger.log();
+        let (log, settings) = (self.logger.log(), self.settings);
+        let Prepared { dispatcher, container, background, steps, ticks, on_span } = self.prepare(handle, &log).await?;
+        let mut hooks = Hooks { steps, container: container.clone(), background, log: log.named(APPLICATION) };
+        hooks.start().await?;
+        let dispatcher = dispatcher.wrapped_in(Trace { log: log.clone(), on_span });
+        let ticking = Ticking::start(handle, ticks, &container, &log);
+        Ok(Started { dispatcher, ticking, hooks, settings })
+    }
+
+    /// Checks everything and builds the single services, for the server and for a command alike.
+    #[unconfined]
+    async fn prepare(self, handle: &Handle, log: &Log) -> Result<Prepared, StartFault> {
         let listeners = Arc::new(self.listeners);
         let hooks_and_ticks = self.steps.iter().map(|step| &step.job).chain(self.ticks.iter().map(|tick| &tick.job));
-        let users: Vec<(&str, &[ServiceKey])> = hooks_and_ticks.map(Job::needs).chain(listeners.needs()).collect();
+        let users: Vec<(&str, &[ServiceKey])> =
+            hooks_and_ticks.map(Job::needs).chain(listeners.needs()).chain(self.commands.needs()).collect();
         let background = BackgroundWork::new(handle);
-        let caller = Caller::new(&log);
+        let caller = Caller::new(log);
         let events = Events::new(caller.clone(), listeners.clone(), self.recorder);
         let given = Services::new()
             .value(handle.clone())
             .given(log.clone(), |_, log| log.clone())
-            .given(background.service(&log), Background::within)
+            .given(background.service(log), Background::within)
             .given(caller.clone(), Caller::within)
             .given(events, Events::within);
         let (container, services) = self.services.plan(given, &users);
         caller.belong_to(&container);
+        let commands = self.commands.find_faults();
         let dispatcher = match self.router.state(container.clone()).build() {
-            Ok(dispatcher) if services.is_empty() => dispatcher,
-            Ok(_) => return Err(StartFault::Refused { services, routes: Vec::new() }),
-            Err(errors) => return Err(StartFault::Refused { services, routes: errors.faults().to_vec() }),
+            Ok(dispatcher) if services.is_empty() && commands.is_empty() => dispatcher,
+            Ok(_) => return Err(StartFault::Refused { services, routes: Vec::new(), commands }),
+            Err(errors) => {
+                return Err(StartFault::Refused { services, routes: errors.faults().to_vec(), commands });
+            }
         };
         if let Err((step, error)) = container.build_singles().await {
             // A factory may have left some.
             background.close().await;
             return Err(StartFault::Failed { step, error });
         }
-        let log_of_hooks = log.named(APPLICATION);
-        let mut hooks = Hooks { steps: self.steps, container: container.clone(), background, log: log_of_hooks };
-        hooks.start().await?;
-        let dispatcher = dispatcher.wrapped_in(Trace { log: log.clone(), on_span: self.on_span });
-        let ticking = Ticking::start(handle, self.ticks, &container, &log);
-        Ok(Started { dispatcher, ticking, hooks })
+        let Application { steps, ticks, on_span, .. } = self;
+        Ok(Prepared { dispatcher, container, background, steps, ticks, on_span })
     }
 
     /// Starts the application, answers the connections of `listener` until `stop` is ready, and stops it. `run` does
@@ -228,88 +252,18 @@ impl Application {
         listener: L,
         stop: P,
     ) -> Result<(), RunError> {
-        let settings = self.settings;
-        let log = self.logger.log();
-        let started = self.start(handle).await.map_err(RunError::Start)?;
-        started.serve(handle, settings, &log, listener, stop).await
-    }
-
-    /// Starts the application, listens on `address`, and serves it until the process gets `SIGTERM` or `SIGINT`. Then
-    /// it stops in order: it takes no new connection, lets the requests under way end for at most `Deadlines::stop`,
-    /// runs each tick a last time, and runs the hooks of the stop, each once no work is left in the background. An
-    /// address that cannot be listened on is told after the start, and the application is stopped in order then too.
-    ///
-    /// A second signal ends `run` at once, whatever the application does, with the fault that ended the application
-    /// before, or else with `RunError::Cut`. What still runs then ends with the process, so this is the last call of
-    /// its `main`.
-    ///
-    /// Once the application has stopped, or did not start, `run` waits for the tasks it spawned to give their workers
-    /// back, for at most `Deadlines::stop`. So a task that never does holds up no program whose start failed.
-    ///
-    /// `L` is a type that `sockets!` declared. The process must not have started a thread before. The application runs
-    /// and is dropped on threads of its own, never on the one that calls this.
-    #[unconfined]
-    pub fn run<L: AppListener>(self, address: SocketAddr) -> Result<(), RunError> {
-        let patience = self.settings.deadlines.stop;
-        let shutdown = Shutdown::subscribe().map_err(|error| RunError::Runtime(error.kind()))?;
-        let (progress, steps) = mpsc::channel::<Progress>();
-        let cut = progress.clone();
-        let stop = shutdown
-            .watch(move || {
-                let _ = cut.send(Progress::Cut);
-            })
-            .map_err(|error| RunError::Runtime(error.kind()))?;
-        let runtime = Runtime::new().map_err(|error| RunError::Runtime(error.kind()))?;
-        // Nobody joins it, since a factory, a hook, or the drop of the runtime can hold it for ever.
-        thread::Builder::new()
-            .spawn(move || {
-                let outcome = block_on(self.serve_on::<L, _>(runtime.handle(), address, stop));
-                let _ = progress.send(Progress::Ended(outcome));
-                drop(runtime);
-                let _ = progress.send(Progress::Released);
-            })
-            .map_err(|error| RunError::Runtime(error.kind()))?;
-        let outcome = match steps.recv() {
-            Ok(Progress::Ended(outcome)) => outcome,
-            Ok(Progress::Cut) => return Err(RunError::Cut),
-            // The thread of the application tells its outcome first, in any case.
-            Ok(Progress::Released) | Err(_) => return Err(RunError::Runtime(io::ErrorKind::BrokenPipe)),
-        };
-        match steps.recv_timeout(patience) {
-            Ok(Progress::Cut) => outcome.and(Err(RunError::Cut)),
-            _ => outcome,
-        }
-    }
-
-    #[unconfined]
-    async fn serve_on<L: AppListener, P: Future>(
-        self,
-        handle: &Handle,
-        address: SocketAddr,
-        stop: P,
-    ) -> Result<(), RunError> {
-        let settings = self.settings;
-        let log = self.logger.log();
-        let started = self.start(handle).await.map_err(RunError::Start)?;
-        match L::bind(handle, address) {
-            Ok(listener) => started.serve(handle, settings, &log, listener, stop).await,
-            Err(error) => {
-                // A hook that fails here is in the log.
-                let _ = started.stop().await;
-                Err(RunError::Bind { address, kind: error.kind() })
-            }
-        }
+        self.start(handle).await.map_err(RunError::Start)?.serve(handle, listener, stop).await
     }
 }
 
-/// What `Application::run` waits for.
-enum Progress {
-    /// The application stopped or did not start, and its runtime still stands.
-    Ended(Result<(), RunError>),
-    /// The runtime is dropped, and with it every task.
-    Released,
-    /// The second signal came.
-    Cut,
+/// An application whose faults are checked, and whose single services are built.
+struct Prepared {
+    dispatcher: Dispatcher,
+    container: Container,
+    background: BackgroundWork,
+    steps: Vec<Step>,
+    ticks: Vec<Tick>,
+    on_span: Option<OnSpan>,
 }
 
 /// The hooks of an application whose single services are built, with the work in the background, which ends before each
@@ -369,6 +323,7 @@ pub struct Started {
     dispatcher: Dispatcher,
     ticking: Ticking,
     hooks: Hooks,
+    settings: Settings,
 }
 
 impl Started {
@@ -391,12 +346,11 @@ impl Started {
     async fn serve<L: AppListener, P: Future>(
         self,
         handle: &Handle,
-        settings: Settings,
-        log: &Log,
         listener: L,
         stop: P,
     ) -> Result<(), RunError> {
-        let served = serve_connections(handle, settings, listener, self.dispatcher(), log, stop).await;
+        let served =
+            serve_connections(handle, self.settings, listener, &self.dispatcher, &self.hooks.log, stop).await;
         let stopped = self.stop().await;
         served.map_err(|error| RunError::Accept(error.kind()))?;
         stopped.map_err(RunError::Stop)
@@ -406,12 +360,14 @@ impl Started {
 /// Why an application did not start.
 #[derive(Clone)]
 pub enum StartFault {
-    /// The services or the routes have faults, all of which are here. Nothing ran.
+    /// The services, the routes, or the commands have faults, all of which are here. Nothing ran.
     Refused {
         /// The faults of the services.
         services: Vec<ServiceFault>,
         /// The faults of the router.
         routes: Vec<BuildFault>,
+        /// The faults of the commands.
+        commands: Vec<CommandFault>,
     },
     /// A single service was not built, or a hook of the start failed. The hooks of the stop before it ran.
     Failed {
@@ -425,12 +381,15 @@ pub enum StartFault {
 impl fmt::Display for StartFault {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            StartFault::Refused { services, routes } => {
+            StartFault::Refused { services, routes, commands } => {
                 write!(f, "the application has faults:")?;
                 for fault in services {
                     write!(f, "\n- {}", fault)?;
                 }
                 for fault in routes {
+                    write!(f, "\n- {}", fault)?;
+                }
+                for fault in commands {
                     write!(f, "\n- {}", fault)?;
                 }
                 Ok(())
@@ -490,7 +449,20 @@ pub enum RunError {
     Stop(StopFault),
     /// A second signal came before the start, the stop, or the wait for the tasks was done, and no fault before it. So
     /// requests, ticks, hooks, and the rest of a task may be missing.
-    Cut,
+    Cut {
+        /// That signal.
+        signal: Signal,
+    },
+}
+
+impl RunError {
+    /// How `main` ends a process with it.
+    fn exit(&self) -> Exit {
+        match self {
+            RunError::Cut { signal } => Exit::of_signal(*signal),
+            _ => Exit::FAILED,
+        }
+    }
 }
 
 impl_display!(RunError {
@@ -499,7 +471,7 @@ impl_display!(RunError {
     Start(fault) => "{}", fault;
     Accept(kind) => "the server accepts no connection any more: {}", kind;
     Stop(fault) => "{}", fault;
-    Cut => "a second signal cut the stop short";
+    Cut { .. } => "a second signal cut the stop short";
 });
 
 impl_fault!(StartFault, StopFault, RunError);

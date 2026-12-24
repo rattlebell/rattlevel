@@ -1,0 +1,301 @@
+#![dialect(Rust)]
+
+//! What a command is told by the words behind its name, as a struct.
+
+use std::collections::BTreeMap;
+use std::convert::Infallible;
+use std::lang::rust::native::{Eq, Hash, Ord, PartialEq, PartialOrd};
+
+use rattlebell__rattlevel_http::fields::read_text;
+use rattlebell__rattlevel_http::{impl_display, impl_fault, Faults};
+use rattlebell__serialize::{Deserialize, ErrorKind};
+
+/// A struct that a command reads from the words behind its name. `arguments!` writes it.
+///
+/// Written by hand it can hold a rule over several words. It lets `arguments!` read them, which gives every fault, and
+/// checks the rule afterwards, as `FromEnv` does it.
+pub trait FromWords: Sized + Send + 'static {
+    /// What the command takes, for its help. Those behind each other in the words stand here in that order.
+    fn parameters() -> Vec<Parameter>;
+
+    /// The struct, or every fault at once.
+    fn from_words(words: &Words) -> Result<Self, WordErrors>;
+}
+
+/// Something that a command takes, of a kind that `arguments!` lists. The macro writes it.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Parameter {
+    pub(crate) kind: ParameterKind,
+    pub(crate) name: String,
+    pub(crate) about: String,
+    /// Whether it is a fault to leave it out.
+    pub(crate) is_needed: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub(crate) enum ParameterKind {
+    /// `--name VALUE` or `--name=VALUE`.
+    Option,
+    /// The same, any number of times.
+    Options,
+    /// `--name`.
+    Flag,
+    /// One word by its place.
+    Argument,
+    /// All words behind the arguments.
+    Rest,
+}
+
+impl ParameterKind {
+    /// Whether it is given by its name, in place of by its place.
+    pub(crate) fn is_named(self) -> bool {
+        matches!(self, ParameterKind::Option | ParameterKind::Options | ParameterKind::Flag)
+    }
+
+    /// What stands for one of this name in `Words` and in a fault: `--name`, or the name alone of one by its place.
+    fn key(self, name: &str) -> String {
+        if self.is_named() { format!("--{}", name) } else { name.to_string() }
+    }
+}
+
+/// A function for each kind by the word that `arguments!` has for it, all alike: the name, the lines of the doc comment
+/// of the field, and what gives the value of one that is left out. `T` is the type of the field.
+impl Parameter {
+    #[doc(hidden)]
+    pub fn option<T: Deserialize>(name: &str, about: &[&str], default: Option<fn() -> T>) -> Parameter {
+        Parameter::describe(ParameterKind::Option, name, about, default.is_none() && T::missing().is_none())
+    }
+
+    #[doc(hidden)]
+    pub fn options<T>(name: &str, about: &[&str], _: Option<fn() -> T>) -> Parameter {
+        Parameter::describe(ParameterKind::Options, name, about, false)
+    }
+
+    #[doc(hidden)]
+    pub fn flag<T>(name: &str, about: &[&str], _: Option<fn() -> T>) -> Parameter {
+        Parameter::describe(ParameterKind::Flag, name, about, false)
+    }
+
+    #[doc(hidden)]
+    pub fn argument<T: Deserialize>(name: &str, about: &[&str], default: Option<fn() -> T>) -> Parameter {
+        Parameter::describe(ParameterKind::Argument, name, about, default.is_none() && T::missing().is_none())
+    }
+
+    #[doc(hidden)]
+    pub fn rest<T>(name: &str, about: &[&str], _: Option<fn() -> T>) -> Parameter {
+        Parameter::describe(ParameterKind::Rest, name, about, false)
+    }
+
+    fn describe(kind: ParameterKind, name: &str, about: &[&str], is_needed: bool) -> Parameter {
+        let lines: Vec<&str> = about.iter().map(|line| line.trim()).filter(|line| !line.is_empty()).collect();
+        Parameter { kind, name: name.to_string(), about: lines.join(" "), is_needed }
+    }
+
+    /// Its name in `Words` and in a fault.
+    pub(crate) fn key(&self) -> String {
+        self.kind.key(&self.name)
+    }
+}
+
+/// The words of a command, by the names of what it takes. `arguments!` reads them.
+///
+/// It has no `Debug`, since a word can be a secret.
+pub struct Words {
+    /// The texts of each key that was given, in their order. A flag has none.
+    texts: BTreeMap<String, Vec<String>>,
+}
+
+/// A function for each kind by the word that `arguments!` has for it, all alike: the name, and what gives the value of
+/// one that is left out. A kind that takes no `or` takes no such function.
+impl Words {
+    /// The value of the option by the rules of `rattlebell__rattlevel_http::fields::read_text`.
+    ///
+    /// One that was not given is a fault, unless there is a default or the type has a value for that, as an `Option`
+    /// has `None`. One that was given more than once is a fault too.
+    #[doc(hidden)]
+    pub fn option<T: Deserialize>(&self, name: &str, default: Option<fn() -> T>) -> Result<T, WordFault> {
+        self.read_one(ParameterKind::Option.key(name), default)
+    }
+
+    /// The value of each time the option was given, in their order.
+    #[doc(hidden)]
+    pub fn options<T: Deserialize>(&self, name: &str, _: Option<Infallible>) -> Result<Vec<T>, WordFault> {
+        self.read_all(&ParameterKind::Options.key(name))
+    }
+
+    /// Whether the flag was given.
+    #[doc(hidden)]
+    pub fn flag(&self, name: &str, _: Option<Infallible>) -> Result<bool, WordFault> {
+        Ok(self.texts.contains_key(&ParameterKind::Flag.key(name)))
+    }
+
+    /// The value of the argument, by the rules of an option.
+    #[doc(hidden)]
+    pub fn argument<T: Deserialize>(&self, name: &str, default: Option<fn() -> T>) -> Result<T, WordFault> {
+        self.read_one(ParameterKind::Argument.key(name), default)
+    }
+
+    /// The value of each word of the rest, in their order.
+    #[doc(hidden)]
+    pub fn rest<T: Deserialize>(&self, name: &str, _: Option<Infallible>) -> Result<Vec<T>, WordFault> {
+        self.read_all(&ParameterKind::Rest.key(name))
+    }
+
+    pub(crate) fn new() -> Words {
+        Words { texts: BTreeMap::new() }
+    }
+
+    /// Adds the texts to those of the parameter, which counts as given from then on.
+    pub(crate) fn give(&mut self, parameter: &Parameter, texts: &[String]) {
+        self.texts.entry(parameter.key()).or_default().extend_from_slice(texts);
+    }
+
+    fn read_one<T: Deserialize>(&self, key: String, default: Option<fn() -> T>) -> Result<T, WordFault> {
+        match (self.texts_of(&key), default) {
+            ([text], _) => read_word(&key, text),
+            ([], Some(default)) => Ok(default()),
+            ([], None) => T::missing().ok_or(WordFault::Missing { key }),
+            _ => Err(WordFault::Repeated { key }),
+        }
+    }
+
+    fn read_all<T: Deserialize>(&self, key: &str) -> Result<Vec<T>, WordFault> {
+        self.texts_of(key).iter().map(|text| read_word(key, text)).collect()
+    }
+
+    fn texts_of(&self, key: &str) -> &[String] {
+        self.texts.get(key).map_or(&[], Vec::as_slice)
+    }
+}
+
+fn read_word<T: Deserialize>(key: &str, text: &str) -> Result<T, WordFault> {
+    read_text(text).map_err(|fault| WordFault::Misfit { key: key.to_string(), reason: fault.kind().clone() })
+}
+
+/// What is wrong with the words of a command. It names an option or an argument, and holds no part of its value.
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum WordFault {
+    /// The command takes no such option.
+    Unknown {
+        /// The option as it was given, without its value.
+        key: String,
+    },
+    /// The option stands last, without a value behind it.
+    WithoutValue {
+        /// The option.
+        key: String,
+    },
+    /// A flag was given a value.
+    WithValue {
+        /// The flag.
+        key: String,
+    },
+    /// The option was given more than once, and takes one value.
+    Repeated {
+        /// The option.
+        key: String,
+    },
+    /// There are more words than the command takes arguments.
+    TooMany {
+        /// How many it takes.
+        taken: usize,
+    },
+    /// The option or the argument is due.
+    Missing {
+        /// The option or the argument.
+        key: String,
+    },
+    /// The value is not of the type that is asked for.
+    Misfit {
+        /// The option or the argument.
+        key: String,
+        /// Why. The words of a `Deserialize` written by hand stand here as they are, so they name no value.
+        reason: ErrorKind,
+    },
+}
+
+/// The faults of the words of a command, a line for each, with its key and never its value.
+pub type WordErrors = Faults<WordFault>;
+
+impl_display!(WordFault {
+    Unknown { key } => "{}: no such option", key;
+    WithoutValue { key } => "{}: needs a value", key;
+    WithValue { key } => "{}: takes no value", key;
+    Repeated { key } => "{}: given more than once", key;
+    TooMany { taken } => "too many words, {} of them would be arguments", taken;
+    Missing { key } => "{}: missing", key;
+    Misfit { key, reason } => "{}: {}", key, reason;
+});
+
+impl_fault!(WordFault);
+
+/// Declares a struct that a command reads from the words behind its name, and writes its `FromWords`.
+///
+/// ```
+/// arguments! {
+///     /// What `prune` is told.
+///     pub struct PruneArguments {
+///         /// The team whose guests go.
+///         pub team: String = argument "TEAM",
+///         /// How many days a guest stays.
+///         pub days: u32 = option "days" or 30,
+///         /// Where to look, or everywhere.
+///         pub rooms: Vec<u32> = options "room",
+///         /// Says who would go, and keeps them.
+///         pub is_dry_run: bool = flag "dry-run",
+///         /// Those who stay in any case.
+///         pub kept: Vec<String> = rest "GUEST",
+///     }
+/// }
+/// ```
+///
+/// - `option` is `--days 7` or `--days=7`. Its type is one with the `Deserialize` of `rattlebell__serialize`, read as
+///   `rattlebell__rattlevel_http::fields` reads a text. One that is not given is a fault, and `None` for an `Option`.
+///   One that is given twice is a fault too.
+/// - `options` is an option that may be given any number of times, such as `--room 1 --room 2`, as a `Vec`, which may
+///   be empty.
+/// - `flag` is `--dry-run`, and says by a `bool` whether it stands.
+/// - `argument` is a word by its place among the arguments, with the type of an option.
+/// - `rest` are all words behind the arguments, as a `Vec`, which may be empty.
+/// - `or` gives the value of an option or an argument that is not given, as an expression of its type, which runs only
+///   then.
+///
+/// The doc comment of a field is its line in the help. A field takes no other attribute, and the struct no type
+/// parameters. A word that begins with `-` is an option, unless it stands behind a `--`.
+///
+/// The words that do not fit a type or are missing come all at once. A secret does not belong into them, since every
+/// user of the machine can see them.
+#[macro_export]
+macro_rules! arguments {
+    ($(#[$meta:meta])* $visibility:vis struct $name:ident {
+        $(
+            $(#[doc = $about:literal])*
+            $field_visibility:vis $field:ident : $type:ty = $kind:ident $key:literal $(or $default:expr)?
+        ),* $(,)?
+    }) => {
+        $(#[$meta])*
+        $visibility struct $name {
+            $($(#[doc = $about])* $field_visibility $field: $type,)*
+        }
+
+        impl $crate::FromWords for $name {
+            fn parameters() -> ::std::vec::Vec<$crate::Parameter> {
+                ::std::vec![$($crate::Parameter::$kind::<$type>(
+                    $key,
+                    &[$($about),*],
+                    $crate::rattlebell__rattlevel_http::__input_option!($(|| $default)?),
+                )),*]
+            }
+
+            #[allow(unused_mut, unused_variables)]
+            fn from_words(words: &$crate::Words) -> ::std::result::Result<$name, $crate::WordErrors> {
+                $crate::__read_fields!($crate::WordFault, $name {
+                    $($field = words.$kind(
+                        $key,
+                        $crate::rattlebell__rattlevel_http::__input_option!($(|| $default)?),
+                    )),*
+                })
+            }
+        }
+    };
+}

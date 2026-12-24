@@ -3,7 +3,7 @@
 The application of the web framework rattlevel: how a process serves what [`rattlevel_http`][rattlevel_http] answers.
 It reads the configuration, builds the services, opens the socket, writes a line for each request, runs what recurs,
 and ends in order when the process is told to end. Its cache and its locks keep what many requests share, and its rate
-limit refuses those who ask too often.
+limit refuses those who ask too often. The same binary runs the commands of the application.
 
 Built without proofs so far: its functions are partial, so a `#[total]` caller cannot call them yet. Under 0.x a minor
 version may break the API.
@@ -113,12 +113,14 @@ use, so it holds what is shared behind an `Arc`.
 
 Seven are there without a word: the `Handle` of the runtime, the `Log`, the `Background`, the `Events`, the `Caller`,
 and in a request its `Context` and its `RequestParts`. Those are the head of the request, with its headers and with what
-the middleware put into its extensions until the service is made, such as who signed in.
+the middleware put into its extensions until the service is made, such as who signed in. A command has its `Console` and
+`Stopping` beside them.
 
 ## The log
 
-`Logger` says where the lines go, which, and in which form: to the standard output, from `info` on, as a line for a
-person, or as JSON after `as_json()`. `Log`, an argument of a handler and a service of a factory, writes them:
+`Logger` says where the lines go, which, and in which form: from `info` on, as a line for a person, or as JSON after
+`as_json()`. Where it names no output, those of the server go to the standard output, and those of a command to the
+standard error. `Log`, an argument of a handler and a service of a factory, writes them:
 
 ```rust
 log.with("order", 7).info("the order is paid");
@@ -147,7 +149,8 @@ the same order. No deadline stands around a tick, a hook, or that work, and a si
 start has ended.
 
 A second signal ends `run` at once, also where a factory, a hook, or a task holds its thread: with the fault that ended
-the application before, or else with `RunError::Cut`. The end of `main` then ends the process, with all that still runs.
+the application before, or else with `RunError::Cut`, which holds the signal. The end of `main` then ends the process,
+with all that still runs.
 
 Once the application has stopped, or did not start, `run` waits for the tasks it spawned to give their workers back, for
 at most `deadlines.stop`. So a task that never does holds up no program whose start failed: it ends with its fault, and
@@ -347,6 +350,95 @@ A package brings a listener of a kind of its own as a function around another on
 - One that does the same with each event, such as sending it to browsers, is a generic async function whose bound is a
   trait of the package: `on(broadcast::<OrderPaid>)`.
 
+## The console
+
+The binary of an application runs commands beside the server. A command is an async function with a name and a line for
+the help. It takes services as a hook does, and before them the struct of `arguments!` that its words are read into:
+
+```rust
+arguments! {
+    pub struct PruneArguments {
+        /// The team whose guests go.
+        pub team: String = argument "TEAM",
+        /// How many days a guest stays.
+        pub days: u32 = option "days" or 30,
+        /// Says who would go, and keeps them.
+        pub is_dry_run: bool = flag "dry-run",
+    }
+}
+
+async fn prune(arguments: PruneArguments, guests: Guests, console: Console) -> Result<()> {
+    let old = guests.older_than(&arguments.team, arguments.days).await?;
+    console.table(&old)?;
+    if !arguments.is_dry_run && console.confirm("Delete them?", false).await? {
+        guests.delete(&old).await?;
+    }
+    Ok(())
+}
+
+let commands = Commands::new().add_with("guests:prune", "Deletes old guests.", prune);
+let application = Application::new(router).services(services).commands(commands);
+
+fn main() -> Result<ExitCode, Box<dyn Error>> {
+    let config = AppConfig::from_env(&Env::load()?)?;
+    Ok(build_application(&config).main::<Listening>(config.address.parse()?))
+}
+```
+
+- **A field says how its words are given**: an `option` takes one value and `options` any number of them, a `flag` says
+  whether it stands, an `argument` is a word by its place, and `rest` are the words behind the last one.
+- **`main` reads the words of the process.** `serve`, and no word at all, is the server as `run` serves it. `help` lists
+  the commands, and `help guests:prune` or `guests:prune --help` shows what one takes, from the doc comments of its
+  struct.
+- **Words that do not fit end the process before any service is built.** Those of a wrong type and those that are
+  missing come at once, by their names and never with what was given. A secret does not belong into them all the same,
+  since every user of the machine sees the words of a process.
+- **Results go to the standard output**, by `show` and `table`, and with `--json` it holds JSON alone, a value on each
+  line. The log of a command goes to the standard error, unless the `Logger` names an output.
+- **Each question has a safe answer.** It stands where nobody can answer: with `--no-questions`, and where the standard
+  input or the standard error is no terminal. So a command never waits for an answer in a pipe or in a schedule.
+- What a command writes shows control characters and the marks that reorder text as escapes, since a text that a client
+  sent could steer a terminal or deceive its reader. In JSON they are escapes of JSON, so a program reads the same text.
+- **A command has the single services, after every check of the start**, so a fault of a route is told here too. No hook
+  and no tick runs around it, since these belong to the server. The work it leaves in the `Background` is waited for.
+- The first signal drops a command where it stands. One that has to end in order, such as the worker of a queue, takes
+  the service `Stopping`, and then nothing but its own end or a second signal ends it. A signal that comes while the
+  services are built counts once they stand, before the command does anything.
+
+`main` gives the exit code of the process:
+
+| Exit code     | Says                                                                                               |
+| ------------- | -------------------------------------------------------------------------------------------------- |
+| 0             | the command gave `Ok(())`, or the server stopped in order                                          |
+| 1             | the command gave an `Err`, whose detail the standard error shows, or the start or the stop failed  |
+| 2             | the words do not fit                                                                               |
+| 128 and above | a signal dropped the command, or a second one cut a command or the server short, and its number is |
+|               | the rest: 130 after Ctrl-C, 143 after `SIGTERM`                                                    |
+| any           | the command gave `Ok(Exit::new(code))`                                                             |
+
+`command` runs one in a test, without a process, and with the lines that somebody would type:
+
+```rust
+let ran = build_application(&config).command(&handle, &["guests:prune", "red"], &["yes"]).await;
+assert_eq!((ran.code(), ran.output()), (0, "name\nAda\n"));
+```
+
+### Commands of other packages
+
+A package gives its commands as `Commands`, such as `migrate` or `queue:work`, and an application adds them by `join`:
+
+```rust
+Commands::new().add("guests:count", "Counts the guests.", count_guests).join(rattlevel_database::commands())
+```
+
+- A name is ASCII letters, digits, `-`, `_`, and `:`, so those of a package share a first part. Two of one name are a
+  fault of the start.
+- Their services are the package's own and those it asks the application for. What a command lacks is a fault of the
+  start, whichever command is called.
+- A command that calls functions of the application by the `Caller`, such as a worker the jobs of its queue, does not
+  take their services itself. `Commands::calls` tells them with the name of the function, for the same fault:
+  `commands.calls("the job SendInvoice", needs)`, where `needs` are those of its `LeadingArguments`.
+
 ## What is exact with several processes
 
 A store that several processes share, which a package of its own brings, makes some of this hold for all of them:
@@ -404,19 +496,20 @@ started.stop().await?;
 - **A panic ends the process**, with every request in it. `rattlevel_http` says what that means for a handler, and it
   holds for every function and every future that the application hands to this package.
 - A handler that blocks its thread holds up every request of that thread. Give such work to `handle.spawn_blocking`.
-- `run` is the last call of `main`: it takes the signals before it starts a thread, and gives an error where the
-  program has started one before. The application runs and is dropped on threads of its own, never on that of `main`.
+- `Application::run` and `Application::main` are the last call of a program: they take the signals before they start a
+  thread, and fail where the program has started one before. The application runs and is dropped on threads of its own,
+  never on that of the program's `main`.
 - `sockets!(Listening, Stream)` stands once in the program, since the verified build of bell refuses a library that
   names a socket of `beasync`.
 - The line of a request is written when its handler has answered. A body that streams and breaks later cuts the
   connection, and the line does not say so. A request that is cut at the deadline of the stop has no line.
 - `server(settings)` sets the deadlines and the number of connections. `limits.body` counts for nothing there: the
   limit of a body is that of `rattlevel_http`, with its middleware `BodyLimit`.
-- `Env` has no `Debug`, since it holds secrets. `Secret` has one that shows none, and no comparison, and so does
-  `LockOwner`, which is a secret. `StartFault`, `StopFault`, and `RunError` have no comparison either, since they hold
-  an `Error` of `rattlevel_http`, which has none, and `Context` has neither, since its clones share what is added to it.
-  `ServiceKey` has no order, since the id of a type has none. The types that hold tasks, closures, a store, or an output
-  are no values, so they have neither.
+- `Env` and `Words` have no `Debug`, since they hold secrets. `Secret` has one that shows none, and no comparison, and
+  so does `LockOwner`, which is a secret. `StartFault`, `StopFault`, and `RunError` have no comparison either, since
+  they hold an `Error` of `rattlevel_http`, which has none, and `Context` has neither, since its clones share what is
+  added to it. `ServiceKey` has no order, since the id of a type has none. The types that hold tasks, closures, a store,
+  or an output are no values, so they have neither.
 
 ## Not here
 
@@ -427,6 +520,8 @@ started.stop().await?;
 - No listener in a queue, no event that goes to browsers, and none that waits for the end of a transaction: they come
   with the packages of the queue, the broadcast, and the database.
 - No store of a cache or of locks over a database or Redis, which other packages bring, and no value without an end.
+- No question for a secret, since nothing here turns the echo of a terminal off, no colours, and no progress. An option
+  has no letter of its own, but for the `-h` of the help.
 - No exporter of traces and no metrics.
 
 ## License
