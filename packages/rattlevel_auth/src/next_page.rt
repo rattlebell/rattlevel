@@ -32,9 +32,15 @@ pub(crate) struct Visit {
     /// What earlier requests left for the page of this one.
     brought: Content,
     /// The page with the form that the visitor sent, where a redirect can lead back to it.
-    form: Option<Page>,
+    form: Option<FormPage>,
     /// Whether the request asks for what stands at its target, and so is no form that somebody sent there.
     is_read: bool,
+}
+
+struct FormPage {
+    page: Page,
+    /// The way there in the spelling of the browser.
+    way: Redirect,
 }
 
 impl Visit {
@@ -49,7 +55,7 @@ impl Visit {
         }
         let page = Page::of(&request.path_and_query());
         // A page whose own address is refused would lead back to itself without an end.
-        visit.form = page_before(request).filter(|form| !(is_read && Some(form) == page.as_ref()));
+        visit.form = form_page_of(request).filter(|form| !(is_read && Some(&form.page) == page.as_ref()));
         if is_get {
             visit.brought = take_for(&visit.session, page.as_ref(), now)?;
         }
@@ -69,11 +75,11 @@ impl Visit {
         // What came with a session that the request has ended goes with it.
         let brought = if self.session.is_emptied()? { Content::default() } else { self.brought.clone() };
         if let (Some(form), Some(refused)) = (&self.form, response.extensions().get::<InputErrors>()) {
-            let whole = brought.clone().followed_by(flashed.clone()).followed_by(Content::of_form(refused));
-            for content in [whole.clone(), whole.without_old_input()] {
-                if self.leave(Some(form.clone()), content)? {
-                    return form.to_redirect().map(|redirect| lead_back(redirect, response)).transpose();
+            if let Some(errors) = self.fitting(&form.page, Content::of_form(refused))? {
+                for content in [brought, flashed, errors] {
+                    self.leave(Some(form.page.clone()), content, log)?;
                 }
+                return lead_back(form.way.clone(), response).map(Some);
             }
             log.warn("the session has no room for the errors of a form, so its answer is no redirect to the form");
         }
@@ -82,27 +88,52 @@ impl Visit {
         let is_sent_on = !self.is_read && matches!(response.status().code(), 307 | 308);
         let page = target.filter(|_| !is_sent_on).and_then(Page::of);
         // A page that only sends the browser on has shown nothing.
-        let content = if target.is_some() { brought.followed_by(flashed) } else { flashed };
-        if !content.is_empty() && !self.leave(page, content)? {
-            log.warn("the session has no room for the flash data of a request, so they are dropped");
+        if target.is_some() {
+            self.leave(page.clone(), brought, log)?;
+        }
+        self.leave(page, flashed, log)?;
+        Ok(None)
+    }
+
+    /// The errors for the page of the form, without the old input where the session has no room for both, and `None`
+    /// where it has none for the errors either.
+    #[unconfined]
+    fn fitting(&self, page: &Page, errors: Content) -> Result<Option<Content>> {
+        let now = now()?;
+        let room = self.session.room_for(WAITING)?.min(self.share()?);
+        let without_old_input = errors.without_old_input();
+        for content in [errors, without_old_input] {
+            if Left::new(Some(page.clone()), content.clone(), now).size()? <= room {
+                return Ok(Some(content));
+            }
         }
         Ok(None)
     }
 
-    /// Leaves the content for the page. `false` says that the session has no room for it.
+    /// Leaves the content for the page behind what waits already.
     #[unconfined]
-    fn leave(&self, page: Option<Page>, content: Content) -> Result<bool> {
-        let now = now()?;
-        let left = Left::new(page, content, now);
-        // The other half stays for the values of the application, which a form that nobody comes back to must not keep
-        // out.
-        let most = self.session.bound()? / 2;
-        let rewrite = move |before: Option<&Entry>| left.behind(before, most, now);
-        match self.session.rewrite(WAITING, Arc::new(rewrite)) {
-            Ok(()) => Ok(true),
-            Err(SessionFault::TooLarge { .. }) => Ok(false),
-            Err(fault) => Err(fault.into()),
+    fn leave(&self, page: Option<Page>, content: Content, log: &Log) -> Result<()> {
+        if content.is_empty() {
+            return Ok(());
         }
+        let now = now()?;
+        let share = self.share()?;
+        let left = Left::new(page, content, now);
+        let rewrite = move |before: Option<&Entry>, room: usize| left.behind(before, room.min(share), now);
+        match self.session.rewrite(WAITING, Arc::new(rewrite)) {
+            Err(SessionFault::TooLarge { .. }) => {
+                log.warn("the session has no room for the flash data of a request, so they are dropped");
+                Ok(())
+            }
+            result => Ok(result?),
+        }
+    }
+
+    /// The most bytes of the session that what waits may take. The other half stays for the values of the application,
+    /// which a form that nobody comes back to must not keep out.
+    #[unconfined]
+    fn share(&self) -> Result<usize, SessionFault> {
+        Ok(self.session.bound()? / 2)
     }
 }
 
@@ -118,7 +149,7 @@ fn take_for(session: &Session, page: Option<&Page>, now: UnixMillis) -> Result<C
     let wanted = waiting_for(page, session.entry_of(WAITING).as_ref(), now);
     if !wanted.is_empty() {
         let taken = wanted.clone();
-        session.rewrite(WAITING, Arc::new(move |before: Option<&Entry>| without(&taken, before, now)))?;
+        session.rewrite(WAITING, Arc::new(move |before: Option<&Entry>, _: usize| without(&taken, before, now)))?;
     }
     Ok(Content::of_all(wanted))
 }
@@ -132,13 +163,14 @@ fn lead_back(redirect: Redirect, response: &Response) -> Result<Response> {
     Ok(redirect)
 }
 
-/// The page of this site from which the browser sent the request.
-fn page_before(request: &RequestParts) -> Option<Page> {
+/// The page from which the browser sent the request, where it is one of this site.
+fn form_page_of(request: &RequestParts) -> Option<FormPage> {
     let (scheme, rest) = request.headers().text("referer")?.split_once("://")?;
     let (site, path) = rest.split_once('/')?;
     let origin: Origin = [scheme, "://", site].concat().parse().ok()?;
     if !origin.is_site_of(request) {
         return None;
     }
-    Page::of(&["/", path].concat())
+    let path = ["/", path].concat();
+    Some(FormPage { page: Page::of(&path)?, way: Redirect::to(&path).ok()? })
 }
