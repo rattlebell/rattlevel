@@ -132,14 +132,21 @@ impl Session {
         caller: &Caller,
     ) -> Result<Visit, DatabaseError> {
         let seat = self.turn.take().await;
-        let (loan, owed) = {
-            let mut state = self.state();
-            self.check_innermost(&state, transaction)?;
-            (state.loan.take().ok_or(DatabaseError::Ended)?, state.owed.take())
-        };
+        let loan = self.state().loan.take().ok_or(DatabaseError::Ended)?;
         let is_ground = self.is_test && transaction.is_none();
-        let mut visit = Visit { loan, home: Some(Home { session: self.clone(), is_ground, _seat: seat }) };
-        if let Some(depth) = owed {
+        let home = Some(Home { session: self.clone(), is_ground, _seat: seat });
+        let mut visit = Visit { loan, home, open_count: 0 };
+        // Another one can be dropped while a rollback runs, so what is open is looked at anew behind each.
+        loop {
+            let owed = {
+                let mut state = self.state();
+                self.check_innermost(&state, transaction)?;
+                visit.open_count = state.open.len();
+                state.owed.take()
+            };
+            let Some(depth) = owed else {
+                return Ok(visit);
+            };
             let step = self.roll_back_step(depth);
             if let Err(error) = visit.loan.step(caller, step).await {
                 // Nobody knows any more what is open.
@@ -147,7 +154,6 @@ impl Session {
                 return Err(error);
             }
         }
-        Ok(visit)
     }
 
     /// Begins a transaction, within the parent where one is named.
@@ -159,7 +165,7 @@ impl Session {
         caller: &Caller,
     ) -> Result<TransactionId, DatabaseError> {
         let mut visit = self.visit(parent, caller).await?;
-        let depth = self.state().open.len() + 1;
+        let depth = visit.open_count + 1;
         // For the application a transaction right above the ground of a test is one of its own.
         let is_outermost = depth == 1 || (self.is_test && parent.is_none());
         if !is_outermost && !options.is_default() {
@@ -188,7 +194,8 @@ impl Session {
         caller: &Caller,
     ) -> Result<Vec<Work>, DatabaseError> {
         let mut visit = self.visit(Some(transaction), caller).await?;
-        let depth = self.state().open.len();
+        // Not what is open now: where one further out was just dropped, this step would commit that one.
+        let depth = visit.open_count;
         let step =
             if self.is_savepoint(depth) { TransactionStep::Release(depth) } else { TransactionStep::Commit };
         let outcome = visit.loan.step(caller, step).await;
@@ -363,6 +370,8 @@ impl Drop for Occupied {
 pub(crate) struct Visit {
     loan: Loan,
     home: Option<Home>,
+    /// How many transactions were open on the session as the use began, none on a connection of a pool.
+    open_count: usize,
 }
 
 /// Where a connection of a session goes back to.
@@ -377,7 +386,7 @@ struct Home {
 impl Visit {
     /// A connection of a pool.
     pub(crate) fn of_pool(loan: Loan) -> Visit {
-        Visit { loan, home: None }
+        Visit { loan, home: None, open_count: 0 }
     }
 
     /// Runs the statements.
@@ -428,7 +437,7 @@ impl Visit {
         if !home.is_ground || !fails_whole(caller.dialect) {
             return Ok(None);
         }
-        let depth = home.session.state().open.len() + 1;
+        let depth = self.open_count + 1;
         self.loan.step(caller, TransactionStep::Savepoint(depth)).await?;
         Ok(Some(depth))
     }
