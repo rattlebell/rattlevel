@@ -73,8 +73,11 @@ config! {
   in. The process wins. An empty variable counts as one that is not set.
 - In a `.env` file nothing is expanded: a `$` stands for itself. Its faulty lines come at once too, by their numbers,
   and one of more than a mebibyte is refused. The doc of `Env` says the whole format.
-- `Secret<T>` shows its value to `expose` alone. A debug print, an error, and a log write `[redacted]`. It has no
-  comparison, since one that stops at the first difference tells a client the value by its time.
+- `Secret<T>` gives its value by `expose`, and to the rules of an input by `FieldType::inner`. A debug print, an error,
+  and a log write `[redacted]`. It has no comparison, since one that stops at the first difference tells a client the
+  value by its time.
+- A password in an input of `rattlevel_http` is one too, as `password: Secret<String> = [required, min_length(12)]`. The
+  rules judge the value itself, and it is never among the old input that a form gets back.
 - `Environment` is a section that a package can share: `local`, `testing`, `staging`, or `production`, as `APP_ENV`
   says. One that is not set is `production`, so what an application forgot to say opens nothing: a developer writes
   `APP_ENV=local` into the `.env`. Every package that treats production otherwise asks this type.
