@@ -5,20 +5,30 @@
 use std::net::IpAddr;
 
 use rattlebell__postgres_async::{Config, RootsSource, TlsMode};
-use rattlebell__rattlevel_app::{ConfigErrors, Env, FieldReader, FromEnv, VariableFault};
+use rattlebell__rattlevel_app::{config, ConfigErrors, Env, FromEnv};
 use rattlebell__rattlevel_database::{read_limits, Limits};
-use rattlebell__rattlevel_http::rattlebell__serialize::ErrorKind;
-use rattlebell__rattlevel_http::Faults;
+use rattlebell__serialize::{Deserialize, Error, Source};
 
-use crate::completion::{complete, APPLICATION_NAME, SEARCH_PATH, TIME_ZONE};
+use crate::completion::{complete, is_left_open, APPLICATION_NAME, SEARCH_PATH, TIME_ZONE};
 
-/// The prefix of the variables of an application with one database.
+/// The prefix of the variables.
 const PREFIX: &str = "DATABASE";
+
+/// The parameter of a login, and of a URL, with settings of the session such as `-c statement_timeout=5s`.
+const OPTIONS: &str = "options";
 
 /// A server that is written to, those that are only read, and the pool that each of them has.
 ///
-/// `connection` makes the `ConnectionSettings` of `rattlevel_database` of it. It holds the password, so it has no
-/// `Debug` and no comparison.
+/// `connection` makes the `ConnectionSettings` of `rattlevel_database` of it. From the environment it reads the
+/// variables of `DATABASE`, which the README of this package lists. Those of a second database have a prefix before
+/// that one, such as `REPORTS_DATABASE_URL`:
+///
+/// ```
+/// let main = PostgresConfig::from_env(&env)?;
+/// let reports = PostgresConfig::from_env(&env.prefixed("REPORTS"))?;
+/// ```
+///
+/// It holds the password, so it has no `Debug` and no comparison.
 #[derive(Clone)]
 pub struct PostgresConfig {
     pub(crate) server: Config,
@@ -37,8 +47,10 @@ pub(crate) struct Address {
 impl PostgresConfig {
     /// The server and the login of a configuration of the client, for what no variable says.
     ///
-    /// Its `TlsMode::Prefer` is the default of the client and counts as nothing said: a server on another machine then
-    /// needs TLS. Its `Deadlines::call` counts for nothing, since `ConnectionSettings::deadline` holds in its place.
+    /// - Its `TlsMode::Prefer`, the default of the client, and its `TlsMode::Allow` count as nothing said: a server on
+    ///   another machine then needs TLS.
+    /// - A time zone goes among its parameters as `TimeZone`. One within its `options` counts for nothing.
+    /// - Its `Deadlines::call` counts for nothing, since `ConnectionSettings::deadline` holds in its place.
     pub fn new(server: Config) -> PostgresConfig {
         PostgresConfig { server, readers: Vec::new(), limits: Limits::default() }
     }
@@ -60,179 +72,186 @@ impl PostgresConfig {
     pub fn server(&self) -> Config {
         complete(self.server.clone())
     }
-
-    /// Reads the configuration from the variables whose names start with `prefix`, or gives every fault of them.
-    /// `FromEnv` reads those of `DATABASE`. The README of this package lists them.
-    ///
-    /// ```
-    /// let main = PostgresConfig::from_env(&env)?;
-    /// let reports = PostgresConfig::read(&env, "REPORTS_DATABASE")?;
-    /// ```
-    pub fn read(env: &Env, prefix: &str) -> Result<PostgresConfig, ConfigErrors> {
-        let variables = Variables { env, prefix };
-        let mut reader = FieldReader::new();
-        let server = reader.keep(read_server(&variables));
-        let readers = reader.keep(read_readers(&variables));
-        let limits = reader.keep(read_limits(env, prefix));
-        let (Some(server), Some(readers), Some(limits)) = (server, readers, limits) else {
-            return Err(reader.into_errors());
-        };
-        Ok(PostgresConfig { server, readers, limits })
-    }
 }
 
 impl FromEnv for PostgresConfig {
     fn from_env(env: &Env) -> Result<PostgresConfig, ConfigErrors> {
-        PostgresConfig::read(env, PREFIX)
+        let variables = ServerVariables::from_env(&env.prefixed(PREFIX))?;
+        let Login(mut server) = variables.login;
+        if let Some(password) = variables.password {
+            server.password = Some(password.into_bytes());
+        }
+        if let Some(TlsChoice(mode)) = variables.tls {
+            server.tls_mode = mode;
+        }
+        if let Some(path) = variables.roots {
+            server.roots = RootsSource::File(path);
+        }
+        let session = [
+            (APPLICATION_NAME, variables.application_name),
+            (SEARCH_PATH, variables.search_path),
+            (TIME_ZONE, variables.time_zone),
+        ];
+        for (setting, text) in session {
+            server.parameters.extend(text.map(|text| (setting.to_string(), text)));
+        }
+        if let Some(count) = variables.prepared_statements {
+            server.cached_statements = count;
+        }
+        let readers = variables.readers.map_or_else(Vec::new, |Readers(readers)| readers);
+        let Pool(limits) = variables.pool;
+        Ok(PostgresConfig { server, readers, limits })
     }
 }
 
-/// The variables of one configuration, whose names start alike.
-struct Variables<'a> {
-    env: &'a Env,
-    prefix: &'a str,
-}
-
-impl<'a> Variables<'a> {
-    fn key(&self, name: &str) -> String {
-        [self.prefix, "_", name].concat()
-    }
-
-    /// The text of a variable, or `None` where it is not set.
-    fn text(&self, name: &str) -> Result<Option<&'a str>, VariableFault> {
-        self.env.get(&self.key(name))
-    }
-
-    /// The text of a variable that has to be set.
-    fn due(&self, name: &str) -> Result<&'a str, VariableFault> {
-        self.text(name)?.ok_or_else(|| VariableFault::Missing { key: self.key(name) })
-    }
-
-    fn is_set(&self, name: &str) -> bool {
-        !matches!(self.text(name), Ok(None))
-    }
-
-    fn misfit(&self, name: &str, reason: impl Into<String>) -> VariableFault {
-        VariableFault::Misfit { key: self.key(name), reason: ErrorKind::Custom(reason.into()) }
+config! {
+    /// The variables behind the prefix, in the order in which their faults are told.
+    struct ServerVariables {
+        login: Login,
+        password: Option<String> = "PASSWORD",
+        tls: Option<TlsChoice> = "TLS",
+        roots: Option<String> = "TLS_ROOTS",
+        application_name: Option<String> = "APPLICATION_NAME",
+        search_path: Option<String> = "SEARCH_PATH",
+        time_zone: Option<String> = "TIME_ZONE",
+        prepared_statements: Option<usize> = "PREPARED_STATEMENTS",
+        readers: Option<Readers> = "READ_HOSTS",
+        pool: Pool,
     }
 }
 
-/// The server and the login: by the URL or by the parts, and what both of them take beside.
-fn read_server(variables: &Variables<'_>) -> Result<Config, ConfigErrors> {
-    let mut reader = FieldReader::new();
-    let server = match reader.keep(read_url(variables)) {
-        Some(Some(url)) => reader.keep(check_repeats(variables, &url)).map(|()| url),
-        Some(None) => reader.keep(read_parts(variables)),
-        None => None,
-    };
-    let password = reader.keep(variables.text("PASSWORD"));
-    let tls_mode = reader.keep(read_tls_mode(variables));
-    let roots = reader.keep(variables.text("TLS_ROOTS"));
-    let application_name = reader.keep(variables.text("APPLICATION_NAME"));
-    let search_path = reader.keep(variables.text("SEARCH_PATH"));
-    let time_zone = reader.keep(variables.text("TIME_ZONE"));
-    let statements = reader.keep(variables.env.read::<Option<usize>>(&variables.key("PREPARED_STATEMENTS")));
-    let (
-        Some(mut server),
-        Some(password),
-        Some(tls_mode),
-        Some(roots),
-        Some(application_name),
-        Some(search_path),
-        Some(time_zone),
-        Some(statements),
-    ) = (server, password, tls_mode, roots, application_name, search_path, time_zone, statements)
-    else {
-        return Err(reader.into_errors());
-    };
-    if let Some(password) = password {
-        server.password = Some(password.as_bytes().to_vec());
-    }
-    if let Some(mode) = tls_mode {
-        server.tls_mode = mode;
-    }
-    if let Some(path) = roots {
-        server.roots = RootsSource::File(path.to_string());
-    }
-    let session = [(APPLICATION_NAME, application_name), (SEARCH_PATH, search_path), (TIME_ZONE, time_zone)];
-    for (setting, text) in session {
-        server.parameters.extend(text.map(|text| (setting.to_string(), text.to_string())));
-    }
-    if let Some(count) = statements {
-        server.cached_statements = count;
-    }
-    Ok(server)
-}
+/// The server and the login: by the URL, or by a variable for each part of it.
+struct Login(Config);
 
-fn read_url(variables: &Variables<'_>) -> Result<Option<Config>, VariableFault> {
-    let Some(url) = variables.text("URL")? else {
-        return Ok(None);
-    };
-    Config::from_url(url).map(Some).map_err(|error| variables.misfit("URL", error.to_string()))
-}
-
-/// Refuses each variable that says what the URL says too, since nobody who reads the two could tell which one counts.
-fn check_repeats(variables: &Variables<'_>, url: &Config) -> Result<(), ConfigErrors> {
-    let said = [
-        ("HOST", true),
-        ("PORT", true),
-        ("USER", true),
-        ("NAME", true),
-        ("PASSWORD", url.password.is_some()),
-        ("TLS", url.tls_mode != TlsMode::Prefer),
-        ("TLS_ROOTS", url.roots != RootsSource::System),
-        ("APPLICATION_NAME", url.parameters.iter().any(|(name, _)| name == APPLICATION_NAME)),
-    ];
-    let repeats = said.into_iter().filter(|(name, is_said)| *is_said && variables.is_set(name));
-    let reason = format!("set beside {}, which says it too", variables.key("URL"));
-    Faults::check(repeats.map(|(name, _)| variables.misfit(name, reason.as_str())).collect())
-}
-
-/// The server by a variable for each part of the URL.
-fn read_parts(variables: &Variables<'_>) -> Result<Config, ConfigErrors> {
-    if !["HOST", "PORT", "USER", "NAME"].into_iter().any(|name| variables.is_set(name)) {
-        // Nothing is said of a server at all, and the URL alone is enough to mend that.
-        return Err(VariableFault::Missing { key: variables.key("URL") }.into());
-    }
-    let mut reader = FieldReader::new();
-    let host = reader.keep(read_host(variables));
-    let port = reader.keep(variables.env.read::<Option<u16>>(&variables.key("PORT")));
-    let user = reader.keep(variables.due("USER"));
-    let name = reader.keep(variables.due("NAME"));
-    let (Some(host), Some(port), Some(user), Some(name)) = (host, port, user, name) else {
-        return Err(reader.into_errors());
-    };
-    let mut server = Config::new(host, user);
-    server.port = port.unwrap_or(server.port);
-    server.database = Some(name.to_string());
-    Ok(server)
-}
-
-fn read_host<'a>(variables: &Variables<'a>) -> Result<&'a str, VariableFault> {
-    let host = variables.due("HOST")?;
-    if is_host(host) {
-        return Ok(host);
-    }
-    let reason = format!("neither the name of a server nor its address, and {} has the port", variables.key("PORT"));
-    Err(variables.misfit("HOST", reason))
-}
-
-fn read_tls_mode(variables: &Variables<'_>) -> Result<Option<TlsMode>, VariableFault> {
-    match variables.text("TLS")? {
-        None => Ok(None),
-        Some("require") => Ok(Some(TlsMode::Require)),
-        Some("disable") => Ok(Some(TlsMode::Disable)),
-        Some(_) => Err(variables.misfit("TLS", "neither require nor disable")),
+impl FromEnv for Login {
+    fn from_env(env: &Env) -> Result<Login, ConfigErrors> {
+        if let Some(url) = env.read::<Option<ServerUrl>>("URL")? {
+            url.check(env)?;
+            return Ok(Login(url.server));
+        }
+        if !["HOST", "PORT", "USER", "NAME"].into_iter().any(|key| is_set(env, key)) {
+            // Nothing is said of a server at all, and the URL alone is enough to mend that.
+            return Err(env.missing("URL").into());
+        }
+        let parts = LoginParts::from_env(env)?;
+        let mut server = Config::new(&parts.host.0, &parts.user);
+        server.port = parts.port.unwrap_or(server.port);
+        server.database = Some(parts.name);
+        Ok(Login(server))
     }
 }
 
-fn read_readers(variables: &Variables<'_>) -> Result<Vec<Address>, VariableFault> {
-    let Some(hosts) = variables.text("READ_HOSTS")? else {
-        return Ok(Vec::new());
-    };
-    let readers: Option<Vec<Address>> = hosts.split(',').map(|host| read_address(host.trim())).collect();
-    let reason = "no list such as db-2,db-3:5433,[::1]:5432, each a server with or without its port";
-    readers.ok_or_else(|| variables.misfit("READ_HOSTS", reason))
+config! {
+    /// The variables that say together what the URL says.
+    struct LoginParts {
+        host: Host,
+        port: Option<u16> = "PORT",
+        user: String = "USER",
+        name: String = "NAME",
+    }
+}
+
+fn is_set(env: &Env, key: &str) -> bool {
+    !matches!(env.get(key), Ok(None))
+}
+
+/// What the URL says of the server.
+struct ServerUrl {
+    server: Config,
+    /// Whether it names the authorities to trust. `server` does not tell it of those of the system, its default.
+    has_roots: bool,
+}
+
+impl ServerUrl {
+    /// Refuses each variable that says what the URL says too, since nobody who reads the two could tell which one
+    /// counts, and each setting that hides in its `options` though a variable is there for it.
+    fn check(&self, env: &Env) -> Result<(), ConfigErrors> {
+        let parameters = &self.server.parameters;
+        let session = [(APPLICATION_NAME, "APPLICATION_NAME"), (SEARCH_PATH, "SEARCH_PATH"), (TIME_ZONE, "TIME_ZONE")];
+        let hidden = session.into_iter().filter(|(setting, _)| {
+            parameters.iter().any(|(name, text)| name == OPTIONS && names_setting(text, setting))
+        });
+        let hidden = hidden.map(|(setting, key)| {
+            env.misfit("URL", format!("its options name {}, which {} sets", setting, env.name(key)))
+        });
+        let said = [
+            ("HOST", true),
+            ("PORT", true),
+            ("USER", true),
+            ("NAME", true),
+            ("PASSWORD", self.server.password.is_some()),
+            ("TLS", !is_left_open(self.server.tls_mode)),
+            ("TLS_ROOTS", self.has_roots),
+            ("APPLICATION_NAME", parameters.iter().any(|(name, _)| name == APPLICATION_NAME)),
+        ];
+        let reason = format!("set beside {}, which says it too", env.name("URL"));
+        let repeats = said.into_iter().filter(|(key, is_said)| *is_said && is_set(env, key));
+        let repeats = repeats.map(|(key, _)| env.misfit(key, reason.as_str()));
+        ConfigErrors::check(hidden.chain(repeats).collect())
+    }
+}
+
+/// Whether the text of `options` names the setting. The server reads `Search-Path` there as `search_path` too.
+fn names_setting(options: &str, setting: &str) -> bool {
+    options.to_ascii_lowercase().replace('-', "_").contains(&setting.to_ascii_lowercase())
+}
+
+impl Deserialize for ServerUrl {
+    fn deserialize<S: Source>(source: S) -> Result<ServerUrl, Error> {
+        let text = String::deserialize(source)?;
+        let server = Config::from_url(&text).map_err(|error| Error::custom(&error.to_string()))?;
+        let query = text.split_once('?').map_or("", |(_, query)| query);
+        let has_roots = query.split('&').any(|parameter| parameter.starts_with("sslrootcert="));
+        Ok(ServerUrl { server, has_roots })
+    }
+}
+
+/// The name of a server or its address.
+struct Host(String);
+
+impl FromEnv for Host {
+    fn from_env(env: &Env) -> Result<Host, ConfigErrors> {
+        let host: String = env.read("HOST")?;
+        if is_host(&host) {
+            return Ok(Host(host));
+        }
+        let reason = format!("neither the name of a server nor its address, and {} has the port", env.name("PORT"));
+        Err(env.misfit("HOST", reason).into())
+    }
+}
+
+/// Whether a connection needs TLS. The modes between the two protect against nobody who stands on the way.
+struct TlsChoice(TlsMode);
+
+impl Deserialize for TlsChoice {
+    fn deserialize<S: Source>(source: S) -> Result<TlsChoice, Error> {
+        match String::deserialize(source)?.as_str() {
+            "require" => Ok(TlsChoice(TlsMode::Require)),
+            "disable" => Ok(TlsChoice(TlsMode::Disable)),
+            _ => Err(Error::custom("neither require nor disable")),
+        }
+    }
+}
+
+/// The servers that are only read.
+struct Readers(Vec<Address>);
+
+impl Deserialize for Readers {
+    fn deserialize<S: Source>(source: S) -> Result<Readers, Error> {
+        let hosts = String::deserialize(source)?;
+        let readers: Option<Vec<Address>> = hosts.split(',').map(|host| read_address(host.trim())).collect();
+        let reason = "no list such as db-2,db-3:5433,[::1]:5432, each a server with or without its port";
+        readers.map(Readers).ok_or_else(|| Error::custom(reason))
+    }
+}
+
+/// The limits of the pool of each server.
+struct Pool(Limits);
+
+impl FromEnv for Pool {
+    fn from_env(env: &Env) -> Result<Pool, ConfigErrors> {
+        read_limits(env).map(Pool)
+    }
 }
 
 /// A host, with its port behind a colon or without one. An address of IPv6 that has a port stands in brackets.

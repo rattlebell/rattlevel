@@ -2,15 +2,16 @@
 
 use std::future::Future;
 
-use beasync::join;
+use beasync::{join, Handle};
 use rattlebell__rattlevel_database::{Database, DatabaseError, FailureKind, IsolationLevel, TransactionOptions};
 use rattlebell__rattlevel_http::Result as HttpResult;
 
+use crate::database_tests::raw;
 use crate::rattlevel_postgres::server::PostgresServer;
 use crate::rattlevel_postgres::support::{
-    ask, driver_error, on_bench, on_one_connection, process_of, raw, run as run_text, Bench, SLEEP,
+    ask, driver_error, on_bench, on_one_connection, process_of, run as run_text, running, Bench, SLEEP,
 };
-use crate::support::{soon, until, Gate, Steps};
+use crate::support::{cut, soon, until, Gate, Steps};
 
 pub fn run(server: &PostgresServer) {
     on_bench(server, |bench| async move {
@@ -67,6 +68,11 @@ async fn kept_and_not_kept(bench: &Bench) {
     let outcome = database.run_all(&statements).await;
     assert_eq!(driver_error(outcome).kind(), FailureKind::UniqueViolation);
     assert_eq!(amount(&database, 1).await, 101);
+
+    // The server counts the rows that a statement only reads as it counts changed ones, and they are none.
+    let reads = ["select id from accounts", " (SELECT id from accounts)", "table accounts", "values (1), (2)"];
+    let statements = [&[build("update accounts set amount = 1")], reads.map(build).as_slice()].concat();
+    assert_eq!(database.run_all(&statements).await, Ok(2));
 }
 
 async fn savepoints(bench: &Bench) {
@@ -144,15 +150,16 @@ async fn ground_of_a_test(bench: &Bench) {
 /// Each of the two has one row and wants that of the other. The server ends one of them, which runs again.
 async fn deadlock(bench: &Bench) {
     fill(bench).await;
-    let conflict = Conflict::new();
+    let conflict = Conflict::new(bench);
     let transfer = |from: i32, to: i32| {
         let conflict = conflict.clone();
         async move {
             let work = |inside: Database| {
                 let conflict = conflict.clone();
                 async move {
+                    conflict.begin().await;
                     add(&inside, from, -10).await?;
-                    conflict.meet().await?;
+                    conflict.meet().await;
                     conflict.note(add(&inside, to, 10).await)?;
                     Ok(())
                 }
@@ -162,7 +169,7 @@ async fn deadlock(bench: &Bench) {
             outcome.unwrap()
         }
     };
-    conflict.run(bench, transfer(1, 2), transfer(2, 1)).await;
+    conflict.run(transfer(1, 2), transfer(2, 1)).await;
     assert_eq!(conflict.failures.text(), "Deadlock");
     assert_eq!((amount(&bench.database(), 1).await, amount(&bench.database(), 2).await), (100, 100));
 }
@@ -170,15 +177,16 @@ async fn deadlock(bench: &Bench) {
 /// Both read what the other one writes, so one of them cannot stand behind the other, and runs again.
 async fn failed_serialization(bench: &Bench) {
     fill(bench).await;
-    let conflict = Conflict::new();
+    let conflict = Conflict::new(bench);
     let grow = |id: i32| {
         let conflict = conflict.clone();
         async move {
             let work = |inside: Database| {
                 let conflict = conflict.clone();
                 async move {
+                    conflict.begin().await;
                     let sum: Option<i64> = inside.value(&raw("select sum(amount) from accounts")).await?;
-                    conflict.meet().await?;
+                    conflict.meet().await;
                     let row = format!("update accounts set amount = {} where id = {}", sum.unwrap_or(0), id);
                     conflict.note(inside.run(&raw(&row)).await)?;
                     Ok(())
@@ -189,7 +197,7 @@ async fn failed_serialization(bench: &Bench) {
             outcome.unwrap()
         }
     };
-    conflict.run(bench, grow(1), grow(2)).await;
+    conflict.run(grow(1), grow(2)).await;
     // One after the other gives 200 to the first, and to the second the sum of it and of its own 100.
     let mut amounts = [amount(&bench.database(), 1).await, amount(&bench.database(), 2).await];
     amounts.sort();
@@ -209,19 +217,32 @@ async fn failed_serialization(bench: &Bench) {
 /// Two transactions that go on once each of them has done its first half, and so are in the way of each other.
 #[derive(Clone)]
 struct Conflict {
-    gate: Gate,
-    attempts: Steps,
+    handle: Handle,
+    begun: Steps,
+    halves: Steps,
     failures: Steps,
+    ended: Steps,
 }
 
 impl Conflict {
-    fn new() -> Conflict {
-        Conflict { gate: Gate::new(), attempts: Steps::new(), failures: Steps::new() }
+    fn new(bench: &Bench) -> Conflict {
+        let handle = bench.handle.clone();
+        Conflict { handle, begun: Steps::new(), halves: Steps::new(), failures: Steps::new(), ended: Steps::new() }
     }
 
-    /// Waits for the other one, but in an attempt behind the first.
-    async fn meet(&self) -> HttpResult<()> {
-        self.gate.pass(&self.attempts).await
+    /// Begins an attempt. The one behind the first two waits for the end of the other transaction, since the server can
+    /// fail it again beside that one.
+    async fn begin(&self) {
+        self.begun.add("begin");
+        if self.begun.count() > 2 {
+            until(&self.handle, "the end of the other transaction", || self.ended.count() == 1).await;
+        }
+    }
+
+    /// Waits for the first half of the other one.
+    async fn meet(&self) {
+        self.halves.add("half");
+        until(&self.handle, "the first half of both", || self.halves.count() >= 2).await;
     }
 
     /// Keeps why a statement failed.
@@ -233,15 +254,14 @@ impl Conflict {
     }
 
     /// Runs the two, of which one takes a second attempt.
-    async fn run(&self, bench: &Bench, first: impl Future<Output = ()>, second: impl Future<Output = ()>) {
-        let opening = async {
-            until(&bench.handle, "the first half of both", || self.attempts.count() == 2).await;
-            self.gate.open(3);
-        };
-        let both = join(first, second);
-        soon(&bench.handle, "the two transactions", join(both, opening)).await;
-        let begun = self.attempts.take().into_iter().filter(|step| step == "begin").count();
-        assert_eq!(begun, 3);
+    async fn run(&self, first: impl Future<Output = ()>, second: impl Future<Output = ()>) {
+        soon(&self.handle, "the two transactions", join(self.end(first), self.end(second))).await;
+        assert_eq!(self.begun.count(), 3);
+    }
+
+    async fn end(&self, transaction: impl Future<Output = ()>) {
+        transaction.await;
+        self.ended.add("end");
     }
 }
 
@@ -283,11 +303,7 @@ async fn cut_statement(bench: &Bench) {
     let process = process_of(&database).await;
     bench.cut(SLEEP, database.run(&raw(SLEEP))).await;
     assert_eq!(process_of(&database).await, process);
-    assert_eq!(bench.look(&format!("select count(*)::text {}", asleep())).await, "0");
-}
-
-fn asleep() -> String {
-    format!("from pg_stat_activity where query = '{}' and state = 'active'", SLEEP)
+    assert_eq!(bench.look(&["select count(*)::text ", &running(SLEEP)].concat()).await, "0");
 }
 
 /// One that was in a transaction leaves neither a row nor a lock.
@@ -321,10 +337,7 @@ async fn cut_transaction(bench: &Bench) {
         outcome
     };
     let open = "exists (select from pg_stat_activity where state = 'idle in transaction')";
-    match beasync::race(between_two, bench.until("the open transaction", open)).await {
-        beasync::Either::First(_) => panic!("the gate is shut"),
-        beasync::Either::Second(()) => {}
-    }
+    cut(between_two, bench.until("the open transaction", open)).await;
     check_clean(bench, process).await;
 }
 
@@ -332,8 +345,9 @@ async fn cut_transaction(bench: &Bench) {
 async fn check_clean(bench: &Bench, process: i32) {
     assert_eq!(process_of(&bench.database()).await, process);
     bench.intervene("select from accounts where id = 1 for update nowait").await;
-    let left = format!("select count(*)::text from pg_locks where pid = {}", process);
-    assert_eq!(bench.look(&left).await, "0");
+    // The reset behind the call above has a lock of its own while it runs.
+    let is_free = format!("not exists (select from pg_locks where pid = {})", process);
+    bench.until("the end of each lock", &is_free).await;
     assert_eq!(bench.look("select amount::text from accounts where id = 1").await, "100");
 }
 
