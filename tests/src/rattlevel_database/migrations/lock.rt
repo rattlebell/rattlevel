@@ -1,15 +1,22 @@
 //! The lock that lets one process at a time migrate a database.
 
+use std::future::pending;
 use std::time::Duration;
 
 use beasync::{race, Either};
-use rattlebell__rattlevel_database::migrations::{Migration, MigrationCommand, MigrationFault, Migrator};
-use rattlebell__rattlevel_database::{DatabaseError, DatabaseSettings, FailureKind, FakeCall};
+use rattlebell__rattlevel_database::migrations::{Migration, MigrationCommand, MigrationFault, Migrator, Steps};
+use rattlebell__rattlevel_database::{
+    CallEvent, ConnectionSettings, Database, DatabaseError, DatabaseSettings, FailureKind, FakeCall, FakeDriver,
+};
+use rattlebell__rattlevel_http::Result;
+use rattlebell__rattlevel_query::schema::drop;
 use rattlebell__rattlevel_query::{Dialect, Parameters, PostgresParameter, SqliteParameter, Statement, Value};
 
-use crate::rattlevel_database::migrations::support::{create_teams, error_of, show, three, Talk};
-use crate::rattlevel_database::support::{failed, on_bench, on_bench_of, Bench, DIALECTS};
-use crate::support::{hour, until};
+use crate::rattlevel_database::migrations::support::{
+    create_teams, error_of, run_command_in, show, three, Talk,
+};
+use crate::rattlevel_database::support::{failed, on_bench, on_bench_of, raw, Bench, DIALECTS};
+use crate::support::{hour, until, Steps as Heard};
 
 pub fn run() {
     for dialect in DIALECTS {
@@ -17,6 +24,9 @@ pub fn run() {
         taken(dialect);
         failure(dialect);
         dropped(dialect);
+        dropped_on_a_held_connection(dialect);
+        held_connection_goes_on(dialect);
+        lock_that_is_not_given_back(dialect);
     }
     lock_of_the_record();
     file_beside_the_database();
@@ -39,7 +49,7 @@ fn free_at_last(dialect: Dialect) {
     expect_refusal(&mut talk);
     expect_refusal(&mut talk);
     talk.ask_for_lock(true);
-    talk.present(&["migrations"], &[]);
+    talk.present(Some(&[]));
     talk.up_teams();
     talk.unlock();
     let list = vec![Migration::one_way("teams", create_teams)];
@@ -85,15 +95,90 @@ fn dropped(dialect: Dialect) {
         let migrator = migrator_of(&bench);
         let refused = until(&bench.handle, "a first refusal", || bench.fake.texts().len() >= first_attempt);
         assert!(matches!(race(migrator.run(RUN), refused).await, Either::Second(())));
-        let is_reset = || bench.fake.asked().iter().any(|asked| *asked.call() == FakeCall::Reset);
-        until(&bench.handle, "the reset", is_reset).await;
+        until(&bench.handle, "the reset", || is_reset(&bench)).await;
+    });
+}
+
+fn is_reset(bench: &Bench) -> bool {
+    bench.fake.asked().iter().any(|asked| *asked.call() == FakeCall::Reset)
+}
+
+/// The caller of a dropped command has the connection still, on which nobody gave the lock back and nobody switched
+/// the foreign keys on. So its session ends, and the connection is reset, though no call was cut.
+fn dropped_on_a_held_connection(dialect: Dialect) {
+    const REACHED: &str = "select 1 as is_reached";
+
+    async fn wait(database: Database) -> Result<()> {
+        database.run(&raw(REACHED)).await?;
+        pending().await
+    }
+
+    fn up(steps: &mut Steps) {
+        steps.work("wait for something else than the database", wait);
+        steps.change(drop("logs"));
+    }
+
+    let mut talk = Talk::new(dialect);
+    talk.lock();
+    talk.present(Some(&[]));
+    if dialect == Dialect::Sqlite {
+        talk.done(&["pragma foreign_keys = off"]);
+    }
+    talk.done(&[REACHED]);
+    // Hears of the call once it is over, so what is dropped behind it is no call that runs.
+    let heard = Heard::new();
+    let steps = heard.clone();
+    let hear = move |event: &CallEvent<'_>| {
+        if event.texts() == [REACHED] {
+            steps.add("reached");
+        }
+    };
+    let settings = |main: ConnectionSettings| DatabaseSettings::new(main).on_call(hear);
+    on_bench_of(talk.driver, settings, |bench| async move {
+        let held = bench.database().hold().await.unwrap();
+        let migrator = Migrator::new(held.clone(), vec![Migration::one_way("logs", up)]).unwrap();
+        let reached = until(&bench.handle, "the work", || heard.count() > 0);
+        assert!(matches!(race(migrator.run(RUN), reached).await, Either::Second(())));
+        assert_eq!(held.run(&raw("select 1")).await.unwrap_err(), DatabaseError::Ended);
+        until(&bench.handle, "the reset", || is_reset(&bench)).await;
+    });
+}
+
+/// A command that comes to its end leaves the connection of its caller as it was, and so does one that found the lock
+/// taken.
+fn held_connection_goes_on(dialect: Dialect) {
+    let mut talk = Talk::new(dialect);
+    talk.lock();
+    talk.present(None);
+    talk.unlock();
+    talk.find_file();
+    expect_refusal(&mut talk);
+    talk.done(&["select 1 as is_mine"]);
+    talk.connect(|database| async move {
+        let held = database.hold().await.unwrap();
+        let migrator = Migrator::new(held.clone(), Vec::new()).unwrap().lock_wait(Duration::ZERO);
+        assert!(migrator.run(RUN).await.unwrap().is_empty());
+        assert!(matches!(error_of(migrator.run(RUN).await).fault(), MigrationFault::LockTaken));
+        held.run(&raw("select 1 as is_mine")).await.unwrap();
+    });
+}
+
+/// The command did what it was to do, but nobody goes on with a connection that may have the lock.
+fn lock_that_is_not_given_back(dialect: Dialect) {
+    let mut talk = Talk::new(dialect);
+    talk.lock();
+    talk.present(None);
+    on_bench_of(talk.driver, DatabaseSettings::new, |bench| async move {
+        bench.fake.reply(failed(FailureKind::Other));
+        let held = bench.database().hold().await.unwrap();
+        let migrator = Migrator::new(held.clone(), Vec::new()).unwrap();
+        assert!(migrator.run(RUN).await.unwrap().is_empty());
+        assert_eq!(held.run(&raw("select 1")).await.unwrap_err(), DatabaseError::Ended);
     });
 }
 
 /// The statements the driver got whose text begins so.
-fn statements_of(talk: Talk, start: &str) -> Vec<Statement> {
-    let driver = talk.driver.clone();
-    talk.migrate(Vec::new(), |migrator| async move { migrator.run(RUN).await.unwrap() });
+fn statements_of(driver: &FakeDriver, start: &str) -> Vec<Statement> {
     let mut found = Vec::new();
     for asked in driver.asked() {
         if let FakeCall::Run(statements) = asked.call() {
@@ -106,12 +191,11 @@ fn statements_of(talk: Talk, start: &str) -> Vec<Statement> {
 /// The lock has the name of the record, so two of them in one database do not keep each other off. That of the
 /// database comes from the server.
 fn lock_of_the_record() {
-    let mut talk = Talk::new(Dialect::Postgres);
-    talk.lock();
-    talk.present(&[], &[]);
-    talk.unlock();
-    let locks = statements_of(talk, "select pg_");
-    let name = PostgresParameter::Text("migrations".to_string());
+    let talk = Talk::new(Dialect::Postgres).with_record("versions");
+    let driver = talk.driver.clone();
+    run_command_in(talk, RUN, Vec::new(), None, |_| {}).unwrap();
+    let locks = statements_of(&driver, "select pg_");
+    let name = PostgresParameter::Text("versions".to_string());
     for lock in &locks {
         assert!(matches!(lock.parameters(), Parameters::Postgres(parameters) if *parameters == vec![name.clone()]));
     }
@@ -124,9 +208,11 @@ fn file_beside_the_database() {
         let text = "select file from pragma_database_list where name = 'main'";
         talk.rows(text, &["file"], vec![vec![Value::Text(file.to_string())]]);
         talk.ask_for_lock(true);
-        talk.present(&[], &[]);
+        talk.present(None);
         talk.unlock();
-        let attached = statements_of(talk, "attach");
+        let driver = talk.driver.clone();
+        talk.migrate(Vec::new(), |migrator| async move { migrator.run(RUN).await.unwrap() });
+        let attached = statements_of(&driver, "attach");
         let Parameters::Sqlite(parameters) = attached[0].parameters() else {
             panic!("the parameters are those of SQLite");
         };
