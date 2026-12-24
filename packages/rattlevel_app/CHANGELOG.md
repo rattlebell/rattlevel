@@ -13,5 +13,5 @@ What changed for a user of `rattlebell__rattlevel_app` in each release, the newe
 - add the rate limit (#22)
 - add events and their listeners (#24)
 - add the console (#29)
-- let a section written by hand tell every fault at once
+- let a section written by hand tell every fault at once (#30)
 - let a service write spans (#36)
