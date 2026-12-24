@@ -135,6 +135,90 @@ transaction.commit().await?;
 - MySQL and MariaDB end a transaction by themselves at each change of the schema and at a deadlock. The transaction is
   over then, and a further statement in it is `Ended`, in place of one that would run alone.
 
+## Migrations
+
+The module `migrations` changes the schema step by step, each step once on every database.
+
+```rust
+use rattlebell__rattlevel_database::migrations::{Migration, MigrationCommand, Migrator, RollBack, Steps};
+use rattlebell__rattlevel_query::schema::{alter, create, drop, id, string, unique};
+
+fn create_users(steps: &mut Steps) {
+    steps.change(create("users").add(id("id")).add(string("email", 255)).add(unique("email")));
+}
+
+fn drop_users(steps: &mut Steps) {
+    steps.change(drop("users"));
+}
+
+fn add_slugs(steps: &mut Steps) {
+    steps.change(alter("posts").add(string("slug", 80).nullable()));
+    steps.work("give each post a slug", fill_slugs); // an async function of a `Database`
+}
+
+let migrator = Migrator::new(databases.database(), vec![
+    Migration::new("2026_12_24_create_users", create_users, drop_users),
+    Migration::one_way("2026_12_27_add_slugs", add_slugs),
+])?;
+for moved in migrator.run(MigrationCommand::Run).await? {
+    println!("{} in batch {}", moved, moved.batch());
+}
+```
+
+- **The list is the order.** Nothing finds a migration by itself, and a name that is empty or stands there twice is a
+  fault of `Migrator::new`. A new one goes to the end. A name never changes once it ran anywhere.
+- `up` and `down` only write down what is to happen: `change` takes a change of the schema, `run` a statement, and
+  `work` an async function that reads before it writes. So a preview calls them too. `one_way` has no `down`.
+- Each command gives values, the migrations it moved with their direction and batch, and prints nothing.
+
+| Command | Does |
+| --- | --- |
+| `Run` | what did not run yet, as one batch |
+| `RunStepwise` | the same, each in a batch of its own |
+| `RollBack(RollBack::LastBatch)`, `Steps(n)`, `Batch(n)` | takes back the last batch, the last `n`, or the batch `n` |
+| `Reset` | takes back all |
+| `Refresh` | takes back all and runs all |
+| `Fresh` | drops every table of the database, whoever made it, and runs all |
+
+- `status()` says of each migration whether it ran and in which batch, is pending, is pending behind one that ran later,
+  or ran and is not in the list. `preview(command)` gives the statements that a command would run. Both take no lock and
+  only read, also on a database without a record.
+- On SQLite a preview has `PlannedStep::DependsOnTable` for a table that is built anew after a step that may have
+  changed it, since the statements follow from the table as it is by then.
+- **The record** is the table `migrations` with the columns `migration` and `batch`, or the one of `Migrator::table`. A
+  name in it has at most 255 characters.
+- **A migration is a transaction with its row of the record**, so it ran or it did not. MySQL and MariaDB commit each
+  change of the schema by itself: a migration that fails there leaves the steps before the failure and no row, so a
+  small one is easier to mend. `outside_transaction()` is for a statement that runs in none, such as
+  `create index concurrently`. Give such a migration one step.
+- **One process at a time migrates a database.** Another one waits, a minute or for `lock_wait`, and then fails with
+  `MigrationFault::LockTaken`. The lock belongs to the connection, so it goes with a process that dies. A pooler that
+  gives each transaction another connection, such as PgBouncer in that mode, breaks it: migrate past it.
+- On SQLite the lock is on a file beside the database, `<database>-migration-lock`, which only migrators open. It stays
+  and holds nothing. The folder has to be writable, as SQLite needs it anyway.
+- On SQLite a migration that drops a table or builds one anew runs with the foreign keys off, and the whole schema is
+  checked at its end. A row that pointed nowhere before is a `BrokenForeignKey` there too.
+- `MigrationError` has what went wrong, `fault()`, and what had run before it, `moved()`, which stays. A command that
+  meets a migration without a way back, or one that ran and is not in the list, is refused before it changes anything.
+- The statements have no deadline. Give the `Migrator` a `Database` that is in no transaction, so not the one of
+  `in_test_transaction`.
+
+## Seeders
+
+```rust
+let seeders = Seeders::new(vec![Seeder::new("countries", seed_countries), Seeder::new("users", seed_users)])?;
+seeders.run(&databases.database()).await?;
+seeders.run_one(&databases.database(), "users").await?;
+```
+
+A `Seeder` is an async function of a `Database` under a name. `run` calls them in the order of the list and gives their
+names, and `run_one` calls the one with the name. Nothing notes that one ran, so it runs again each time: let it write
+what is missing alone, by `or_ignore`, or empty its tables first.
+
+Each runs in a transaction, so one that fails leaves nothing, and those before it stay: `SeedError` names both. A seeder
+with a `truncate` takes `outside_transaction()` on MySQL and MariaDB, where that statement ends the transaction. Each
+call has the deadline of the `Database`, so give a long one `with_deadline(None)`.
+
 ## In a test
 
 **With a database**, `in_test_transaction()` gives `Databases` whose every call runs in one transaction that is never
@@ -195,6 +279,8 @@ wrong. Their docs say what each method owes. What they rest on:
 The traits were weighed against three servers. MySQL ends a transaction by itself, which `is_transaction_gone` tells,
 and gives the key of an insert in its answer. SQLite has no network and blocks its thread: each future may wait for a
 thread of its own, and `begin immediate` takes its one lock to write at the begin, where a second writer waits.
+Its driver gives an error of the code `SQLITE_BUSY` the kind `LockUnavailable`, for `attach` and for a pragma too, since
+the lock of a migrator waits by it, and its `reset` detaches what was attached.
 
 ## For the packages built on it
 
@@ -211,12 +297,14 @@ thread of its own, and `begin immediate` takes its one lock to write at the begi
 `Database`, `Databases`, the settings, `Transaction`, `RowStream`, `Chunks`, `RawConnection`, and `FakeDriver` hold
 connections, tasks, or closures, so they are no values and have no comparison and no `Debug`. `Answer`, `Asked`, and
 `FakeCall` hold floats, so their comparison is only loose. A `Debug` of these three shows no value of a statement or a
-row.
+row. `Migrator`, `Migration`, `Steps`, `Seeder`, and `Seeders` hold connections or functions, so they are no values
+either. `MigrationError`, `MigrationFault`, and `SeedError` can hold an `Error` of `rattlevel_http`, which has no
+comparison, so they have none, and their `Debug` shows the text of their `Display`.
 
 ## Not here
 
 - No driver: each is a package of its own.
-- No models, no migrations, and no seeders yet.
+- No models yet, and no commands of a console: a migrator and the seeders give values that such a command prints.
 - No prepared statement that a program holds by hand: the driver keeps them.
 
 ## License
