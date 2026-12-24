@@ -126,6 +126,8 @@ log.with("order", 7).info("the order is paid");
 - **That line holds no path, no query, no header, and no address of the client**, since each can hold a personal value.
   Of an error it holds the detail of a 5xx alone. So the text of an error that an application turns into a 500 by `?`
   goes to the log: keep personal values out of the `Display` of an error type.
+- `log.with_error(&error)` puts what went wrong on a line of your own, whatever the status of the error is. The refusal
+  of a request, a 4xx, can hold what the client sent, so keep it out of there.
 - A request that brings a `traceparent` goes on with that trace, and `context.span().traceparent()` hands it to the
   next service, with `context.span().state()` as `tracestate` where it is not empty.
 - `Application::on_span` gives the span of each request to a function, for an exporter. The crate
