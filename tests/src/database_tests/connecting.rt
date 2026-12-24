@@ -2,16 +2,21 @@
 
 use beasync::{block_on, Handle, Runtime};
 use rattlebell__rattlevel_app::Env;
-use rattlebell__rattlevel_database::{ConnectionSettings, DatabaseSettings, Databases};
-use rattlebell__rattlevel_query::table;
+use rattlebell__rattlevel_database::{
+    ConnectionSettings, DatabaseSettings, Databases, FakeDriver, RawConnection, ToStatement,
+};
+use rattlebell__rattlevel_query::{table, Dialect};
 
-use crate::support::peers::Peers;
-use crate::support::Output;
+use crate::database_tests::server::open;
+use crate::support::peers::{Connection, Peers};
+use crate::support::{with_runtime, Output};
 
-/// What came of a query that no server answered.
+/// What came of a statement that no server answered.
 pub struct Asked {
     /// The addresses that were asked, in their order.
     pub addresses: Vec<String>,
+    /// All that the driver sent to the first of them.
+    pub sent: Vec<u8>,
     pub error: String,
     pub log: String,
 }
@@ -19,20 +24,45 @@ pub struct Asked {
 /// Asks a query over the connection that a driver makes with the connector. Each server sends the greeting and ends the
 /// connection then.
 pub fn ask(greeting: &[u8], connect: impl FnOnce(&Handle, Peers) -> ConnectionSettings) -> Asked {
-    let (peers, connections) = Peers::new(greeting);
+    ask_by(greeting, table("users"), connect)
+}
+
+/// The same with a statement of the caller, at servers that send all of `sent`.
+pub fn ask_by<S, C>(sent: &[u8], statement: S, connect: C) -> Asked
+where
+    S: ToStatement,
+    C: FnOnce(&Handle, Peers) -> ConnectionSettings,
+{
+    let (peers, connections) = Peers::new(sent);
     let output = Output::new();
     let runtime = Runtime::new().unwrap();
     let handle = runtime.handle();
     let settings = DatabaseSettings::new(connect(handle, peers));
-    let databases = Databases::open(handle, &output.logger().log(), settings).unwrap();
+    let databases = open(handle, &output, settings);
     // In a function without the type of `connect`, since the verified build proves no such block here.
-    let error = block_on(fail_a_query(databases));
-    let addresses = connections.lock().unwrap().iter().map(|(address, _)| address.to_string()).collect();
-    Asked { addresses, error, log: output.text() }
+    let error = block_on(fail(databases, statement));
+    let connections = connections.lock().unwrap();
+    let addresses = connections.iter().map(|(address, _)| address.to_string()).collect();
+    Asked { addresses, sent: sent_first(&connections), error, log: output.text() }
 }
 
-async fn fail_a_query(databases: Databases) -> String {
-    databases.database().exists(&table("users")).await.err().unwrap().to_string()
+async fn fail<S: ToStatement>(databases: Databases, statement: S) -> String {
+    databases.database().run(&statement).await.err().unwrap().to_string()
+}
+
+/// All that was written to the first of the connections.
+pub fn sent_first(connections: &[Connection]) -> Vec<u8> {
+    let (_, written) = connections.first().unwrap();
+    written.lock().unwrap().clone()
+}
+
+/// The connection of another driver is none of the client, which `finds_client` looks for.
+pub fn other_driver(dialect: Dialect, finds_client: fn(&mut RawConnection) -> bool) {
+    with_runtime(|handle| async move {
+        let settings = DatabaseSettings::new(ConnectionSettings::new(FakeDriver::new(dialect)));
+        let databases = open(&handle, &Output::new(), settings);
+        assert!(!finds_client(&mut databases.database().raw().await.unwrap()));
+    });
 }
 
 /// A driver, by what its server says before any login.
@@ -40,7 +70,7 @@ pub struct Greeted {
     /// The scheme of its URL.
     pub scheme: &'static str,
     /// The first message of a server that offers no TLS.
-    pub greeting: &'static [u8],
+    pub greeting: Vec<u8>,
     /// What the error of the driver says then, where the connection needs TLS.
     pub no_tls: &'static str,
     /// The connection of what the variables say, with a server at 10.0.0.4:5435 that is only read beside theirs.
@@ -53,8 +83,8 @@ pub fn readers(driver: &Greeted) {
         ("DATABASE_URL", [driver.scheme, "://shop:secret@10.0.0.1:6000/orders"].concat()),
         ("DATABASE_READ_HOSTS", "10.0.0.2, 10.0.0.3:5433,[::1]:5434,::1".to_string()),
     ]);
-    let Asked { addresses, error, log } =
-        ask(driver.greeting, |handle, peers| (driver.connect)(&env, handle, peers));
+    let Asked { addresses, error, log, .. } =
+        ask(&driver.greeting, |handle, peers| (driver.connect)(&env, handle, peers));
     let readers = ["10.0.0.2:6000", "10.0.0.3:5433", "[::1]:5434", "[::1]:6000", "10.0.0.4:5435"];
     assert_eq!(addresses, [readers.as_slice(), &["10.0.0.1:6000"]].concat());
     assert!(error.contains(driver.no_tls) && !error.contains("secret"), "{}", error);
