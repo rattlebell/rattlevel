@@ -53,7 +53,7 @@ stands, and in the transaction of a test too.
 
 | Call | Gives |
 | --- | --- |
-| `run(&statement)` | how many rows it changed |
+| `run(&statement)` | how many rows it changed, 0 for one that only reads |
 | `run_all(&statements)` | the same of several, all or none |
 | `insert_for_key(&insert, "id")` | the key that the server made for the first row it added |
 | `all::<T>`, `first::<T>`, `one::<T>` | every row, the first or `None`, the first or a 404 for the client |
@@ -93,7 +93,7 @@ ends the process, with every other request in it, so give an `Err` in its place.
 ## Connections
 
 The pool is [`pool_async`][pool_async], one for each address, whose `Limits` and `TakeError` this package gives on.
-`read_limits(&env, "DATABASE")` reads the limits from the variables, for the configuration of a driver.
+`read_limits(&env.prefixed("DATABASE"))` reads the limits from the variables, for the configuration of a driver.
 
 - **More than one database**: `connection_names!` declares the names of the others as types, so a misspelled one does
   not compile. `DatabaseSettings::names::<AppConnections>()` holds the settings to them: a declared name without a
@@ -193,10 +193,15 @@ succeed by themselves.
 The module `driver` holds what it implements: `Driver` connects, `Connection` runs, and `DriverError` says what went
 wrong. Their docs say what each method owes. What they rest on:
 
-- **A driver knows no transaction.** This package writes each step as a `Statement`, `begin` as `savepoint`, and the
-  driver runs it as any other. It answers one question alone, `is_transaction_gone`: whether the server ended the
-  transaction that began last by itself, at whichever statement since. Each driver has to answer it, since a wrong
-  `false` lets the statements behind such an end stand for good.
+- **A driver begins and ends no transaction by itself.** This package writes each step as a `Statement`, `begin` as
+  `savepoint`, and the driver runs it as any other. It answers one question alone, `is_transaction_gone`: whether the
+  server ended the transaction that began last by itself, at whichever statement since. Each driver has to answer it,
+  since a wrong `false` lets the statements behind such an end stand for good.
+- **`TransactionEffect::of` reads what the text of a statement does to a transaction**, for a driver whose client does
+  not say whether one is open, which its `reset` may have to know. `FakeDriver` follows its transactions by the same, so
+  a test meets the state that a server is in.
+- **What a statement changed is 0 where it only reads.** A server such as PostgreSQL counts the rows of a query too, and
+  the driver leaves that out.
 - **A driver prepares and keeps statements beneath `run`**, within a bound of its own, so nothing above it asks for
   that.
 - **A driver has no deadline and no pool.** This package holds the deadline of a call, drops its future, and has
