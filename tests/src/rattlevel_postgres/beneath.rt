@@ -1,0 +1,94 @@
+//! What only PostgreSQL can, through the connection of the client beneath.
+
+use std::time::Duration;
+
+use rattlebell__rattlevel_database::{ConnectionSettings, DatabaseSettings, Databases, FakeDriver};
+use rattlebell__rattlevel_postgres::rattlebell__postgres_async::{self as client, Channel, Heard};
+use rattlebell__rattlevel_postgres::{connection_of, PostgresConfig};
+use rattlebell__rattlevel_query::Dialect;
+
+use crate::rattlevel_postgres::server::{one_connection, Bench, Connecting, Server};
+use crate::support::{soon, with_runtime, Output};
+
+pub fn run(server: &Server) {
+    server.on(PostgresConfig::new(server.login()).limits(one_connection()), |bench| async move {
+        copies(&bench).await;
+        advisory_locks(&bench).await;
+        open_transaction(&bench).await;
+        own_deadline(&bench).await;
+    });
+    listens(server);
+    other_driver();
+}
+
+async fn copies(bench: &Bench) {
+    bench.run("create table lines (id integer, text text)").await;
+    let mut raw = bench.database().raw().await.unwrap();
+    let connection = connection_of(&mut raw).unwrap();
+    let mut copy = connection.copy_in("copy lines from stdin").await.unwrap();
+    copy.send(b"1\tone\n2\t").await.unwrap();
+    copy.send(b"two\n").await.unwrap();
+    assert_eq!(copy.finish().await.unwrap(), 2);
+    let mut copy = connection.copy_out("copy (select * from lines order by id) to stdout").await.unwrap();
+    let mut bytes = Vec::new();
+    while let Some(part) = copy.next().await.unwrap() {
+        bytes.extend(part);
+    }
+    drop(copy);
+    assert_eq!(bytes, b"1\tone\n2\ttwo\n");
+    raw.finish();
+    assert_eq!(bench.ask("select count(*)::text from lines").await, "2");
+}
+
+async fn advisory_locks(bench: &Bench) {
+    let mut raw = bench.database().raw().await.unwrap();
+    let lock = connection_of(&mut raw).unwrap().try_advisory_lock(42).await.unwrap();
+    assert!(lock.is_some());
+    drop(lock);
+    raw.finish();
+    assert_eq!(bench.ask("select count(*)::text from pg_locks where locktype = 'advisory'").await, "0");
+}
+
+/// A transaction that a program leaves open there is over with its use.
+async fn open_transaction(bench: &Bench) {
+    let mut raw = bench.database().raw().await.unwrap();
+    let connection = connection_of(&mut raw).unwrap();
+    connection.run_script("begin; delete from lines").await.unwrap();
+    raw.finish();
+    assert_eq!(bench.ask("select count(*)::text from lines").await, "2");
+}
+
+/// The deadline that a program gives the connection there is gone with its use.
+async fn own_deadline(bench: &Bench) {
+    let mut raw = bench.database().raw().await.unwrap();
+    connection_of(&mut raw).unwrap().set_call_deadline(Duration::from_millis(1));
+    raw.finish();
+    assert_eq!(bench.ask("select 'fine' from pg_sleep(0.05)").await, "fine");
+}
+
+/// The configuration of the application serves the client by itself too.
+fn listens(server: &Server) {
+    let config = PostgresConfig::new(server.login());
+    server.test(|bench| async move {
+        let database = client::Database::new(&bench.handle, Connecting, config.server().clone());
+        let mut subscription = database.subscribe(vec![Channel::new("orders").unwrap()]);
+        let first = soon(&bench.handle, "the channel", subscription.next()).await.unwrap();
+        assert!(matches!(first, Heard::Listening));
+        let transaction = bench.database().begin().await.unwrap();
+        crate::rattlevel_postgres::server::run(&transaction, "select pg_notify('orders', '7')").await;
+        transaction.commit().await.unwrap();
+        match soon(&bench.handle, "the notification", subscription.next()).await.unwrap() {
+            Heard::Notification(heard) => assert_eq!((heard.channel.as_str(), heard.payload.as_str()), ("orders", "7")),
+            Heard::Listening => panic!("it listens already"),
+        }
+    });
+}
+
+/// The connection of another driver is none of the client.
+fn other_driver() {
+    with_runtime(|handle| async move {
+        let settings = DatabaseSettings::new(ConnectionSettings::new(FakeDriver::new(Dialect::Postgres)));
+        let databases = Databases::open(&handle, &Output::new().logger().log(), settings).unwrap();
+        assert!(connection_of(&mut databases.database().raw().await.unwrap()).is_none());
+    });
+}
