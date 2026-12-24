@@ -206,9 +206,8 @@ routes.group(|site| {
 });
 ```
 
-- A missing `Sessions` is a fault of the start, and so is a missing `Guard` where a function takes the user. **A missing
-  `Csrf` is told by nobody**, since `rattlevel_auth` does not say at the start whether it is there. So put it before the
-  `Guard`, where that package wants it, and let it trust the `PageOrigins` whose pages may ask from another site.
+- A missing `Sessions` or `Csrf` is a fault of the start, and so is a missing `Guard` where a function takes the user.
+  Let the `Csrf` trust the `PageOrigins` whose pages may ask from another site.
 - The answer is the signature that the protocol wants, an HMAC-SHA256 over the id of the connection, the channel, and
   the member. So it is good for this page and this channel alone, and the server compares it in constant time.
 
