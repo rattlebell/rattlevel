@@ -5,17 +5,16 @@
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
 
 use beasync::sync::Mutex as AsyncMutex;
 use beasync::Handle;
 use rattlebell__pool_async::TakeError;
-use rattlebell__rattlevel_query::Dialect;
+use rattlebell__rattlevel_app::Stopwatch;
 
-use crate::caller::Caller;
+use crate::caller::{Caller, ConnectionFacts};
 use crate::driver::DriverError;
 use crate::error::DatabaseError;
-use crate::event::Hook;
+use crate::event::Listeners;
 use crate::loan::Loan;
 use crate::names::{ConnectionName, DefaultConnection};
 use crate::pool::Pool;
@@ -40,17 +39,14 @@ pub(crate) struct Registry {
     pub(crate) handle: Handle,
     pub(crate) default: Arc<Named>,
     others: Vec<Arc<Named>>,
-    pub(crate) hooks: Arc<Vec<Hook>>,
-    pub(crate) slow_after: Option<Duration>,
+    pub(crate) listeners: Arc<Listeners>,
     /// The commits, and the work behind them.
     pub(crate) tasks: Tasks,
 }
 
 /// A connection of the settings.
 pub(crate) struct Named {
-    pub(crate) name: &'static str,
-    pub(crate) dialect: Dialect,
-    pub(crate) deadline: Option<Duration>,
+    pub(crate) facts: ConnectionFacts,
     addresses: Arc<Addresses>,
     /// Where all calls run in the transaction of a test, that transaction.
     ground: Option<AsyncMutex<Ground>>,
@@ -73,7 +69,8 @@ struct Addresses {
 
 struct Reader {
     pool: Pool,
-    aside_until: Mutex<Option<Instant>>,
+    /// Runs since the reader could not be reached, where that was so once.
+    aside: Mutex<Option<Stopwatch>>,
 }
 
 impl Registry {
@@ -84,8 +81,7 @@ impl Registry {
             handle: handle.clone(),
             default: open((DefaultConnection::TEXT, settings.default)),
             others: settings.others.into_iter().map(open).collect(),
-            hooks: Arc::new(settings.hooks),
-            slow_after: settings.slow_after,
+            listeners: Arc::new(settings.listeners),
             tasks: Tasks::new(handle),
         }
     }
@@ -97,8 +93,7 @@ impl Registry {
             handle: self.handle.clone(),
             default: Arc::new(self.default.on_test_ground()),
             others: self.others.iter().map(|named| Arc::new(named.on_test_ground())).collect(),
-            hooks: self.hooks.clone(),
-            slow_after: self.slow_after,
+            listeners: self.listeners.clone(),
             tasks: self.tasks.clone(),
         }
     }
@@ -108,7 +103,7 @@ impl Registry {
     }
 
     pub(crate) fn named(&self, name: &str) -> Option<&Arc<Named>> {
-        self.connections().into_iter().find(|named| named.name == name)
+        self.connections().into_iter().find(|named| named.facts.name == name)
     }
 
     /// Why an address gives no connection, for each that gives none.
@@ -128,6 +123,8 @@ impl Registry {
         for named in self.connections() {
             named.close().await;
         }
+        // A pool waits for the connection of a transaction that is still open, and that one may commit then.
+        self.tasks.wait().await;
     }
 }
 
@@ -137,38 +134,28 @@ impl Named {
         let limits = settings.limits;
         let readers = settings.readers.into_iter().map(|driver| Reader {
             pool: Pool::new(handle, driver, limits),
-            aside_until: Mutex::new(None),
+            aside: Mutex::new(None),
         });
         let addresses = Addresses {
             readers: readers.collect(),
             reads: AtomicUsize::new(0),
             writer: Pool::new(handle, settings.writer.clone(), limits),
         };
-        Named {
-            name,
-            dialect: settings.writer.dialect(),
-            deadline: settings.deadline,
-            addresses: Arc::new(addresses),
-            ground: None,
-        }
+        let facts = ConnectionFacts { name, dialect: settings.writer.dialect(), deadline: settings.deadline };
+        Named { facts, addresses: Arc::new(addresses), ground: None }
     }
 
     #[unconfined]
     fn on_test_ground(&self) -> Named {
-        Named {
-            name: self.name,
-            dialect: self.dialect,
-            deadline: self.deadline,
-            addresses: self.addresses.clone(),
-            ground: Some(AsyncMutex::new(Ground::Due)),
-        }
+        let ground = Some(AsyncMutex::new(Ground::Due));
+        Named { facts: self.facts, addresses: self.addresses.clone(), ground }
     }
 
     /// Lends a connection of an address for the access.
     #[unconfined]
-    pub(crate) async fn take(&self, access: Access) -> Result<Loan, DatabaseError> {
+    pub(crate) async fn take(&self, access: Access, caller: &Caller) -> Result<Loan, DatabaseError> {
         let taken = match access {
-            Access::Read => self.addresses.take_reader().await,
+            Access::Read => self.addresses.take_reader(caller).await,
             Access::Write => self.addresses.writer.take().await,
         };
         taken.map_err(|cause| self.without_connection(cause))
@@ -186,7 +173,7 @@ impl Named {
             Ground::Begun(session) => return Ok(Some(session.clone())),
             Ground::Closed => return Err(DatabaseError::Ended),
         }
-        let session = Session::begin_test(self.take(Access::Write).await?, caller).await?;
+        let session = Session::begin_test(self.take(Access::Write, caller).await?, caller).await?;
         *ground = Ground::Begun(session.clone());
         Ok(Some(session))
     }
@@ -218,7 +205,7 @@ impl Named {
     }
 
     fn without_connection(&self, cause: TakeError<DriverError>) -> DatabaseError {
-        DatabaseError::NoConnection { connection: self.name, cause }
+        DatabaseError::NoConnection { connection: self.facts.name, cause }
     }
 }
 
@@ -231,15 +218,20 @@ impl Addresses {
     /// A connection of the reader whose turn it is, or of the next one where that cannot be reached. The writer answers
     /// where none can.
     #[unconfined]
-    async fn take_reader(&self) -> Result<Loan, TakeError<DriverError>> {
+    async fn take_reader(&self, caller: &Caller) -> Result<Loan, TakeError<DriverError>> {
         let count = self.readers.len();
         let first = self.reads.fetch_add(1, Ordering::Relaxed).checked_rem(count).unwrap_or(0);
-        for reader in self.readers.iter().cycle().skip(first).take(count) {
+        for (number, reader) in (1u64..).zip(&self.readers).cycle().skip(first).take(count) {
             if reader.is_aside() {
                 continue;
             }
             match reader.pool.take().await {
-                Err(TakeError::Open(_)) => reader.leave_aside(),
+                Err(TakeError::Open(error)) => {
+                    // Many calls can wait for it at the same time, of which one tells.
+                    if reader.leave_aside() {
+                        caller.warn_of_reader(number, &error);
+                    }
+                }
                 taken => return taken,
             }
         }
@@ -250,13 +242,23 @@ impl Addresses {
 impl Reader {
     #[unconfined]
     fn is_aside(&self) -> bool {
-        self.aside_until.lock().is_ok_and(|until| until.is_some_and(|until| Instant::now() < until))
+        self.aside.lock().is_ok_and(|aside| is_fresh(*aside))
     }
 
+    /// Has the reader passed over for a while, and gives whether it was not so yet.
     #[unconfined]
-    fn leave_aside(&self) {
-        if let Ok(mut until) = self.aside_until.lock() {
-            *until = Instant::now().checked_add(Duration::from_secs(ASIDE_SECS));
-        }
+    fn leave_aside(&self) -> bool {
+        let Ok(mut aside) = self.aside.lock() else {
+            return false;
+        };
+        let is_new = !is_fresh(*aside);
+        *aside = Some(Stopwatch::start());
+        is_new
     }
+}
+
+/// Whether the reader is still to be passed over.
+#[unconfined]
+fn is_fresh(aside: Option<Stopwatch>) -> bool {
+    aside.is_some_and(|aside| aside.elapsed().as_secs() < ASIDE_SECS)
 }

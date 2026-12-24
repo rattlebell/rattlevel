@@ -3,15 +3,17 @@
 //! The connections to one address, of which each caller gets one that stood a moment ago.
 
 use std::ops::DerefMut;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use beasync::time::timeout;
 use beasync::Handle;
 use rattlebell__pool_async::{self as pool_async, ConnectionLifecycle, Limits, TakeError};
+use rattlebell__rattlevel_app::Stopwatch;
 use rattlebell__rattlevel_http::BoxedIn;
 
-use crate::driver::{Driver, DriverError};
+use crate::driver::{Driver, DriverError, FailureKind};
 use crate::loan::{Kept, Lent, Loan};
 
 /// After how long an idle connection is asked whether it still stands, before it is lent.
@@ -26,19 +28,33 @@ pub(crate) struct Pool {
     handle: Handle,
     wait: Duration,
     lending: Arc<dyn Lending>,
+    questions: Questions,
 }
 
 impl Pool {
     #[unconfined]
     pub(crate) fn new(handle: &Handle, driver: Arc<dyn Driver>, limits: Limits) -> Pool {
-        let lending = pool_async::Pool::new(handle, limits, Lifecycle { driver });
-        Pool { handle: handle.clone(), wait: limits.wait, lending: Arc::new(lending) }
+        let questions = Questions { open: Arc::new(AtomicUsize::new(0)) };
+        // The wait is held here, where it can tell a server that does not answer from one that is busy.
+        let limits_beneath = Limits { wait: Duration::MAX, ..limits };
+        let lifecycle = Lifecycle { driver, questions: questions.clone() };
+        let lending = Arc::new(pool_async::Pool::new(handle, limits_beneath, lifecycle));
+        Pool { handle: handle.clone(), wait: limits.wait, lending, questions }
     }
 
     /// Lends a connection.
     #[unconfined]
     pub(crate) async fn take(&self) -> Result<Loan, TakeError<DriverError>> {
-        let lent = timeout(&self.handle, self.wait, self.take_standing()).await.unwrap_or(Err(TakeError::TimedOut))?;
+        let mut taking: BoxedIn<'_, Result<Lent, TakeError<DriverError>>> = Box::pin(self.take_standing());
+        let lent = match timeout(&self.handle, self.wait, &mut taking).await {
+            Ok(lent) => lent?,
+            // While `taking` still stands, since its drop takes its own question back.
+            Err(_) if self.questions.is_any_open() => {
+                let silence = DriverError::new(FailureKind::Unreachable);
+                return Err(TakeError::Open(silence.with_detail("the server did not answer in time")));
+            }
+            Err(_) => return Err(TakeError::TimedOut),
+        };
         Ok(Loan::new(&self.handle, lent))
     }
 
@@ -55,7 +71,7 @@ impl Pool {
             let kept = DerefMut::deref_mut(&mut *lent);
             // So the pool closes one whose check fails or is cut.
             kept.is_clean = false;
-            if kept.idle_since.elapsed().as_secs() < CHECK_AFTER_SECS || self.stands(kept).await {
+            if kept.idle.elapsed().as_secs() < CHECK_AFTER_SECS || self.stands(kept).await {
                 return Ok(lent);
             }
         }
@@ -63,8 +79,38 @@ impl Pool {
 
     #[unconfined]
     async fn stands(&self, kept: &mut Kept) -> bool {
+        let _question = self.questions.ask();
         let wait = Duration::from_secs(CHECK_WAIT_SECS);
         matches!(timeout(&self.handle, wait, kept.connection.check()).await, Ok(Ok(())))
+    }
+}
+
+/// What the callers of a pool wait for an answer of the server to: that a connection opens, or that one still stands.
+/// A clone counts the same ones.
+#[derive(Clone)]
+struct Questions {
+    open: Arc<AtomicUsize>,
+}
+
+impl Questions {
+    /// Counts a question until the drop.
+    fn ask(&self) -> Question {
+        self.open.fetch_add(1, Ordering::Relaxed);
+        Question { questions: self.clone() }
+    }
+
+    fn is_any_open(&self) -> bool {
+        self.open.load(Ordering::Relaxed) > 0
+    }
+}
+
+struct Question {
+    questions: Questions,
+}
+
+impl Drop for Question {
+    fn drop(&mut self) {
+        self.questions.open.fetch_sub(1, Ordering::Relaxed);
     }
 }
 
@@ -95,6 +141,7 @@ impl Lending for pool_async::Pool<Lifecycle> {
 
 struct Lifecycle {
     driver: Arc<dyn Driver>,
+    questions: Questions,
 }
 
 impl ConnectionLifecycle for Lifecycle {
@@ -103,7 +150,8 @@ impl ConnectionLifecycle for Lifecycle {
 
     #[unconfined]
     async fn open(&self) -> Result<Kept, DriverError> {
-        Ok(Kept { connection: self.driver.connect().await?, is_clean: true, idle_since: Instant::now() })
+        let _question = self.questions.ask();
+        Ok(Kept { connection: self.driver.connect().await?, is_clean: true, idle: Stopwatch::start() })
     }
 
     #[unconfined]
