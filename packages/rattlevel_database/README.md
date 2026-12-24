@@ -591,6 +591,9 @@ let numbers = (comments.count(), comments.aggregate(Comment::votes().sum()));
 let posts = Post::query().with(numbers).all(&database).await?;
 ```
 
+A number is over all related rows, also for `has_one`, which gives one of them. So one over a relationship with a
+`limit` is an error.
+
 **A condition over related rows.** `exists()` goes into `filter`, and `!`, `&`, and `|` join it with any other:
 
 ```rust
@@ -628,6 +631,7 @@ Post::tags().attach_with(&database, &post, [(news, PostTag::position().set(1))])
 ```rust
 kinds! {
     /// What a comment can stand under.
+    #[derive(Debug)]
     pub enum Subject by SubjectKind {
         Post(Post) = "post",
         Video(Video) = "video",
@@ -1013,10 +1017,13 @@ shows the text of their `Display`.
 
 Of the models, `Encrypted` has no comparison, since two texts of one value differ, and its `Debug` shows nothing of it.
 `Carried` holds values of any type, so it has neither a comparison nor a `Debug`. A `ModelQuery` is a statement under
-construction, an `Edit` is a row under change, and a `Found` is an argument of a handler, so they are no values and have
-neither. `NotDeleted` only names a scope and has no value. Neither have the four types that a model written by hand
-names: a `ScopeEntry` holds a function, `Stamps` hold expressions, which have no comparison, a `KeyOrigin` can hold a
-`Value`, whose comparison is only loose, and the key of a row, and a `Moment` holds the random bytes of a key.
+construction, an `Edit` is a row under change, and a `Found` or a `FoundIn` is an argument of a handler, so they are no
+values and have neither. The same holds for what a relationship is made of: `Relation` and `BelongsToKind`, the marks
+`Many`, `One`, `Owner`, `Required`, and `Linked`, `Through`, `NumberOf`, `Condition`, `KnownOrNot`, and the `Ahead` of a
+query that loads. An enum of `kinds!` has what the application derives for it. `NotDeleted` only names a scope and has
+no value. Neither have the four types that a model written by hand names: a `ScopeEntry` holds a function, `Stamps`
+hold expressions, which have no comparison, a `KeyOrigin` can hold a `Value`, whose comparison is only loose, and the
+key of a row, and a `Moment` holds the random bytes of a key.
 
 ## Not here
 
