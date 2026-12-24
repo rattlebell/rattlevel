@@ -1,0 +1,231 @@
+#![dialect(Rust)]
+
+//! What a request leaves for the page that the browser shows next: the flash data, and of a form that was refused its
+//! errors and what the visitor had filled in.
+//!
+//! It stands in the session under a name of its own, for each page apart, so that a request which the browser sends
+//! beside the one for the page takes nothing of it away.
+
+use std::lang::rust::native::{BTreeMap, Eq, PartialEq};
+use std::time::Duration;
+
+use rattlebell__rattlevel_app::Log;
+use rattlebell__rattlevel_http::rattlebell__json::{parse, Object};
+use rattlebell__rattlevel_http::{
+    FieldErrors, Flash, InputErrors, IntoResponse, Method, Origin, Redirect, Request, RequestParts, Response, Result,
+};
+use rattlebell__serialize::{Deserialize, Serialize};
+
+use crate::clock::UnixMillis;
+use crate::session::{Session, SessionFault};
+use crate::session_keys;
+
+/// How long it waits for its page: far longer than a browser takes to follow a redirect, and too short for a page that
+/// the visitor comes back to later.
+const WAIT_SECONDS: u64 = 5 * 60;
+
+/// The name of what the visitor had filled in among the flash data.
+const OLD_INPUT: &str = "old_input";
+
+session_keys! {
+    LeftForPages: Vec<Left> = "_left";
+}
+
+/// What requests left for one page.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct Left {
+    /// The path and the query of the page, or `None` for the next one, whichever that is.
+    page: Option<String>,
+    ends_at: UnixMillis,
+    content: Content,
+}
+
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+struct Content {
+    /// The flash data by their names, each as a text of JSON.
+    flash: BTreeMap<String, String>,
+    /// The texts of what is wrong by the path of their field.
+    errors: BTreeMap<String, Vec<String>>,
+    /// What stood in the form by the path of its field.
+    old_input: BTreeMap<String, String>,
+}
+
+impl Content {
+    fn of_flash(flash: &Flash) -> Content {
+        let flash = flash.values().iter().map(|(name, value)| (name.to_string(), value.to_string())).collect();
+        Content { flash, ..Content::default() }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.flash.is_empty() && self.errors.is_empty()
+    }
+
+    /// The same with what came later: a value in the place of the one of its name, and the last form in the place of
+    /// the one before.
+    fn followed_by(mut self, later: Content) -> Content {
+        self.flash.extend(later.flash);
+        if !later.errors.is_empty() {
+            (self.errors, self.old_input) = (later.errors, later.old_input);
+        }
+        self
+    }
+
+    fn to_errors(&self) -> FieldErrors {
+        let texts = self.errors.iter().flat_map(|(field, texts)| texts.iter().map(move |text| (field, text)));
+        texts.fold(FieldErrors::new(), |errors, (field, text)| errors.with(field, text))
+    }
+
+    fn to_flash(&self) -> Result<Flash> {
+        let mut values = Object::new();
+        for (name, json) in &self.flash {
+            values.insert(name.clone(), parse(json)?);
+        }
+        let flash = Flash::from(values);
+        if self.old_input.is_empty() {
+            return Ok(flash);
+        }
+        flash.with(OLD_INPUT, &self.old_input)
+    }
+}
+
+/// A request behind `Sessions`, as far as it takes something for its page or leaves something for the next one.
+pub(crate) struct Visit {
+    session: Session,
+    /// What earlier requests left for the page of this one.
+    brought: Content,
+    /// The page with the form that the visitor sent, where a redirect can lead back to it.
+    form: Option<String>,
+    /// When the request came.
+    now: UnixMillis,
+}
+
+impl Visit {
+    /// Hands the request what earlier ones left for the page that it asks for.
+    #[unconfined]
+    pub(crate) fn begin(request: &mut Request, session: Session, now: UnixMillis) -> Result<Visit> {
+        let (page, is_get) = (request.path_and_query(), *request.method() == Method::Get);
+        if request.wants_json() {
+            return Ok(Visit { session, brought: Content::default(), form: None, now });
+        }
+        let brought = if is_get { take_for(&session, &page, now)? } else { Content::default() };
+        if !brought.is_empty() {
+            let (errors, flash) = (brought.to_errors(), brought.to_flash()?);
+            request.extensions_mut().insert(errors);
+            request.extensions_mut().insert(flash);
+        }
+        // A form that a `GET` sends to its own page would lead back to itself without an end, and a request that came
+        // late leaves nothing behind.
+        let form = page_before(request).filter(|form| !(is_get && *form == page));
+        let form = if session.came_late()? { None } else { form };
+        Ok(Visit { session, brought, form, now })
+    }
+
+    /// Leaves for the next page what the request flashed. The answer to a form that was refused becomes the way back to
+    /// that form, which finds its errors there.
+    #[unconfined]
+    pub(crate) fn finish(self, response: Response, log: &Log) -> Result<Response> {
+        let flashed = Content::of_flash(&self.session.take_flash()?);
+        // What came with a session that the request has ended goes with it.
+        let brought = if self.session.is_emptied()? { Content::default() } else { self.brought.clone() };
+        let refused = response.extensions().get::<InputErrors>().cloned();
+        if let (Some(form), Some(refused)) = (&self.form, refused) {
+            let content = brought.followed_by(Content {
+                errors: refused.texts().iter().map(|(field, texts)| (field.to_string(), texts.to_vec())).collect(),
+                old_input: refused.old_input().iter().cloned().collect(),
+                ..flashed
+            });
+            let without_input = Content { old_input: BTreeMap::new(), ..content.clone() };
+            for content in [content, without_input] {
+                if self.leave(Some(form.clone()), content)? {
+                    return way_back(form, &response);
+                }
+            }
+            log.warn("the session has no room for the errors of a form, so its answer is no redirect to the form");
+            return Ok(response);
+        }
+        // A page that only sends the browser on has shown nothing.
+        let (content, page) = match target_of(&response) {
+            Some(target) => (brought.followed_by(flashed), own_page_of(target)),
+            None => (flashed, None),
+        };
+        if !content.is_empty() && !self.leave(page, content)? {
+            log.warn("the session has no room for the flash data of a request, so they are dropped");
+        }
+        Ok(response)
+    }
+
+    /// Leaves the content for the page. `false` says that the session has no room for it.
+    #[unconfined]
+    fn leave(&self, page: Option<String>, content: Content) -> Result<bool> {
+        let (now, ends_at) = (self.now, self.now.after(Duration::from_secs(WAIT_SECONDS)));
+        let left = Left { page, ends_at, content };
+        let done = self.session.update_or_forget(LeftForPages, move |before| {
+            let waiting = before.unwrap_or_default().into_iter().filter(|other| other.ends_at > now);
+            let (same, mut all): (Vec<Left>, Vec<Left>) = waiting.partition(|other| other.page == left.page);
+            all.push(Left { content: join(same).followed_by(left.content.clone()), ..left.clone() });
+            Some(all)
+        });
+        match done {
+            Ok(()) => Ok(true),
+            Err(SessionFault::TooLarge { .. }) => Ok(false),
+            Err(fault) => Err(fault.into()),
+        }
+    }
+}
+
+/// Takes what waits for the page out of the session. What another request leaves in the meantime stays there.
+#[unconfined]
+fn take_for(session: &Session, page: &str, now: UnixMillis) -> Result<Content> {
+    let all = session.get(LeftForPages).unwrap_or_default();
+    let is_wanted = |left: &Left| left.ends_at > now && left.page.as_deref().is_none_or(|wanted| wanted == page);
+    let wanted: Vec<Left> = all.into_iter().filter(is_wanted).collect();
+    if !wanted.is_empty() {
+        let taken = wanted.clone();
+        session.update_or_forget(LeftForPages, move |before| {
+            let rest = before.unwrap_or_default().into_iter().filter(|left| !taken.contains(left));
+            Some(rest.collect::<Vec<Left>>()).filter(|rest| !rest.is_empty())
+        })?;
+    }
+    Ok(join(wanted))
+}
+
+fn join(all: Vec<Left>) -> Content {
+    all.into_iter().fold(Content::default(), |content, left| content.followed_by(left.content))
+}
+
+/// The redirect to the form in the place of the response, whose cookies it keeps.
+fn way_back(form: &str, response: &Response) -> Result<Response> {
+    let mut redirect = Redirect::to(form)?.into_response();
+    for cookie in response.headers().all("set-cookie") {
+        redirect.headers_mut().append("set-cookie", cookie)?;
+    }
+    Ok(redirect)
+}
+
+/// The page of this site from which the browser sent the request, as its path and its query.
+fn page_before(request: &RequestParts) -> Option<String> {
+    let (scheme, rest) = request.headers().text("referer")?.split_once("://")?;
+    let (site, path) = rest.split_once('/')?;
+    let origin: Origin = [scheme, "://", site].concat().parse().ok()?;
+    if !origin.is_site_of(request) {
+        return None;
+    }
+    let page = ["/", path].concat();
+    Redirect::to(&page).ok().map(|_| page)
+}
+
+/// Where the response sends the browser, by a redirect or by what `HandleInertia` of `rattlevel_view` makes of one.
+fn target_of(response: &Response) -> Option<&str> {
+    let headers = response.headers();
+    match response.status().code() {
+        301 | 302 | 303 | 307 | 308 => headers.text("location"),
+        409 => headers.text("x-inertia-location").or(headers.text("x-inertia-redirect")),
+        _ => None,
+    }
+}
+
+/// The path and the query of a target on this site, or `None` for a URL, after which the next page is the right one.
+fn own_page_of(target: &str) -> Option<String> {
+    let page = target.split('#').next()?;
+    (page.starts_with('/') && !page.starts_with("//")).then(|| page.to_string())
+}

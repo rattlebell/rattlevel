@@ -14,7 +14,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
 use rattlebell__cookie::SetCookie;
-use rattlebell__rattlevel_http::{Extract, Request, Result, RouteFacts};
+use rattlebell__rattlevel_http::{Extract, Flash, Request, Result, RouteFacts};
 use rattlebell__serialize::{json, Deserialize, Serialize};
 
 use crate::clock::UnixMillis;
@@ -184,15 +184,66 @@ impl Session {
         _key: K,
         change: impl Fn(Option<K::Value>) -> K::Value + Send + Sync + 'static,
     ) -> Result<(), SessionFault> {
-        let rewrite: Rewrite = Arc::new(move |json| write_value(&change(json.and_then(read_value::<K>))));
+        self.rewrite(K::NAME, Arc::new(move |json| write_value(&change(json.and_then(read_value::<K>))).map(Some)))
+    }
+
+    /// The same for a value that is to go where `change` gives none.
+    #[unconfined]
+    pub(crate) fn update_or_forget<K: SessionKey + 'static>(
+        &self,
+        _key: K,
+        change: impl Fn(Option<K::Value>) -> Option<K::Value> + Send + Sync + 'static,
+    ) -> Result<(), SessionFault> {
+        let rewrite: Rewrite =
+            Arc::new(move |json| change(json.and_then(read_value::<K>)).as_ref().map(write_value).transpose());
+        self.rewrite(K::NAME, rewrite)
+    }
+
+    #[unconfined]
+    fn rewrite(&self, name: &'static str, rewrite: Rewrite) -> Result<(), SessionFault> {
         loop {
             // The lock is open while the function runs, since it may use this session itself.
-            let before = self.json_of(K::NAME);
+            let before = self.json_of(name);
             let json = rewrite(before.as_deref())?;
-            if self.open_state()?.draft.update(K::NAME, before.as_deref(), json, &rewrite)? {
+            if self.open_state()?.draft.update(name, before.as_deref(), json, &rewrite)? {
                 return Ok(());
             }
         }
+    }
+
+    /// Leaves the value for the page that the browser shows next, which takes it as a `Flash`:
+    ///
+    /// ```
+    /// async fn rename(session: Session, Form(form): Form<Rename>) -> Result<Redirect> {
+    ///     session.flash("status", &"Saved.")?;
+    ///     Ok(Redirect::to("/account")?)
+    /// }
+    ///
+    /// async fn show_account(flash: Flash) -> Result<Html<String>> {
+    ///     write_account(flash.get("status"))
+    /// }
+    /// ```
+    ///
+    /// Where the answer is a redirect to a page of this site, that page gets it and no other, also over one redirect
+    /// more. After any other answer it is the next page, whichever that is. It is over once the page has it, and after
+    /// five minutes. A value for which the session has no room is dropped, and the log warns.
+    #[unconfined]
+    pub fn flash<T: Serialize>(&self, name: &str, value: &T) -> Result<()> {
+        let mut state = self.open_state()?;
+        state.draft.flash = state.draft.flash.clone().with(name, value)?;
+        Ok(())
+    }
+
+    /// Takes what the request has flashed so far.
+    #[unconfined]
+    pub(crate) fn take_flash(&self) -> Result<Flash, SessionFault> {
+        Ok(std::mem::take(&mut self.open_state()?.draft.flash))
+    }
+
+    /// Whether the request has ended the session that it brought, or goes on without it.
+    #[unconfined]
+    pub(crate) fn is_emptied(&self) -> Result<bool, SessionFault> {
+        self.open_state().map(|state| state.draft.is_emptied())
     }
 
     /// Gives the session a new id and keeps the rest, so that whoever knew the one before has nothing. Call it where a
