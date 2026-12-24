@@ -1,11 +1,15 @@
 import assert from 'node:assert/strict';
-import { spawnSync } from 'node:child_process';
-import { join } from 'node:path';
 import { describe, it } from 'node:test';
 
-import { withTestRepository, writeTestFiles } from './release/test-repository.mjs';
+import { withTestScript } from './release/test-repository.mjs';
 
-const checkModulesPath = join(import.meta.dirname, 'check-modules.mjs');
+const checkModules = (files, scriptArguments) =>
+  withTestScript(
+    files,
+    [process.execPath, 'scripts/check-modules.mjs', ...scriptArguments],
+    {},
+    ({ waitForExit }) => waitForExit(),
+  );
 
 // The path of a file of the package hex, as the check names it.
 const inSource = (path) => `packages/hex/src/${path}`;
@@ -16,22 +20,12 @@ const itJudges = (name, files, faultLines) =>
 {
   it(name, async () =>
   {
-    await withTestRepository(async (repositoryFolder) =>
-    {
-      const sourceFiles = Object.entries(files).map(([path, text]) => [inSource(path), text]);
+    const sourceFiles = Object.entries(files).map(([path, text]) => [inSource(path), text]);
 
-      await writeTestFiles(repositoryFolder, Object.fromEntries(sourceFiles));
-
-      const run = spawnSync(process.execPath, [checkModulesPath, repositoryFolder], { encoding: 'utf8' });
-
-      assert.deepEqual(
-        { status: run.status, stdout: run.stdout, stderr: run.stderr },
-        {
-          status: faultLines.length > 0 ? 1 : 0,
-          stdout: '',
-          stderr: faultLines.map((line) => `${line}\n`).join(''),
-        },
-      );
+    assert.deepEqual(await checkModules(Object.fromEntries(sourceFiles), ['.']), {
+      status: faultLines.length > 0 ? 1 : 0,
+      stdout: '',
+      stderr: faultLines.map((line) => `${line}\n`).join(''),
     });
   });
 };
@@ -47,12 +41,12 @@ const throughListerFault = (path, named) =>
 
 describe('check-modules.mjs', () =>
 {
-  it('refuses a call without the root of the checkout', () =>
+  it('refuses a call without the root of the checkout', async () =>
   {
-    const run = spawnSync(process.execPath, [checkModulesPath], { encoding: 'utf8' });
+    const { status, stdout, stderr } = await checkModules({}, []);
 
-    assert.deepEqual({ status: run.status, stdout: run.stdout }, { status: 1, stdout: '' });
-    assert.match(run.stderr, /check-modules\.mjs: usage: node scripts\/check-modules\.mjs <root>/u);
+    assert.deepEqual({ status, stdout }, { status: 1, stdout: '' });
+    assert.match(stderr, /check-modules\.mjs: usage: node scripts\/check-modules\.mjs <root>/u);
   });
 
   itJudges(

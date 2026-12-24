@@ -134,6 +134,11 @@ CI holds every package, the tests of each package, and each example to `bell che
 "Checking it on your machine" in the README says how to run it, and the doc of `tests/src/main.rt` what the check of one
 package at a time asks of the test program.
 
+**Differs:** CI runs the parts of `scripts/check-verified-build.sh`, a package or an example each, in jobs side by side,
+since a framework has more of them than one job can prove in the time between two merges. A new folder under `packages/`
+or `examples/` joins by itself. The check to wait for is `verified-build`, which passes once every part did. The
+comments of `.github/workflows/ci.yml` say how the parts share the jobs, and what a run takes from the cache.
+
 A library that is accepted can still leave each program that uses it without a verdict, since the build follows a
 program into every function it can reach. So a new form counts as accepted only once a program that calls it is.
 

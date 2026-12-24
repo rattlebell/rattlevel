@@ -2,9 +2,23 @@
 # The verified build of every package, of the tests of each package, and of each example: bell check in the image
 # rattlebell.com checks a published version in, with the bell and the Bazel of that image and the toolchain each
 # program pins. The checkout is mounted read-only: the build runs on a copy inside the container, with each
-# rattlebell.lock as it stands. The arguments go to each bell check. Once the installs are through, the exit status is
-# the one of the first bell check that fails, which https://rattlebell.com/docs/checking explains under "Exit status",
-# or 0.
+# rattlebell.lock as it stands.
+#
+#   scripts/check-verified-build.sh [<part>...] [<argument of bell check>...]
+#   scripts/check-verified-build.sh jobs <limit>
+#
+# A part is a folder of the checkout: packages/<name> stands for the tests of that package, whose check holds the
+# package too, and examples/<name> for that example. Without a part, all of them are checked. Each part gets its
+# verdict, also after one that failed. The exit status is the one of the first bell check that fails, which
+# https://rattlebell.com/docs/checking explains under "Exit status", or 0; an install that fails ends its program and
+# counts the same.
+#
+# jobs prints the parts, dealt out in turn to at most <limit> lines, for CI to make a job of each line. The first line
+# starts with a package: its test program links every package, so the cache of CI, which the first job writes, holds the
+# proofs of them all.
+#
+# BAZEL_DISK_CACHE names a folder in which Bazel keeps the result of each step that passed, under the hash of all the
+# step read, and looks for it before it runs one. The folder is given to the user of the image.
 #
 # The test program is checked a package at a time, each time without the lines of its main.rt that name another package,
 # since the proofs of all its tests at once outgrow the 16 GB of memory a runner of CI has.
@@ -16,35 +30,90 @@ set -eu
 # newer tag of the image, and read "The verified build" in CONTRIBUTING.md again with the bell that tag brings.
 checker_image="ghcr.io/rattlebell/checker@sha256:9f3c6e2e066d06b8dfd6108c7b5e5af178d397ad81385ded93b2f3f54484b47c"
 
+# Docker takes a relative path for the name of a volume, so the folder of the cache goes there with that of the caller.
+cache_folder=${BAZEL_DISK_CACHE:-}
+[[ -z $cache_folder || $cache_folder == /* ]] || cache_folder=$PWD/$cache_folder
+
 cd -- "$root"
 
-# Each program has a container of its own, which takes its build with it. One fills about 15 GB with the proof kit, and
-# in one container each example would add 7 GB.
-for program in tests examples/*/; do
+shopt -s nullglob
+parts=(packages/*/ examples/*/)
+[ "${#parts[@]}" -gt 0 ] || fail "the checkout holds no package and no example"
+parts=("${parts[@]%/}")
+
+if [ "${1:-}" = jobs ]; then
+  [[ $# -eq 2 && $2 =~ ^[1-9][0-9]*$ ]] || fail "usage: scripts/check-verified-build.sh jobs <limit>"
+  printf '%s\n' "${parts[@]}" | awk -v limit="$2" '
+    { job = (NR - 1) % limit; jobs[job] = NR > limit ? jobs[job] " " $0 : $0 }
+    END { for (job = 0; job in jobs; job++) print jobs[job] }
+  '
+  exit
+fi
+
+asked=()
+while [[ ${1:-} == packages/* || ${1:-} == examples/* ]]; do
+  printf '%s\n' "${parts[@]}" | grep -Fx -- "${1%/}" >/dev/null ||
+    fail "$1 is no package and no example of the checkout"
+  asked+=("${1%/}")
+  shift
+done
+[ "${#asked[@]}" -eq 0 ] || parts=("${asked[@]}")
+
+cache_mount=()
+if [ -n "$cache_folder" ]; then
+  cache_mount=(--volume "$cache_folder:/bazel-disk-cache")
+  docker run --rm --platform linux/amd64 --user root "${cache_mount[@]}" --entrypoint chown "$checker_image" \
+    -R checker /bazel-disk-cache
+fi
+
+status=0
+
+# Checks the parts of one program, whose names are the second argument, in a container of its own, which takes its build
+# with it. One fills about 15 GB with the proof kit, and in one container each example would add 7 GB.
+check_program() {
+  program=$1
+  program_parts=$2
+  shift 2
   # TINI_KILL_PROCESS_GROUP makes the init of --init pass Ctrl-C on to bell below the shell, so it still reports what it
   # decided.
   docker run --rm --init --platform linux/amd64 --user checker --env HOME=/home/checker \
-    --env TINI_KILL_PROCESS_GROUP=1 --env PROGRAM="$program" --volume "$root:/checkout:ro" --workdir /home/checker \
+    --env TINI_KILL_PROCESS_GROUP=1 --env PROGRAM="$program" --env PARTS="$program_parts" \
+    --volume "$root:/checkout:ro" ${cache_mount[@]+"${cache_mount[@]}"} --workdir /home/checker \
     --entrypoint sh "$checker_image" -euc '
       mkdir project
       # With no condition, so a checkout the container cannot read fails here in place of passing with nothing checked.
       cp -R /checkout/tests /checkout/packages /checkout/examples project/
       # Without what an earlier build on the machine left behind, the copy starts as a fresh checkout does.
       find project -name .rattlebell -prune -exec rm -rf {} +
+      # bell hands Bazel no cache, and Bazel reads this file beside what bell hands it.
+      [ ! -d /bazel-disk-cache ] || echo "common --disk_cache=/bazel-disk-cache" >"$HOME/.bazelrc"
       cd "project/$PROGRAM"
       bell toolchain install --proof-kit --frozen-lockfile
       bell install --frozen-lockfile
-      if [ "$PROGRAM" != tests ]; then
-        exec bell check "$@"
-      fi
-      mv src/main.rt ../main.rt
-      for package in ../packages/*/; do
-        echo "The tests of $(basename "$package"):"
-        cp ../main.rt src/main.rt
-        for other in ../packages/*/; do
-          [ "$other" = "$package" ] || sed -i "/\b$(basename "$other")\b/d" src/main.rt
-        done
-        bell check "$@"
+      [ "$PROGRAM" != tests ] || cp src/main.rt "$HOME/main.rt"
+      status=0
+      for part in $PARTS; do
+        echo "$part:"
+        if [ "$PROGRAM" = tests ]; then
+          for other in ../packages/*/; do
+            [ "$other" = "../$part/" ] || basename "$other"
+          done >"$HOME/others"
+          grep -vwFf "$HOME/others" "$HOME/main.rt" >src/main.rt
+        fi
+        bell check "$@" || {
+          status=$((status ? status : $?))
+          echo "$part: the verified build failed" >&2
+        }
       done
-    ' sh "$@"
+      exit "$status"
+    ' sh "$@" || status=$((status ? status : $?))
+}
+
+# Ctrl-C ends the program that runs, and without this the next one would start.
+trap 'exit 130' INT
+packages=$(printf '%s\n' "${parts[@]}" | grep '^packages/' || true)
+[ -z "$packages" ] || check_program tests "$packages" "$@"
+for example in $(printf '%s\n' "${parts[@]}" | grep '^examples/'); do
+  check_program "$example" "$example" "$@"
 done
+exit "$status"
