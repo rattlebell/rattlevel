@@ -46,6 +46,8 @@ pub(crate) enum Stored {
     /// The session goes on in the record of that id. Whoever comes with the id of this one learns that alone and gets
     /// nothing of the session, since a new id is there to shake off whoever knew the one before.
     Moved(RecordId),
+    /// Another session came in its place, in the record of that id: that of a sign in, or one that began after an end.
+    Replaced(RecordId),
 }
 
 /// A session, beside its id.
@@ -57,9 +59,10 @@ pub(crate) struct StoredSession {
 }
 
 impl Stored {
-    fn moved_to(&self) -> Option<RecordId> {
+    /// The id of the record that a mark names.
+    fn next(&self) -> Option<RecordId> {
         match self {
-            Stored::Moved(next) => Some(*next),
+            Stored::Moved(next) | Stored::Replaced(next) => Some(*next),
             Stored::Session(_) => None,
         }
     }
@@ -68,7 +71,7 @@ impl Stored {
     fn values(&self) -> SessionValues {
         match self {
             Stored::Session(session) => session.values.clone(),
-            Stored::Moved(_) => SessionValues::default(),
+            Stored::Moved(_) | Stored::Replaced(_) => SessionValues::default(),
         }
     }
 }
@@ -98,7 +101,7 @@ impl Carrier {
         let held: Option<Held<Stored>> = ledger.find(&secret, now).await?;
         let brought = match held.as_ref().map(|held| held.data().clone()) {
             None => Brought::Nothing,
-            Some(Stored::Moved(_)) => Brought::Late,
+            Some(Stored::Moved(_) | Stored::Replaced(_)) => Brought::Late,
             Some(Stored::Session(StoredSession { values, sign_in, lifetime_ends_at })) => {
                 let standing = Standing { secret, sign_in, lifetime_ends_at };
                 Brought::Session(Snapshot { standing, values: values.without_ended(now) })
@@ -183,11 +186,11 @@ async fn save_in_records(
         }
         Step::Supersede(brought) => {
             let record = insert(ledger, draft, now).await?;
-            let settled = end(brought, Some(record.id()), now).await.map(|()| true);
+            let settled = end(brought, Some(record.id()), draft, now).await.map(|()| true);
             finish_move(&record, settled, draft, now).await?
         }
         Step::End(brought) => {
-            end(brought, None, now).await?;
+            end(brought, None, draft, now).await?;
             Saved { cookie: Some(draft.rules.policy.remove(&draft.rules.cookie)?), stands: false }
         }
         Step::Over => Saved { cookie: None, stands: drop_changes(draft, log) },
@@ -211,7 +214,7 @@ async fn write_again(mut held: Held<Stored>, draft: &Draft, now: UnixMillis, log
         if held.replace(stored(draft, values), draft.ends_at(now)).await? {
             return Ok(true);
         }
-        let newer = held.find_again(now).await?.filter(|newer| newer.data().moved_to().is_none());
+        let newer = held.find_again(now).await?.filter(|newer| newer.data().next().is_none());
         let Some(newer) = newer else {
             return Ok(drop_changes(draft, log));
         };
@@ -236,23 +239,22 @@ async fn hand_over(
     now: UnixMillis,
     log: &Log,
 ) -> Result<bool> {
+    let mark = match tie {
+        Tie::Same => Stored::Moved(record.id()),
+        Tie::Values => Stored::Replaced(record.id()),
+    };
     for _ in 0..MAX_TRIES {
         // Where the request came late, the session has gone on from there already.
-        if brought.data().moved_to().is_none() && leave(&mut brought, Some(record.id()), now).await? {
+        if brought.data().next().is_none() && leave(&mut brought, Some(mark.clone()), now).await? {
             return Ok(true);
         }
         let known = brought.data().values();
         let (values, next) = match (brought.find_again(now).await?, tie) {
-            (Some(newer), _) if newer.data().moved_to().is_none() => {
+            (Some(newer), _) if newer.data().next().is_none() => {
                 (merge(&known, newer.data().values(), draft, now, log)?, Some(newer))
             }
             (_, Tie::Same) => return Ok(drop_changes(draft, log)),
-            (Some(moved), Tie::Values) => (merge_of_user(&known, moved, draft, now, log).await?, None),
-            // What the request brought has ended, so its own changes alone stand.
-            (None, Tie::Values) => {
-                let none = SessionValues::default();
-                (merge(&none, none.clone(), draft, now, log)?, None)
-            }
+            (left, Tie::Values) => (merge_of_user(&known, left, draft, now, log).await?, None),
         };
         if !record.replace(stored(draft, values), draft.ends_at(now)).await? {
             return Ok(drop_changes(draft, log));
@@ -265,49 +267,63 @@ async fn hand_over(
     Err(busy(OVERRUN))
 }
 
-/// The values for a sign in whose session went on under another id first, as after a double click on the button: those
-/// that it has there, with the changes of the draft on them, where the same user has it. That one stays beside the new
-/// one, since the browser goes on with either of the two.
+/// The values for a sign in whose session is no more under the id that the request brought. `left` is the mark there.
+///
+/// Where the same user has the session by now, as after a double click on the button, they are those that it has there,
+/// with the changes of the draft on them. It stays beside the new one, since the browser goes on with either of the
+/// two. Where the session has ended, or is somebody else's, they are the changes of the draft alone.
 #[unconfined]
 async fn merge_of_user(
     known: &SessionValues,
-    moved: Held<Stored>,
+    left: Option<Held<Stored>>,
     draft: &Draft,
     now: UnixMillis,
     log: &Log,
 ) -> Result<SessionValues> {
-    let Some(sign_in) = &draft.standing.sign_in else {
-        return Ok(draft.values.clone());
+    let found = match left {
+        Some(left) => follow(left, now).await?,
+        None => None,
     };
-    match follow(moved, now).await?.filter(|newer| newer.owner() == Some(&sign_in.owner)) {
+    let owner = draft.standing.sign_in.as_ref().map(|sign_in| &sign_in.owner);
+    match found.filter(|newer| owner.is_some() && newer.owner() == owner) {
         Some(newer) => Ok(merge(known, newer.data().values(), draft, now, log)?),
-        None => Ok(draft.values.clone()),
+        None => {
+            let none = SessionValues::default();
+            Ok(merge(&none, none.clone(), draft, now, log)?)
+        }
     }
 }
 
 /// Ends the session of the record, under whatever id it goes on by now. `next` is the one that comes in its place.
+///
+/// One that came in its place first ends too, unless the draft holds a sign in. Then each of the two rests on a proof
+/// of its own, as after a double click on the button, and the browser goes on with either of them.
 #[unconfined]
-async fn end(mut brought: Held<Stored>, next: Option<RecordId>, now: UnixMillis) -> Result<()> {
+async fn end(mut held: Held<Stored>, next: Option<RecordId>, draft: &Draft, now: UnixMillis) -> Result<()> {
     for _ in 0..MAX_TRIES {
-        let Some(mut held) = follow(brought, now).await? else {
+        let newer = match held.data() {
+            Stored::Replaced(_) if draft.standing.sign_in.is_some() => return Ok(()),
+            Stored::Moved(id) | Stored::Replaced(id) => held.find_other(*id, now).await?,
+            Stored::Session(_) => {
+                if leave(&mut held, next.map(Stored::Replaced), now).await? {
+                    return Ok(());
+                }
+                held.find_again(now).await?
+            }
+        };
+        let Some(newer) = newer else {
             return Ok(());
         };
-        if leave(&mut held, next, now).await? {
-            return Ok(());
-        }
-        let Some(newer) = held.find_again(now).await? else {
-            return Ok(());
-        };
-        brought = newer;
+        held = newer;
     }
     Err(busy(OVERRUN))
 }
 
-/// The record in which the session goes on, or `None` where it has ended.
+/// The session that the marks lead to, or `None` where it has ended.
 #[unconfined]
 async fn follow(mut held: Held<Stored>, now: UnixMillis) -> Result<Option<Held<Stored>>> {
     for _ in 0..MAX_TRIES {
-        let Some(next) = held.data().moved_to() else {
+        let Some(next) = held.data().next() else {
             return Ok(Some(held));
         };
         let Some(newer) = held.find_other(next, now).await? else {
@@ -318,12 +334,12 @@ async fn follow(mut held: Held<Stored>, now: UnixMillis) -> Result<Option<Held<S
     Err(busy(OVERRUN))
 }
 
-/// Takes the session out of its record, which names the next one for a moment, where there is one. `false` says that
-/// another write came first.
+/// Takes the session out of its record, which holds the mark for a moment, where there is one. `false` says that another
+/// write came first.
 #[unconfined]
-async fn leave(held: &mut Held<Stored>, next: Option<RecordId>, now: UnixMillis) -> Result<bool> {
-    match next {
-        Some(next) => held.replace(Stored::Moved(next), now.after(Duration::from_secs(GRACE_SECONDS))).await,
+async fn leave(held: &mut Held<Stored>, mark: Option<Stored>, now: UnixMillis) -> Result<bool> {
+    match mark {
+        Some(mark) => held.replace(mark, now.after(Duration::from_secs(GRACE_SECONDS))).await,
         None => held.remove().await,
     }
 }
