@@ -136,7 +136,32 @@ A handler gives anything that is an `IntoResponse`: a text, `Html`, `Json`, `Red
 streams, `(Status, T)`, a `Response`, or a `Result` of one of them. `Redirect::to` takes a path of the own site and
 refuses every text that a browser would take for another; `Redirect::away` names another site on purpose.
 `Response::as_download` has the browser save what it gets under a name. A 1xx ends no request, so a response with one
-becomes a 500.
+becomes a 500, but for the 101 of the next section.
+
+### Taking a connection over
+
+A handler that gives an `Upgrade<AnySocket>` of `http_async` answers with a 101, and from then on the connection is its
+own. A package for the other protocol makes the upgrade, such as [`websocket_async`][websocket_async]:
+
+```rust
+async fn join(Service(handle): Service<Handle>, parts: RequestParts) -> Result<Response> {
+    let policy = Policy { origins: Origins::Only(vec!["https://example.com".to_string()]), ..Policy::default() };
+    match accept(&handle, &parts.to_wire(), &policy, talk) {
+        Ok(Answer::Upgrade(upgrade)) => Ok(upgrade.into_response()),
+        Ok(Answer::Reply(_)) => Err(Error::internal("the handshake gave no upgrade")),
+        Err(refusal) => Err(Error::of(refusal.response().status)),
+    }
+}
+```
+
+`Service` is that of `rattlevel_app`, whose server runs each connection over an `AnySocket`, a socket of any type. A
+server of your own does the same, since `Response::into_wire` gives the answer for one. It costs a boxed future for each
+read and each write.
+
+- Every middleware runs as for another request, before the connection changes hands: a login, a limit, and the log,
+  which sees the 101. One that gives the response another status or another body takes the upgrade back.
+- The client gets the headers that the upgrade was made with, and none that a middleware adds, such as a cookie.
+- A client that did not offer the protocol gets a 500 from the server.
 
 ## Validation
 
@@ -314,7 +339,7 @@ let age: u8 = text.parse().map_err(|_| Error::new(Status::BAD_REQUEST, "The age 
 
 `Error` is that of a request. The faults of the start, such as a `PathPrefixFault` or the `BuildErrors` of a router, are
 each a `std::error::Error`, so a `main` that gives a `Result<(), Box<dyn Error>>` takes them by `?` and prints their
-texts. What takes a list of texts, such as `TrustedHosts::new` or `Cors::for_origins`, gives the faults of all its
+texts. What takes a list of texts, such as `TrustedHosts::new` or `PageOrigins::new`, gives the faults of all its
 entries at once, as `Faults`. Two errors of other packages are none, `KeyTooShort` of the `Signer` that a `UrlSigner`
 takes and `MessageError` of `SecurityHeaders::with`: give their text, by `.map_err(|fault| fault.to_string())?`.
 
@@ -363,7 +388,12 @@ impl Middleware for OpenVisit {
   in it calls `Request::peek_body`, which leaves the body for the handler, and asks `RouteFacts::need_body` in its
   `check`, so that the build tells one that stands behind another that takes the body.
 - `Origin` is the origin of a site, as the header `origin` names one, and `Origin::is_site_of` says whether it is the
-  site that a request was sent to.
+  site that a request was sent to. `PageOrigins` is a list of them, never empty, whose pages may do what those of
+  another site may not. It is read from a text with commas too, so an application writes it once, as a field of its
+  configuration, for all that ask for such a list.
+- A package that matches names of its own, such as those of channels, puts their parameters into the request by
+  `RequestParts::set_parameters`, where `Path` reads them as it reads those of a path. At the start it asks the
+  extractors by `RouteFacts::with_parameters`.
 
 ### The middleware of this package
 
@@ -376,7 +406,7 @@ let router = Router::new()
     .global(TrustedProxies::new(vec!["10.0.0.0/8".parse()?]))
     .global(SecurityHeaders::new().strict_transport(Duration::from_secs(31_536_000), true))
     .global(TrustedHosts::new(&["example.com", "*.example.com"])?)
-    .global(Cors::for_origins(&["https://app.example.org"])?.below("/api")?)
+    .global(Cors::for_origins(&PageOrigins::new(&["https://app.example.org"])?).below("/api")?)
     .global(maintenance)
     .routes(define_routes);
 ```
@@ -460,8 +490,9 @@ folder, by `..` or by a link, is the same 404 as a missing one, and so is a hidd
 - A body that streams and fails has no response any more, since its status is sent. The server cuts the connection.
 - The functions that write routes down are `#[unconfined]`, so a library that offers routes marks its own functions so.
   A program needs no mark.
-- `Error`, `Response`, `Request`, `RequestParts`, and `TypeMap` hold bodies, closures, or values of any type, so they
-  derive no comparison, and all but `Error` no `Debug`. That of `Error` leaves its members and its extensions out.
+- `Error`, `Response`, `Request`, `RequestParts`, `AnySocket`, and `TypeMap` hold bodies, closures, sockets, or values of
+  any type, so they derive no comparison, and all but `Error` no `Debug`. That of `Error` leaves its members and its
+  extensions out.
   `Cookies` has neither, since a cookie is often the key to a session. Nor have `UrlSigner` and `RequireSignature`,
   which hold keys, and `Urls`, `Files`, and `Maintenance`, whose clones share one thing. `Messages` holds a closure, and
   `Field`, `Reading`, `Members`, and `Slot` live for one request alone, so they have neither too. `Anyone` and `Today`
@@ -478,7 +509,7 @@ folder, by `..` or by a link, is the same 404 as a missing one, and so is a hidd
   names, and none about the dimensions of an image. `passes` takes a function for each of them. No format of a date but
   that of a browser, `2026-12-23`, and no change of a value on its way, such as a trim: a handler does that.
 - No deadline for a handler, no compression, no ranges or conditional requests, no routes by host, no HTTP/2, and no
-  WebSockets.
+  protocol behind an upgrade: "Taking a connection over" says how another package brings one.
 - No constraint by a regular expression or a function: a closed set is what lets the table find every collision before
   the first request. What a set cannot say, `Path<T>` or the handler does.
 
@@ -487,4 +518,5 @@ folder, by `..` or by a link, is the same 404 as a missing one, and so is a hidd
 Apache License 2.0, see [LICENSE](LICENSE).
 
 [http_async]: https://rattlebell.com/packages/rattlebell__http_async
+[websocket_async]: https://rattlebell.com/packages/rattlebell__websocket_async
 [packages]: https://github.com/rattlebell/rattlevel#the-packages

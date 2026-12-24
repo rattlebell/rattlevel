@@ -16,8 +16,8 @@ use beasync::sync::oneshot;
 use beasync::time::sleep;
 use beasync::{race, yield_now, Either, Handle};
 use rattlebell__http_async::accepting::{judge_accept_error, Retry};
-use rattlebell__http_async::{self as http_async, serve, Incoming, Listener, Settings, Socket};
-use rattlebell__rattlevel_http::{Boxed, Dispatcher, Request};
+use rattlebell__http_async::{self as http_async, serve, Answer, Incoming, Listener, Settings, Socket};
+use rattlebell__rattlevel_http::{AnySocket, Boxed, Dispatcher, Request};
 
 use crate::log::Log;
 use crate::seats::{Seat, Seats};
@@ -107,7 +107,9 @@ async fn accept_all<L: AppListener>(site: &Site, listener: &L, log: &Log, connec
 async fn run_connection<S: Socket>(_seat: Seat, site: Site, socket: S, peer: SocketAddr) {
     let (ended, ending) = oneshot::channel::<()>();
     let word = StopWord { given: site.stopping.clone(), passed_on: Word::new() };
-    let single = Single { socket: Mutex::new(Some(Held { socket, _ended: ended })), word: word.clone() };
+    // The drop of `ended` tells the end, also where a handler has the socket by then.
+    let socket = AnySocket::new(socket).keeping(ended);
+    let single = Single { socket: Mutex::new(Some(socket)), word: word.clone() };
     let dispatcher = site.dispatcher;
     let answer = move |request: http_async::Request<Incoming>| answer(dispatcher.clone(), request, peer, word.clone());
     let stopping = site.stopping;
@@ -126,11 +128,11 @@ fn answer(
     request: http_async::Request<Incoming>,
     peer: SocketAddr,
     word: StopWord,
-) -> Boxed<http_async::Response<http_async::Body>> {
+) -> Boxed<Answer<AnySocket>> {
     Box::pin(async move {
-        let response = dispatcher.answer(Request::from_wire(request, peer)).await.into_wire();
+        let answer = dispatcher.answer(Request::from_wire(request, peer)).await.into_wire();
         word.settle().await;
-        response
+        answer
     })
 }
 
@@ -154,36 +156,13 @@ impl StopWord {
     }
 }
 
-/// The socket of one connection, which tells its end by its drop.
-struct Held<S> {
-    socket: S,
-    _ended: oneshot::Sender<()>,
-}
-
-impl<S: Socket> Socket for Held<S> {
-    #[unconfined]
-    async fn read(&self, buffer: &mut [u8]) -> io::Result<usize> {
-        self.socket.read(buffer).await
-    }
-
-    #[unconfined]
-    async fn write(&self, bytes: &[u8]) -> io::Result<usize> {
-        self.socket.write(bytes).await
-    }
-
-    #[unconfined]
-    async fn shutdown(&self) -> io::Result<()> {
-        self.socket.shutdown().await
-    }
-}
-
 /// A listener that gives its one connection, and then none.
-struct Single<S> {
-    socket: Mutex<Option<S>>,
+struct Single {
+    socket: Mutex<Option<AnySocket>>,
     word: StopWord,
 }
 
-impl<S> Drop for Single<S> {
+impl Drop for Single {
     /// `serve` drops its listener right after it told its connection of the stop.
     #[unconfined]
     fn drop(&mut self) {
@@ -191,11 +170,11 @@ impl<S> Drop for Single<S> {
     }
 }
 
-impl<S: Socket> Listener for Single<S> {
-    type Socket = S;
+impl Listener for Single {
+    type Socket = AnySocket;
 
     #[unconfined]
-    async fn accept(&self) -> io::Result<S> {
+    async fn accept(&self) -> io::Result<AnySocket> {
         let socket = self.socket.lock().ok().and_then(|mut socket| socket.take());
         match socket {
             Some(socket) => Ok(socket),
