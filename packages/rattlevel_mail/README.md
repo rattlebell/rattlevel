@@ -210,7 +210,9 @@ queue.dispatch(mailer.job(&Welcome { guest })?).await?;
 | Where a transaction is rolled back  | the mail is out         | the mail is out      | no mail, by `queue.with(&database)`     |
 | Until it is sent, the mail stands   | in memory               | in memory            | **in the store, for all who read that** |
 
-- **A mail that has to arrive goes through a queue**, and so does one that belongs to a transaction.
+- **A mail that has to arrive goes through a queue**, and so does one that belongs to a transaction. Only a
+  `DatabaseQueue` on the connection of that database writes the mail together with the change. Any other store gets it
+  after the commit, and it is lost where the process ends in between or the store fails then.
 - **A mail with a secret does not**, such as one with a link that resets a password: "What stands in the store" says why
   and what to do in its place.
 - `send_in_background` hands the send to the `Background` of `rattlevel_app`, which logs its error and which the stop of
@@ -264,9 +266,11 @@ queue.with(&database).dispatch(reminder.unique(format!("reminder-{}", guest.id))
   holds. For such a one the application writes a job that holds an id, and composes and sends in its handler. It names
   the `id` of the message, such as `reminder-4711`, so that each attempt is the same mail.
 - **An error decides about the next attempt.** A mail that the provider refuses for good, such as one to an address that
-  it does not take, is a failed job at once. Where the provider is down, the mail comes again after the pause that the
-  provider named, or else after ten seconds, doubling up to an hour. It fails after 12 attempts, which are three and a
-  half hours without a named pause. An attempt may take ten minutes.
+  it does not take, is a failed job at once. Where the provider is down, the mail comes again after ten seconds,
+  doubling up to an hour, or after the pause that the provider named where that is longer. It fails after 12 attempts,
+  which last some three and a half hours, and more with such pauses. An attempt may take ten minutes.
+- **A provider takes only so many mails in a second**, and one that it turns away has lost an attempt. So give mails that
+  go out by the thousand a queue of their own, and that one a worker with few `jobs_at_once`.
 - **A mail of the default mailer goes by the default one of the worker**, so a change of `MAIL_MAILER` holds for the
   mails that wait too. A mail of `mailer.via("ses")?.job(..)` goes by `ses`: keep that one defined until its mails are
   gone, since a mail whose mailer nothing defines is a failed job.

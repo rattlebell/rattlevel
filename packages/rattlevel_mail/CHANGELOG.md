@@ -7,4 +7,4 @@ What changed for a user of `rattlebell__rattlevel_mail` in each release, the new
 ### Features
 
 - add the package rattlebell__rattlevel_mail (#28)
-- send a mail through the queue (#65)
+- send a mail through the queue (#67)
