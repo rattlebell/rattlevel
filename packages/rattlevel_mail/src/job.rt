@@ -1,0 +1,135 @@
+#![dialect(Rust)]
+
+//! The job of a mail, by which a worker of a queue sends it.
+
+use std::fmt;
+use std::lang::rust::native::{Eq, Hash, Ord, PartialEq, PartialOrd};
+use std::time::Duration;
+
+use rattlebell__rattlevel_app::Retry;
+use rattlebell__rattlevel_http::{Error, Result};
+use rattlebell__rattlevel_queue::{Job, JobOptions, Jobs};
+use rattlebell__serialize::{Deserialize, Serialize};
+
+use crate::email::Email;
+use crate::mailable::Mailable;
+use crate::mailer::Mailer;
+use crate::transport::Receipt;
+
+/// With the pauses of the queue they last some three and a half hours, which outlives most troubles of a provider.
+const ATTEMPTS: u32 = 12;
+
+/// Longer than a transport waits for its provider, also where a failover asks several, so that this ends no send that
+/// may still go well.
+const DEADLINE_SECS: u64 = 600;
+
+/// A mail on its way through a queue, as `Mailer::job` gives it: composed and checked, with the id by which each attempt
+/// is the same mail. The handler that `jobs` brings sends it.
+///
+/// It stands in the store of the queue as it is, with its addresses, its texts, and its attachments, and **everybody who
+/// reads the store can read it**. Its `Debug` shows the type of the `Mailable` alone.
+///
+/// A job of the application holds one where the handler of the package does not fit: for other attempts, for a queue of
+/// its own, or for the mailer of another `Mailers`:
+///
+/// ```
+/// #[derive(Serialize, Deserialize)]
+/// struct SendNews {
+///     mail: SendMail,
+/// }
+///
+/// async fn send_news(job: SendNews, news: NewsMailer) -> Result<()> {
+///     job.mail.send(&news.0).await?;
+///     Ok(())
+/// }
+///
+/// queue.dispatch(SendNews { mail: news.0.job(&Issue { number })? }).await?;
+/// ```
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct SendMail {
+    /// The name by which `Mailer::via` chose the mailer, or `None` for the one that the worker has.
+    mailer: Option<String>,
+    email: Email,
+}
+
+impl SendMail {
+    /// The mail that it sends.
+    pub fn email(&self) -> &Email {
+        &self.email
+    }
+
+    /// Sends the mail by this mailer, or by the one that `Mailer::via` chose for it, which this one has to know.
+    ///
+    /// Its error is that of `Mailer::send`, whose `Retry` tells the queue whether another attempt makes sense. Where the
+    /// mailer does not know the chosen one, no further attempt does.
+    #[unconfined]
+    pub async fn send(&self, mailer: &Mailer) -> Result<Receipt> {
+        let chosen = match &self.mailer {
+            Some(name) => mailer.via(name).map_err(|_| self.unknown_mailer())?,
+            None => mailer.clone(),
+        };
+        chosen.send_composed(&self.email).await
+    }
+
+    /// It leaves the name out, since somebody else may have written into the store.
+    fn unknown_mailer(&self) -> Error {
+        let detail = format!("nothing defines the mailer that was chosen for the mail {}", self.email.mailable());
+        Error::internal(&detail).with_extension(Retry::Never)
+    }
+}
+
+impl Job for SendMail {
+    const NAME: &'static str = "rattlevel-mail.send";
+
+    fn options() -> JobOptions {
+        JobOptions::new().attempts(ATTEMPTS).deadline(Duration::from_secs(DEADLINE_SECS))
+    }
+}
+
+/// Shows its `Email`, and so nothing of what the mail says.
+impl fmt::Debug for SendMail {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SendMail").field("email", &self.email).finish_non_exhaustive()
+    }
+}
+
+/// The jobs of this package with their handlers, for the list of the application:
+///
+/// ```
+/// Jobs::new().on(send_invoice).join(rattlevel_mail::jobs())
+/// ```
+///
+/// Their handler takes the service `Mailer`, so the start of an application without one tells that it is missing.
+#[unconfined]
+pub fn jobs() -> Jobs {
+    Jobs::new().on(send_mail)
+}
+
+#[unconfined]
+async fn send_mail(job: SendMail, mailer: Mailer) -> Result<()> {
+    job.send(&mailer).await.map(|_| ())
+}
+
+impl Mailer {
+    /// Composes the mail here and gives the job that sends it, for the queue of the application, which takes it as any
+    /// other job:
+    ///
+    /// ```
+    /// queue.dispatch(mailer.job(&OrderShipped { order })?).await?;
+    ///
+    /// let reminder = Dispatch::of(mailer.job(&Reminder { guest })?).after(Duration::from_secs(3600));
+    /// queue.with(&database).dispatch(reminder.unique(format!("reminder-{}", guest.id))).await?;
+    /// ```
+    ///
+    /// An `Err` is a mail that does not hold. One that is too large for the queue is the error of the dispatch.
+    ///
+    /// - The mail says what it said here, however late it goes, and has the time of this call as its date.
+    /// - All mails are jobs of one name and share their unique keys, so a key names the kind of the mail too.
+    /// - A mail of the default mailer goes by the default one of the worker, and a mail of `via` by the mailer of the
+    ///   name. The worker has one service `Mailer`, so a mail of another `Mailers` goes in a job of the application, as
+    ///   `SendMail` shows.
+    #[unconfined]
+    pub fn job<M: Mailable>(&self, mailable: &M) -> Result<SendMail> {
+        Ok(SendMail { mailer: self.chosen_name().map(str::to_string), email: self.compose(mailable)? })
+    }
+}
