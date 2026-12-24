@@ -1,18 +1,78 @@
-//! Migrations on a server.
+//! Migrations on PostgreSQL: its answers to what every server is asked, and what it alone does.
 
-mod commands;
-mod cuts;
+mod failures;
 mod fresh;
-mod processes;
-mod support;
 
-pub use processes::run_process;
+use std::future::Future;
+use std::pin::Pin;
 
-use crate::rattlevel_postgres::server::PostgresServer;
+use rattlebell__rattlevel_database::migrations::{Migration, Steps};
+use rattlebell__rattlevel_database::Database;
+use rattlebell__rattlevel_http::Result;
+
+use crate::database_tests::bench::Bench;
+use crate::database_tests::migrations::commands::create_logs;
+use crate::database_tests::migrations::support::{create_orders, tables};
+use crate::database_tests::migrations::{processes, Meeting, Remainder, ServerMigrations};
+use crate::database_tests::{create_users, raw};
+use crate::rattlevel_postgres::server::{PostgresServer, SLEEP};
+
+pub fn migrations() -> ServerMigrations {
+    ServerMigrations {
+        index: || Migration::new("index", index_orders, drop_index).outside_transaction(),
+        has_index: "(select indisvalid from pg_index where indexrelid = 'orders_by_user'::regclass)",
+        create_orders_and_sleep,
+        failed_logs: Remainder { look: nothing_stays, mended: create_logs },
+        ended_orders: Remainder { look: nothing_stays, mended: create_orders },
+        holdings: fresh::HOLDINGS,
+        meeting: Meeting { create_users: create_users_and_meet, create_orders_and_die },
+    }
+}
 
 pub fn run(server: &PostgresServer) {
-    commands::run(server);
+    failures::run(&server.shared);
     fresh::run(server);
-    cuts::run(server);
-    processes::prepare(server);
+}
+
+/// Neither statement runs in a transaction.
+fn index_orders(steps: &mut Steps) {
+    steps.run(raw("create index concurrently orders_by_user on orders (user_id)"));
+}
+
+fn drop_index(steps: &mut Steps) {
+    steps.run(raw("drop index concurrently orders_by_user"));
+}
+
+fn create_orders_and_sleep(steps: &mut Steps) {
+    create_orders(steps);
+    steps.run(raw(SLEEP));
+}
+
+/// A migration is whole or nothing, so the table of the one before it stands alone.
+fn nothing_stays(bench: &Bench) -> Pin<Box<dyn Future<Output = ()> + '_>> {
+    Box::pin(async move { assert_eq!(tables(bench).await, "users") })
+}
+
+/// The last statement of the other process asked for the lock, is over, and got none, since this process has it.
+async fn meet_the_other(database: Database) -> Result<()> {
+    // Within a transaction the server shows its sessions as they were at the first look.
+    let pause = &["select pg_sleep(0.01)", "select pg_stat_clear_snapshot()"];
+    let is_refused = "select exists (select from pg_stat_activity where datname = current_database() \
+        and pid <> pg_backend_pid() and state = 'idle' and query like 'select pg_try_advisory_lock%')";
+    processes::meet(database, pause, is_refused).await
+}
+
+fn create_users_and_meet(steps: &mut Steps) {
+    create_users(steps);
+    steps.work("wait for the other process", meet_the_other);
+}
+
+async fn meet_the_other_and_die(database: Database) -> Result<()> {
+    meet_the_other(database).await?;
+    processes::die()
+}
+
+fn create_orders_and_die(steps: &mut Steps) {
+    create_orders(steps);
+    steps.work("wait for the other process, and end this one", meet_the_other_and_die);
 }
