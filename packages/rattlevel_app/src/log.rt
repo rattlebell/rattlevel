@@ -14,7 +14,8 @@ use crate::context::Context;
 /// Where the lines of the log go, in which form, and which of them. `Application::log` takes one.
 ///
 /// Each line is written whole and flushed at once, so nothing waits in a buffer, and the lines of two requests never
-/// mix. A line that the output refuses is lost, since nothing else could take it.
+/// mix. A line that the output refuses is lost, since nothing else could take it. Where it broke off in its middle, the
+/// next one still begins on a line of its own.
 ///
 /// A write holds the worker that logs for as long as the output takes, so an output that stands still, such as a pipe
 /// nobody reads, in the end holds the whole application.
@@ -22,9 +23,15 @@ use crate::context::Context;
 /// A clone writes to the same output.
 #[derive(Clone)]
 pub struct Logger {
-    output: Arc<Mutex<Box<dyn Write + Send>>>,
+    output: Arc<Mutex<Output>>,
     filter: Filter,
     is_json: bool,
+}
+
+struct Output {
+    writer: Box<dyn Write + Send>,
+    /// Whether the last byte that went out ended no line.
+    is_mid_line: bool,
 }
 
 impl Logger {
@@ -37,7 +44,8 @@ impl Logger {
     /// The same to another output, such as a file, or a buffer of a test.
     #[unconfined]
     pub fn to(output: impl Write + Send + 'static) -> Logger {
-        Logger { output: Arc::new(Mutex::new(Box::new(output))), filter: Filter::at(Level::Info), is_json: false }
+        let output = Output { writer: Box::new(output), is_mid_line: false };
+        Logger { output: Arc::new(Mutex::new(output)), filter: Filter::at(Level::Info), is_json: false }
     }
 
     /// Writes the lines that `filter` lets through, by their level and their target. The lines of the package itself
@@ -67,14 +75,39 @@ impl Logger {
 
     #[unconfined]
     fn write(&self, record: &LogRecord) {
-        let mut line = if self.is_json { record.to_json_line() } else { record.to_line() };
-        line.push('\n');
-        let Ok(mut output) = self.output.lock() else {
-            return;
-        };
-        if output.write_all(line.as_bytes()).is_ok() {
-            let _ = output.flush();
+        let line = if self.is_json { record.to_json_line() } else { record.to_line() };
+        if let Ok(mut output) = self.output.lock() {
+            output.write_line(&line);
         }
+    }
+}
+
+impl Output {
+    #[unconfined]
+    fn write_line(&mut self, line: &str) {
+        let line = [if self.is_mid_line { "\n" } else { "" }, line, "\n"].concat();
+        let written = self.write_while_taken(line.as_bytes());
+        if let Some(last) = written.last() {
+            self.is_mid_line = *last != b'\n';
+        }
+        if written.len() == line.len() {
+            let _ = self.writer.flush();
+        }
+    }
+
+    /// The bytes that went out, which are all of them unless the output fails.
+    #[unconfined]
+    fn write_while_taken<'a>(&mut self, bytes: &'a [u8]) -> &'a [u8] {
+        let mut left = bytes;
+        while !left.is_empty() {
+            match self.writer.write(left) {
+                Ok(0) => break,
+                Ok(count) => left = left.get(count..).unwrap_or(&[]),
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+                Err(_) => break,
+            }
+        }
+        bytes.get(..bytes.len().saturating_sub(left.len())).unwrap_or(bytes)
     }
 }
 
@@ -166,6 +199,15 @@ impl Log {
         Log { target: Arc::from(target), ..self.clone() }
     }
 
+    /// The same log with an error of the program under the key `error`: its detail, or where it has none, what a client
+    /// would be told.
+    ///
+    /// The error of a client, a 4xx, does not belong here, since it can hold what that client sent.
+    #[unconfined]
+    pub fn with_error(&self, error: &Error) -> Log {
+        self.with("error", describe_error(error))
+    }
+
     /// The same log with each of the values, as `with` puts them there.
     #[unconfined]
     pub(crate) fn with_all(&self, values: &Attributes) -> Log {
@@ -194,6 +236,6 @@ impl Extract for Log {
 }
 
 /// What a log says of an error: its detail, or where it has none, what a client would be told.
-pub fn describe_error(error: &Error) -> &str {
+pub(crate) fn describe_error(error: &Error) -> &str {
     error.detail().unwrap_or(error.message())
 }
