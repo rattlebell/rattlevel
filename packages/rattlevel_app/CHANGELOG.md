@@ -10,3 +10,4 @@ What changed for a user of `rattlebell__rattlevel_app` in each release, the newe
 - take a secret as a field of an input (#20)
 - tell in which environment an application runs (#17)
 - add the cache, locks, and work that goes on after the response (#14)
+- give on the stopwatch and the text of an error in a log to the packages built on it (#34)
