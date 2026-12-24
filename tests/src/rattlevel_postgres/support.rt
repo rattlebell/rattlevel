@@ -1,0 +1,156 @@
+//! What the tests on a server share: databases over the driver, and a second pool that watches the server beside them.
+
+use std::future::Future;
+use std::time::Duration;
+
+use beasync::time::sleep;
+use beasync::{race, Either, Handle};
+use rattlebell__rattlevel_database::driver::DriverError;
+use rattlebell__rattlevel_database::{Database, DatabaseError, Databases, Limits, TakeError};
+use rattlebell__rattlevel_postgres::rattlebell__postgres_async::Config;
+use rattlebell__rattlevel_postgres::PostgresConfig;
+use rattlebell__rattlevel_query::Raw;
+
+use crate::postgres_server::{open, PostgresServer};
+use crate::support::{soon, with_runtime, Output};
+
+/// The database that the tests of the driver make anew.
+pub const DATABASE: &str = "rattlevel";
+
+/// A statement that ends only by a cut or by the server.
+pub const SLEEP: &str = "select pg_sleep(600)";
+
+/// The databases that a test is about.
+pub struct Bench {
+    pub handle: Handle,
+    pub output: Output,
+    pub databases: Databases,
+    /// Has connections of its own, so that it sees what the others leave at the server.
+    watcher: Database,
+}
+
+/// The login to the database of the tests.
+pub fn login(server: &PostgresServer) -> Config {
+    server.login_to(DATABASE)
+}
+
+/// Runs the test over the database of the tests.
+pub fn on_bench<F: Future, T: FnOnce(Bench) -> F>(server: &PostgresServer, test: T) -> F::Output {
+    on_bench_with(server, PostgresConfig::new(login(server)), test)
+}
+
+/// The same with a pool of one, so that each use of a connection meets what the one before left on it.
+pub fn on_one_connection<F: Future, T: FnOnce(Bench) -> F>(server: &PostgresServer, test: T) -> F::Output {
+    on_bench_with(server, PostgresConfig::new(login(server)).limits(one_connection()), test)
+}
+
+/// The same with a configuration of the test.
+pub fn on_bench_with<F, T>(server: &PostgresServer, config: PostgresConfig, test: T) -> F::Output
+where
+    F: Future,
+    T: FnOnce(Bench) -> F,
+{
+    let mut watching = login(server);
+    watching.parameters.push(("application_name".to_string(), "watcher".to_string()));
+    with_runtime(|handle| {
+        let output = Output::new();
+        let databases = open(&handle, &output, &config);
+        let watcher = open(&handle, &output, &PostgresConfig::new(watching)).database();
+        test(Bench { handle, output, databases, watcher })
+    })
+}
+
+pub fn one_connection() -> Limits {
+    Limits { connections: 1, ..Limits::default() }
+}
+
+impl Bench {
+    pub fn database(&self) -> Database {
+        self.databases.database()
+    }
+
+    /// Runs a statement of the test that has to go well.
+    pub async fn run(&self, text: &str) -> u64 {
+        run(&self.database(), text).await
+    }
+
+    /// The one text that a statement of the test answers.
+    pub async fn ask(&self, text: &str) -> String {
+        ask(&self.database(), text).await
+    }
+
+    /// Runs a statement beside those of the test.
+    pub async fn intervene(&self, text: &str) -> u64 {
+        run(&self.watcher, text).await
+    }
+
+    /// The one text that a statement beside those of the test answers.
+    pub async fn look(&self, text: &str) -> String {
+        ask(&self.watcher, text).await
+    }
+
+    /// Waits until the condition holds at the server.
+    pub async fn until(&self, what: &str, condition: &str) {
+        let question = raw(&["select ", condition].concat());
+        let waiting = async {
+            while self.watcher.value::<bool>(&question).await.unwrap() != Some(true) {
+                sleep(&self.handle, Duration::from_millis(5)).await;
+            }
+        };
+        soon(&self.handle, what, waiting).await
+    }
+
+    /// Waits until the server runs the statement, and gives the number of its process.
+    pub async fn until_active(&self, text: &str) -> i32 {
+        let active = format!("from pg_stat_activity where query = '{}' and state = 'active'", text);
+        self.until("the statement at the server", &format!("exists (select {})", active)).await;
+        self.watcher.value(&raw(&["select pid ", &active].concat())).await.unwrap().unwrap()
+    }
+
+    /// Runs the call until the server runs the statement, and drops it there.
+    pub async fn cut(&self, text: &str, call: impl Future) {
+        match race(call, self.until_active(text)).await {
+            Either::First(_) => panic!("the call ended before it was cut"),
+            Either::Second(_) => {}
+        }
+    }
+
+    /// What the call gives, during which the server ends the statement by the function, such as `pg_cancel_backend`.
+    pub async fn end_by<F: Future>(&self, function: &str, text: &str, call: F) -> F::Output {
+        let ending = async {
+            let process = self.until_active(text).await;
+            self.intervene(&format!("select {}({})", function, process)).await;
+            std::future::pending::<()>().await
+        };
+        match race(soon(&self.handle, "the end of the statement", call), ending).await {
+            Either::First(outcome) => outcome,
+            Either::Second(()) => unreachable!(),
+        }
+    }
+}
+
+pub fn raw(text: &str) -> Raw {
+    Raw::from_trusted(text)
+}
+
+pub async fn run(database: &Database, text: &str) -> u64 {
+    database.run(&raw(text)).await.unwrap_or_else(|error| panic!("{}", error))
+}
+
+pub async fn ask(database: &Database, text: &str) -> String {
+    database.value(&raw(text)).await.unwrap_or_else(|error| panic!("{}", error)).unwrap()
+}
+
+/// The number of the process that serves the connection.
+pub async fn process_of(database: &Database) -> i32 {
+    database.value(&raw("select pg_backend_pid()")).await.unwrap().unwrap()
+}
+
+/// What the driver says of a call that failed.
+pub fn driver_error<T>(outcome: Result<T, DatabaseError>) -> DriverError {
+    match outcome.err().unwrap() {
+        DatabaseError::Statement { error, .. }
+        | DatabaseError::NoConnection { cause: TakeError::Open(error), .. } => error,
+        other => panic!("{}", other),
+    }
+}
