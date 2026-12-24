@@ -397,9 +397,14 @@ What the package that runs the statements and holds the models can rest on, and 
   drops one, and `drop_tables` on MySQL and MariaDB too, switch the foreign keys off for the change and leave them on,
   so a runner that wants them off sets them again. SQLite does that in no transaction. Its check reads the whole
   schema, so it also answers a row that pointed nowhere before the change.
-- A runner that puts several changes into one transaction asks each by `Change::switches_foreign_keys(dialect)` before
-  it begins, and has the statements by `switch_foreign_keys(dialect, is_on)`. `Feature::SchemaInTransaction` is
-  lacking where a change of the schema commits the transaction it stands in.
+- A runner that puts several changes into one transaction asks each by `Change::should_switch_foreign_keys(dialect)`
+  before it begins. Where one says so, the statements of `switch_foreign_keys(dialect, false)` run ahead of the
+  transaction, in place of each `before()`. At the end, outside the transaction and after a failure too, run those of
+  `switch_foreign_keys(dialect, true)` and `after()` of every plan that was built, which also sets back what no
+  rollback of SQLite takes back. `Feature::SchemaInTransaction` is lacking where a change of the schema commits the
+  transaction it stands in.
+- `drop_tables(&names, dialect)` takes the names as the statement of `schema::tables` answers them, each a table in the
+  schema of the connection, so a dot in one parts nothing.
 - Call `build(dialect)` of a `Change` first. On `BuildError::NeedsPresentTable`, run the statement
   `present_table(change.table())` on the same connection, read its rows with `PresentTable::from_rows`, and call
   `build_with(&present)`. Where several processes change a schema, lock it before that read: a change between the
