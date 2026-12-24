@@ -6,13 +6,12 @@ use rattlebell__rattlevel_database::{connection_names, Database, Databases, Fail
 use rattlebell__rattlevel_query::{Dialect, PostgresParameter, Value};
 use rattlebell__rattlevel_queue::{ClaimOrder, DatabaseQueue, KeyLife, NewJob, Pushed, QueueStore};
 
-use crate::database_tests::{changed, connection, open, with_reports, Reports, DIALECTS};
-use crate::rattlevel_queue::database::support::{
-    count_of, due_rows, ending_row, in_backticks, on_store, parameters_of, told,
-};
-use crate::rattlevel_queue::database::texts::{BEGIN, LOOK};
+use crate::database_tests::{answering, changed, quote, text, Reply, Reports, DIALECTS};
+use crate::rattlevel_queue::database::support::{due_rows, ending_row, told};
+use crate::rattlevel_queue::database::texts::LOOK;
+use crate::rattlevel_queue::fakes::{count_of, on_store, on_two_connections, parameters_of};
+use crate::rattlevel_queue::statements::{Forms, BEGIN};
 use crate::stores::queues::{at, id, ids_of, job, order, push_of, unique_job};
-use crate::support::{with_runtime, Output};
 
 connection_names! {
     names OtherConnections {
@@ -33,13 +32,12 @@ pub fn run() {
     no_cleanup_within();
 }
 
-fn told_due() -> Result<Answer, DriverError> {
+fn told_due() -> Reply {
     told(Value::Bool(true))
 }
 
 /// Whatever stands in a column, the row fails with a reason that shows nothing of it, and the job behind it is claimed.
 fn broken_rows() {
-    let text = |text: &str| Value::Text(text.to_string());
     let shouted = "ABABABAB-ABAB-ABAB-ABAB-ABABABABABAB";
     let cases = [
         ("id", Value::Null, "\"id\": expected a UUID, found NULL"),
@@ -56,12 +54,11 @@ fn broken_rows() {
         ("batch_id", text(shouted), "\"batch_id\": a text does not fit the id of a batch"),
     ];
     for (column, value, reason) in cases {
-        let fake = FakeDriver::new(Dialect::Postgres);
         let rows = due_rows(vec![(1, column, value.clone()), (2, "errors", Value::Int(0))]);
         // The end of the row reads three of these columns again, and takes what stands there for nothing.
         let read_again = ["attempts", "errors", "batch_id"].contains(&column);
-        let ending = ending_row(if read_again { vec![(column, value)] } else { Vec::new() });
-        [told_due(), rows, ending, changed(1), changed(1)].into_iter().for_each(|reply| fake.reply(reply));
+        let ending = if read_again { ending_row(&[(column, value)]) } else { ending_row(&[]) };
+        let fake = answering(Dialect::Postgres, [told_due(), rows, ending, changed(1), changed(1)]);
         let claimed = on_store(&fake, |store, _| async move { store.claim(&order(9), at(0)).await.unwrap() });
         assert_eq!(ids_of(&claimed), [id(2)], "{}", reason);
         let failed = parameters_of(&fake, "\"failed_at\" = $5");
@@ -73,21 +70,19 @@ fn broken_rows() {
 
 /// A claim whose rows are all broken looks again, so that a worker does not take the queue for an empty one.
 fn only_broken_rows() {
-    let fake = FakeDriver::new(Dialect::Postgres);
-    let broken = || due_rows(vec![(1, "name", Value::Null)]);
+    let broken = due_rows(vec![(1, "name", Value::Null)]);
     let whole = due_rows(vec![(2, "errors", Value::Int(0))]);
-    let replies = [told_due(), broken(), ending_row(Vec::new()), changed(1), told_due(), whole, changed(1)];
-    replies.into_iter().for_each(|reply| fake.reply(reply));
+    let replies = [told_due(), broken, ending_row(&[]), changed(1), told_due(), whole, changed(1)];
+    let fake = answering(Dialect::Postgres, replies);
     let claimed = on_store(&fake, |store, _| async move { store.claim(&order(9), at(0)).await.unwrap() });
     assert_eq!(claimed.len(), 1);
-    assert_eq!(count_of(&fake, LOOK), 2);
+    assert_eq!(count_of(&fake, &quote(Dialect::Postgres, LOOK)), 2);
 }
 
 /// No answer is larger than a driver takes, and a claim of no job asks nothing.
 fn bounded_claims() {
     for (limit, max_payload, due) in [(10, 1_000, 10), (5_000, 1_000, 1_000), (100, 1 << 20, 32), (9, u32::MAX, 1)] {
-        let fake = FakeDriver::new(Dialect::Postgres);
-        [told_due(), changed(0)].into_iter().for_each(|reply| fake.reply(reply));
+        let fake = answering(Dialect::Postgres, [told_due(), changed(0)]);
         let order = ClaimOrder { limit, max_payload, ..order(9) };
         on_claimed_nothing(&fake, order);
         assert!(parameters_of(&fake, "skip locked")[0][4] == PostgresParameter::Int8(due), "{}", limit);
@@ -103,8 +98,7 @@ fn on_claimed_nothing(fake: &FakeDriver, order: ClaimOrder) {
 
 /// The jobs of one push go in statements that a server takes, and all or none.
 fn large_pushes() {
-    let fake = FakeDriver::new(Dialect::Postgres);
-    [changed(2), changed(1)].into_iter().for_each(|reply| fake.reply(reply));
+    let fake = answering(Dialect::Postgres, [changed(2), changed(1)]);
     let large = |number: u8| NewJob { payload: "x".repeat(4 << 20), ..job(number) };
     on_store(&fake, |store, _| async move {
         let push = push_of([large(1), large(2), large(3)]);
@@ -118,20 +112,13 @@ fn large_pushes() {
 }
 
 fn on_another_connection() {
-    let (main, reports) = (FakeDriver::new(Dialect::Postgres), FakeDriver::new(Dialect::Postgres));
-    reports.reply(changed(1));
-    with_runtime(|handle| {
-        let settings = with_reports(connection(main.clone()), connection(reports.clone()));
-        let databases = open(&handle, &Output::new(), settings);
-        async move { ask_each_connection(&databases).await }
-    });
-    assert_eq!((main.texts().len(), reports.texts().len()), (0, 1));
+    assert_eq!(on_two_connections(ask_each_connection), (0, 1));
 }
 
-async fn ask_each_connection(databases: &Databases) {
+async fn ask_each_connection(databases: Databases) {
     let database = databases.database();
     let on_reports = database.on(Reports).unwrap();
-    let store = DatabaseQueue::new(databases.clone());
+    let store = DatabaseQueue::new(databases);
     assert!(store.within(&database).is_some());
     assert!(store.within(&on_reports).is_none());
     let store = store.on(Reports);
@@ -145,9 +132,8 @@ async fn ask_each_connection(databases: &Databases) {
 
 /// Each step is a savepoint of the transaction, which goes on whatever becomes of the step.
 fn within_a_transaction() {
-    let fake = FakeDriver::new(Dialect::Postgres);
-    let lost = || Err(DriverError::new(FailureKind::SerializationFailure));
-    [changed(1), lost(), changed(1)].into_iter().for_each(|reply| fake.reply(reply));
+    let lost = Err(DriverError::new(FailureKind::SerializationFailure));
+    let fake = answering(Dialect::Postgres, [changed(1), lost, changed(1)]);
     on_store(&fake, |store, databases| async move {
         let transaction = databases.database().begin().await.unwrap();
         push_twice(&store, &transaction).await;
@@ -167,13 +153,12 @@ async fn push_twice(store: &DatabaseQueue, transaction: &Database) {
 
 fn after_a_deadlock() {
     for dialect in DIALECTS {
-        let fake = FakeDriver::new(dialect);
         let deadlock = || Err(DriverError::new(FailureKind::Deadlock));
         let pushed = [changed(1), deadlock(), changed(1), changed(1)];
         let rows = || due_rows(vec![(1, "errors", Value::Int(0))]);
         let claimed = [told_due(), rows(), deadlock(), rows(), changed(1)];
         let pruned = [deadlock(), changed(7)];
-        pushed.into_iter().chain(claimed).chain(pruned).for_each(|reply| fake.reply(reply));
+        let fake = answering(dialect, pushed.into_iter().chain(claimed).chain(pruned));
         on_store(&fake, |store, _| async move {
             let unique = push_of([unique_job(1, "a", KeyLife::UntilOver)]);
             assert_eq!(store.push(&unique, at(0)).await.unwrap(), [Pushed::Written]);
@@ -188,14 +173,12 @@ fn after_a_deadlock() {
 
 /// Claims from an empty queue until one of them asks for the ended keys, for which `replies` stand ready.
 fn claim_until_cleanup(dialect: Dialect, keys: Vec<usize>) -> FakeDriver {
-    let fake = FakeDriver::new(dialect);
-    let look = if dialect == Dialect::Postgres { LOOK.to_string() } else { in_backticks(&[LOOK]) };
-    for count in keys {
+    let round = |count: usize| {
         let rows = (0..count).map(|key| vec![Value::BigInt(key as i64)]).collect();
-        fake.reply(Ok(Answer::of_rows(&["key"], rows).unwrap()));
-        fake.reply(changed(count as u64));
-    }
-    let asked = fake.clone();
+        [Ok(Answer::of_rows(&["key"], rows).unwrap()), changed(count as u64)]
+    };
+    let fake = answering(dialect, keys.into_iter().flat_map(round));
+    let (asked, look) = (fake.clone(), quote(dialect, LOOK));
     on_store(&fake, |store, _| async move {
         // One of a hundred on average, so that none of ten thousand is no chance at all.
         for _ in 0..10_000 {
@@ -211,27 +194,16 @@ fn claim_until_cleanup(dialect: Dialect, keys: Vec<usize>) -> FakeDriver {
 }
 
 fn cleanup_of_keys() {
-    for (dialect, find, delete) in [
-        (
-            Dialect::Postgres,
-            "select \"key\" from \"job_keys\" where \"ends_at\" <= $1 order by \"ends_at\" asc limit $2 \
-             for update skip locked",
-            "delete from \"job_keys\" where \"key\" in ($1, $2)",
-        ),
-        (
-            Dialect::MySql,
-            "select `key` from `job_keys` where `ends_at` <= ? order by `ends_at` asc limit ? for update skip locked",
-            "delete from `job_keys` where `key` in (?, ?)",
-        ),
-        (
-            Dialect::Sqlite,
-            "select `rowid` from `job_keys` where `ends_at` <= ? order by `ends_at` asc limit ?",
-            "delete from `job_keys` where `rowid` in (?, ?)",
-        ),
-    ] {
-        let texts = claim_until_cleanup(dialect, vec![2]).texts();
-        let of_keys: Vec<&String> = texts.iter().filter(|text| text.contains("job_keys")).collect();
-        assert_eq!(of_keys, [find, delete]);
+    let texts = [
+        "select `key` from `job_keys` where `ends_at` <= ? order by `ends_at` asc limit ? for update skip locked",
+        "delete from `job_keys` where `key` in (?, ?)",
+    ];
+    let sqlite = [("select `key`", "select `rowid`"), ("where `key`", "where `rowid`")];
+    let forms = Forms { texts: &texts, mysql: &[], sqlite: &sqlite };
+    for dialect in DIALECTS {
+        let mut texts = claim_until_cleanup(dialect, vec![2]).texts();
+        texts.retain(|text| text.contains("job_keys"));
+        assert_eq!(texts, forms.due(dialect));
     }
     // As long as there are more than go at once.
     assert_eq!(count_of(&claim_until_cleanup(Dialect::Postgres, vec![1_000, 3]), "delete from"), 2);
@@ -246,10 +218,7 @@ fn failed_cleanup() {
 
 /// A transaction of the application never waits for the cleanup.
 fn no_cleanup_within() {
-    let fake = FakeDriver::new(Dialect::Postgres);
-    for _ in 0..2_000 {
-        fake.reply(told(Value::Bool(false)));
-    }
+    let fake = answering(Dialect::Postgres, (0..2_000).map(|_| told(Value::Bool(false))));
     on_store(&fake, |store, databases| async move {
         let within = store.within(&databases.database()).unwrap();
         for _ in 0..2_000 {

@@ -6,22 +6,21 @@ use std::sync::Arc;
 use beasync::{join, join_all};
 use rattlebell__rattlevel_database::migrations::{Migration, MigrationCommand, Migrator};
 use rattlebell__rattlevel_database::{Database, Databases, Transaction};
-use rattlebell__rattlevel_query::{col, set, table, Uuid};
+use rattlebell__rattlevel_query::{col, set, table};
 use rattlebell__rattlevel_queue::{
-    migrations, ClaimOrder, ClaimedJob, DatabaseQueue, End, JobId, KeyLife, NewJob, Pushed, QueueStore,
+    migrations, ClaimOrder, ClaimedJob, DatabaseQueue, End, JobId, KeyLife, NewJob, Pushed,
 };
 
 use crate::database_tests::{DatabaseTests, TestRun};
-use crate::rattlevel_queue::database::batch_races;
+use crate::rattlevel_queue::database::batch::races;
 use crate::rattlevel_queue::shared::create_worker_tables;
 use crate::rattlevel_queue::support::count;
 use crate::rattlevel_queue::workflow::hold_runs;
 use crate::rattlevel_queue::DATABASE;
 use crate::stores::hold_queue_store;
-use crate::stores::queues::{at, claim, id, ids_of, job, order, push_of, token, unique_job};
-
-/// How many meet at once.
-const WORKERS: u8 = 8;
+use crate::stores::queues::{
+    at, claim, id, ids_of, job, numbered, order, push_of, token, unique_job, work_off, Store, WORKERS,
+};
 
 /// The contract and the races over a database that has the tables.
 pub fn database_tests() -> DatabaseTests {
@@ -43,7 +42,7 @@ async fn fill(database: Database) {
 /// The store is the one of a worker, which begins each transaction at the level that it needs.
 async fn run_all(databases: Databases) -> String {
     let database = databases.database();
-    let store: Arc<dyn QueueStore> = Arc::new(DatabaseQueue::new(databases));
+    let store: Store = Arc::new(DatabaseQueue::new(databases));
     hold_queue_store(store.clone()).await;
     let transaction = database.begin().await.unwrap();
     hold_queue_store(store.within(&transaction).unwrap()).await;
@@ -59,7 +58,7 @@ async fn run_all(databases: Databases) -> String {
     many_jobs(&database, &store).await;
     broken_rows(&database, &store).await;
     zero_byte(&store).await;
-    batch_races::run_all(&database, &store).await;
+    races::run_all(&database, &store).await;
 
     // Those that are held for a time outlast their jobs.
     database.run(&table("job_keys").delete()).await.unwrap();
@@ -68,15 +67,15 @@ async fn run_all(databases: Databases) -> String {
     String::from("the store of the queue holds what it promises")
 }
 
-async fn push_one(store: &Arc<dyn QueueStore>, job: NewJob, seconds: i64) -> Pushed {
+async fn push_one(store: &Store, job: NewJob, seconds: i64) -> Pushed {
     store.push(&push_of([job]), at(seconds)).await.unwrap()[0]
 }
 
-async fn claim_all(store: &Arc<dyn QueueStore>) -> Vec<ClaimedJob> {
+async fn claim_all(store: &Store) -> Vec<ClaimedJob> {
     store.claim(&order(9), at(0)).await.unwrap()
 }
 
-async fn end_all(store: &Arc<dyn QueueStore>) -> usize {
+async fn end_all(store: &Store) -> usize {
     let claimed = claim_all(store).await;
     for job in &claimed {
         assert!(store.finish(job.claim, &End::Done, at(0)).await.unwrap().is_some());
@@ -85,20 +84,20 @@ async fn end_all(store: &Arc<dyn QueueStore>) -> usize {
 }
 
 /// Pushes a job of each worker with the key, all at once, and tells how many were written.
-async fn push_at_once(store: &Arc<dyn QueueStore>, key: &str, life: KeyLife, first: u8, seconds: i64) -> usize {
+async fn push_at_once(store: &Store, key: &str, life: KeyLife, first: u8, seconds: i64) -> usize {
     let jobs = (first..first + WORKERS).map(|number| unique_job(number, key, life));
     let pushed = join_all(jobs.map(|job| push_one(store, job, seconds)).collect::<Vec<_>>()).await;
     pushed.iter().filter(|pushed| **pushed == Pushed::Written).count()
 }
 
-async fn one_key_at_once(store: &Arc<dyn QueueStore>) {
+async fn one_key_at_once(store: &Store) {
     for _ in 0..10 {
         assert_eq!(push_at_once(store, "one", KeyLife::UntilOver, 1, 0).await, 1);
         assert_eq!(end_all(store).await, 1);
     }
 }
 
-async fn ended_key_at_once(store: &Arc<dyn QueueStore>) {
+async fn ended_key_at_once(store: &Store) {
     for round in 0..10 {
         let life = KeyLife::Until(at(10 * round + 10));
         // The key of the round before ends at this time.
@@ -108,16 +107,16 @@ async fn ended_key_at_once(store: &Arc<dyn QueueStore>) {
 }
 
 /// Each worker pushes the same keys in another order.
-async fn many_keys_at_once(store: &Arc<dyn QueueStore>) {
+async fn many_keys_at_once(store: &Store) {
     let written = join_all((0..WORKERS).map(|worker| push_all_keys(store, worker)).collect::<Vec<_>>()).await;
     assert_eq!(written.iter().sum::<usize>(), usize::from(WORKERS));
     assert_eq!(end_all(store).await, usize::from(WORKERS));
 }
 
-async fn push_all_keys(store: &Arc<dyn QueueStore>, worker: u8) -> usize {
+async fn push_all_keys(store: &Store, worker: u8) -> usize {
     let key = |place: u8| ((place + worker) % WORKERS).to_string();
-    let numbered = |place: u8| unique_job(1 + WORKERS * worker + place, &key(place), KeyLife::UntilOver);
-    let jobs: Vec<NewJob> = (0..WORKERS).map(numbered).collect();
+    let keyed = |place: u8| unique_job(1 + WORKERS * worker + place, &key(place), KeyLife::UntilOver);
+    let jobs: Vec<NewJob> = (0..WORKERS).map(keyed).collect();
     let pushed = store.push(&push_of(jobs), at(0)).await.unwrap();
     pushed.iter().filter(|pushed| **pushed == Pushed::Written).count()
 }
@@ -127,7 +126,7 @@ async fn end_transaction(transaction: Transaction, commits: bool) {
 }
 
 /// A push waits for the transaction that took its key, and then has the answer that this one left.
-async fn key_of_an_open_transaction(database: &Database, store: &Arc<dyn QueueStore>) {
+async fn key_of_an_open_transaction(database: &Database, store: &Store) {
     for (commits, due) in [(true, Pushed::KeyHeld), (false, Pushed::Written)] {
         let transaction = database.begin().await.unwrap();
         let within = store.within(&transaction).unwrap();
@@ -139,7 +138,7 @@ async fn key_of_an_open_transaction(database: &Database, store: &Arc<dyn QueueSt
     }
 }
 
-async fn key_freed_in_an_open_transaction(database: &Database, store: &Arc<dyn QueueStore>) {
+async fn key_freed_in_an_open_transaction(database: &Database, store: &Store) {
     push_one(store, unique_job(1, "freed", KeyLife::UntilOver), 0).await;
     assert_eq!(claim_all(store).await.len(), 1);
     let transaction = database.begin().await.unwrap();
@@ -152,7 +151,7 @@ async fn key_freed_in_an_open_transaction(database: &Database, store: &Arc<dyn Q
 }
 
 /// A key that is held is an answer, and no failure of the transaction that asked.
-async fn goes_on_after_a_held_key(database: &Database, store: &Arc<dyn QueueStore>) {
+async fn goes_on_after_a_held_key(database: &Database, store: &Store) {
     push_one(store, unique_job(1, "held", KeyLife::UntilOver), 0).await;
     let transaction = database.begin().await.unwrap();
     let within = store.within(&transaction).unwrap();
@@ -163,7 +162,7 @@ async fn goes_on_after_a_held_key(database: &Database, store: &Arc<dyn QueueStor
 }
 
 /// Workers that claim at once never get the same job, and leave none.
-async fn each_job_once(store: &Arc<dyn QueueStore>) {
+async fn each_job_once(store: &Store) {
     let jobs: Vec<NewJob> = (1..=200).map(job).collect();
     store.push(&push_of(jobs.clone()), at(0)).await.unwrap();
     let mut ids = join_all((0..WORKERS).map(|worker| work(store, worker)).collect::<Vec<_>>()).await.concat();
@@ -172,25 +171,17 @@ async fn each_job_once(store: &Arc<dyn QueueStore>) {
     assert_eq!(ids, jobs.iter().map(|job| job.id).collect::<Vec<_>>());
 }
 
-/// Claims and ends jobs until a claim finds none, and tells which.
-async fn work(store: &Arc<dyn QueueStore>, worker: u8) -> Vec<JobId> {
-    let mut ids: Vec<JobId> = Vec::new();
-    loop {
-        let claimed = store.claim(&order(worker), at(0)).await.unwrap();
-        if claimed.is_empty() {
-            return ids;
-        }
-        for job in claimed {
-            assert_eq!(job.claim.token, token(worker));
-            ids.push(job.claim.id);
-            assert!(store.finish(job.claim, &End::Done, at(0)).await.unwrap().is_some());
-        }
-    }
+/// Works off what is due as the worker does whose token has the number, and tells which jobs it had.
+async fn work(store: &Store, worker: u8) -> Vec<JobId> {
+    let end = |job: &ClaimedJob| {
+        assert_eq!(job.claim.token, token(worker));
+        End::Done
+    };
+    ids_of(&work_off(store, &order(worker), end).await)
 }
 
 /// More than fit into one statement.
-async fn many_jobs(database: &Database, store: &Arc<dyn QueueStore>) {
-    let numbered = |number: u128| JobId::from_uuid(Uuid::from_bytes(number.to_be_bytes()));
+async fn many_jobs(database: &Database, store: &Store) {
     let jobs: Vec<NewJob> = (0..12_000).map(|number| NewJob { id: numbered(number), ..job(1) }).collect();
     assert_eq!(store.push(&push_of(jobs), at(0)).await.unwrap().len(), 12_000);
     assert_eq!(count(database, "jobs").await, 12_000);
@@ -198,7 +189,7 @@ async fn many_jobs(database: &Database, store: &Arc<dyn QueueStore>) {
 }
 
 /// Rows that are no jobs fail with a reason, and hold up none behind them.
-async fn broken_rows(database: &Database, store: &Arc<dyn QueueStore>) {
+async fn broken_rows(database: &Database, store: &Store) {
     push_one(store, unique_job(1, "broken", KeyLife::UntilOver), 0).await;
     store.push(&push_of([job(2), job(3)]), at(0)).await.unwrap();
     let row = |number: u8| table("jobs").filter(col("id").eq(id(number).uuid()));
@@ -224,7 +215,7 @@ async fn broken_rows(database: &Database, store: &Arc<dyn QueueStore>) {
 }
 
 /// PostgreSQL keeps no text with a zero byte, and the job ends all the same.
-async fn zero_byte(store: &Arc<dyn QueueStore>) {
+async fn zero_byte(store: &Store) {
     push_one(store, job(1), 0).await;
     assert_eq!(claim_all(store).await.len(), 1);
     let failed = End::Failed { counts: Default::default(), error: String::from("a\0b") };
