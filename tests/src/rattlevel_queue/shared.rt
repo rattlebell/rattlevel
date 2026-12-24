@@ -1,0 +1,161 @@
+//! Two processes whose workers share one queue of a server. scripts/check-databases.sh starts them, twice: as two
+//! `twin`, and as a `dying` one beside its `heir`. Each waits for what the database shows of the other one, and never
+//! for a time.
+
+use std::process::exit;
+use std::time::Duration;
+
+use beasync::Handle;
+use rattlebell__rattlevel_app::{Services, Started};
+use rattlebell__rattlevel_database::migrations::Steps;
+use rattlebell__rattlevel_database::{Database, Databases};
+use rattlebell__rattlevel_http::Result;
+use rattlebell__rattlevel_query::schema::{big_integer, create, id, string};
+use rattlebell__rattlevel_query::{col, set, table};
+use rattlebell__rattlevel_queue::{
+    Attempt, DatabaseQueue, Dispatch, Job, Jobs, Queue, QueueSettings, Worker, WorkerSettings,
+};
+use rattlebell__serialize::{Deserialize, Serialize};
+
+use crate::database_tests::{raw, DatabaseProcess};
+use crate::support::{bare_application, hour, service_of, start_with_caller, until_async, Output};
+
+/// How the process that dies ends, which the script knows from a failed test by it.
+const DEATH: i32 = 3;
+
+/// Far more than both workers take at once.
+const SHARED_JOBS: u64 = 200;
+
+pub fn worker_process() -> DatabaseProcess {
+    DatabaseProcess {
+        database: super::DATABASE,
+        run: |handle, databases, part| Box::pin(run_part(handle, databases, part)),
+    }
+}
+
+/// What the processes tell each other, beside the tables of the queue.
+pub fn create_worker_tables(steps: &mut Steps) {
+    steps.change(create("worker_processes").add(id("id")).add(string("part", 20)));
+    let runs = create("worker_runs").add(id("id")).add(big_integer("process"));
+    steps.change(runs.add(string("job", 20)).add(big_integer("attempt")));
+}
+
+/// A job of which each twin wants to run some.
+#[derive(Serialize, Deserialize)]
+struct Share {
+    number: u64,
+}
+
+impl Job for Share {
+    const NAME: &'static str = "share";
+}
+
+/// A job in which the first process that runs it dies.
+#[derive(Serialize, Deserialize)]
+struct Outlive {}
+
+impl Job for Outlive {
+    const NAME: &'static str = "outlive";
+}
+
+/// One of the processes, as its jobs know it.
+#[derive(Clone)]
+struct Process {
+    handle: Handle,
+    database: Database,
+    number: i64,
+    dies: bool,
+}
+
+impl Process {
+    async fn record_run(&self, job: &str, attempt: Attempt) -> Result<()> {
+        let run = set! { process: self.number, job: job, attempt: i64::from(attempt.number()) };
+        self.database.run(&table("worker_runs").insert([run])).await?;
+        Ok(())
+    }
+
+    /// Waits until the text, a question of SQL, is answered with yes.
+    async fn until(&self, what: &str, question: &str) {
+        let question = raw(&format!("select {}", question));
+        let is_so = || async { self.database.value::<bool>(&question).await.unwrap() == Some(true) };
+        until_async(&self.handle, what, is_so).await;
+    }
+
+    async fn count(&self, name: &str) -> u64 {
+        self.database.count(&table(name)).await.unwrap()
+    }
+}
+
+/// It ends once both processes run some, so neither can take all of them.
+async fn share(job: Share, attempt: Attempt, process: Process) -> Result<()> {
+    process.record_run(&format!("share {}", job.number), attempt).await?;
+    process.until("the jobs of the other twin", "(select count(distinct process) = 2 from worker_runs)").await;
+    Ok(())
+}
+
+async fn outlive(_: Outlive, attempt: Attempt, process: Process) -> Result<()> {
+    process.record_run("outlive", attempt).await?;
+    if process.dies {
+        println!("this process ends in the middle of a job");
+        exit(DEATH);
+    }
+    Ok(())
+}
+
+async fn run_part(handle: Handle, databases: Databases, part: String) {
+    let database = databases.database();
+    let arrive = table("worker_processes").insert([set! { part: part.as_str() }]);
+    let number = database.insert_for_key(&arrive, "id").await.unwrap().unwrap();
+    let process = Process { handle: handle.clone(), database, number, dies: part == "dying" };
+    let (started, queue, worker) = start_worker(&handle, databases, process.clone()).await;
+    match part.as_str() {
+        "twin" => work_as_twin(&process, &queue, &worker).await,
+        "dying" => {
+            queue.dispatch(Outlive {}).await.unwrap();
+            worker.run_until_empty().await.unwrap();
+            panic!("the process lives");
+        }
+        "heir" => inherit(&process, &worker).await,
+        other => panic!("no process has the part {}", other),
+    }
+    started.stop().await.unwrap();
+}
+
+/// A worker whose lease is short, so that its heir has not long to wait.
+async fn start_worker(handle: &Handle, databases: Databases, process: Process) -> (Started, Queue, Worker) {
+    let queue = Queue::open(QueueSettings::new(DatabaseQueue::new(databases))).unwrap();
+    let services = Services::new()
+        .value(WorkerSettings::new().lease(Duration::from_secs(1)))
+        .value(Jobs::new().on(share).on(outlive))
+        .value(process)
+        .value(queue.clone())
+        .single(Worker::open);
+    let application = bare_application(&Output::new()).services(services);
+    let (started, caller) = start_with_caller(handle, application).await;
+    (started, queue, service_of(&caller).await)
+}
+
+/// Both twins dispatch every job under its key, and both work until none is left. Each job is there once and runs once.
+async fn work_as_twin(process: &Process, queue: &Queue, worker: &Worker) {
+    let share = |number| Dispatch::of(Share { number }).unique_for(number, hour());
+    queue.dispatch_all((0..SHARED_JOBS).map(share).collect()).await.unwrap();
+    let worked = worker.run_until_empty().await.unwrap();
+    assert_eq!((worked.again, worked.failed), (0, 0));
+    process.until("the jobs that the other twin still runs", "not exists (select from jobs)").await;
+    assert_eq!(process.count("worker_runs").await, SHARED_JOBS);
+    let jobs = raw("select count(distinct job) from worker_runs");
+    assert_eq!(process.database.value::<i64>(&jobs).await.unwrap(), i64::try_from(SHARED_JOBS).ok());
+    println!("a worker ran {} of {} jobs", worked.done, SHARED_JOBS);
+}
+
+/// Gets the job of the other process once the lease of that one is over, as its second attempt.
+async fn inherit(process: &Process, worker: &Worker) {
+    let first_run = "exists (select from worker_runs where job = 'outlive')";
+    process.until("the job of the other process", first_run).await;
+    let is_done = || async { worker.run_until_empty().await.unwrap().done == 1 };
+    until_async(&process.handle, "the end of the lease of the other process", is_done).await;
+    let runs = table("worker_runs").filter(col("job").eq("outlive")).select(["attempt"]).order_by("id");
+    assert_eq!(process.database.column::<i64>(&runs).await.unwrap(), [1, 2]);
+    assert_eq!(process.count("jobs").await, 0);
+    println!("a worker ran the job of one that died");
+}
