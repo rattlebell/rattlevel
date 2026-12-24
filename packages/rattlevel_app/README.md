@@ -529,6 +529,37 @@ function promises. These bind all of it:
 - No key names the application. Where several share a database, the store keeps them apart, in `clear` too.
 - Its errors hold no key, no text, and no owner, since they go to the log.
 
+## A relay between processes
+
+A `Relay` carries texts from one process of an application to all of them, such as an event for the pages whose
+connections another process holds. `MemoryRelay` is the one for a single process: what it publishes, it receives, and
+`other_end` stands for another process in a test. One between processes, such as over the publish and subscribe of
+Redis, is a package of its own, which implements `publish` and `receive`. The docs of the trait hold what each promises.
+These bind both:
+
+- **A relay carries what may be missed.** A text arrives at most once, those of one publisher in their order, and one
+  that is published while a process does not listen never reaches it. What must arrive belongs into a queue.
+- The rest is that of a store: a relay keeps applications apart that share a server, and no error of it holds a text.
+
+## Another try
+
+`Retry` says whether to do again what failed: `Later`, `After` a pause that the service named, or `Never`. A package
+that asks a service outside of the process puts one into the extensions of the `Error` it gives an application, as
+`rattlevel_mail` does beside its `SendError`. So what decides on another try, such as the worker of a queue, reads them
+all alike, and finds none where nobody judged:
+
+```rust
+let retry = error.extensions().get::<Retry>().copied();
+```
+
+`Retry::of_answer(status, retry_after)` is what the status of an answer over HTTP says, for a service of your own.
+`into_error` makes the `Error` that holds it, with a detail for the log and the cause, where a `?` would keep the text of
+the cause alone:
+
+```rust
+mailer.deliver(&email).await.map_err(|error| error.retry().into_error(&error.to_string(), error))?;
+```
+
 ## A test without a socket
 
 `start` does all of the start but the socket, and gives the `Dispatcher` that the server would answer with, the log
@@ -560,7 +591,8 @@ started.stop().await?;
   so does `LockOwner`, which is a secret. `StartFault`, `StopFault`, and `RunError` have no comparison either, since
   they hold an `Error` of `rattlevel_http`, which has none, and `Context` has neither, since its clones share what is
   added to it. `ServiceKey` has no order, since the id of a type has none. The types that hold tasks, closures, a store,
-  or an output are no values, so they have neither. `FieldReader` is none either: it lives for one reading of an `Env`.
+  the end of a relay, or an output are no values, so they have neither. `FieldReader` is none either: it lives for one
+  reading of an `Env`.
 
 ## Not here
 

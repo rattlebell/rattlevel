@@ -196,7 +196,8 @@ let mailer = config.mail.mailers(&client, &log, templates).with("smtp", Smtp::ne
 
 `send` waits for the answer of the provider. Its error becomes a 500 by `?`, with a detail for the log that names the
 mailer, the type of the mail, and the `SendError`. That one also stands in the extensions of the error, and says by
-`retry` whether another try makes sense: `Later`, `After` a pause the provider named, or `Never`.
+`retry` whether another try makes sense: `Later`, `After` a pause the provider named, or `Never`. This `Retry` of
+`rattlevel_app` stands there too, for what reads the errors of every package alike.
 
 ```rust
 let email = mailer.compose(&Welcome { guest })?;
@@ -227,6 +228,13 @@ if let Err(error) = mailer.deliver(&email).await {
 An `Email` is a value that serializes with its attachments, and reading it back checks it again. So a job carries it:
 the request composes, the job delivers, and `SendError::retry` says whether the job runs again. A job that composes
 itself names the `id` of the message, such as `order-shipped-4711`, so that it stays one mail when the job runs twice.
+
+`deliver` gives the bare `SendError`, of which a `?` keeps the text alone. So a job makes its error by `into_error`, as
+`send` does, and the worker of the queue finds the `Retry` in its extensions:
+
+```rust
+mailer.deliver(&email).await.map_err(|error| error.retry().into_error(&error.to_string(), error))?;
+```
 
 ## A transport of your own
 
