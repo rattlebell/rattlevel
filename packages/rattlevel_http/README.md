@@ -485,6 +485,13 @@ folder, by `..` or by a link, is the same 404 as a missing one, and so is a hidd
   saves it. A page or an SVG among such files would run its scripts in the name of the site.
 - `media_type_of` tells the content type of a file by the ending of its name, for any other place that sends one.
 
+## Connections to other servers
+
+A package for the client of another server, such as the driver of a database, takes any `Connector` of
+[`net_async`][net_async] and keeps it as an `AnyConnector`, whose sockets are each an `AnySocket`. So it can name the
+type of its connection, and one connector serves all its servers, since a clone is the same one. It costs a boxed future
+for each connect, each read, and each write.
+
 ## What an application has to know
 
 - **A panic ends the process**, with every other request in it. Nothing in Rattle catches one, so no function of this
@@ -505,9 +512,10 @@ folder, by `..` or by a link, is the same 404 as a missing one, and so is a hidd
   any type, so they derive no comparison, and all but `Error` no `Debug`. That of `Error` leaves its members and its
   extensions out.
   `Cookies` has neither, since a cookie is often the key to a session. Nor have `UrlSigner` and `RequireSignature`,
-  which hold keys, and `Urls`, `Files`, and `Maintenance`, whose clones share one thing. `Messages` holds a closure, and
-  `Field`, `Reading`, `Members`, and `Slot` live for one request alone, so they have neither too. `Anyone` and `Today`
-  say one thing and have nothing to compare. A `Flash` has no order, since the `Value` of the package `json` has none.
+  which hold keys, and `AnyConnector`, `Urls`, `Files`, and `Maintenance`, whose clones share one thing. `Messages`
+  holds a closure, and `Field`, `Reading`, `Members`, and `Slot` live for one request alone, so they have neither too.
+  `Anyone` and `Today` say one thing and have nothing to compare. A `Flash` has no order, since the `Value` of the
+  package `json` has none.
 - The `Debug` of `InputFault`, `InputErrors`, `FieldErrors`, `Flash`, and `Upload` leaves out what the client sent: a
   path, whose keys a client can choose, the old input, and the name and the content of a file.
 
@@ -529,5 +537,6 @@ folder, by `..` or by a link, is the same 404 as a missing one, and so is a hidd
 Apache License 2.0, see [LICENSE](LICENSE).
 
 [http_async]: https://rattlebell.com/packages/rattlebell__http_async
+[net_async]: https://rattlebell.com/packages/rattlebell__net_async
 [websocket_async]: https://rattlebell.com/packages/rattlebell__websocket_async
 [packages]: https://github.com/rattlebell/rattlevel#the-packages

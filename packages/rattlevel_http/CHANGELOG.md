@@ -18,3 +18,4 @@ What changed for a user of `rattlebell__rattlevel_http` in each release, the new
 - give what a log tells of an error (#38)
 - take what a middleware gave by one function, and make flash data of a JSON object (#35)
 - say of a name that it has not the form its list asks for (#58)
+- add AnyConnector, the connector of a program for several clients (#53)
