@@ -6,4 +6,4 @@ What changed for a user of `rattlebell__rattlevel_database` in each release, the
 
 ### Features
 
-- add the package rattlebell__rattlevel_database (#46)
+- add the package rattlebell__rattlevel_database (#47)
