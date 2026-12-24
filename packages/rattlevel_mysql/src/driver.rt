@@ -1,0 +1,116 @@
+#![dialect(Rust)]
+
+//! What opens the connections to a server.
+
+use std::sync::{Arc, OnceLock};
+
+use beasync::time::timeout;
+use beasync::Handle;
+use rattlebell__mysql_async::{ConnectError, Settings};
+use rattlebell__rattlevel_database::driver::{Connection, Driver, DriverError, DriverFuture, FailureKind};
+use rattlebell__rattlevel_database::ConnectionSettings;
+use rattlebell__rattlevel_http::AnyConnector;
+use rattlebell__rattlevel_query::Dialect;
+
+use crate::config::MySqlConfig;
+use crate::connection::MySqlConnection;
+use crate::connector::{Client, ClientCalls, MySqlConnector};
+use crate::failure::{read_connect_error, read_setup_error};
+use crate::server::{ServerKind, ServerVersion};
+
+/// The driver of one server and one login. It holds the password with the settings.
+struct MySql {
+    handle: Handle,
+    kind: ServerKind,
+    calls: ClientCalls,
+    connector: AnyConnector,
+    settings: Settings,
+    /// The client, once a connect has made it. To make one reads the files that the settings name.
+    client: OnceLock<Arc<Client>>,
+}
+
+impl MySql {
+    #[unconfined]
+    fn new(
+        handle: &Handle,
+        kind: ServerKind,
+        calls: ClientCalls,
+        connector: AnyConnector,
+        settings: Settings,
+    ) -> MySql {
+        MySql { handle: handle.clone(), kind, calls, connector, settings, client: OnceLock::new() }
+    }
+
+    /// Opens a connection to the server that the configuration says, whose session is in its known state.
+    #[unconfined]
+    async fn open(&self) -> Result<Box<dyn Connection>, DriverError> {
+        let client = self.client().await?;
+        let connection = (self.calls.connect)(&client).await.map_err(|error| read_connect_error(self.kind, error))?;
+        check_greeting(self.kind, connection.server_version())?;
+        let mut connection = MySqlConnection::new(client, self.calls, self.kind, connection);
+        let stated = connection.state_session().await;
+        stated.map_err(|error| read_connect_error(self.kind, ConnectError::Failed(error)))?;
+        let connection: Box<dyn Connection> = Box::new(connection);
+        Ok(connection)
+    }
+
+    /// The client, made where none is there yet. A failure is not kept, so the next connect reads the files anew.
+    #[unconfined]
+    async fn client(&self) -> Result<Arc<Client>, DriverError> {
+        if let Some(client) = self.client.get() {
+            return Ok(client.clone());
+        }
+        let (handle, connector, settings) = (self.handle.clone(), self.connector.clone(), self.settings.clone());
+        let making = self.handle.spawn_blocking(move || Client::new(&handle, connector, settings));
+        let made = making.await.map_err(|_| unreachable_by("the runtime ended before the connection was made"))?;
+        let client = Arc::new(made.map_err(read_setup_error)?);
+        // Another connect may have made one meanwhile, which is kept then. Both serve.
+        let _ = self.client.set(client.clone());
+        Ok(client)
+    }
+}
+
+impl Driver for MySql {
+    fn dialect(&self) -> Dialect {
+        self.kind.dialect()
+    }
+
+    /// The client holds its own part alone to `Settings::connect_timeout`, so all of it stands within that once more.
+    #[unconfined]
+    fn connect(&self) -> DriverFuture<'_, Box<dyn Connection>> {
+        Box::pin(async move {
+            let opened = timeout(&self.handle, self.settings.connect_timeout, self.open()).await;
+            opened.unwrap_or_else(|_| Err(read_connect_error(self.kind, ConnectError::TimedOut)))
+        })
+    }
+}
+
+/// Whether the server is the one of the configuration, by the version that it greets with.
+fn check_greeting(kind: ServerKind, greeting: &str) -> Result<(), DriverError> {
+    match ServerVersion::read(greeting) {
+        Some(version) => version.check(kind),
+        None => Err(unreachable_by("the server greets with no version of MySQL or MariaDB")),
+    }
+}
+
+fn unreachable_by(detail: &'static str) -> DriverError {
+    DriverError::new(FailureKind::Unreachable).with_detail(detail)
+}
+
+impl MySqlConfig {
+    /// The connection of `rattlevel_database` to the servers of this configuration. Nothing connects before its first
+    /// use, or the `check` of `Databases`, and until then no file is read that the configuration names.
+    ///
+    /// `mysql_connector!` declares the connector.
+    #[unconfined]
+    pub fn connection<C: MySqlConnector>(&self, handle: &Handle, connector: C) -> ConnectionSettings {
+        let calls = C::calls();
+        let connector = AnyConnector::new(connector);
+        let writer = MySql::new(handle, self.kind(), calls, connector.clone(), self.server());
+        let mut settings = ConnectionSettings::new(writer).limits(self.pool_limits());
+        for reader in self.readers() {
+            settings = settings.reader(MySql::new(handle, self.kind(), calls, connector.clone(), reader));
+        }
+        settings
+    }
+}
