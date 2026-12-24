@@ -137,9 +137,9 @@ A `Time` and a `LocalDateTime` are bound with the type that `rattlevel_query` wr
 `$1::timestamp`. A document alone is a text whose type the server infers, so it fits a `json` and a `jsonb` alike. Where
 nothing tells the type, such as in `select $1`, it is `text`, and a cast says another one.
 
-**The number of changed rows** is that of the server, and 0 for a statement that only reads, by its first word. One that
-begins with `with` can do either, so it keeps the number of the server, which counts the rows it gave where it only
-reads.
+**The number of changed rows** is that of the server, and 0 for a statement that only reads, by its first word behind
+any comment. One that begins with `with` can do either, so it keeps the number of the server, which counts the rows it
+gave where it only reads.
 
 ## What only PostgreSQL can
 
