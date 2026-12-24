@@ -1,7 +1,8 @@
 # @rattlebell/rattlevel_database
 
 Databases for the web framework rattlevel: it runs what [`rattlevel_query`][rattlevel_query] builds. It holds the
-connections of an application, gives each request a `Database`, reads rows as types, and runs transactions. It names no
+connections of an application, gives each request a `Database`, reads rows as types, and runs transactions. On top of
+that it answers lists in pages, checks an input against the rows, and changes the schema by migrations. It names no
 database and no socket: a driver is a package of its own, and this one holds the traits it implements.
 
 Built without proofs so far: its functions are partial, so a `#[total]` caller cannot call them yet. Under 0.x a minor
@@ -61,6 +62,7 @@ stands, and in the transaction of a test too.
 | `exists(&query)`, `count(&query)` | whether the query answers a row, and how many |
 | `rows::<T>(&statement)` | a stream of the rows, for more than belong in memory |
 | `chunks::<T>(query, &keyset, size)` | the rows in portions by their keys, for work that takes its time |
+| `paginate`, `simple_paginate`, `cursor_paginate` | a page as a response, see "Lists of pages" |
 | `transaction`, `begin`, `after_commit` | see "Transactions" |
 | `on(name)` | the `Database` on another connection |
 | `with_deadline(..)` | the same with another deadline for each call |
@@ -145,6 +147,105 @@ transaction.commit().await?;
 - MySQL and MariaDB end a transaction by themselves at each change of the schema and at a deadlock. The transaction is
   over then, and a further statement in it is `Ended`, in place of one that would run alone.
 
+## Lists of pages
+
+```rust
+async fn list_users(Service(database): Service<Database>, list: ListRequest) -> Result<Listing<ShownUser, Counted>> {
+    let users = table(Users).order_by(Users::id());
+    let list = list.keep(&["sort", "filter"]);
+    Ok(database.paginate::<User>(users, PerPage::up_to(15, 100), &list).await?.map(show_user))
+}
+```
+
+`ListRequest` takes the path and the parameters `page` and `cursor` out of the request. Three calls read a page for it,
+each as a `Listing`, which is a response in JSON and a value to read:
+
+| Call | Reads |
+| --- | --- |
+| `paginate(query, per_page, &list)` | the page and the count of all |
+| `simple_paginate(query, per_page, &list)` | the page alone |
+| `cursor_paginate(query, &keyset, per_page, &list)` | the page behind a row, as fast far behind as at the start |
+
+- **The JSON** of each has `data`, `path`, `per_page`, `next_page_url`, and `prev_page_url`. `paginate` and
+  `simple_paginate` add `current_page`, `first_page_url`, `from`, and `to`, the first with `last_page`, `last_page_url`,
+  `links`, and `total`, the second with `current_page_url`. `cursor_paginate` adds `next_cursor` and `prev_cursor`.
+- The query needs an order that tells each two rows apart, or one can stand on two pages. For a cursor the `Keyset` is
+  that order, see "Pagination" of [`rattlevel_query`][rattlevel_query].
+- The count and the rows are asked in one go on one connection.
+- **What a client sends wrong is a 400** that names the parameter and not its value: a `page` that is no number from 1
+  or lies beyond what a database counts, a parameter that stands twice, and a token that is none for these keys. A page
+  behind the last one is an empty list. What is wrong with the query itself is a 500.
+- **`map`** turns each item into what the client may see. `page()` gives the `Page` with its items, its number, and its
+  total, and `next_url`, `previous_url`, `url_of`, and `page_links` the links.
+- **The links repeat no parameter of the request but those that `keep` names**, so nothing that a client adds unasked
+  goes on from page to page. `keep(&["filter"])` keeps `filter[city]` too.
+- **`per_page`** is a number of the program, or `PerPage::up_to(default, max)`, by which the parameter `per_page`
+  chooses it. One above `max` is a 400 and is not cut to it, so nobody takes a short page for the last one. The links
+  repeat it.
+- **`links`** holds the first page, the last one, and two on each side of the current one, each as
+  `{"active":false,"page":3,"url":"/users?page=3"}`. Where pages are left out stands one entry whose `page` and `url`
+  are null. They are nine at most. No entry has a label: how a number, a gap, or a word such as "Next" looks is up to
+  the page that shows it, in the language of its reader.
+
+Each link is a path with its query and names no host, since the host of a request is the word of a client. A browser
+needs none. For a mail or a feed, `Urls` of `rattlevel_http` puts the site in front that `Router::site` was given:
+
+```rust
+let next = listing.next_url().map(|path| urls.absolute(&path)).transpose()?;
+```
+
+For work on all rows of a query there is `chunks`, which reads them by the same keys and needs no request.
+
+## Rules for an input
+
+The module `rules` holds two rules for `input!` that ask the database, behind `then`:
+
+```rust
+use rattlebell__rattlevel_database::rules::{exists, holds, unique};
+
+input! {
+    pub struct EditUser by may_edit {
+        pub email: String = [required, email] then [
+            holds(unique(Users::email()).except_in_path(Users::id(), "id")),
+        ],
+        pub team: i64 = [] then [holds(exists(Teams::id()).filter(Teams::is_open().eq(true)))],
+        pub tags: Vec<i64> = [max_length(20)] then [exists(Tags::id()) => "One of the tags is gone."],
+    }
+}
+```
+
+- `unique(column)` refuses a value that a row has already, and `exists(column)` one that no row has. The column is a
+  typed one, or `col("users.email")` by the names of the table and the column.
+- `filter(condition)` counts only the rows that meet a condition of `rattlevel_query`.
+- `except_in_path(column, "id")` leaves out the row whose key is the parameter of the path, so that the row that is
+  edited may keep its value. `except(column, key)` takes the key as a value, such as that of another field by
+  `id.value()`. A client that sends the key chooses there which row does not count.
+- `input!` takes a rule as a name with its arguments, so one with a call behind it stands in `holds(..)`.
+- **A list is one question** for all its items, and each that is refused has a fault at its place, such as `tags[2]`.
+  Put a `max_length` before it, which bounds the work.
+- Whether two values are the same is up to the database, by the collation of the column. A value that the database
+  cannot hold, such as a text with a zero byte on PostgreSQL, is in no row, and NULL passes both rules.
+- The faults have the names `unique` and `exists`, for `Messages`.
+- They ask the `Service<Database>` of the request, on its default connection. An application without that service does
+  not start, and neither does one whose path lacks the parameter of `except_in_path`.
+- **They read from the writer.** A copy that is a moment behind would call a value free that was just taken, and would
+  not find a row that was just written. The later reads of the request go there too, so it finds what the rule saw.
+
+**A rule tells a person what is wrong, and a unique index is what holds.** Two requests can ask at the same time and
+both hear that the value is free. So give the column a unique index, and answer the insert that lost as the rule does:
+
+```rust
+match database.run(&table(Users).insert([row])).await {
+    Err(error) if error.constraint() == Some("users_email_unique") => {
+        Err(InputErrors::new(vec![InputFault::new(taken()).in_key("email")]).into_error())
+    }
+    other => Ok(other.map(|_| Status::CREATED)?),
+}
+```
+
+`rules::taken()` and `rules::unknown()` are the two faults, the second one for a foreign key whose row went away.
+`constraint()` is the name of the index where the server tells it.
+
 ## Migrations
 
 The module `migrations` changes the schema step by step, each step once on every database.
@@ -210,8 +311,9 @@ for moved in migrator.run(MigrationCommand::Run).await? {
   checked at its end. A row that pointed nowhere before is a `BrokenForeignKey` there too.
 - `MigrationError` has what went wrong, `fault()`, and what had run before it, `moved()`, which stays. A command that
   meets a migration without a way back, or one that ran and is not in the list, is refused before it changes anything.
-- The statements have no deadline. Give the `Migrator` a `Database` that is in no transaction, so not the one of
-  `in_test_transaction`.
+- The statements have no deadline.
+- `run` refuses a `Database` in a transaction by `DatabaseError::InTransaction`, the one of `in_test_transaction` too,
+  since the lock and the transactions of the migrations stand outside of any.
 
 ## Seeders
 
@@ -228,6 +330,9 @@ what is missing alone, by `or_ignore`, or empty its tables first.
 Each runs in a transaction, so one that fails leaves nothing, and those before it stay: `SeedError` names both. A seeder
 with a `truncate` takes `outside_transaction()` on MySQL and MariaDB, where that statement ends the transaction. Each
 call has the deadline of the `Database`, so give a long one `with_deadline(None)`.
+
+A `Database` in a transaction is refused by `DatabaseError::InTransaction`, since what is said to stay would go with
+that one. The one of `in_test_transaction` is taken, so a test can fill its database by them.
 
 ## In a test
 
@@ -291,7 +396,9 @@ wrong. Their docs say what each method owes. What they rest on:
 - **A driver has no deadline and no pool.** This package holds the deadline of a call, drops its future, and has
   `canceller` cancel what still runs. `reset` has to be right after that, and after a cut at any place.
 - **A `DriverError` has no way in for the words of a server**, which repeat values: its `detail` is a `&'static str`.
-  The server gives its code, the name of a constraint, and the position in the text.
+  The server gives its code, the name of a constraint, and the position in the text. By the name of the constraint an
+  application answers an insert that lost as the rule `unique` does, so give it wherever the server has it.
+- **The lock of a migrator belongs to the session**, so `reset` has to give back such locks too.
 - The session is in UTC, and each value of a row is the case of `Value` that `rattlevel_query` names for the type of its
   column.
 - `Database::raw` gives the connection beneath, and `RawConnection::as_any_mut` the type of the driver. A driver gives
@@ -301,8 +408,8 @@ The traits were weighed against three servers. MySQL ends a transaction by itsel
 and gives the key of an insert in its answer. SQLite has no network and blocks its thread: each future may wait for a
 thread of its own, and `begin immediate` takes its one lock to write at the begin, where a second writer waits. It ends
 a transaction by itself too, at some errors such as a full disk, and says so when it is asked for its state. Its driver
-gives an error of the code `SQLITE_BUSY` the kind `LockUnavailable`, for `attach` and for a pragma too, since the lock of
-a migrator waits by it, and its `reset` detaches what was attached.
+gives an error of the code `SQLITE_BUSY` the kind `LockUnavailable`, for `attach` and for a pragma too, since the lock
+of a migrator waits by it, and its `reset` detaches what was attached.
 
 ## For the packages built on it
 
@@ -320,13 +427,16 @@ a migrator waits by it, and its `reset` detaches what was attached.
 connections, tasks, or closures, so they are no values and have no comparison and no `Debug`. `Answer`, `Asked`, and
 `FakeCall` hold floats, so their comparison is only loose. A `Debug` of these three shows no value of a statement or a
 row. `Migrator`, `Migration`, `Steps`, `Seeder`, and `Seeders` hold connections or functions, so they are no values
-either. `MigrationError`, `MigrationFault`, and `SeedError` can hold an `Error` of `rattlevel_http`, which has no
-comparison, so they have none, and their `Debug` shows the text of their `Display`.
+either, and neither is a `RowRule` of the module `rules`, which holds closures. The `Debug` of `ListRequest`, `Listing`,
+and `PageLink` shows no item and nothing that a client sent. `MigrationError`, `MigrationFault`, and `SeedError` can
+hold an `Error` of `rattlevel_http`, which has no comparison, so they have none, and their `Debug` shows the text of
+their `Display`.
 
 ## Not here
 
 - No driver: each is a package of its own.
 - No models yet, and no commands of a console: a migrator and the seeders give values that such a command prints.
+- No HTML for the links of a list: `page_links` gives what a template shows.
 - No prepared statement that a program holds by hand: the driver keeps them.
 
 ## License

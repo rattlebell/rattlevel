@@ -3,13 +3,11 @@
 use std::future::Future;
 
 use rattlebell__rattlevel_database::driver::{Answer, DriverError, FailureKind};
-use rattlebell__rattlevel_database::{
-    ConnectionSettings, Database, DatabaseSettings, Databases, FakeDriver, Seeder, Seeders,
-};
+use rattlebell__rattlevel_database::{Database, Seeder, Seeders};
 use rattlebell__rattlevel_http::Result;
 use rattlebell__rattlevel_query::{sql, Dialect};
 
-use crate::support::{with_runtime, Output};
+use crate::rattlevel_database::support::{changed, failed, on_bench};
 
 pub fn run() {
     names();
@@ -17,6 +15,8 @@ pub fn run() {
     one_alone();
     outside_of_a_transaction();
     failure();
+    in_a_transaction();
+    in_the_transaction_of_a_test();
 }
 
 async fn seed_countries(database: Database) -> Result<()> {
@@ -39,22 +39,18 @@ where
     F: Future<Output = T>,
     W: FnOnce(Database) -> F,
 {
-    let driver = FakeDriver::new(Dialect::MySql);
-    for answer in answers {
-        driver.reply(answer);
-    }
-    let settings = DatabaseSettings::new(ConnectionSettings::new(driver.clone()));
-    let output = with_runtime(|handle| async move {
-        let databases = Databases::open(&handle, &Output::new().logger().log(), settings).unwrap();
-        let output = work(databases.database()).await;
-        databases.close().await;
-        output
-    });
-    (output, driver.texts())
+    on_bench(Dialect::MySql, |bench| async move {
+        for answer in answers {
+            bench.fake.reply(answer);
+        }
+        let output = work(bench.database()).await;
+        bench.close().await;
+        (output, bench.fake.texts())
+    })
 }
 
 fn done() -> std::result::Result<Answer, DriverError> {
-    Ok(Answer::new(Vec::new(), 1))
+    changed(1)
 }
 
 fn names() {
@@ -97,7 +93,7 @@ fn outside_of_a_transaction() {
 
 /// What ran before stays, and what failed leaves nothing.
 fn failure() {
-    let answers = vec![done(), Err(DriverError::new(FailureKind::UniqueViolation))];
+    let answers = vec![done(), failed(FailureKind::UniqueViolation)];
     let (outcome, texts) = seed(answers, |database| async move { both().run(&database).await });
     let error = outcome.err().unwrap();
     assert_eq!((error.seeded(), error.name()), (["countries".to_string()].as_slice(), "users"));
@@ -106,4 +102,28 @@ fn failure() {
                 \"insert into users values (1)\"; done before: countries";
     assert_eq!((error.to_string(), format!("{:?}", error)), (text.to_string(), text.to_string()));
     assert_eq!(texts.last().map(String::as_str), Some("rollback"));
+}
+
+/// Nothing of a seeder would stay there once the transaction around it rolls back, so none runs.
+fn in_a_transaction() {
+    on_bench(Dialect::Postgres, |bench| async move {
+        let transaction = bench.database().begin().await.unwrap();
+        let text = "the seeder \"countries\" failed: it has transactions of its own, and cannot run on a database that \
+                    is in one";
+        assert_eq!(both().run(&transaction).await.err().unwrap().to_string(), text);
+        let alone = Seeders::new(vec![Seeder::new("countries", seed_countries).outside_transaction()]).unwrap();
+        assert_eq!(alone.run_one(&transaction, "countries").await.err().unwrap().to_string(), text);
+        assert_eq!(bench.fake.texts(), ["begin"]);
+    });
+}
+
+/// A test fills its database by them, and leaves nothing behind.
+fn in_the_transaction_of_a_test() {
+    on_bench(Dialect::Postgres, |bench| async move {
+        bench.fake.reply(done());
+        let database = bench.databases.in_test_transaction().database();
+        both().run_one(&database, "users").await.unwrap();
+        let insert = "insert into users values (1)";
+        assert_eq!(bench.fake.texts(), ["begin", "savepoint rattlevel_1", insert, "release savepoint rattlevel_1"]);
+    });
 }

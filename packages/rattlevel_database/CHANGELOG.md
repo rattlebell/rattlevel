@@ -7,3 +7,4 @@ What changed for a user of `rattlebell__rattlevel_database` in each release, the
 ### Features
 
 - add the package rattlebell__rattlevel_database (#29)
+- add migrations, seeders, the lists of pages, and the rules unique and exists (#0)
