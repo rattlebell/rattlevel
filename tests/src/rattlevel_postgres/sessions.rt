@@ -1,25 +1,35 @@
-//! The sessions of a pool: their settings, what is gone after each use, a server that ends them, and the address that a
-//! read goes to.
+//! The sessions of PostgreSQL: what a use leaves in one, and the settings that a configuration gives it.
 
-use std::time::Duration;
-
-use beasync::time::sleep;
-use rattlebell__rattlevel_database::FailureKind;
 use rattlebell__rattlevel_postgres::PostgresConfig;
-use rattlebell__rattlevel_query::table;
 
-use crate::database_tests::bench::{driver_error, on_bench, on_one_connection, run as run_text, Bench};
-use crate::database_tests::{one_connection, raw};
+use crate::database_tests::bench::{on_bench, run as run_text};
+use crate::database_tests::one_connection;
+use crate::database_tests::sessions::ServerSessions;
 use crate::rattlevel_postgres::server::PostgresServer;
 use crate::rattlevel_postgres::support::{login, on_bench_with};
 
+pub fn sessions() -> ServerSessions {
+    ServerSessions {
+        leave: &[
+            // The tenant that a function of a select sets is one that no word of the statement tells of.
+            "select set_config('app.tenant', 'a', false)",
+            "set statement_timeout to '5s'",
+            "select pg_advisory_lock(7)",
+            "listen news",
+            "declare mine cursor with hold for select 1",
+            "create temporary table mine (id integer)",
+            "set role pg_read_all_data",
+        ],
+        left: "select concat_ws('|', current_setting('app.tenant', true), current_setting('statement_timeout'), \
+            current_user, to_regclass('pg_temp.mine') is null, (select count(*) from pg_listening_channels()), \
+            (select count(*) from pg_cursors where name = 'mine'), \
+            (select count(*) from pg_locks where locktype = 'advisory' and pid = pg_backend_pid()))",
+        nothing: "|0|postgres|t|0|0|0",
+    }
+}
+
 pub fn run(server: &PostgresServer) {
     settings(server);
-    readers(server);
-    on_one_connection(&server.shared, |bench| async move {
-        comes_back_as_new(&bench).await;
-        ended_while_idle(&bench).await;
-    });
 }
 
 fn settings(server: &PostgresServer) {
@@ -54,72 +64,4 @@ fn settings(server: &PostgresServer) {
         }
         assert_eq!(bench.number_of(&bench.database()).await, process);
     });
-}
-
-/// A query goes to the server that is only read, and to the writer once something was written. Both are one server
-/// here, so what tells them apart is the one connection of each.
-fn readers(server: &PostgresServer) {
-    let login = login(server);
-    let host = login.host.clone();
-    let config = PostgresConfig::new(login).reader(host, 5432).limits(one_connection());
-    on_bench_with(server, config, |bench| async move {
-        bench.run("create view connections as select pg_backend_pid() as process").await;
-        let writer = bench.number_of(&bench.database()).await;
-        let query = table("connections");
-        let reader: i64 = bench.database().value(&query).await.unwrap().unwrap();
-        assert_ne!(reader, writer);
-        let request = bench.database();
-        assert_eq!(request.value(&query).await.unwrap(), Some(reader));
-        run_text(&request, "create table written (id integer)").await;
-        assert_eq!(request.value(&query).await.unwrap(), Some(writer));
-        assert_eq!(bench.database().value(&query).await.unwrap(), Some(reader));
-    });
-}
-
-/// Nothing that one use leaves in the session reaches the next.
-async fn comes_back_as_new(bench: &Bench) {
-    let process = bench.number_of(&bench.database()).await;
-    let held = bench.database().hold().await.unwrap();
-    for text in [
-        // The tenant that a function of a select sets is one that no word of the statement tells of.
-        "select set_config('app.tenant', 'a', false)",
-        "set statement_timeout to '5s'",
-        "select pg_advisory_lock(7)",
-        "listen news",
-        "declare mine cursor with hold for select 1",
-        "create temporary table mine (id integer)",
-        "set role pg_read_all_data",
-    ] {
-        run_text(&held, text).await;
-    }
-    drop(held);
-    assert_eq!(bench.number_of(&bench.database()).await, process);
-    let left = "select concat_ws('|', current_setting('app.tenant', true), current_setting('statement_timeout'), \
-        current_user, to_regclass('pg_temp.mine') is null, (select count(*) from pg_listening_channels()), \
-        (select count(*) from pg_cursors where name = 'mine'), \
-        (select count(*) from pg_locks where locktype = 'advisory' and pid = pg_backend_pid()))";
-    assert_eq!(bench.ask(left).await, "|0|postgres|t|0|0|0");
-}
-
-/// A connection that the server ended while it lay idle fails one call at most, and none after a second, from which on
-/// the pool asks a connection before it lends it.
-async fn ended_while_idle(bench: &Bench) {
-    let first = bench.number_of(&bench.database()).await;
-    end(bench, first).await;
-    let outcome = bench.database().value::<i32>(&raw("select pg_backend_pid()")).await;
-    if outcome.is_err() {
-        assert_eq!(driver_error(outcome).kind(), FailureKind::ConnectionLost);
-    }
-    let second = bench.number_of(&bench.database()).await;
-    assert_ne!(first, second);
-    end(bench, second).await;
-    sleep(&bench.handle, Duration::from_millis(1_100)).await;
-    assert_ne!(bench.number_of(&bench.database()).await, second);
-}
-
-/// Ends the process of a connection, and waits until it is gone.
-async fn end(bench: &Bench, process: i64) {
-    bench.intervene(&format!("select pg_terminate_backend({})", process)).await;
-    let gone = format!("not exists (select from pg_stat_activity where pid = {})", process);
-    bench.until("the end of the process", &gone).await;
 }
