@@ -66,8 +66,9 @@ A program without `sockets!` declares the `Stream` by `beasync_sockets!(Stream)`
 
 ## Configuration
 
-`PostgresConfig` is a section of `config!` and reads the variables of `DATABASE`. `PostgresConfig::read` takes another
-prefix, such as `REPORTS`, for a second database. The server is said by a URL or by its parts:
+`PostgresConfig` is a section of `config!` and reads the variables of `DATABASE`. For a second database,
+`PostgresConfig::from_env(&env.prefixed("REPORTS"))` reads the same ones behind that prefix, `REPORTS_DATABASE_URL` and
+so on. The server is said by a URL or by its parts:
 
 | Variable | What it says |
 | --- | --- |
@@ -89,10 +90,13 @@ prefix, such as `REPORTS`, for a second database. The server is said by a URL or
 - **Every fault comes at once, by its key and never with its value**, as those of `config!` do. Where nothing is said of
   a server, the one fault is the missing `DATABASE_URL`.
 - **A variable that says what the URL says too is a fault**, also where both say the same, since nobody who reads the
-  two could tell which one counts.
+  two could tell which one counts. So is `DATABASE_TLS_ROOTS` beside a `sslrootcert`, that of the system too.
+- **The time zone, the search path, and the name of the application in the `options` of a URL are a fault**, since each
+  has a variable, by which a session goes back to it. Other settings can stand there, such as
+  `options=-c%20statement_timeout%3D5s`.
 - The connection is over TCP alone, so the folder of a Unix socket is no host.
 - Without variables, `PostgresConfig::new` takes a `Config` of `postgres_async`, and `reader` and `limits` add the rest.
-  `Postgres::new` is the driver of one server alone, for a `ConnectionSettings` that a program puts together itself.
+- `PostgresConfig` holds the password, so it has no `Debug` and no comparison.
 
 A session keeps its settings for good: what a use of the connection sets is gone with it, and the time zone, the search
 path, and the name of the application are again those of the configuration.
@@ -100,9 +104,9 @@ path, and the name of the application are again those of the configuration.
 ## TLS
 
 **A server on another machine needs TLS, unless `DATABASE_TLS=disable` or `sslmode=disable` says otherwise.** The
-default of PostgreSQL itself, `prefer`, takes a connection in the clear where TLS fails, so whoever stands on the way
-decides about it. Here it counts as nothing said, in a URL too. `localhost` and the loopback addresses do without. Each
-server of `DATABASE_READ_HOSTS` is judged by its own host.
+default of PostgreSQL itself, `prefer`, takes a connection in the clear where TLS fails, and `allow` tries that one
+first, so whoever stands on the way decides about it. Here both count as nothing said, in a URL too. `localhost` and the
+loopback addresses do without. Each server of `DATABASE_READ_HOSTS` is judged by its own host.
 
 The certificate is always checked, with the name of the host. One of an authority of your own goes into
 `DATABASE_TLS_ROOTS`.
@@ -129,8 +133,13 @@ its `Value` has no case for comes as `Value::Text`, with the text that the serve
 - a value of any other type, such as an `interval`, or an enum of the server, which a type with
   `#[derive(DatabaseEnum)]` reads.
 
-A document, a `Time`, and a `LocalDateTime` are bound as text whose type the server infers. So a document fits a `json`
-and a `jsonb` alike. Where nothing tells the type, such as in `select $1`, it is `text`, and a cast says another one.
+A `Time` and a `LocalDateTime` are bound with the type that `rattlevel_query` writes beside them, `$1::time` and
+`$1::timestamp`. A document alone is a text whose type the server infers, so it fits a `json` and a `jsonb` alike. Where
+nothing tells the type, such as in `select $1`, it is `text`, and a cast says another one.
+
+**The number of changed rows** is that of the server, and 0 for a statement that only reads, by its first word. One that
+begins with `with` can do either, so it keeps the number of the server, which counts the rows it gave where it only
+reads.
 
 ## What only PostgreSQL can
 
@@ -254,7 +263,7 @@ the position in the text. The words of the server stay out, since they repeat va
 ## Not here
 
 - No Unix sockets, and no login by a certificate of the client.
-- No declared type for a parameter: a cast in the statement says it.
+- No way to declare the type of a parameter that a program writes into raw SQL: a cast there says it.
 - No list of hosts of which the one that answers counts: a change of the server is a change of the configuration.
 
 PostgreSQL from version 15 on. The tests of the repository run on 15 and 18.
