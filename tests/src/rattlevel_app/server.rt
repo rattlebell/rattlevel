@@ -4,6 +4,7 @@ use std::error;
 use std::future::Future;
 use std::io;
 use std::net::{Ipv4Addr, SocketAddr};
+use std::pin::Pin;
 use std::signal::Signal;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
@@ -13,8 +14,7 @@ use beasync::net::TcpStream;
 use beasync::sync::oneshot;
 use beasync::time::sleep;
 use beasync::{block_on, join, Handle, Runtime};
-use rattlebell__net_async::{beasync_connector, Connector};
-use rattlebell__rattlevel_app::rattlebell__http_async::Listener;
+use rattlebell__net_async::{beasync_connector, Connector, Listener, Socket};
 use rattlebell__rattlevel_app::rattlebell__tracing::Status as SpanStatus;
 use rattlebell__rattlevel_app::{
     sockets, AppListener, Application, RunError, Service, Services, Settings, SpanKind, Tracer,
@@ -28,7 +28,7 @@ beasync_connector!(Connecting, Stream);
 
 pub fn run() {
     peer();
-    stream_of_a_client();
+    socket_that_keeps_back();
     two_requests();
     body_limit();
     connections_in_turn();
@@ -57,8 +57,11 @@ struct Visit {
 }
 
 impl Visit {
+    /// A connection by a connector, since the stream of `sockets!` is one of a client too.
     async fn connect(&self) -> TcpStream {
-        soon(&self.handle, "the connection", TcpStream::connect(&self.handle, self.address)).await.unwrap()
+        let connecting = Connecting.connect(&self.handle, self.address);
+        let Stream(stream) = soon(&self.handle, "the connection", connecting).await.unwrap();
+        stream
     }
 
     /// Everything the server sends until it ends the connection.
@@ -113,19 +116,8 @@ fn get(path: &str, is_last: bool) -> String {
 }
 
 /// Serves the application over `wrap` of a listener while the client visits it, and gives how the application ended.
-/// The client stops it, by its stop or by its end.
-fn serve_through<L, W, F, V>(application: Application, wrap: W, client: V) -> Result<(), RunError>
-where
-    L: AppListener,
-    W: FnOnce(Listening) -> L,
-    F: Future<Output = ()>,
-    V: FnOnce(Visit) -> F,
-{
-    serve_on(Runtime::new().unwrap(), application, wrap, client)
-}
-
-/// The same on a runtime of the test. It is no closure for `with_runtime`, which the verified build refuses in a
-/// function with these parameters.
+/// The client stops it, by its stop or by its end. It takes the runtime and is no closure for `with_runtime`, which the
+/// verified build refuses in a function with these parameters.
 fn serve_on<L, W, F, V>(runtime: Runtime, application: Application, wrap: W, client: V) -> Result<(), RunError>
 where
     L: AppListener,
@@ -143,7 +135,7 @@ where
 }
 
 fn serve<F: Future<Output = ()>, V: FnOnce(Visit) -> F>(application: Application, client: V) -> Result<(), RunError> {
-    serve_through(application, |listener| listener, client)
+    serve_on(Runtime::new().unwrap(), application, |listener| listener, client)
 }
 
 async fn show_peer(parts: RequestParts) -> String {
@@ -167,16 +159,68 @@ fn peer() {
     .unwrap();
 }
 
-/// The stream of `sockets!` is one of a client too, whose connector gives it.
-fn stream_of_a_client() {
+/// A listener whose sockets keep what is written until a flush, as a TLS stream does.
+struct Keeping(Listening);
+
+struct Keeper {
+    stream: Stream,
+    kept: Mutex<Vec<u8>>,
+}
+
+impl Keeper {
+    async fn send_kept(&self) -> io::Result<()> {
+        let kept = std::mem::take(&mut *self.kept.lock().unwrap());
+        self.stream.0.write_all(&kept).await
+    }
+}
+
+impl Socket for Keeper {
+    async fn read(&self, buffer: &mut [u8]) -> io::Result<usize> {
+        self.stream.read(buffer).await
+    }
+
+    async fn write(&self, bytes: &[u8]) -> io::Result<usize> {
+        self.kept.lock().unwrap().extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    async fn shutdown(&self) -> io::Result<()> {
+        self.send_kept().await?;
+        self.stream.shutdown().await
+    }
+
+    fn flush(&self) -> Pin<Box<dyn Future<Output = io::Result<()>> + Send + '_>> {
+        Box::pin(self.send_kept())
+    }
+}
+
+impl Listener for Keeping {
+    type Socket = Keeper;
+
+    async fn accept(&self) -> io::Result<Keeper> {
+        Ok(Keeper { stream: self.0.accept().await?, kept: Mutex::new(Vec::new()) })
+    }
+}
+
+impl AppListener for Keeping {
+    fn bind(handle: &Handle, address: SocketAddr) -> io::Result<Keeping> {
+        Ok(Keeping(Listening::bind(handle, address)?))
+    }
+
+    fn peer_of(socket: &Keeper) -> io::Result<SocketAddr> {
+        Listening::peer_of(&socket.stream)
+    }
+}
+
+/// The answer arrives while the connection stays open, so nothing but a flush has sent it.
+fn socket_that_keeps_back() {
     let application = application(&Output::new(), |routes| {
-        routes.get("/", || async { "one" });
+        routes.get("/", || async { "home" });
     });
-    serve(application, |visit| async move {
-        let connecting = Connecting.connect(&visit.handle, visit.address);
-        let Stream(stream) = soon(&visit.handle, "the connection", connecting).await.unwrap();
-        stream.write_all(get("/", true).as_bytes()).await.unwrap();
-        assert!(visit.read_all(&stream).await.ends_with("\r\n\r\none"));
+    serve_on(Runtime::new().unwrap(), application, Keeping, |visit| async move {
+        let stream = visit.connect().await;
+        stream.write_all(get("/", false).as_bytes()).await.unwrap();
+        visit.read_to(&stream, "home").await;
     })
     .unwrap();
 }
@@ -455,7 +499,7 @@ fn accept_that_fails() {
     });
     let errors = vec![io::Error::from_raw_os_error(EMFILE), io::Error::from_raw_os_error(ECONNABORTED)];
     let wrap = move |inner| Watched::new(inner, errors);
-    serve_through(application, wrap, |visit| async move {
+    serve_on(Runtime::new().unwrap(), application, wrap, |visit| async move {
         assert!(visit.ask("/").await.ends_with("home"));
     })
     .unwrap();
@@ -472,7 +516,7 @@ fn accept_that_breaks() {
     let errors = vec![io::Error::from(io::ErrorKind::BrokenPipe)];
     let wrap = move |inner| Watched::new(inner, errors);
     // The application ends by itself, and its hooks run.
-    let outcome = serve_through(application, wrap, |visit| async move {
+    let outcome = serve_on(Runtime::new().unwrap(), application, wrap, |visit| async move {
         until(&visit.handle, "the end", || visit.stop.is_closed()).await;
     });
     assert!(matches!(outcome, Err(RunError::Accept(io::ErrorKind::BrokenPipe))));
