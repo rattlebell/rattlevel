@@ -1,0 +1,235 @@
+//! What the hook and the log hear of the calls.
+
+use std::future::Future;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use rattlebell__rattlevel_app::{Context, Service, Services};
+use rattlebell__rattlevel_database::driver::DriverError;
+use rattlebell__rattlevel_database::{
+    CallEvent, ConnectionSettings, Database, DatabaseSettings, Databases, FailureKind, FakeCall, FakeDriver,
+};
+use rattlebell__rattlevel_http::{Error, Result as HttpResult};
+use rattlebell__rattlevel_query::{col, set, table, Dialect};
+
+use crate::lawful::{hashes_alike, is_less, is_same};
+use crate::rattlevel_database::support::{
+    changed, connection, failed, ids, on_bench_with, raw, with_reports, Bench, Reports,
+};
+use crate::support::{application, client_of, get, hour, with_runtime, Output, Steps};
+
+pub fn run() {
+    each_call_once();
+    calls_without_a_server();
+    cut_calls();
+    streams();
+    several_hooks();
+    slow_calls();
+    slow_calls_of_a_request();
+    laws_and_no_value();
+}
+
+/// What was heard, a line for each call. A clone is the same.
+#[derive(Clone)]
+struct Heard {
+    lines: Arc<Mutex<Vec<String>>>,
+}
+
+impl Heard {
+    fn new() -> Heard {
+        Heard { lines: Arc::new(Mutex::new(Vec::new())) }
+    }
+
+    /// The hook, which writes the name of the connection, the texts, the rows, the failure, and the span.
+    fn hook(&self) -> impl Fn(&CallEvent<'_>) + Send + Sync + 'static {
+        let lines = self.lines.clone();
+        move |event| {
+            let failure = event.failure().map_or(String::new(), |kind| format!(" {:?}", kind));
+            let span = event.span().map_or(String::new(), |span| format!(" in {}", span.traceparent()));
+            let texts = event.texts().join("; ");
+            let line = format!("{}: {} = {}{}{}", event.connection(), texts, event.rows(), failure, span);
+            lines.lock().unwrap().push(line);
+        }
+    }
+
+    /// The lines since the last time.
+    fn take(&self) -> Vec<String> {
+        std::mem::take(&mut *self.lines.lock().unwrap())
+    }
+}
+
+/// Runs the test over a connection of PostgreSQL whose calls it hears.
+fn on_heard_bench<F: Future<Output = ()>>(test: impl FnOnce(Bench, Heard) -> F) {
+    let heard = Heard::new();
+    let hook = heard.hook();
+    on_bench_with(Dialect::Postgres, |main| DatabaseSettings::new(main).on_call(hook), |bench| test(bench, heard));
+}
+
+fn each_call_once() {
+    let (heard, reports) = (Heard::new(), FakeDriver::new(Dialect::MySql));
+    let (hook, other) = (heard.hook(), reports.clone());
+    let settings = |main| with_reports(main, connection(other)).on_call(hook);
+    on_bench_with(Dialect::Postgres, settings, |bench| async move {
+        let database = bench.database();
+        bench.fake.reply(ids(1..4));
+        database.all::<(i64,)>(&raw("a")).await.unwrap();
+        bench.fake.reply(changed(7));
+        database.run(&raw("b")).await.unwrap();
+        bench.fake.reply(failed(FailureKind::UniqueViolation));
+        assert!(database.run(&raw("c")).await.is_err());
+        assert_eq!(heard.take(), ["default: a = 3", "default: b = 7", "default: c = 0 UniqueViolation"]);
+        reports.reply(changed(1));
+        database.on(Reports).unwrap().run(&raw("d")).await.unwrap();
+        assert_eq!(heard.take(), ["reports: d = 1"]);
+        // The steps are calls too, and what goes in one go is one.
+        bench.fake.reply(changed(1));
+        bench.fake.reply(changed(2));
+        let statements = ["e", "f"].map(|text| raw(text).build(Dialect::Postgres).unwrap());
+        database.run_all(&statements).await.unwrap();
+        assert_eq!(heard.take(), ["default: begin = 0", "default: e; f = 3", "default: select 1; commit = 0"]);
+    });
+}
+
+/// Nothing went to a server, or nothing that the application asked for.
+fn calls_without_a_server() {
+    on_heard_bench(|bench, heard| async move {
+        let foreign = raw("a").build(Dialect::MySql).unwrap();
+        assert!(bench.database().run(&foreign).await.is_err());
+        assert!(bench.databases.check().await.is_ok());
+        bench.close().await;
+        assert!(bench.database().run(&raw("a")).await.is_err());
+        assert!(heard.take().is_empty());
+    });
+    on_heard_bench(|bench, heard| async move {
+        bench.fake.fail_next(FakeCall::Connect, DriverError::new(FailureKind::Unreachable));
+        assert!(bench.database().run(&raw("a")).await.is_err());
+        assert!(heard.take().is_empty());
+    });
+}
+
+fn cut_calls() {
+    on_heard_bench(|bench, heard| async move {
+        let held = bench.gated.hold("a");
+        bench.cut(&held, bench.database().run(&raw("a"))).await;
+        assert_eq!(heard.take(), ["default: a = 0 Cancelled"]);
+        let _never_ready = bench.gated.hold("b");
+        assert!(bench.database().with_deadline(Duration::from_millis(5)).run(&raw("b")).await.is_err());
+        assert_eq!(heard.take(), ["default: b = 0 TimedOut"]);
+    });
+}
+
+fn streams() {
+    on_heard_bench(|bench, heard| async move {
+        let database = bench.database();
+        bench.fake.reply(ids(0..1_200));
+        let mut rows = database.rows::<(i64,)>(&raw("a")).await.unwrap();
+        while rows.next().await.unwrap().is_some() {}
+        assert_eq!(heard.take(), ["default: a = 1200"]);
+        bench.fake.reply(failed(FailureKind::Other));
+        let mut rows = database.rows::<(i64,)>(&raw("b")).await.unwrap();
+        assert!(rows.next().await.is_err());
+        assert_eq!(heard.take(), ["default: b = 0 Other"]);
+        // The reader leaves in the middle of a portion.
+        let held = bench.gated.hold("portion");
+        bench.fake.reply(ids(0..3));
+        let rows = database.rows::<(i64,)>(&raw("c")).await.unwrap();
+        held.reached(&bench.handle).await;
+        drop(rows);
+        bench.close().await;
+        assert_eq!(heard.take(), ["default: c = 0 Cancelled"]);
+    });
+}
+
+fn several_hooks() {
+    let steps = Steps::new();
+    let (first, second) = (steps.clone(), steps.clone());
+    let settings = |main| {
+        DatabaseSettings::new(main).on_call(move |_| first.add("first")).on_call(move |_| second.add("second"))
+    };
+    on_bench_with(Dialect::Postgres, settings, |bench| async move {
+        bench.fake.reply(changed(1));
+        bench.database().run(&raw("a")).await.unwrap();
+        assert_eq!(steps.text(), "first second");
+    });
+}
+
+fn slow_calls() {
+    let settings = |limit| move |main| DatabaseSettings::new(main).slow_after(limit);
+    on_bench_with(Dialect::Postgres, settings(Duration::ZERO), |bench| async move {
+        bench.fake.reply(changed(4));
+        bench.database().run(&table("users").insert([set! { name: "hunter2" }])).await.unwrap();
+        let held = bench.gated.hold("b");
+        bench.cut(&held, bench.database().run(&raw("b"))).await;
+        let lines = bench.output.lines();
+        assert_eq!(lines.len(), 2);
+        let begin = "WARN  database: a call on the database was slow {connection=default statement=\"insert into ";
+        assert!(lines[0].starts_with(begin) && lines[0].contains(" elapsed_ms=") && lines[0].ends_with(" rows=4}"));
+        assert!(!lines[0].contains("hunter2"));
+        // One that was given up is as slow.
+        assert!(lines[1].contains(" statement=b "));
+    });
+    on_bench_with(Dialect::Postgres, settings(hour()), |bench| async move {
+        bench.fake.reply(changed(1));
+        bench.database().run(&raw("a")).await.unwrap();
+        assert_eq!(bench.output.text(), "");
+    });
+}
+
+async fn place_order(Service(database): Service<Database>, context: Context) -> HttpResult<String> {
+    let work = |database: Database| async move {
+        database.after_commit(async { Err(Error::internal("no queue")) }).await?;
+        Ok(database.run(&raw("a")).await?)
+    };
+    database.transaction(work).await?;
+    Ok(context.span().traceparent())
+}
+
+/// A request hands its span to the hook, and its trace to each line of the log.
+fn slow_calls_of_a_request() {
+    let (output, heard) = (Output::new(), Heard::new());
+    with_runtime(|handle| async move {
+        let fake = FakeDriver::new(Dialect::Postgres);
+        let settings = DatabaseSettings::new(ConnectionSettings::new(fake.clone()));
+        let settings = settings.slow_after(Duration::ZERO).on_call(heard.hook());
+        let databases = Databases::open(&handle, &output.logger().log(), settings).unwrap();
+        let services = Services::new().value(databases.clone()).scoped(Database::for_request);
+        let application = application(&output, |routes| {
+            routes.get("/", place_order);
+        });
+        let started = application.services(services).start(&handle).await.unwrap();
+        for _ in 0..2 {
+            fake.reply(changed(1));
+            let reply = client_of(&started).send(get("/").build().unwrap()).await;
+            let span = reply.text().unwrap().to_string();
+            let due = ["begin = 0", "a = 1", "select 1; commit = 0"];
+            assert_eq!(heard.take(), due.map(|call| format!("default: {} in {}", call, span)));
+            let trace = format!("trace_id={}", span.split('-').nth(1).unwrap());
+            // Three calls, the work that failed, and the line of the request.
+            let lines = output.lines();
+            assert_eq!(lines[lines.len() - 5..].iter().filter(|line| line.contains(&trace)).count(), 5);
+        }
+        // Outside of a request there is no span.
+        fake.reply(changed(1));
+        databases.database().run(&raw("b")).await.unwrap();
+        assert_eq!(heard.take(), ["default: b = 1"]);
+        started.stop().await.unwrap();
+    });
+}
+
+fn laws_and_no_value() {
+    let judged = Steps::new();
+    let steps = judged.clone();
+    // Only the package makes one, so there is no greater one to compare with.
+    let judge = move |event: &CallEvent<'_>| {
+        let same = event.clone();
+        assert!(is_same(event, &same) && hashes_alike(event, &same) && !is_less(event, &same));
+        assert!(!format!("{:?}", event).contains("hunter2"));
+        assert!(event.elapsed() < hour());
+        steps.add("judged");
+    };
+    on_bench_with(Dialect::Postgres, |main| DatabaseSettings::new(main).on_call(judge), |bench| async move {
+        bench.fake.reply(changed(1));
+        bench.database().run(&table("users").filter(col("name").eq("hunter2")).delete()).await.unwrap();
+        assert_eq!(judged.text(), "judged");
+    });
+}
