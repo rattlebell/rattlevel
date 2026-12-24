@@ -199,9 +199,26 @@ pub(crate) fn find_due(order: &ClaimOrder, limit: u64, now: DateTime, dialect: D
 pub(crate) fn lease(ids: &[JobId], order: &ClaimOrder) -> Update {
     jobs_among(ids).update(set! {
         token: order.token.uuid(),
+        is_woken: false,
         due_at: order.lease_end,
         attempts: col("attempts") + 1,
     })
+}
+
+/// Marks the job, and makes it due where it waits for a later time. Both go in one statement, since the job can be
+/// claimed or end at any moment.
+pub(crate) fn wake(id: JobId, now: DateTime) -> Update {
+    let waits = col("token").is_null() & col("due_at").gt(now);
+    let not_failed = jobs_among(&[id]).filter(col("due_at").is_not_null());
+    not_failed.update(set! {
+        is_woken: true,
+        due_at: case_when(waits, now).otherwise(col("due_at")),
+    })
+}
+
+/// Whether the job has failed, and no row where it is not there.
+pub(crate) fn has_failed(id: JobId, dialect: Dialect) -> Query {
+    as_it_is(jobs_among(&[id]).select(col("due_at").is_null().alias("has_failed")), dialect)
 }
 
 /// Whether the job has no batch, in a form that no index answers. While the table is small, MariaDB 10.11 looks the
@@ -258,14 +275,17 @@ pub(crate) fn end(
         End::Later { due_at, counts, error } => (Some(*due_at), None, counts, error.as_deref()),
         End::Failed { counts, error } => (None, Some(now), counts, Some(error.as_str())),
     };
-    let mut change = set! {
-        due_at: due_at,
-        token: None::<Uuid>,
-        attempts: counts.attempts,
-        errors: counts.errors,
-        failed_at: failed_at,
-        error: error.map(storable),
+    let change = match due_at {
+        // One that was woken under way comes at once.
+        Some(at) => set! { due_at: case_when(col("is_woken").eq(true), now.min(at)).otherwise(at) },
+        None => set! { due_at: None::<DateTime> },
     };
+    let mut change = change
+        .set("token", None::<Uuid>)
+        .set("attempts", counts.attempts)
+        .set("errors", counts.errors)
+        .set("failed_at", failed_at)
+        .set("error", error.map(storable));
     if let Some(kept) = kept {
         change = change.set("followers", kept.text()?);
     }

@@ -1,24 +1,27 @@
 //! What the store of the runs asks of its database, and what it does with the answers: rows that are no runs, runs past
 //! their limits, other connections, transactions, and deadlocks.
 
+use rattlebell__datetime::DateTime;
 use rattlebell__rattlevel_app::Retry;
 use rattlebell__rattlevel_database::driver::{Answer, DriverError};
 use rattlebell__rattlevel_database::{Databases, FailureKind, FakeDriver};
 use rattlebell__rattlevel_http::Result;
 use rattlebell__rattlevel_query::{Dialect, PostgresParameter, Value};
-use rattlebell__rattlevel_queue::{DatabaseRuns, OpenTurn, WorkflowStore};
+use rattlebell__rattlevel_queue::{DatabaseRuns, KeptRun, NewRun, OpenTurn, RunState, UndoReason, WorkflowStore};
 
 use crate::database_tests::{changed, connection, open, with_reports, Reports, DIALECTS};
 use crate::rattlevel_queue::database::support::{count_of, on_store, parameters_of};
 use crate::rattlevel_queue::workflow::support::{ended_rows, load, no_row, run_row, signal_row, step_row, text};
 use crate::stores::queues::{at, id};
-use crate::stores::runs::{new_run, over, signal, turn};
+use crate::stores::runs::{failed, new_run, over, signal, turn};
 use crate::support::{with_runtime, Output};
 
 type Reply = Result<Answer, DriverError>;
 
 pub fn run() {
     broken_runs();
+    shown_runs();
+    mended_runs();
     broken_steps();
     broken_signals();
     past_the_limits();
@@ -69,12 +72,69 @@ fn broken_runs() {
     for (changes, start, reason) in cases {
         let due = format!("{}the column {}", start, reason);
         assert_eq!(final_text(open_turn(&answering(vec![run_row(&changes)]))), due);
-        let fake = answering(vec![run_row(&changes), run_row(&changes)]);
-        on_store(&fake, |_, databases| async move {
-            let store = DatabaseRuns::new(databases);
-            assert_eq!(final_text(store.find(id(1)).await), due);
-            assert_eq!(final_text(store.list(None, 5).await), due);
+        let found = on_store(&answering(vec![run_row(&changes)]), |_, databases| async move {
+            DatabaseRuns::new(databases).find(id(1)).await
         });
+        assert_eq!(final_text(found), due);
+    }
+}
+
+/// A list shows what somebody broke, so that whoever looks at it sees the run, and no value that stands there.
+fn shown_runs() {
+    let whole = KeptRun { begun: new_run(1), state: RunState::Running, ended_at: None };
+    let begun = |begun: NewRun| KeptRun { begun, ..whole.clone() };
+    let is = |state: RunState| KeptRun { state, ..whole.clone() };
+    let broken = |reason: &str| is(RunState::Broken(format!("the column \"state\": {}", reason)));
+    let undated = Some(DateTime::from_unix(0, 0).unwrap());
+    let ended = |state: RunState| KeptRun { ended_at: undated, ..is(state) };
+    let cases = [
+        (vec![], whole.clone()),
+        (vec![("name", Value::Null)], begun(NewRun { name: String::new(), ..new_run(1) })),
+        (vec![("version", Value::BigInt(-1))], begun(NewRun { version: 0, ..new_run(1) })),
+        (vec![("turn", Value::Null)], whole.clone()),
+        (vec![("started_at", text("secret"))], begun(NewRun { started_at: undated.unwrap(), ..new_run(1) })),
+        (vec![("state", text("secret"))], broken("a text does not fit the state of a run")),
+        (vec![("state", Value::Null)], broken("expected a text, found NULL")),
+        (vec![("state", text("failing"))], is(RunState::Undoing(failed("")))),
+        (vec![("state", text("failed"))], ended(RunState::Failed(String::new()))),
+        (vec![("state", text("done"))], ended(RunState::Done(String::new()))),
+        (vec![("state", text("cancelled"))], ended(RunState::Cancelled)),
+    ];
+    for (changes, due) in cases {
+        let fake = answering(vec![run_row(&changes)]);
+        let shown = on_store(&fake, |_, databases| async move { DatabaseRuns::new(databases).list(None, 5).await });
+        assert_eq!(shown.unwrap(), [due]);
+    }
+    let nameless = answering(vec![run_row(&[("id", text("secret"))])]);
+    let shown = on_store(&nameless, |_, databases| async move { DatabaseRuns::new(databases).list(None, 5).await });
+    assert_eq!(shown.unwrap(), []);
+}
+
+/// Whoever has a run undone mends what its end needs, so that no broken row stays for ever.
+fn mended_runs() {
+    let (undo, number) = ("set \"state\" = $1, \"error\" = $2", "set \"turn\" = $1");
+    let date = "set \"ended_at\" = \"started_at\"";
+    let last = Some(turn(1, 4));
+    let cases = [
+        (vec![("state", text("cancelling"))], last, vec![]),
+        (vec![("state", text("secret"))], last, vec![undo]),
+        (vec![("state", text("failing"))], last, vec![undo]),
+        (vec![("name", Value::Null)], last, vec![undo]),
+        (vec![("turn", text("secret"))], Some(turn(1, 0)), vec![undo, number]),
+        (vec![("state", text("cancelling")), ("turn", Value::Null)], Some(turn(1, 0)), vec![number]),
+        (vec![("state", text("done")), ("ended_at", Value::Timestamp(at(1)))], None, vec![]),
+        (vec![("state", text("done"))], None, vec![date]),
+    ];
+    for (changes, due, writes) in cases {
+        let mut replies = vec![run_row(&changes)];
+        replies.extend(writes.iter().map(|_| changed(1)));
+        let fake = answering(replies);
+        let undone = on_store(&fake, |_, databases| async move {
+            DatabaseRuns::new(databases).undo(id(1), &UndoReason::Cancelled).await.unwrap()
+        });
+        assert_eq!(undone, due, "{:?}", fake.texts());
+        assert_eq!(count_of(&fake, "update \"workflow_runs\""), writes.len());
+        assert!(writes.iter().all(|write| count_of(&fake, write) == 1), "{:?}", fake.texts());
     }
 }
 
@@ -94,6 +154,11 @@ fn broken_steps() {
         // One that is too large comes as NULL.
         (vec![("result", Value::Null)], &named, "\"result\": expected a text, found NULL"),
         (vec![("state", text("failed"))], &named, "\"error\": expected a text, found NULL"),
+        (
+            vec![("state", text("failed")), ("error", text("secret"))],
+            &named,
+            "\"waits_until\": expected an instant, found NULL",
+        ),
         (vec![("state", text("waits"))], &named, "\"waits_since\": expected an instant, found NULL"),
         // It would wait for ever if this passed for a step without an end.
         (
@@ -144,6 +209,11 @@ fn past_the_limits() {
         let outcome = on_store(&fake, |_, databases| async move {
             DatabaseRuns::new(databases).signal(id(1), &signal("approved", "1", 0)).await
         });
+        // A run that is undone may have as many steps, so no signal is refused for their number.
+        if rule.contains("steps") {
+            assert!(outcome.unwrap());
+            continue;
+        }
         assert!(final_text(outcome).contains(rule));
         assert_eq!(count_of(&fake, "rollback"), 1);
     }
