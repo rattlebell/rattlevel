@@ -12,7 +12,7 @@ use rattlebell__rattlevel_http::{AsyncFunction, Boxed, Result, TypeMap};
 
 use crate::arguments::{FromWords, WordErrors, Words};
 use crate::command_line::{
-    find_faults, read_command_line, refuse_words, CommandFault, CommandLine, CommandSpec, Manner,
+    find_faults, read_command_line, refuse_words, CommandFault, CommandSpec, Instead, Manner,
 };
 use crate::console::Console;
 use crate::exit::Exit;
@@ -38,6 +38,8 @@ use crate::stopping::Stopping;
 #[derive(Default)]
 pub struct Commands {
     list: Vec<Command>,
+    /// What the commands call by the `Caller`: its name for a fault, and its services.
+    callees: Vec<(String, Vec<ServiceKey>)>,
 }
 
 struct Command {
@@ -51,20 +53,16 @@ struct Command {
     bind: Bind,
 }
 
+impl AsRef<CommandSpec> for Command {
+    fn as_ref(&self) -> &CommandSpec {
+        &self.spec
+    }
+}
+
 /// Reads the words of a command, and gives what runs it with them.
 type Bind = Box<dyn Fn(&Words) -> Result<Bound, WordErrors> + Send + Sync>;
 
 type Bound = Box<dyn FnOnce(&Available<'_>) -> Result<Boxed<Result<Exit>>> + Send>;
-
-/// What the words of a process ask for.
-pub(crate) enum Errand {
-    Serve,
-    Run(Call),
-    /// The help, which is this text.
-    Help(String),
-    /// The words do not fit, as this text tells.
-    Refused(String),
-}
 
 /// A command with its words, which fit it.
 pub(crate) struct Call {
@@ -87,7 +85,8 @@ impl Commands {
         T: Any + Into<Exit> + Send,
         F: AsyncFunction<Args, Output = Result<T>>,
     {
-        self.push(CommandSpec::of(name, about, Vec::new()), Args::needs(), bind_alone(Arc::new(function)))
+        let bind = bind::<(), Args, T, F>(function, read_nothing, take_services::<Args>);
+        self.push(CommandSpec::of(name, about, Vec::new()), Args::needs(), bind)
     }
 
     /// Adds a command whose first argument is the struct of `arguments!` that is read from its words. Words that do not
@@ -100,13 +99,22 @@ impl Commands {
         T: Any + Into<Exit> + Send,
         F: AsyncFunction<Args, Output = Result<T>>,
     {
-        let spec = CommandSpec::of(name, about, First::parameters());
-        self.push(spec, Args::needs(), bind_with::<First, Args, T, F>(Arc::new(function)))
+        let bind = bind::<First, Args, T, F>(function, First::from_words, Args::take);
+        self.push(CommandSpec::of(name, about, First::parameters()), Args::needs(), bind)
     }
 
-    /// Adds the commands of another list behind these, such as those that a package gives.
+    /// Tells what a command calls by the `Caller`, such as the worker of a queue its jobs, so that the start finds the
+    /// services these lack. `needs` are those of their `LeadingArguments`, and `name` is what a fault calls it by,
+    /// such as `the job SendInvoice`.
+    pub fn calls(mut self, name: &str, needs: Vec<ServiceKey>) -> Commands {
+        self.callees.push((name.to_string(), needs));
+        self
+    }
+
+    /// Adds the commands of another list behind these, such as those that a package gives, and what they call.
     pub fn join(mut self, commands: Commands) -> Commands {
         self.list.extend(commands.list);
+        self.callees.extend(commands.callees);
         self
     }
 
@@ -122,68 +130,56 @@ impl Commands {
     }
 
     /// Every fault of the commands themselves.
+    #[unconfined]
     pub(crate) fn find_faults(&self) -> Vec<CommandFault> {
-        find_faults(&self.specs())
+        find_faults(&self.list)
     }
 
-    /// The services that each command needs, with its name for a fault.
+    /// The services that each command and each callee needs, with its name for a fault.
     pub(crate) fn needs(&self) -> Vec<(&str, &[ServiceKey])> {
-        self.list.iter().map(|command| (command.title.as_str(), command.needs.as_slice())).collect()
+        let commands = self.list.iter().map(|command| (command.title.as_str(), command.needs.as_slice()));
+        commands.chain(self.callees.iter().map(|(name, needs)| (name.as_str(), needs.as_slice()))).collect()
     }
 
-    /// What the words behind the name of the program ask for.
+    /// The command that the words behind the name of the program call.
     #[unconfined]
-    pub(crate) fn read(&self, words: Vec<String>) -> Errand {
-        match read_command_line(&self.specs(), words) {
-            CommandLine::Serve => Errand::Serve,
-            CommandLine::Help(text) => Errand::Help(text),
-            CommandLine::Refused(text) => Errand::Refused(text),
-            CommandLine::Run { place, words, manner } => self.call(place, &words, manner),
+    pub(crate) fn read(&self, words: Vec<String>) -> Result<Call, Instead> {
+        let (command, words, manner) = read_command_line(&self.list, words)?;
+        match (command.bind)(&words) {
+            Ok(bound) => Ok(Call { manner, takes_stopping: command.takes_stopping, bound }),
+            Err(faults) => Err(refuse_words(&command.spec, &faults)),
         }
-    }
-
-    #[unconfined]
-    fn call(&self, place: usize, words: &Words, manner: Manner) -> Errand {
-        let Some(command) = self.list.get(place) else {
-            return Errand::Refused(String::new());
-        };
-        match (command.bind)(words) {
-            Ok(bound) => Errand::Run(Call { manner, takes_stopping: command.takes_stopping, bound }),
-            Err(faults) => Errand::Refused(refuse_words(&command.spec, &faults)),
-        }
-    }
-
-    fn specs(&self) -> Vec<&CommandSpec> {
-        self.list.iter().map(|command| &command.spec).collect()
     }
 }
 
+/// The command as a function of its words: `read` gives its first argument from them, and `take` puts the services
+/// behind that.
 #[unconfined]
-fn bind_alone<Args, T, F>(function: Arc<F>) -> Bind
+fn bind<First, Args, T, F>(
+    function: F,
+    read: fn(&Words) -> Result<First, WordErrors>,
+    take: fn(First, &Available<'_>) -> Result<Args>,
+) -> Bind
 where
-    Args: ServiceArguments,
+    First: Send + 'static,
+    Args: 'static,
     T: Any + Into<Exit> + Send,
     F: AsyncFunction<Args, Output = Result<T>>,
 {
-    Box::new(move |_| {
-        let function = function.clone();
-        Ok(Box::new(move |services| Ok(end_with((*function).run_with(Args::take(services)?)))))
-    })
-}
-
-#[unconfined]
-fn bind_with<First, Args, T, F>(function: Arc<F>) -> Bind
-where
-    First: FromWords,
-    Args: LeadingArguments<First>,
-    T: Any + Into<Exit> + Send,
-    F: AsyncFunction<Args, Output = Result<T>>,
-{
+    let function = Arc::new(function);
     Box::new(move |words| {
-        let first = First::from_words(words)?;
+        let first = read(words)?;
         let function = function.clone();
-        Ok(Box::new(move |services| Ok(end_with((*function).run_with(Args::take(first, services)?)))))
+        Ok(Box::new(move |services| Ok(end_with((*function).run_with(take(first, services)?)))))
     })
+}
+
+fn read_nothing(_: &Words) -> Result<(), WordErrors> {
+    Ok(())
+}
+
+fn take_services<Args: ServiceArguments>(_: (), services: &Available<'_>) -> Result<Args> {
+    Args::take(services)
 }
 
 #[unconfined]
@@ -205,9 +201,10 @@ impl Call {
         scope.insert(console);
         scope.insert(stopping.clone());
         let running = (self.bound)(&Available { scoped: &scope, singles: container.singles()? })?;
-        match race(running, wait_for_signal(stop, stopping, self.takes_stopping)).await {
-            Either::First(outcome) => outcome,
-            Either::Second(signal) => Ok(Exit::of_signal(signal)),
+        // The signal is asked first, so one that came while the services were built lets the command do nothing.
+        match race(wait_for_signal(stop, stopping, self.takes_stopping), running).await {
+            Either::First(signal) => Ok(Exit::of_signal(signal)),
+            Either::Second(outcome) => outcome,
         }
     }
 }

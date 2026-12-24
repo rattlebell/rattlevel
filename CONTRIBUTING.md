@@ -76,8 +76,8 @@ does not compile, write text that a database reads, and have so many modules tha
    which error the compiler gives there. `scripts/check-refused.mjs` holds each program to exactly these errors.
 
    **Differs:** `scripts/check-processes.mjs`, which `scripts/check.sh` runs on x86-64 Linux, starts programs as
-   processes, sends them signals, and judges their end, since `std` can do neither of the first two. It starts the
-   example `hello`, and the test program with an argument, which is then one application of
+   processes, sends them signals, answers them on a terminal, and judges their end, since `std` can do none of the
+   first three. It starts the example `hello`, and the test program with an argument, which is then one application of
    `tests/src/rattlevel_app/processes.rt`.
 8. **`proofs/Lib.antt` and nothing else of proofs.** Safe code that calls the kernel or awaits a future leaves goals, so
    each package carries this one file, a copy of `proofs/Lib.antt` at the root, which has the default tactic of Rattle

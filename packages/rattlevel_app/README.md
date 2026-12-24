@@ -118,8 +118,9 @@ the middleware put into its extensions until the service is made, such as who si
 
 ## The log
 
-`Logger` says where the lines go, which, and in which form: to the standard output, from `info` on, as a line for a
-person, or as JSON after `as_json()`. `Log`, an argument of a handler and a service of a factory, writes them:
+`Logger` says where the lines go, which, and in which form: from `info` on, as a line for a person, or as JSON after
+`as_json()`. Where it names no output, those of the server go to the standard output, and those of a command to the
+standard error. `Log`, an argument of a handler and a service of a factory, writes them:
 
 ```rust
 log.with("order", 7).info("the order is paid");
@@ -148,7 +149,8 @@ the same order. No deadline stands around a tick, a hook, or that work, and a si
 start has ended.
 
 A second signal ends `run` at once, also where a factory, a hook, or a task holds its thread: with the fault that ended
-the application before, or else with `RunError::Cut`. The end of `main` then ends the process, with all that still runs.
+the application before, or else with `RunError::Cut`, which holds the signal. The end of `main` then ends the process,
+with all that still runs.
 
 Once the application has stopped, or did not start, `run` waits for the tasks it spawned to give their workers back, for
 at most `deadlines.stop`. So a task that never does holds up no program whose start failed: it ends with its fault, and
@@ -392,26 +394,27 @@ fn main() -> Result<ExitCode, Box<dyn Error>> {
   missing come at once, by their names and never with what was given. A secret does not belong into them all the same,
   since every user of the machine sees the words of a process.
 - **Results go to the standard output**, by `show` and `table`, and with `--json` it holds JSON alone, a value on each
-  line. The log of a command goes to the standard error, unless the application has chosen an output.
+  line. The log of a command goes to the standard error, unless the `Logger` names an output.
 - **Each question has a safe answer.** It stands where nobody can answer: with `--no-questions`, and where the standard
   input or the standard error is no terminal. So a command never waits for an answer in a pipe or in a schedule.
-- What a command writes shows control characters as escapes, since a text that a client sent could steer a terminal.
+- What a command writes shows control characters and the marks that reorder text as escapes, since a text that a client
+  sent could steer a terminal or deceive its reader. In JSON they are escapes of JSON, so a program reads the same text.
 - **A command has the single services, after every check of the start**, so a fault of a route is told here too. No hook
   and no tick runs around it, since these belong to the server. The work it leaves in the `Background` is waited for.
 - The first signal drops a command where it stands. One that has to end in order, such as the worker of a queue, takes
-  the service `Stopping`, and then nothing but its own end or a second signal ends it.
+  the service `Stopping`, and then nothing but its own end or a second signal ends it. A signal that comes while the
+  services are built counts once they stand, before the command does anything.
 
-| Exit code      | Says                                                                                |
-| -------------- | ----------------------------------------------------------------------------------- |
-| 0              | the command gave `Ok(())`                                                           |
-| 1              | it gave an `Err`, whose detail the standard error shows, or the start failed        |
-| 2              | the words do not fit                                                                |
-| 128 and above  | a signal ended it, whose number is the rest: 130 after Ctrl-C, 143 after `SIGTERM`  |
-| any            | the command gave `Ok(Exit::new(code))`                                              |
+`main` gives the exit code of the process:
 
-A package gives its commands as `Commands`, and an application adds them by `join`. A name is ASCII letters, digits,
-`-`, `_`, and `:`, so those of a package share a first part, such as `queue:work`. Two of one name are a fault of the
-start.
+| Exit code     | Says                                                                                               |
+| ------------- | -------------------------------------------------------------------------------------------------- |
+| 0             | the command gave `Ok(())`, or the server stopped in order                                          |
+| 1             | the command gave an `Err`, whose detail the standard error shows, or the start or the stop failed  |
+| 2             | the words do not fit                                                                               |
+| 128 and above | a signal dropped the command, or a second one cut a command or the server short, and its number is |
+|               | the rest: 130 after Ctrl-C, 143 after `SIGTERM`                                                    |
+| any           | the command gave `Ok(Exit::new(code))`                                                             |
 
 `command` runs one in a test, without a process, and with the lines that somebody would type:
 
@@ -419,6 +422,22 @@ start.
 let ran = build_application(&config).command(&handle, &["guests:prune", "red"], &["yes"]).await;
 assert_eq!((ran.code(), ran.output()), (0, "name\nAda\n"));
 ```
+
+### Commands of other packages
+
+A package gives its commands as `Commands`, such as `migrate` or `queue:work`, and an application adds them by `join`:
+
+```rust
+Commands::new().add("guests:count", "Counts the guests.", count_guests).join(rattlevel_database::commands())
+```
+
+- A name is ASCII letters, digits, `-`, `_`, and `:`, so those of a package share a first part. Two of one name are a
+  fault of the start.
+- Their services are the package's own and those it asks the application for. What a command lacks is a fault of the
+  start, whichever command is called.
+- A command that calls functions of the application by the `Caller`, such as a worker the jobs of its queue, does not
+  take their services itself. `Commands::calls` tells them with the name of the function, for the same fault:
+  `commands.calls("the job SendInvoice", needs)`, where `needs` are those of its `LeadingArguments`.
 
 ## What is exact with several processes
 
