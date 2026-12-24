@@ -978,9 +978,12 @@ wrong. Their docs say what each method owes. What they rest on:
   since a wrong `false` lets the statements behind such an end stand for good.
 - **`TransactionEffect::of` reads what the text of a statement does to a transaction**, for a driver whose client does
   not say whether one is open, which its `reset` may have to know. `FakeDriver` follows its transactions by the same, so
-  a test meets the state that a server is in.
+  a test meets the state that a server is in. `TransactionWatch` follows a connection by it: `begin` before the texts
+  run and `succeed` once all of them did. Its `state` is `Unsure` where only the server knows, and `settle` takes what
+  that one said.
 - **What a statement changed is 0 where it only reads.** A server such as PostgreSQL counts the rows of a query too, and
-  the driver leaves that out.
+  the driver leaves that out. `split_verb` gives the first word that tells it, past brackets and comments, and an empty
+  one where the servers would not agree on it.
 - **A driver prepares and keeps statements beneath `run`**, within a bound of its own, so nothing above it asks for
   that. A driver for MySQL sends one that makes or drops a function, a procedure, or an event as a query, since the
   server prepares none of these and `MigrationCommand::Fresh` drops them.
@@ -1006,6 +1009,53 @@ thread: each future may wait for a thread of its own, and `begin immediate` take
 where a second writer waits. It ends a transaction by itself too, at some errors such as a full disk, and says so when
 it is asked for its state. Its driver gives an error of the code `SQLITE_BUSY` the kind `LockUnavailable`, for `attach`
 and for a pragma too, since the lock of a migrator waits by it, and its `reset` detaches what was attached.
+
+## For the driver of a server over the network
+
+The module `server` reads which server an application speaks to, so that each driver takes the same variables and
+refuses them by the same rules. `ServerVariables` is a section of `config!`, whose doc lists them, and a driver gives
+its login alone, over the settings of its client:
+
+```rust
+use rattlebell__rattlevel_app::{config, FromEnv};
+use rattlebell__rattlevel_database::server::{LoginParts, ServerLogin, ServerVariables};
+
+/// The settings of the client, which hold the password where the URL has one.
+struct Login(Settings);
+
+config! {
+    /// What a login by its parts says beside them, here nothing.
+    struct NothingBeside {}
+}
+
+impl ServerLogin for Login {
+    type Beside = NothingBeside;
+
+    fn from_url(url: &str) -> Result<Login, String> {
+        Settings::from_url(url).map(Login).map_err(|error| error.to_string())
+    }
+
+    fn from_parts(parts: LoginParts, _beside: NothingBeside) -> Login {
+        Login(Settings::new(parts.host(), parts.port().unwrap_or(5432), parts.user(), parts.name()))
+    }
+
+    fn said(&self) -> Vec<&'static str> {
+        if self.0.password.is_some() { vec!["PASSWORD"] } else { Vec::new() }
+    }
+}
+
+let variables = ServerVariables::<Login>::from_env(&env.prefixed("DATABASE"))?;
+```
+
+- **`said` names each variable that the URL says too**, those of the driver among them. One that is set beside the URL
+  is a fault, as `HOST`, `PORT`, `USER`, and `NAME` are beside every URL. `find_faults` tells what else is wrong with
+  the URL.
+- **The text of a refused URL goes into the fault as it is**, so it repeats nothing of the URL, which holds a password.
+- `names_parameter` finds a parameter in the URL for a client that does not tell its default from a word that was said.
+- `is_own_machine` tells whether a server needs no TLS where nobody said a word of it. A driver asks it for each server
+  of `readers` by its own host.
+
+`ServerVariables` holds the password, so it has no `Debug` and no comparison.
 
 ## For the packages built on it
 
