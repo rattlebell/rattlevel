@@ -1,12 +1,14 @@
 #![dialect(Rust)]
 
-//! What a write does to one row: which columns differ, the statement, and how the row comes back. It asks nothing.
+//! What a write does to one row: which columns differ, the statement, how the row comes back, and what the listeners
+//! hear of it. It asks nothing.
 
 use rattlebell__rattlevel_query::{
     table, Assignment, Dialect, Dynamic, Expr, Feature, Insert, Operand, Query, Statement, ToValue, Value,
 };
 
 use crate::error::DatabaseError;
+use crate::models::events::ModelEvent;
 use crate::models::model::Model;
 use crate::models::moment::Moment;
 use crate::models::table_row::{Held, TableRow};
@@ -27,9 +29,7 @@ pub(crate) enum RowChange<M> {
 }
 
 /// What a change asks the server, and how the row comes back.
-pub(crate) enum Write<M> {
-    /// Nothing differs, so nothing is asked and the row is as it was.
-    Unneeded(M),
+pub(crate) enum Write {
     /// A statement, behind which nobody needs the row.
     Unread(Statement),
     /// A statement that answers the row.
@@ -43,37 +43,99 @@ pub(crate) enum Write<M> {
     InsertForKey(Insert),
 }
 
+/// What became of the row.
+pub(crate) enum Written<M> {
+    /// It is stored like this.
+    Row(M),
+    /// It was written, and nobody read it again.
+    Unread,
+    /// There is no row with the key any more.
+    Gone,
+}
+
 impl<M: Model> RowChange<M> {
     /// The one that `Model::delete` makes: the row of a model with the mark `deleted` stays in its table.
     pub(crate) fn delete(row: M) -> RowChange<M> {
         if M::stamps().deleted.is_some() { RowChange::SoftDelete(row) } else { RowChange::Delete(row) }
     }
 
-    /// What it asks a server of the dialect at the moment.
-    pub(crate) fn into_write(self, moment: &Moment, dialect: Dialect) -> Result<Write<M>, DatabaseError> {
+    /// The values that it writes at the moment, those of the program beside those of the caller. An update writes the
+    /// ones that differ, and none at all where the caller names no other value than the row has.
+    pub(crate) fn values(&self, moment: &Moment) -> Result<Vec<Assignment>, DatabaseError> {
+        Ok(match self {
+            RowChange::Create(row) => complete_new::<M>(row.clone(), moment)?,
+            RowChange::Update { row, changes } if differing(row, changes.clone()).is_empty() => Vec::new(),
+            // `touch` sees all of them, so that a time the caller names wins also where the row has it already.
+            RowChange::Update { row, changes } => differing(row, touch::<M>(changes.clone(), moment)),
+            RowChange::SoftDelete(_) => set_deleted::<M>(Some(moment.time()), moment),
+            RowChange::Restore(_) => set_deleted::<M>(None, moment),
+            RowChange::Delete(_) => Vec::new(),
+        })
+    }
+
+    /// The row of an update that writes no value, so there is nothing to ask.
+    pub(crate) fn unchanged(&self, values: &[Assignment]) -> Option<&M> {
         match self {
-            RowChange::Create(row) => write_new(complete_new::<M>(row, moment)?, dialect),
-            RowChange::Update { row, changes } => {
-                if differing(&row, changes.clone()).is_empty() {
-                    return Ok(Write::Unneeded(row));
-                }
-                // `touch` sees all of them, so that a time the caller names wins also where the row has it already.
-                write_change(&row, differing(&row, touch::<M>(changes, moment)), dialect)
-            }
-            RowChange::SoftDelete(row) => {
-                let changes = set_deleted::<M>(Some(moment.time()), moment);
-                Ok(Write::Unread(with_key::<M>(row.key()).update(changes).build(dialect)?))
-            }
-            RowChange::Restore(row) => write_change(&row, set_deleted::<M>(None, moment), dialect),
+            RowChange::Update { row, .. } if values.is_empty() => Some(row),
+            _ => None,
+        }
+    }
+
+    /// What it asks a server of the dialect, to write the values that `values` gave.
+    pub(crate) fn write(&self, values: Vec<Assignment>, dialect: Dialect) -> Result<Write, DatabaseError> {
+        match self {
+            RowChange::Create(_) => write_new::<M>(values, dialect),
+            RowChange::Update { row, .. } | RowChange::Restore(row) => write_change(row, values, dialect),
+            RowChange::SoftDelete(row) => Ok(Write::Unread(with_key::<M>(row.key()).update(values).build(dialect)?)),
             RowChange::Delete(row) => Ok(Write::Unread(with_key::<M>(row.key()).delete().build(dialect)?)),
+        }
+    }
+
+    /// What the listeners hear before it writes the values.
+    pub(crate) fn event_before(&self, values: &[Assignment]) -> Option<ModelEvent<M>> {
+        match self {
+            RowChange::Create(_) => Some(ModelEvent::Creating(values.to_vec())),
+            RowChange::Update { row, .. } => {
+                Some(ModelEvent::Updating { row: row.clone(), changes: values.to_vec() })
+            }
+            RowChange::SoftDelete(row) | RowChange::Delete(row) => Some(ModelEvent::Deleting(row.clone())),
+            RowChange::Restore(_) => None,
+        }
+    }
+
+    /// What they hear once it is written: nothing of a row that was gone.
+    pub(crate) fn into_event_after(self, written: &Written<M>) -> Option<ModelEvent<M>> {
+        match (self, written) {
+            (RowChange::Create(_), Written::Row(row)) => Some(ModelEvent::Created(row.clone())),
+            (RowChange::Update { row, .. }, Written::Row(after)) => {
+                Some(ModelEvent::Updated { before: row, after: after.clone() })
+            }
+            (RowChange::Restore(_), Written::Row(row)) => Some(ModelEvent::Restored(row.clone())),
+            (RowChange::SoftDelete(row) | RowChange::Delete(row), Written::Unread) => Some(ModelEvent::Deleted(row)),
+            _ => None,
         }
     }
 }
 
-impl<M> Write<M> {
+impl Write {
     /// Whether only a transaction makes it one write.
     pub(crate) fn has_two_statements(&self) -> bool {
         matches!(self, Write::UpdateAndRead { .. } | Write::InsertAndRead { .. } | Write::InsertForKey(_))
+    }
+}
+
+impl<M> Written<M> {
+    /// The row that a statement answered, which answers none for one that is gone.
+    pub(crate) fn of(row: Option<M>) -> Written<M> {
+        row.map_or(Written::Gone, Written::Row)
+    }
+
+    /// The row as it is stored, where it was read.
+    pub(crate) fn into_row(self) -> Option<M> {
+        match self {
+            Written::Row(row) => Some(row),
+            Written::Unread | Written::Gone => None,
+        }
     }
 }
 
@@ -94,7 +156,7 @@ pub(crate) fn with_key<M: Model>(key: impl Operand<Dynamic>) -> Query {
     table(M::table()).filter(column.eq(key))
 }
 
-fn write_new<M: Model>(row: Vec<Assignment>, dialect: Dialect) -> Result<Write<M>, DatabaseError> {
+fn write_new<M: Model>(row: Vec<Assignment>, dialect: Dialect) -> Result<Write, DatabaseError> {
     let key = assigned_key::<M>(&row);
     let insert = table(M::table()).insert([row]);
     if dialect.supports(Feature::InsertReturning) {
@@ -109,7 +171,7 @@ fn write_new<M: Model>(row: Vec<Assignment>, dialect: Dialect) -> Result<Write<M
     })
 }
 
-fn write_change<M: Model>(row: &M, changes: Vec<Assignment>, dialect: Dialect) -> Result<Write<M>, DatabaseError> {
+fn write_change<M: Model>(row: &M, changes: Vec<Assignment>, dialect: Dialect) -> Result<Write, DatabaseError> {
     let new_key = assigned_key::<M>(&changes);
     let update = with_key::<M>(row.key()).update(changes);
     if dialect.supports(Feature::UpdateReturning) {
