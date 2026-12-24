@@ -1,42 +1,81 @@
-//! What only MySQL and MariaDB can, through the connection of the client beneath, and what the driver knows of a
-//! transaction that somebody changed there.
+//! The connection of the client beneath the driver of MySQL and MariaDB: its answers to what every server is asked,
+//! what it alone can, and what the driver knows of a transaction that somebody changed there.
 
 use std::time::Duration;
 
-use rattlebell__rattlevel_database::{Database, FailureKind};
+use rattlebell__rattlevel_database::{Database, FailureKind, RawConnection};
 use rattlebell__rattlevel_mysql::rattlebell__mysql_async as client;
 use rattlebell__rattlevel_mysql::connection_of;
 
-use crate::database_tests::bench::{driver_error, on_bench, on_one_connection, run as run_text, Bench};
+use crate::database_tests::beneath::{OnRaw, ServerBeneath};
+use crate::database_tests::bench::{driver_error, on_one_connection, run as run_text, Bench};
 use crate::database_tests::raw;
 use crate::database_tests::server::TestServer;
-use crate::rattlevel_mysql::server::{ask_beneath, SLEEP};
+use crate::rattlevel_mysql::server::ask_beneath;
+
+/// The name of the lock that the tests of every server take. `take_lock` and `is_lock_free` write it out.
+const LOCK: &str = "nightly";
+
+pub fn beneath() -> ServerBeneath {
+    ServerBeneath {
+        run_script,
+        take_lock,
+        try_lock,
+        await_lock,
+        is_lock_free: "is_free_lock('nightly') = 1",
+        set_deadline,
+        is_too_late,
+        hangs_up: true,
+        // A `sleep` that is ended answers 1.
+        nap: "select if(sleep(0.3) = 0, 'fine', 'ended')",
+    }
+}
+
+fn run_script<'a>(raw: &'a mut RawConnection, script: &'a str) -> OnRaw<'a, ()> {
+    Box::pin(async move { connection_of(raw).unwrap().run_script(script).await.unwrap() })
+}
+
+/// By a statement, since the client gives up a lock of its own as soon as that is dropped.
+fn take_lock(raw: &mut RawConnection) -> OnRaw<'_, bool> {
+    Box::pin(async move {
+        let question = "select cast(get_lock('nightly', 0) as char)";
+        ask_beneath(connection_of(raw).unwrap(), question).await == "1"
+    })
+}
+
+fn try_lock(raw: &mut RawConnection) -> OnRaw<'_, bool> {
+    Box::pin(async move {
+        let lock = connection_of(raw).unwrap().lock(LOCK, Duration::ZERO).await.unwrap();
+        lock.is_some()
+    })
+}
+
+fn await_lock(raw: &mut RawConnection) -> OnRaw<'_, ()> {
+    Box::pin(async move {
+        let lock = connection_of(raw).unwrap().lock(LOCK, Duration::from_secs(10)).await.unwrap();
+        lock.unwrap().release().await.unwrap();
+    })
+}
+
+fn set_deadline(raw: &mut RawConnection, most: Duration) {
+    connection_of(raw).unwrap().set_answer_timeout(most);
+}
+
+fn is_too_late<'a>(raw: &'a mut RawConnection, statement: &'a str) -> OnRaw<'a, bool> {
+    Box::pin(async move {
+        let outcome = connection_of(raw).unwrap().execute(statement, &[]).await;
+        matches!(outcome, Err(client::Error::TimedOut))
+    })
+}
 
 pub fn run(server: &TestServer) {
-    on_bench(server, |bench| async move { named_locks(&bench).await });
     on_one_connection(server, |bench| async move {
         bench.run("create table entries (id integer)").await;
         script(&bench).await;
-        open_transaction(&bench).await;
-        own_deadline(&bench).await;
         within_a_transaction(&bench).await;
         ended_beneath(&bench).await;
         guard_of_the_client(&bench).await;
     });
-}
-
-/// One connection has the lock and another one does not get it, until the use of the first one is over.
-async fn named_locks(bench: &Bench) {
-    let mut holder = bench.database().raw().await.unwrap();
-    let mut other = bench.database().raw().await.unwrap();
-    let taken = ask_beneath(connection_of(&mut holder).unwrap(), "select cast(get_lock('nightly', 0) as char)").await;
-    assert_eq!(taken, "1");
-    assert!(connection_of(&mut other).unwrap().lock("nightly", Duration::ZERO).await.unwrap().is_none());
-    holder.finish().await.unwrap();
-    let lock = connection_of(&mut other).unwrap().lock("nightly", Duration::from_secs(10)).await.unwrap();
-    lock.unwrap().release().await.unwrap();
-    other.finish().await.unwrap();
-    bench.until("the end of the lock", "is_free_lock('nightly') = 1").await;
 }
 
 async fn count_entries(database: &Database) -> i64 {
@@ -49,34 +88,6 @@ async fn script(bench: &Bench) {
     connection_of(&mut raw).unwrap().run_script(text).await.unwrap();
     raw.finish().await.unwrap();
     assert_eq!(count_entries(&bench.database()).await, 2);
-}
-
-/// A transaction that a program leaves open there is over with its use.
-async fn open_transaction(bench: &Bench) {
-    let mut raw = bench.database().raw().await.unwrap();
-    connection_of(&mut raw).unwrap().run_script("start transaction; delete from entries").await.unwrap();
-    raw.finish().await.unwrap();
-    assert_eq!(count_entries(&bench.database()).await, 2);
-}
-
-/// The deadline that a program gives the connection there is gone with its use.
-async fn own_deadline(bench: &Bench) {
-    let number = bench.number_of(&bench.database()).await;
-    let mut raw = bench.database().raw().await.unwrap();
-    connection_of(&mut raw).unwrap().set_answer_timeout(Duration::from_millis(100));
-    raw.finish().await.unwrap();
-    assert_eq!(bench.ask("select concat('slept ', sleep(0.3))").await, "slept 0");
-    assert_eq!(bench.number_of(&bench.database()).await, number);
-
-    let mut raw = bench.database().raw().await.unwrap();
-    let connection = connection_of(&mut raw).unwrap();
-    connection.set_answer_timeout(Duration::from_millis(20));
-    assert!(matches!(connection.execute(SLEEP, &[]).await, Err(client::Error::TimedOut)));
-    drop(raw);
-    assert_eq!(bench.ask("select 'fine'").await, "fine");
-    // The client hangs up, which the server notices no sooner than it has something to say.
-    bench.intervene(&bench.server.end_connection.replace("{}", &number.to_string())).await;
-    bench.until_over(SLEEP).await;
 }
 
 /// What runs there in a transaction belongs to it, and the transaction goes on.
