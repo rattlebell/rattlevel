@@ -5,8 +5,8 @@ use std::any::type_name;
 use rattlebell__rattlevel_app::{Application, Services};
 use rattlebell__rattlevel_http::{Error, Extract, IntoResponse, Method, Next, Request, Response, Result, Router};
 use rattlebell__rattlevel_view::{
-    view_names, HandleInertia, Head, Inertia, InertiaApp, InertiaFault, Link, PageObject, PageValueFault, ViewName,
-    Views,
+    view_names, HandleInertia, Head, Inertia, InertiaApp, InertiaFault, Link, PageObject, PageValueFault, Prop,
+    SharedData, ViewName, Views,
 };
 
 use super::support::{
@@ -27,7 +27,6 @@ pub fn run() {
     several_slashes();
     visit_of_the_client();
     older_assets();
-    version_beyond_ascii();
     of_every_page();
     history();
     heads();
@@ -112,15 +111,6 @@ fn older_assets() {
     assert_eq!(replies[2].status().code(), 200);
 }
 
-/// The client sends it back as Latin-1.
-fn version_beyond_ascii() {
-    let views = root_views();
-    let app = InertiaApp::builder(&views, AppRoot).version("é").build().unwrap();
-    let application = inertia_application(&Output::new(), (views, app), answering("/", show_user));
-    let same = get("/").header("x-inertia", "true").header("x-inertia-version", b"\xe9");
-    assert_eq!(replies_of(application, vec![same])[0].status().code(), 200);
-}
-
 /// A response that is no page of Inertia says too that it depends on the header, beside what else it depends on.
 fn of_every_page() {
     async fn show_text() -> Result<Response> {
@@ -152,7 +142,7 @@ fn history() {
     assert_eq!(flags(&PageObject::read(&replies[0]).unwrap()), ["true", ""]);
 }
 
-/// The client knows each element again by its key, and a partial reload leaves the head as it is.
+/// The client knows each element again by its key, and a partial reload that asks for another prop leaves the head.
 fn heads() {
     async fn show_tea(inertia: Inertia) -> Result<Response> {
         let head = Head::new().title("Tea & milk").open_graph("og:image", "/a.png").canonical("/tea");
@@ -205,19 +195,54 @@ fn pages_of_errors() {
         let status = response.status().code();
         inertia.page("Error").with("status", &status).render_into(response).await
     }
-    async fn fail() -> Result<()> {
+    async fn share(mut request: Request, next: Next) -> Response {
+        let shared = SharedData::of(&mut request);
+        shared.prop("user", Prop::of(&"Ann"));
+        shared.prop("visits", Prop::lazy(async { Ok(3) }));
+        next.run(request).await
+    }
+    async fn share_wrongly(mut request: Request, next: Next) -> Response {
+        let shared = SharedData::of(&mut request);
+        shared.prop("errors", Prop::of(&1));
+        shared.prop("rate", Prop::of(&f64::NAN));
+        next.run(request).await
+    }
+    async fn fail() -> Result<String> {
         Err(Error::internal("the database is away").with_header("retry-after", "7")?)
     }
+    async fn show_failing(inertia: Inertia) -> Result<Response> {
+        inertia.page("Page").prop("teas", Prop::lazy(fail())).render().await
+    }
     let (views, app) = inertia_app();
-    let router = Router::new().global(HandleInertia::new(app.clone())).global(show_errors).routes(answering("/", fail));
+    let router = Router::new().global(HandleInertia::new(app.clone())).global(show_errors).global(share);
+    let router = router.routes(|routes| {
+        routes.get("/", fail);
+        routes.get("/page", show_failing);
+        routes.get("/wrong", show_user).middleware(share_wrongly);
+    });
     let output = Output::new();
     let application = Application::new(router).log(output.logger()).services(Services::new().value(views).value(app));
-    for reply in replies_of(application, vec![get("/"), visit("/")]) {
-        assert_eq!((reply.status().code(), reply.header("retry-after")), (500, Some("7")));
-        let page = PageObject::read(&reply).unwrap();
+    let requests = vec![get("/"), visit("/"), get("/page"), visit("/page"), visit("/wrong")];
+    // A future runs once, so the page that failed took it, and what is wrong went with it too.
+    let expected = [
+        (Some("7"), "status user visits"),
+        (Some("7"), "status user visits"),
+        (Some("7"), "status user"),
+        (Some("7"), "status user"),
+        (None, "status user"),
+    ];
+    for (reply, (retry_after, names)) in replies_of(application, requests).iter().zip(expected) {
+        assert_eq!((reply.status().code(), reply.header("retry-after")), (500, retry_after));
+        let page = PageObject::read(reply).unwrap();
         assert_eq!((page.component(), page.prop_as::<u16>("status").unwrap()), ("Error", 500));
+        // A document has the props in another order than JSON.
+        let text = names_of(&page);
+        let mut given: Vec<&str> = text.split(' ').collect();
+        given.sort();
+        assert_eq!(given.join(" "), names);
+        assert_eq!(page.prop_as::<String>("user").unwrap(), "Ann");
     }
-    assert_eq!(output.text().matches("the database is away").count(), 2);
+    assert_eq!(output.text().matches("the database is away").count(), 4);
 }
 
 /// Everything that a page of Inertia needs, told at once.
@@ -238,11 +263,15 @@ fn faults_of_the_settings() {
         InertiaFault::Prop(PageValueFault::Taken("errors".to_string())),
     ];
     assert_eq!(build("a\n").err().unwrap().faults(), expected);
-    // A header loses the blanks at its ends, so the client would never have this one.
-    assert_eq!(build(" a").err().unwrap().faults()[1], InertiaFault::Version(" a".to_string()));
+    // A header loses the blanks at its ends, a browser refuses to send what is beyond Latin-1, and it sends the rest
+    // beyond ASCII as bytes that may read as another text.
+    for version in [" a", "a ", "a\tb", "2026\u{2013}12", "\u{c3}\u{a9}", "\u{e9}"] {
+        assert_eq!(build(version).err().unwrap().faults()[1], InertiaFault::Version(version.to_string()));
+    }
+    assert_eq!(build("!a ~").err().unwrap().faults().len(), 2);
     let texts = [
         "the root view `missing` of Inertia has no template",
-        "the version `a\n` of the assets fits no header",
+        "the version `a\n` of the assets is not of visible characters of ASCII with blanks between them alone",
         "the name `errors` is one the package gives a value itself",
     ];
     for (fault, text) in expected.iter().zip(texts) {

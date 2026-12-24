@@ -13,7 +13,7 @@ use rattlebell__rattlevel_view::{
 };
 
 use super::support::{inertia_application, root_views, visit, AppRoot};
-use crate::support::{answering, client_of, get, soon, with_runtime, Output};
+use crate::support::{answering, get, replies_in, soon, with_runtime, Output};
 
 sockets!(Listening, Stream);
 beasync_sockets!(ClientStream);
@@ -53,23 +53,16 @@ fn open_port(handle: &Handle) -> (Listening, SocketAddr) {
     (listener, address)
 }
 
-/// The replies to a browser, to it once more, and to the client of Inertia, where the process is at the address.
-async fn replies_with(handle: &Handle, address: SocketAddr, deadline: Duration, output: &Output) -> Vec<Reply> {
+/// The replies to a browser, to it once more, and to the client of Inertia, where the process is at the URL.
+async fn replies_with(handle: &Handle, url: &str, deadline: Duration, output: &Output) -> Vec<Reply> {
     let views = root_views();
-    let address = format!("http://{}", address);
-    let app = InertiaApp::builder(&views, AppRoot).version("7").server_rendering(Connecting, &address, deadline);
+    let app = InertiaApp::builder(&views, AppRoot).version("7").server_rendering(Connecting, url, deadline);
     let application = inertia_application(output, (views, app.build().unwrap()), answering("/", show));
-    let started = application.start(handle).await.unwrap();
-    let client = client_of(&started);
-    let mut replies = Vec::new();
-    for request in [get("/"), get("/"), visit("/")] {
-        replies.push(client.send(request.build().unwrap()).await);
-    }
-    replies
+    replies_in(handle, application, vec![get("/"), get("/"), visit("/")]).await
 }
 
-/// The same with a process that answers so, and what the application logged.
-fn replies_to(status: Status, text: &'static str) -> (Vec<Reply>, String) {
+/// The same with a process that answers so, under a URL of the scheme, and what the application logged.
+fn replies_to(scheme: &'static str, status: Status, text: &'static str) -> (Vec<Reply>, String) {
     let output = Output::new();
     let log = output.clone();
     let replies = with_runtime(|handle: Handle| async move {
@@ -79,33 +72,38 @@ fn replies_to(status: Status, text: &'static str) -> (Vec<Reply>, String) {
         let process = Application::new(router).log(Output::new().logger());
         let (listener, address) = open_port(&handle);
         let (stop, stopped) = oneshot::channel::<()>();
+        let url = format!("{}://{}", scheme, address);
         let visiting = async {
-            let replies = replies_with(&handle, address, Duration::from_secs(20), &log).await;
+            let replies = replies_with(&handle, &url, Duration::from_secs(20), &log).await;
             stop.send(()).unwrap();
             replies
         };
-        let (served, replies) = join(soon(&handle, "the stop", process.serve(&handle, listener, stopped)), visiting).await;
+        let serving = soon(&handle, "the stop", process.serve(&handle, listener, stopped));
+        let (served, replies) = join(serving, visiting).await;
         served.unwrap();
         replies
     });
     (replies, output.text())
 }
 
+/// The scheme of a URL has no case.
 fn rendered() {
-    let (replies, log) = replies_to(Status::OK, BODY);
-    for reply in &replies[..2] {
-        let text = reply.text().unwrap();
-        assert!(text.ends_with("<div data-server-rendered=\"true\" id=\"app\"><p>a</p></div></body>"), "{}", text);
-        assert_eq!(PageObject::read(reply).unwrap().prop_as::<String>("name").unwrap(), "a \"b\"");
+    for scheme in ["http", "HTTP"] {
+        let (replies, log) = replies_to(scheme, Status::OK, BODY);
+        for reply in &replies[..2] {
+            let text = reply.text().unwrap();
+            assert!(text.ends_with("<div data-server-rendered=\"true\" id=\"app\"><p>a</p></div></body>"), "{}", text);
+            assert_eq!(PageObject::read(reply).unwrap().prop_as::<String>("name").unwrap(), "a \"b\"");
+        }
+        assert!(replies[2].text().unwrap().starts_with('{'));
+        assert!(!log.contains("WARN"), "{}", log);
     }
-    assert!(replies[2].text().unwrap().starts_with('{'));
-    assert!(!log.contains("WARN"), "{}", log);
 }
 
 /// What the component puts into the head takes the place of what the handler did.
 fn heads() {
     let answer = r#"{"head":["<title data-inertia=\"\">Milk</title>","<meta data-inertia=\"meta:description\" content=\"White\">","<style>p{}</style>"],"body":"BODY"}"#;
-    let (replies, _) = replies_to(Status::OK, answer);
+    let (replies, _) = replies_to("http", Status::OK, answer);
     let expected = [
         "<head><link data-inertia=\"canonical\" rel=\"canonical\" href=\"/tea\">",
         "<title data-inertia=\"\">Milk</title>",
@@ -131,7 +129,7 @@ fn without() {
         (Status::TEMPORARY_REDIRECT, "", "the process answered with the status 307"),
     ];
     for (status, text, detail) in cases {
-        let (replies, log) = replies_to(status, text);
+        let (replies, log) = replies_to("http", status, text);
         assert_without(&replies, &log, detail);
         assert!(!log.contains("the secret"), "{}", log);
     }
@@ -143,7 +141,7 @@ fn late() {
     let log = output.clone();
     let replies = with_runtime(|handle: Handle| async move {
         let (_listener, address) = open_port(&handle);
-        replies_with(&handle, address, Duration::from_millis(50), &log).await
+        replies_with(&handle, &format!("http://{}", address), Duration::from_millis(50), &log).await
     });
     assert_without(&replies, &output.text(), "the request took too long");
 }
@@ -154,17 +152,21 @@ fn away() {
     let replies = with_runtime(|handle: Handle| async move {
         let (listener, address) = open_port(&handle);
         drop(listener);
-        replies_with(&handle, address, Duration::from_secs(20), &log).await
+        replies_with(&handle, &format!("http://{}", address), Duration::from_secs(20), &log).await
     });
     assert_without(&replies, &output.text(), "no address of the host took the connection");
 }
 
 fn faulty_address() {
     let views = root_views();
-    for address in ["https://127.0.0.1:13714", "127.0.0.1:13714", "http://127.0.0.1:13714/?a", ""] {
+    let build = |address: &str| {
         let app = InertiaApp::builder(&views, AppRoot).server_rendering(Connecting, address, Duration::from_secs(1));
-        assert_eq!(app.build().err().unwrap().faults(), [InertiaFault::ServerAddress(address.to_string())]);
+        app.build()
+    };
+    for address in ["https://127.0.0.1:13714", "127.0.0.1:13714", "http://127.0.0.1:13714/?a", ""] {
+        assert_eq!(build(address).err().unwrap().faults(), [InertiaFault::ServerAddress(address.to_string())]);
     }
+    assert!(build("HTTP://127.0.0.1:13714").is_ok());
     let fault = InertiaFault::ServerAddress("a".to_string());
     let text = "the address `a` of the server rendering is no URL of http, or it has a `?` or a `#`";
     assert_eq!(fault.to_string(), text);
