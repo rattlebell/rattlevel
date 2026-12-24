@@ -1,0 +1,108 @@
+#![dialect(Rust)]
+
+//! The time of a queue: that of the machine, or one that a test moves.
+//!
+//! Every time here is one of whole microseconds, since a column of a database keeps no more, so what a store gives back
+//! equals what it took.
+
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use rattlebell__datetime::DateTime;
+use rattlebell__rattlevel_http::{read_clock, Error, Result};
+
+const NANOS_PER_MICRO: u32 = 1_000;
+
+const NANOS_PER_SECOND: u32 = 1_000_000_000;
+
+/// A clock that stands still until a test moves it, for the queue and for what stands on it:
+///
+/// ```
+/// let clock = TestClock::at(parse_rfc3339("2026-03-29T00:30:00Z")?);
+/// let settings = QueueSettings::new(MemoryQueue::new()).clock(clock.clone());
+/// clock.move_by(Duration::from_secs(3600));
+/// ```
+///
+/// A clone is the same clock.
+#[derive(Clone)]
+pub struct TestClock {
+    now: Arc<Mutex<DateTime>>,
+}
+
+impl TestClock {
+    /// A clock that stands at the time.
+    pub fn at(time: DateTime) -> TestClock {
+        TestClock { now: Arc::new(Mutex::new(to_micros(time))) }
+    }
+
+    /// Its time.
+    #[unconfined]
+    pub fn now(&self) -> DateTime {
+        match self.now.lock() {
+            Ok(now) => *now,
+            Err(broken) => *broken.into_inner(),
+        }
+    }
+
+    /// Moves it on.
+    #[unconfined]
+    pub fn move_by(&self, duration: Duration) {
+        let mut now = match self.now.lock() {
+            Ok(now) => now,
+            Err(broken) => broken.into_inner(),
+        };
+        *now = later(*now, duration);
+    }
+}
+
+/// Where a queue reads the time.
+#[derive(Clone)]
+pub(crate) enum Clock {
+    Machine,
+    Test(TestClock),
+}
+
+impl Clock {
+    /// The time now. It is an `Err` where the machine has none, since no job could be due at any time then.
+    #[unconfined]
+    pub(crate) fn now(&self) -> Result<DateTime> {
+        match self {
+            Clock::Test(clock) => Ok(clock.now()),
+            Clock::Machine => {
+                let time = read_clock().and_then(|time| DateTime::from_system_time(time).ok());
+                time.map(to_micros).ok_or_else(|| Error::internal("the clock of the machine cannot be read"))
+            }
+        }
+    }
+}
+
+/// The time without what is less than a microsecond.
+pub(crate) fn to_micros(time: DateTime) -> DateTime {
+    let nanos = time.nanosecond();
+    // The seconds are those of a `DateTime`, so there is one of them.
+    DateTime::from_unix(time.unix_seconds(), nanos - nanos % NANOS_PER_MICRO).unwrap_or(time)
+}
+
+/// The time so much later, up to the last one there is.
+pub(crate) fn later(time: DateTime, by: Duration) -> DateTime {
+    let nanos = time.nanosecond().saturating_add(by.subsec_nanos());
+    let whole = i64::try_from(by.as_secs()).unwrap_or(i64::MAX).saturating_add(i64::from(nanos / NANOS_PER_SECOND));
+    let seconds = time.unix_seconds().saturating_add(whole);
+    to_micros(DateTime::from_unix(seconds, nanos % NANOS_PER_SECOND).unwrap_or(DateTime::MAX))
+}
+
+/// How long it is from one time to the other, and nothing where the other is not later.
+pub(crate) fn between(from: DateTime, to: DateTime) -> Duration {
+    let (start, end) = (from.unix_seconds(), to.unix_seconds());
+    let (start_nanos, end_nanos) = (from.nanosecond(), to.nanosecond());
+    if to <= from {
+        return Duration::ZERO;
+    }
+    // Where the nanoseconds have to borrow, the seconds are at least one apart.
+    let (seconds, nanos) = if end_nanos >= start_nanos {
+        (end.saturating_sub(start), end_nanos - start_nanos)
+    } else {
+        (end.saturating_sub(start).saturating_sub(1), NANOS_PER_SECOND - start_nanos + end_nanos)
+    };
+    Duration::new(u64::try_from(seconds).unwrap_or(0), nanos)
+}
