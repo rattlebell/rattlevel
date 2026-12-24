@@ -461,6 +461,9 @@ let post = post.restore(&database).await?;
 post.delete_for_good(&database).await?;
 ```
 
+Where two requests delete one row by `Model::delete`, the later one changes nothing and is no error, so the row keeps
+the time of the first.
+
 **A unique index counts the deleted rows too**, so the slug of a deleted post stays taken. Where it is to be free again,
 the index has to leave them out. PostgreSQL and SQLite have an index over a part of the rows for that:
 
@@ -727,11 +730,12 @@ The derive declares `pub struct PostEvent(pub ModelEvent<Post>)`, a type of its 
   to a row that the transaction holds. What has to stand or fall with the write belongs beside it, in one `transaction`.
 - **The writes in the last row tell nothing**, since they read no model. Where each row has to be told, read the rows by
   `chunks` and write them one by one.
-- An update without a value that differs writes nothing and tells nothing, and a delete whose row is gone tells no
-  `Deleted`.
+- An update without a value that differs writes nothing and tells nothing, and a delete whose row is gone, or was
+  deleted softly before, tells no `Deleted`.
 - `Database::for_request` brings the listeners of the application. Any other `Database`, such as that of a tick or of a
   job, gets them by `with_events(events)`, or writes in silence by `without_events()`, such as for an import. **A model
-  with events on a `Database` with neither is an error**, since nobody would notice that the listeners are missing.
+  with events on a `Database` with neither is the error `DatabaseError::NoListeners`**, since nobody would notice that
+  the listeners are missing.
 - In a test `Application::record_events(&recorder)` keeps what was told, and no listener runs.
 
 ### Encrypted values
@@ -1031,7 +1035,8 @@ async fn seed_posts(database: Database) -> Result<()> {
 - **A key that the server makes is left out of the insert**, whatever the factory says. So `make` gives a row with the
   key of the factory, and `create` one with its own.
 - A factory writes its `parent` once for a call, and none where the rows are the children of another factory by that
-  column.
+  column, or where the call writes no row. A later `parent` by a column takes the place of the earlier one, so a call
+  can name another than the default of the model.
 - **The same seed gives the same values**, in the order in which they are asked for, so a test that fails does so again.
   An `email` stands at `example.com`, which reaches nobody. `count` and `email` never repeat within one `Fake`, for
   what a unique index holds, and every other value can.
