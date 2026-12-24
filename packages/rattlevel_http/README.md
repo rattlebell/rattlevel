@@ -275,6 +275,7 @@ folder, by `..` or by a link, is the same 404 as a missing one, and so is a hidd
   subfolder that the middleware of another route guards.
 - A file that somebody uploaded goes out by `files.send(&name).await?.as_download(&shown_name)`, so that the browser
   saves it. A page or an SVG among such files would run its scripts in the name of the site.
+- `media_type_of` tells the content type of a file by the ending of its name, for any other place that sends one.
 
 ## What an application has to know
 
