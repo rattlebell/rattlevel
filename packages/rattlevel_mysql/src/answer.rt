@@ -1,0 +1,60 @@
+#![dialect(Rust)]
+
+//! The answer to a statement: its rows, how many rows it changed, and the key of an insert.
+
+use rattlebell__mysql_async::{Completion, ResultSet};
+use rattlebell__rattlevel_database::driver::{Answer, DriverError, FailureKind};
+
+use crate::value::RowReader;
+
+/// The answer to a statement from the results that the client gives for it. `verb` is its first word in lower case.
+///
+/// A `call` gives a result for each query of the procedure and one for its end. The rows are those of the first query,
+/// and the end says what changed.
+pub(crate) fn read_answer(verb: &str, results: Vec<ResultSet>) -> Result<Answer, DriverError> {
+    let Some(completion) = results.last().map(|result| result.completion.clone()) else {
+        return Err(DriverError::new(FailureKind::Other).with_detail("the server gave no result"));
+    };
+    let first = results.into_iter().find(|result| !result.columns.is_empty());
+    let has_rows = first.is_some();
+    let rows = match first {
+        Some(ResultSet { columns, rows, .. }) => {
+            let reader = RowReader::new(&columns);
+            rows.into_iter().map(|row| reader.read(row)).collect::<Result<Vec<_>, DriverError>>()?
+        }
+        None => Vec::new(),
+    };
+    let returned = has_rows.then_some(rows.len() as u64);
+    let answer = Answer::new(rows, count_changed(verb, &completion, returned));
+    Ok(match read_key(&completion) {
+        Some(key) => answer.with_inserted_key(key),
+        None => answer,
+    })
+}
+
+/// How many rows the statement changed. `returned` is how many it gave, where it gives rows at all.
+fn count_changed(verb: &str, completion: &Completion, returned: Option<u64>) -> u64 {
+    match (verb, returned) {
+        // MariaDB counts none where the rows come back by `returning`.
+        ("insert" | "replace" | "delete", Some(returned)) => returned,
+        ("call", _) => completion.affected_rows,
+        // A query. MySQL and MariaDB count the row that a `select .. into @variable` read.
+        (_, Some(_)) | ("select", None) => 0,
+        (_, None) => read_found_rows(&completion.info).unwrap_or(completion.affected_rows),
+    }
+}
+
+/// The rows that an update found, from `Rows matched: 1  Changed: 0  Warnings: 0`, which only an update has. The server
+/// counts those that it changed, while a caller asks whether the row was there, as PostgreSQL answers.
+fn read_found_rows(info: &str) -> Option<u64> {
+    let (found, _) = info.strip_prefix("Rows matched: ")?.split_once(' ')?;
+    found.parse().ok()
+}
+
+/// The key that the server made for the first row of an insert, or that the row brought along.
+///
+/// There is none above `i64::MAX`. The server sends a negative key of a row in the same way as one of the upper half of
+/// a `bigint unsigned`, so nobody can tell which it is. An error is no way out, since the row is stored.
+fn read_key(completion: &Completion) -> Option<i64> {
+    i64::try_from(completion.last_insert_id).ok().filter(|key| *key != 0)
+}
