@@ -1,0 +1,103 @@
+//! The statements that a store over a database has to send, on each database. A test writes them once, as `quote` takes
+//! them. Beside the quotes the databases differ by the rules that stand here, and by the pairs that a test adds.
+
+use rattlebell__rattlevel_query::Dialect;
+
+use crate::database_tests::quote;
+
+/// The begin of each transaction of a store.
+pub const BEGIN: &str = "begin isolation level read committed";
+
+/// Statements for PostgreSQL but for its quotes, and what the other databases have in place of a part of them where no
+/// rule says it.
+pub struct Forms<'a> {
+    pub texts: &'a [&'a str],
+    /// For MySQL and MariaDB.
+    pub mysql: &'a [(&'a str, &'a str)],
+    pub sqlite: &'a [(&'a str, &'a str)],
+}
+
+impl Forms<'_> {
+    /// The statements as the database gets them.
+    pub fn due(&self, dialect: Dialect) -> Vec<String> {
+        if dialect == Dialect::Postgres {
+            return self.texts.iter().map(|text| quote(dialect, text)).collect();
+        }
+        // What the driver of PostgreSQL alone does at a commit.
+        let texts = self.texts.join("\n").replace("select 1\ncommit", "commit");
+        if dialect == Dialect::Sqlite {
+            return replace_all(&texts, self.sqlite).lines().map(on_sqlite).collect();
+        }
+        let begin = "set transaction isolation level read committed\nstart transaction";
+        let texts = replace_all(&texts, self.mysql).replace(BEGIN, begin);
+        let texts = texts.lines().map(on_mysql);
+        if dialect == Dialect::MySql { texts.collect() } else { texts.map(|text| on_mariadb(&text)).collect() }
+    }
+}
+
+/// Holds the statements that a store sent to those that are due, each by itself.
+pub fn assert_texts(texts: &[String], due: &[String], dialect: Dialect) {
+    for (text, due) in texts.iter().zip(due) {
+        assert_eq!(text, due, "a statement on {}", dialect);
+    }
+    assert_eq!(texts.len(), due.len(), "the statements on {}", dialect);
+}
+
+/// The text with each part replaced that a pair names. A pair that names none is a mistake here.
+fn replace_all(text: &str, pairs: &[(&str, &str)]) -> String {
+    let mut text = text.to_string();
+    for (from, to) in pairs {
+        assert!(text.contains(from), "no statement has {}", from);
+        text = text.replace(from, to);
+    }
+    text
+}
+
+/// The names in the statement, in their order.
+fn names_in(text: &str) -> impl Iterator<Item = &str> {
+    text.split('`').skip(1).step_by(2)
+}
+
+/// Each look below an id guards it, since the column takes texts that are no ids there.
+const BELOW_AN_ID: &str = "`id` < ?";
+
+const MYSQL_ID: &str = "(convert(`id` using utf8mb4) collate utf8mb4_bin \
+                        regexp '^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$')";
+
+fn on_mysql(text: &str) -> String {
+    let text = text.replace(BELOW_AN_ID, &format!("{} and {}", MYSQL_ID, BELOW_AN_ID));
+    let Some(insert) = text.strip_suffix(" on conflict do nothing") else {
+        return text;
+    };
+    // An insert leaves the row that is there by a change of its first column to itself.
+    let mut names = names_in(insert);
+    let (table, column) = (names.next().unwrap(), names.next().unwrap());
+    format!("{0} as `new` on duplicate key update `{1}`.`{2}` = `{1}`.`{2}`", insert, table, column)
+}
+
+/// MariaDB gives the new row no name, and calls its values by a function.
+fn on_mariadb(text: &str) -> String {
+    let mut own = text.replace(" as `new`", "");
+    for name in names_in(text) {
+        own = own.replace(&format!("`new`.`{}`", name), &format!("values(`{}`)", name));
+    }
+    own
+}
+
+fn on_sqlite(text: &str) -> String {
+    let digits = |count: usize| "[0-9a-f]".repeat(count);
+    let is_id = format!("(typeof(`id`) = 'text' and `id` glob '{}')", [8, 4, 4, 4, 12].map(digits).join("-"));
+    let mut own = text
+        .replace(BEGIN, "begin immediate")
+        .replace(" for update skip locked", "")
+        .replace(" for update", "")
+        // A row goes by the number that the database gave it.
+        .replace("`id` as `handle`", "`rowid` as `handle`")
+        .replace(BELOW_AN_ID, &format!("{} and {}", is_id, BELOW_AN_ID));
+    // A column keeps a value of any type and size, so each that is selected as itself has a bound.
+    for name in names_in(text) {
+        let bounded = format!("case when (octet_length(`{0}`)) <= ? then `{0}` end as `{0}`", name);
+        own = own.replace(&format!("`{0}` as `{0}`", name), &bounded);
+    }
+    own
+}

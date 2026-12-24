@@ -1,16 +1,17 @@
 //! What the store does with the rows of chains and batches that somebody else wrote, and with a push that met another.
 
-use rattlebell__rattlevel_database::driver::{Answer, DriverError};
+use rattlebell__rattlevel_database::driver::Answer;
 use rattlebell__rattlevel_database::FakeDriver;
 use rattlebell__rattlevel_query::{Dialect, PostgresParameter, Value};
-use rattlebell__rattlevel_queue::{End, Ended, Follower, Followers, NewJob, QueueStore};
+use rattlebell__rattlevel_queue::{End, Ended, Follower, NewJob, QueueStore};
 use rattlebell__serialize::json::to_string;
 
-use crate::database_tests::changed;
+use crate::database_tests::{answering, changed, text, Reply};
 use crate::rattlevel_queue::database::support::{
-    batch_row, count_of, due_rows, ending_row, on_store, parameters_of, told,
+    batch_row, bound_rows, dropped_row, due_rows, ending_row, following_row, told,
 };
-use crate::stores::queues::{at, batch_id, claim, fail, follower, id, ids_of, job, order, push_of};
+use crate::rattlevel_queue::fakes::{count_of, on_store, parameters_of};
+use crate::stores::queues::{at, batch_id, chain_of, claim, fail, follower, id, ids_of, job, order, push_of, within};
 
 pub fn run() {
     chains_that_do_not_read();
@@ -27,33 +28,37 @@ pub fn run() {
 /// The text that no error may show.
 const SECRET: &str = "hunter2";
 
-fn text(text: impl Into<String>) -> Value {
-    Value::Text(text.into())
-}
-
 /// Values in place of the text of followers, each with what is wrong about it.
 fn hostile_texts() -> Vec<(Value, &'static str)> {
-    let chain = |next: Follower| to_string(&Followers { next: vec![next], when_failed: Vec::new() }).unwrap();
-    let named = |name: String| text(chain(Follower { name, ..follower(2) }));
+    let chain = |next: Follower| to_string(&chain_of([next])).unwrap();
+    let named = |name: String| text(&chain(Follower { name, ..follower(2) }));
     let wrong_id = chain(follower(2)).replace("02020202-", "hunter2-");
     vec![
         (Value::Null, "it is too large"),
         (Value::Bytes(vec![1]), "it is no text"),
         (text(""), "it is no list of jobs"),
         (text("null"), "it is no list of jobs"),
-        (text(format!("{{\"next\":\"{}\"}}", SECRET)), "it is no list of jobs"),
-        (text("[".repeat(100_000)), "it is no list of jobs"),
-        (text(format!("{{\"next\":{}{}}}", "[".repeat(9), "]".repeat(9))), "it is no list of jobs"),
-        (text(wrong_id), "it is no list of jobs"),
+        (text(&format!("{{\"next\":\"{}\"}}", SECRET)), "it is no list of jobs"),
+        (text(&"[".repeat(100_000)), "it is no list of jobs"),
+        (text(&format!("{{\"next\":{}{}}}", "[".repeat(9), "]".repeat(9))), "it is no list of jobs"),
+        (text(&wrong_id), "it is no list of jobs"),
         (named("n".repeat(101)), "it holds a job that no store takes"),
         (named(String::from("hunter2\0")), "it holds a job that no store takes"),
     ]
 }
 
+/// The change of a row that has the value in place of the text of its followers.
+fn followed_by(value: Value) -> [(&'static str, Value); 2] {
+    [("follows", Value::Bool(true)), ("followers", value)]
+}
+
+fn of_batch(number: u8) -> (&'static str, Value) {
+    ("batch_id", Value::Uuid(batch_id(number).uuid()))
+}
+
 /// Ends the job 1, whose row has the changes, and gives what the driver was asked and what became of the job.
-fn finish(end: End, row: Vec<(&str, Value)>, behind: Vec<Result<Answer, DriverError>>) -> (FakeDriver, Ended) {
-    let fake = FakeDriver::new(Dialect::Postgres);
-    [changed(0), ending_row(row)].into_iter().chain(behind).for_each(|reply| fake.reply(reply));
+fn finish(end: End, changes: &[(&str, Value)], behind: Vec<Reply>) -> (FakeDriver, Ended) {
+    let fake = answering(Dialect::Postgres, [changed(0), ending_row(changes)].into_iter().chain(behind));
     let ended = on_store(&fake, |store, _| async move { store.finish(claim(1), &end, at(1)).await.unwrap() });
     (fake, ended.unwrap())
 }
@@ -66,8 +71,7 @@ fn error_of(fake: &FakeDriver) -> PostgresParameter {
 /// The job is done, and stands among the failed ones, since else its chain would be gone without a word.
 fn chains_that_do_not_read() {
     for (value, reason) in hostile_texts() {
-        let row = vec![("follows", Value::Bool(true)), ("followers", value)];
-        let (fake, ended) = finish(End::Done, row, vec![changed(1)]);
+        let (fake, ended) = finish(End::Done, &followed_by(value), vec![changed(1)]);
         let due = format!("it is done, but what follows it cannot be read: {}", reason);
         assert_eq!(ended, Ended::Failed { error: due.clone() });
         assert!(error_of(&fake) == PostgresParameter::Text(due), "{}", reason);
@@ -77,8 +81,7 @@ fn chains_that_do_not_read() {
 
 fn followers_of_a_failed_job() {
     for (value, reason) in hostile_texts() {
-        let row = vec![("follows", Value::Bool(true)), ("followers", value)];
-        let (fake, ended) = finish(fail("away"), row, vec![changed(1)]);
+        let (fake, ended) = finish(fail("away"), &followed_by(value), vec![changed(1)]);
         assert_eq!(ended, Ended::AsTold);
         assert!(error_of(&fake) == PostgresParameter::Text(String::from("away")), "{}", reason);
         // The text stays as it is.
@@ -89,11 +92,9 @@ fn followers_of_a_failed_job() {
 /// The last job of the batch is done, the batch ends, and nothing starts.
 fn batches_that_do_not_read() {
     for (value, reason) in hostile_texts() {
-        let row = vec![Value::Bool(true), value];
-        let of_batch = Ok(Answer::of_rows(&["follows", "followers"], vec![row]).unwrap());
-        let batch = batch_row(vec![("open", Value::BigInt(1))]);
-        let in_batch = vec![("batch_id", Value::Uuid(batch_id(1).uuid()))];
-        let (fake, ended) = finish(End::Done, in_batch, vec![batch, changed(1), of_batch, changed(1)]);
+        let batch = batch_row(&[("open", Value::BigInt(1))]);
+        let behind = vec![batch, changed(1), following_row(&followed_by(value)), changed(1)];
+        let (fake, ended) = finish(End::Done, &[of_batch(1)], behind);
         assert_eq!(ended, Ended::AsTold);
         assert_eq!((count_of(&fake, "insert into"), count_of(&fake, "delete from \"jobs\"")), (0, 2), "{}", reason);
         let written = parameters_of(&fake, "update \"job_batches\"");
@@ -113,14 +114,13 @@ fn counts_that_do_not_read() {
     ];
     for (column, value) in cases {
         for (end, is_kept) in [(End::Done, false), (fail("away"), true)] {
-            let in_batch = vec![("batch_id", Value::Uuid(batch_id(1).uuid()))];
-            let (fake, ended) = finish(end, in_batch, vec![batch_row(vec![(column, value.clone())]), changed(1)]);
+            let batch = batch_row(&[(column, value.clone())]);
+            let (fake, ended) = finish(end, &[of_batch(1)], vec![batch, changed(1)]);
             assert_eq!(ended, Ended::AsTold);
             assert_eq!(count_of(&fake, "update \"job_batches\""), 0, "{}", column);
             assert_eq!(count_of(&fake, "\"failed_at\" = $5, \"error\" = $6 where \"id\" in"), usize::from(is_kept));
         }
-        let fake = FakeDriver::new(Dialect::Postgres);
-        fake.reply(batch_row(vec![(column, value)]));
+        let fake = answering(Dialect::Postgres, [batch_row(&[(column, value)])]);
         let state = on_store(&fake, |store, _| async move { store.batch(batch_id(1)).await.unwrap() });
         assert_eq!(state, None, "{}", column);
     }
@@ -128,33 +128,19 @@ fn counts_that_do_not_read() {
 
 /// The batch would count such a job twice, and nobody knows which one it is.
 fn job_of_another_push() {
-    let fake = FakeDriver::new(Dialect::Postgres);
-    [batch_row(Vec::new()), changed(0), changed(1)].into_iter().for_each(|reply| fake.reply(reply));
-    let member = |number: u8| NewJob { batch: Some(batch_id(1)), ..job(number) };
-    let push = push_of([member(1), member(2)]);
+    let fake = answering(Dialect::Postgres, [batch_row(&[]), changed(0), changed(1)]);
+    let push = push_of([1, 2].map(|number| within(batch_id(1), job(number))));
     let error = on_store(&fake, |store, _| async move { store.push(&push, at(0)).await.unwrap_err() });
     assert_eq!(error.log_text(), "a job for a batch was dispatched by somebody else at the same moment");
     assert_eq!((count_of(&fake, "update \"job_batches\""), count_of(&fake, "rollback")), (0, 1));
 }
 
-/// The followers of a batch that has none.
-fn nothing_behind() -> Result<Answer, DriverError> {
-    let row = vec![Value::Bool(false), Value::Null];
-    Ok(Answer::of_rows(&["follows", "followers"], vec![row]).unwrap())
-}
-
 /// The database has the next one of the chain already, so the rest of it leaves the batch, which has ended by that.
 fn next_job_that_is_there() {
-    let next = vec![follower(2), follower(3)];
-    let chain = to_string(&Followers { next, when_failed: Vec::new() }).unwrap();
-    let row = vec![
-        ("batch_id", Value::Uuid(batch_id(1).uuid())),
-        ("weight", Value::BigInt(3)),
-        ("follows", Value::Bool(true)),
-        ("followers", text(chain)),
-    ];
-    let behind = vec![batch_row(Vec::new()), changed(1), changed(0), nothing_behind(), changed(1)];
-    let (fake, ended) = finish(End::Done, row, behind);
+    let [follows, followers] = followed_by(text(&to_string(&chain_of([follower(2), follower(3)])).unwrap()));
+    let changes = [of_batch(1), ("weight", Value::BigInt(3)), follows, followers];
+    let behind = vec![batch_row(&[]), changed(1), changed(0), following_row(&[]), changed(1)];
+    let (fake, ended) = finish(End::Done, &changes, behind);
     assert_eq!(ended, Ended::AsTold);
     let written = parameters_of(&fake, "update \"job_batches\"");
     assert!(written[0][..2] == [PostgresParameter::Int8(1), PostgresParameter::Int8(0)]);
@@ -162,16 +148,10 @@ fn next_job_that_is_there() {
 
 /// The two statements that look for the job lie within one transaction, so both find it as failed.
 fn named_twice_in_a_retry() {
-    let fake = FakeDriver::new(Dialect::Postgres);
-    let bound = || {
-        let columns = ["id", "frees_key", "unique_key", "batch_id", "weight"];
-        let batch = Value::Uuid(batch_id(1).uuid());
-        let row = vec![Value::Uuid(id(1).uuid()), Value::Bool(false), Value::Null, batch, Value::BigInt(1)];
-        Ok(Answer::of_rows(&columns, vec![row]).unwrap())
-    };
-    let batch = batch_row(vec![("total", Value::BigInt(2)), ("open", Value::BigInt(0)), ("failed", Value::BigInt(2))]);
+    let bound = || bound_rows(&[&[]]);
+    let batch = batch_row(&[("total", Value::BigInt(2)), ("open", Value::BigInt(0)), ("failed", Value::BigInt(2))]);
     let replies = [changed(0), bound(), changed(0), bound(), batch, changed(1), changed(0), changed(1)];
-    replies.into_iter().for_each(|reply| fake.reply(reply));
+    let fake = answering(Dialect::Postgres, replies);
     let mut ids = vec![id(9); 1_002];
     (ids[0], ids[1_001]) = (id(1), id(1));
     assert_eq!(on_store(&fake, |store, _| async move { store.retry(&ids, at(0)).await.unwrap() }), 1);
@@ -183,27 +163,25 @@ fn named_twice_in_a_retry() {
 /// has locked each job before a batch, and every batch in the order of the ids before a key, so that no two claims wait
 /// for each other.
 fn locks_of_a_claim() {
-    let fake = FakeDriver::new(Dialect::Postgres);
     let batch = |number: u8| Value::Uuid(batch_id(number).uuid());
     let nameless = |number: u8| (number, "name", Value::Null);
     let whole = (5, "errors", Value::Int(0));
     let due = vec![(1, "batch_id", batch(3)), nameless(2), (3, "batch_id", batch(2)), nameless(4), whole];
     let cancelled = Ok(Answer::of_rows(&["id"], vec![vec![batch(3)], vec![batch(2)]]).unwrap());
     let dropped = |number: u8| {
-        let columns = ["handle", "id", "unique_key", "weight"];
-        let row = vec![Value::BigInt(i64::from(number)), Value::Uuid(id(number).uuid()), text("ab"), Value::BigInt(1)];
-        Ok(Answer::of_rows(&columns, vec![row]).unwrap())
+        let (handle, id) = (Value::BigInt(i64::from(number)), Value::Uuid(id(number).uuid()));
+        dropped_row(&[("handle", handle), ("id", id), ("unique_key", text("ab"))])
     };
-    let is_cancelled = || batch_row(vec![("is_cancelled", Value::Bool(true))]);
-    let is_open = || batch_row(vec![("allows_failures", Value::Bool(true))]);
-    let broken = || ending_row(vec![("batch_id", batch(1)), ("frees_key", Value::Bool(true))]);
+    let is_cancelled = || batch_row(&[("is_cancelled", Value::Bool(true))]);
+    let is_open = || batch_row(&[("allows_failures", Value::Bool(true))]);
+    let broken = || ending_row(&[of_batch(1), ("frees_key", Value::Bool(true))]);
     let looks = [told(Value::Bool(true)), due_rows(due), cancelled];
     let jobs = [dropped(3), changed(1), dropped(1), changed(1), broken(), broken()];
     let batches = [is_open(), is_cancelled(), is_cancelled()];
     let counts = [changed(1), changed(1), changed(1), changed(1)];
-    let ends = || [is_open(), changed(1), changed(1), nothing_behind(), changed(1)];
+    let ends = || [is_open(), changed(1), changed(1), following_row(&[]), changed(1)];
     let replies = looks.into_iter().chain(jobs).chain(batches).chain(counts).chain(ends()).chain(ends());
-    replies.chain([changed(1)]).for_each(|reply| fake.reply(reply));
+    let fake = answering(Dialect::Postgres, replies.chain([changed(1)]));
     let claimed = on_store(&fake, |store, _| async move { store.claim(&order(9), at(0)).await.unwrap() });
     assert_eq!(ids_of(&claimed), [id(5)]);
     let steps: Vec<&str> = fake.texts().iter().map(|text| step_of(text)).collect();
@@ -242,11 +220,10 @@ fn step_of(text: &str) -> &'static str {
 
 /// The text of what follows counts in the size of a statement as a payload does.
 fn large_followers() {
-    let fake = FakeDriver::new(Dialect::Postgres);
-    (0..3).for_each(|_| fake.reply(changed(1)));
+    let fake = answering(Dialect::Postgres, [changed(1), changed(1), changed(1)]);
     let large = |number: u8| {
         let next = Follower { payload: "x".repeat(4 << 20), ..follower(number + 100) };
-        NewJob { followers: Followers { next: vec![next], when_failed: Vec::new() }, ..job(number) }
+        NewJob { followers: chain_of([next]), ..job(number) }
     };
     let push = push_of([large(1), large(2), large(3)]);
     on_store(&fake, |store, _| async move { store.push(&push, at(0)).await.unwrap() });
