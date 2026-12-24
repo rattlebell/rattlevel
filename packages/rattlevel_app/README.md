@@ -249,10 +249,12 @@ handler counts. A handler asks the same limiter itself:
 
 ```rust
 async fn sign_in(Service(limiter): Service<RateLimiter>, parts: RequestParts, Json(login): Json<Login>) -> Result<()> {
-    let limits = [Limit::new("login", 5, Duration::from_secs(60)).by_client(parts.client_ip())];
-    limiter.take(&limits).await?.admit()?;
+    let (minute, client) = (Duration::from_secs(60), parts.client_ip());
+    let account = Limit::new("login", 5, minute).by(&login.email).by_client(client);
+    let all_accounts = Limit::new("logins", 50, minute).by_client(client);
+    limiter.take(&[account.clone(), all_accounts]).await?.admit()?;
     check_password(&login).await?;
-    limiter.forget(&limits).await
+    limiter.forget(&[account]).await
 }
 ```
 
@@ -262,6 +264,8 @@ async fn sign_in(Service(limiter): Service<RateLimiter>, parts: RequestParts, Js
   email lets a stranger use up the attempts of somebody else. `by_client` takes the address, or the first 64 bits of one
   of IPv6. Those behind one address share a limit, and a client with more networks has more of them, against which a
   limit for all stands. That one has its price too: enough clients together lock out everyone.
+- **A success forgets only the limit whose key names what it has proven**, such as the account and its client above. A
+  client with an account of its own would empty one by the client alone between two guesses at that of somebody else.
 - **A limiter gets a store of its own**, so that no kept value pushes out its counters. A client with enough addresses
   still can, in a store that is bounded, and a counter that is lost opens a new window.
 - **Where the store cannot be asked, nobody passes**, and the answer is a 500. A handler that wants it otherwise decides
@@ -301,7 +305,7 @@ A store that several processes share, which a package of its own brings, makes s
 | What                     | Holds for all processes                                                                  |
 | ------------------------ | ---------------------------------------------------------------------------------------- |
 | a counter                | yes: no two additions get the same sum, as long as the store does not lose the entry     |
-| a rate limit             | yes, as its counters do: in one window as many attempts pass as the limit says           |
+| a rate limit             | yes, as `take` counts: in one window no more attempts pass than the limit says           |
 | a lock                   | yes, up to its end by the clock of the store: work past its end is no longer alone       |
 | `forget_tag`             | yes: what was asked for before it is never found after it, also a value still being made |
 | `put`, `remove`, `clear` | but for a value that another process is making meanwhile: it is kept, and may be older    |
@@ -310,6 +314,10 @@ A store that several processes share, which a package of its own brings, makes s
 
 The window of a rate limit opens with the first attempt and not by the clock, so around the end of one up to twice as
 many attempts pass within the time, in one process as in several.
+
+Two things of it are not exact, in one process either. `take` over several limits is one step for each of them, so an
+attempt that a later limit refuses stays counted in those before it, and these let fewer pass than they say. And `look`
+guards nothing: all who look before one of them counts see the same attempt left, and act on it together.
 
 With `MemoryStore` and `MemoryLocks`, each process has its own, so each one lets as many attempts pass as a limit says,
 and a restart empties them.
@@ -345,8 +353,7 @@ started.stop().await?;
 ## What an application has to know
 
 - **A panic ends the process**, with every request in it. `rattlevel_http` says what that means for a handler, and it
-  holds for a factory, a hook, a tick, the function of a `RateLimit`, the work given to the `Background`, and the `make`
-  of `get_or_make` too.
+  holds for every function and every future that the application hands to this package.
 - A handler that blocks its thread holds up every request of that thread. Give such work to `handle.spawn_blocking`.
 - `run` is the last call of `main`: it takes the signals before it starts a thread, and gives an error where the
   program has started one before. The application runs and is dropped on threads of its own, never on that of `main`.
@@ -359,8 +366,7 @@ started.stop().await?;
 - `Env` has no `Debug`, since it holds secrets. `Secret` has one that shows none, and no comparison, and so does
   `LockOwner`, which is a secret. `StartFault`, `StopFault`, and `RunError` have no comparison either, since they hold
   an `Error` of `rattlevel_http`, which has none, and `Context` has neither, since its clones share what is added to it.
-  The types that hold tasks, closures, a store, or an output, such as `Application`, `Services`, `Cache`,
-  `RateLimiter`, `Lock`, and `Log`, are no values, so they have neither.
+  The types that hold tasks, closures, a store, or an output are no values, so they have neither.
 
 ## Not here
 
