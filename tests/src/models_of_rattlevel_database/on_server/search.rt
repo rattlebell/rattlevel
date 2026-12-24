@@ -1,0 +1,65 @@
+//! What the full text search of a server finds, and what a put reads behind a commit.
+
+use rattlebell__rattlevel_database::{Database, DatabaseSearch, MemorySearch, Model, Search};
+use rattlebell__rattlevel_query::{FromValue, SearchLanguage};
+
+use crate::models_of_rattlevel_database::fixture::{Note, Post, Tenant};
+use crate::models_of_rattlevel_database::on_server::new_post;
+
+pub async fn run(database: &Database) {
+    rows_of_a_text(database).await;
+    put_behind_the_commit(database).await;
+}
+
+async fn new_note(database: &Database, tenant: i64, text: &str) -> Note {
+    Note::create(database, [Note::tenant_id().set(tenant), Note::text().set(text)]).await.unwrap()
+}
+
+/// The better one comes first, and none of another tenant or a deleted one.
+async fn rows_of_a_text(database: &Database) {
+    let work = database.with(Tenant { id: 7 }).begin().await.unwrap();
+    let once = new_note(&work, 7, "the red fox sleeps in the long grass").await;
+    let often = new_note(&work, 7, "red fox, red fox, red fox").await;
+    new_note(&work, 7, "a red hen").await;
+    new_note(&work, 8, "the red fox of another tenant").await;
+    new_note(&work, 7, "the red fox that is deleted").await.delete(&work).await.unwrap();
+
+    let search = Search::new(DatabaseSearch::new());
+    let found = search.find(&work, Note::query(), "Red fox", 5).await.unwrap();
+    assert_eq!(found, [often.clone(), once.clone()]);
+    assert_eq!(search.find(&work, Note::query(), "red fox", 1).await.unwrap(), [often]);
+    let query = Note::query().filter(Note::text().contains("grass"));
+    assert_eq!(search.find(&work, query, "red", 5).await.unwrap(), [once.clone()]);
+    // What a client sends is no operator and no error.
+    for text in ["fox' | !red:* & (", "\0", "%_\\"] {
+        search.find(&work, Note::query(), text, 5).await.unwrap();
+    }
+
+    // The language takes the forms of a word as one.
+    assert_eq!(search.find(&work, Note::query(), "sleeping", 5).await.unwrap(), []);
+    let english = Search::new(DatabaseSearch::new().language(SearchLanguage::new("english").unwrap()));
+    assert_eq!(english.find(&work, Note::query(), "sleeping", 5).await.unwrap(), [once]);
+    work.roll_back().await.unwrap();
+}
+
+async fn put_behind_the_commit(database: &Database) {
+    let engine = MemorySearch::new();
+    let search = Search::new(engine.clone());
+    let work = database.begin().await.unwrap();
+    let post = new_post(&work, "searched").await;
+    search.put(&work, &post).await.unwrap();
+    // It is put as it was, and changed behind that.
+    let post = post.update(&work, Post::title().set("searched since")).await.unwrap();
+    assert!(engine.documents("posts").is_empty());
+    work.commit().await.unwrap();
+    let documents = engine.documents("posts");
+    assert_eq!(documents.len(), 1);
+    assert_eq!(String::from_value(&documents[0].fields()[0].1).unwrap(), "searched since");
+    assert_eq!(search.find(database, Post::query(), "since", 5).await.unwrap(), [post.clone()]);
+
+    post.clone().delete_for_good(database).await.unwrap();
+    // The index names it still, and the database has no such row.
+    assert_eq!(search.find(database, Post::query(), "since", 5).await.unwrap(), []);
+    search.put(database, &post).await.unwrap();
+    assert!(engine.documents("posts").is_empty());
+}

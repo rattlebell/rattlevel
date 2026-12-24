@@ -1,0 +1,271 @@
+#![dialect(Rust)]
+
+//! The models of a text, and what keeps an index beside the database in step with the rows.
+//!
+//! `engine` says what finds them, `database` is the engine over the database itself, and `memory` the one of a test.
+//! Whatever an engine answers, the rows are read here by the query of the caller, with its conditions and its scopes.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
+
+use rattlebell__rattlevel_http::{Error, Result as HttpResult};
+use rattlebell__rattlevel_query::{BuildError, Expr, FromValue, Keyset, Query, ToValue, Value};
+
+use crate::chunks::Chunks;
+use crate::database::Database;
+use crate::error::DatabaseError;
+use crate::models::load::Loads;
+use crate::models::model::{find_rows, Model};
+use crate::models::query::ModelQuery;
+use crate::models::search::engine::{Document, Hits, Lookup, SearchEngine};
+use crate::models::table_row::{check_column, TableRow};
+use crate::registry::Access;
+
+pub(crate) mod database;
+pub(crate) mod engine;
+pub(crate) mod memory;
+
+/// How many rows `put_all` reads at once and gives the engine in one call.
+const PORTION: u32 = 500;
+
+/// A model that a `Search` finds by a text.
+///
+/// ```
+/// impl Searchable for Post {
+///     fn index() -> &'static str {
+///         "posts"
+///     }
+///
+///     fn searched() -> Vec<Expr> {
+///         (Post::title(), Post::body()).into_exprs()
+///     }
+/// }
+/// ```
+pub trait Searchable: Model {
+    /// The name of its index, which no other model has.
+    fn index() -> &'static str;
+
+    /// The columns whose texts are searched, one at least. An index beside the database gets them and the key, and no
+    /// other column.
+    fn searched() -> Vec<Expr>;
+}
+
+/// Finds the models of a text by a `SearchEngine`, and keeps the index of one in step with the rows.
+///
+/// It is a service of the application, `Services::new().value(Search::new(DatabaseSearch::new()))`. A clone is cheap
+/// and has the same engine.
+///
+/// ```
+/// let posts = search.find(&database, Post::query().with(Post::author()), &text, 20).await?;
+/// ```
+#[derive(Clone)]
+pub struct Search {
+    engine: Arc<dyn SearchEngine>,
+}
+
+impl Search {
+    /// The search by the engine.
+    #[unconfined]
+    pub fn new(engine: impl SearchEngine) -> Search {
+        Search { engine: Arc::new(engine) }
+    }
+
+    /// The rows of the query that the text finds, the best first and `limit` at most, each with what the query loads.
+    ///
+    /// The conditions and the scopes of the query hold whatever the engine says. Its orders and its limit do not count,
+    /// since the engine says which row is better. Give it no offset, no groups, and no `distinct`. An engine with an
+    /// index of its own knows nothing of the conditions, so of the `limit` rows that it finds the query may leave some
+    /// out, and there are fewer.
+    ///
+    /// The text may come from a client as it is. Its words count up to the 16th, and as long as they have 256
+    /// characters together; the rest is cut, though never within a word. One without a letter or a digit finds nothing,
+    /// as does one whose first word is longer than that, and nobody is asked.
+    #[unconfined]
+    pub async fn find<M: Searchable, L: Loads<M>>(
+        &self,
+        database: &Database,
+        query: ModelQuery<M, L>,
+        text: &str,
+        limit: u32,
+    ) -> HttpResult<Vec<L::Item>> {
+        let columns = searched_columns::<M>()?;
+        let lookup = Lookup::of(M::index(), text, limit, columns, database.dialect());
+        let Some(lookup) = lookup.filter(|_| limit > 0) else {
+            return Ok(Vec::new());
+        };
+        let loads = query.loads().clone();
+        let query = without_order(query.without_loads());
+        let rows = match self.engine.find(&lookup).await? {
+            Hits::Matching { condition, relevance } => {
+                best_first(query.filter(condition), relevance, limit).all(database).await?
+            }
+            Hits::Keys(keys) => rows_of_keys(database, query, keys, limit).await?,
+        };
+        loads.load(database, rows).await
+    }
+
+    /// Brings the index in step with the row, once the outermost transaction is committed, and at once outside of one.
+    ///
+    /// The row is read again by its key then, with the scopes of the model, and what is stored goes into the index. One
+    /// that is not there any more, or that a scope leaves out, such as a deleted one, is taken out of it. So this is
+    /// right behind every write of a row, its deletion too, and a late call writes no old state.
+    ///
+    /// The write stands where the engine fails, so its error goes into the log and not to the caller. A value that a
+    /// scope needs and the `Database` does not carry is an error of this call.
+    #[unconfined]
+    pub async fn put<M: Searchable>(&self, database: &Database, row: &M) -> HttpResult<()> {
+        let columns = searched_columns::<M>()?;
+        let key = key_value(row)?;
+        let query = rows_of(&M::query().filter(M::key_column().eq(row.key())), database)?;
+        let work = put_stored::<M>(self.engine.clone(), database.clone(), query, columns, key);
+        Ok(database.after_commit(work).await?)
+    }
+
+    /// Takes the row out of the index, once the outermost transaction is committed, and at once outside of one. It asks
+    /// the database nothing, so it is for a row that is to be found no more though it is there. An error of the engine
+    /// goes into the log.
+    #[unconfined]
+    pub async fn remove<M: Searchable>(&self, database: &Database, row: &M) -> HttpResult<()> {
+        let work = remove_key(self.engine.clone(), M::index(), key_value(row)?);
+        Ok(database.after_commit(work).await?)
+    }
+
+    /// Puts every row of the query into the index, 500 at a time in the order of their keys: for a command that fills
+    /// an index, and behind a write of many rows, which no listener hears of. The query has no order and no limit.
+    ///
+    /// It takes nothing out: a row that the query does not find stays in the index as it is, so behind a deletion of
+    /// many rows call `remove` for each.
+    ///
+    /// Outside of a transaction an error ends it and goes to the caller, since a command that left an index half full
+    /// has to say so. The portions before stay, and another run writes them anew. Within a transaction it waits for the
+    /// commit, as `put` does, and an error goes into the log, since nobody is left to hear it.
+    #[unconfined]
+    pub async fn put_all<M: Searchable>(&self, database: &Database, query: ModelQuery<M>) -> HttpResult<()> {
+        let columns = searched_columns::<M>()?;
+        let query = rows_of(&query, database)?;
+        let keyset = Keyset::new().ascending(M::key_column());
+        // What is wrong with the query is told now, and not in the log behind the commit.
+        query.clone().cursor_paginate(&keyset, PORTION, None).map_err(DatabaseError::from)?;
+        if database.is_in_transaction() {
+            let work = put_behind::<M>(self.engine.clone(), database.clone(), query, keyset, columns);
+            return Ok(database.after_commit(work).await?);
+        }
+        // An address that is only read may be behind, and an old state would stay in the index.
+        database.direct(Access::Write);
+        put_portions::<M>(self.engine.clone(), database.chunks(query, &keyset, PORTION), columns).await
+    }
+}
+
+/// The columns that are searched, each one of the table of the model.
+fn searched_columns<M: Searchable>() -> Result<Vec<Expr>, DatabaseError> {
+    let columns = M::searched();
+    if columns.is_empty() {
+        return Err(BuildError::EmptyList.into());
+    }
+    for column in &columns {
+        check_column::<M>(column)?;
+    }
+    Ok(columns)
+}
+
+fn key_value<M: Model>(row: &M) -> Result<Value, DatabaseError> {
+    Ok(row.key().to_value()?)
+}
+
+/// The query of the rows as models, with its scopes.
+fn rows_of<M: TableRow>(query: &ModelQuery<M>, database: &Database) -> HttpResult<Query> {
+    Ok(query.to_query(database)?.select(M::columns()))
+}
+
+fn without_order<M: TableRow>(query: ModelQuery<M>) -> ModelQuery<M> {
+    query.change(|mut query| {
+        query.take_orders();
+        query.take_limit();
+        query
+    })
+}
+
+/// The query with the better rows first, and equal ones in the order of their keys, so that each call gives the same.
+fn best_first<M: Model>(query: ModelQuery<M>, relevance: Option<Expr<f64>>, limit: u32) -> ModelQuery<M> {
+    let query = match relevance {
+        Some(relevance) => query.order_by(relevance.desc()),
+        None => query,
+    };
+    query.order_by(M::key_column()).limit(u64::from(limit))
+}
+
+/// The rows of the query with the first `limit` keys, in the order of the keys and each once.
+#[unconfined]
+async fn rows_of_keys<M: Model>(
+    database: &Database,
+    query: ModelQuery<M>,
+    keys: Vec<Value>,
+    limit: u32,
+) -> HttpResult<Vec<M>> {
+    let limit = usize::try_from(limit).unwrap_or(usize::MAX);
+    let mut wanted: Vec<M::Key> = Vec::new();
+    for key in keys.iter().take(limit) {
+        wanted.push(M::Key::from_value(key).map_err(|_| foreign_key::<M>())?);
+    }
+    let unique: BTreeSet<M::Key> = wanted.iter().cloned().collect();
+    let rows = find_rows(database, query, unique).await?;
+    let mut by_key: BTreeMap<M::Key, M> = rows.into_iter().map(|row| (row.key(), row)).collect();
+    // What was taken is gone, so a key that comes again finds nothing.
+    Ok(wanted.iter().filter_map(|key| by_key.remove(key)).collect())
+}
+
+fn foreign_key<M: Model>() -> Error {
+    Error::internal(&format!("the engine of the search gave a key that is none of {}", M::type_name()))
+}
+
+/// Puts the row as it is stored now, or takes its key out of the index where the query finds none.
+#[unconfined]
+async fn put_stored<M: Searchable>(
+    engine: Arc<dyn SearchEngine>,
+    database: Database,
+    query: Query,
+    columns: Vec<Expr>,
+    key: Value,
+) -> HttpResult<()> {
+    let row: Option<M> = database.behind_commit().first(&query).await?;
+    match row {
+        Some(row) => engine.put(&documents_of(&columns, &[row])?).await,
+        None => engine.remove(M::index(), &[key]).await,
+    }
+}
+
+#[unconfined]
+async fn remove_key(engine: Arc<dyn SearchEngine>, index: &'static str, key: Value) -> HttpResult<()> {
+    engine.remove(index, &[key]).await
+}
+
+#[unconfined]
+async fn put_behind<M: Searchable>(
+    engine: Arc<dyn SearchEngine>,
+    database: Database,
+    query: Query,
+    keyset: Keyset,
+    columns: Vec<Expr>,
+) -> HttpResult<()> {
+    put_portions::<M>(engine, database.behind_commit().chunks(query, &keyset, PORTION), columns).await
+}
+
+#[unconfined]
+async fn put_portions<M: Searchable>(
+    engine: Arc<dyn SearchEngine>,
+    mut rows: Chunks<M>,
+    columns: Vec<Expr>,
+) -> HttpResult<()> {
+    while let Some(portion) = rows.next().await? {
+        engine.put(&documents_of(&columns, &portion)?).await?;
+    }
+    Ok(())
+}
+
+fn documents_of<M: Searchable>(columns: &[Expr], rows: &[M]) -> Result<Vec<Document>, DatabaseError> {
+    let mut documents = Vec::new();
+    for row in rows {
+        documents.push(Document::of(M::index(), columns, row)?);
+    }
+    Ok(documents)
+}

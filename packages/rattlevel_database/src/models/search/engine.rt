@@ -1,0 +1,165 @@
+#![dialect(Rust)]
+
+//! What finds the rows of a text, and what it is asked and told.
+
+use std::fmt;
+use std::lang::rust::LoosePartialEq;
+
+use rattlebell__rattlevel_http::{BoxedIn, Result as HttpResult};
+use rattlebell__rattlevel_query::{BuildError, Dialect, Expr, ToValue, Value};
+
+use crate::models::model::Model;
+use crate::models::table_row::Held;
+
+/// How many words of a text are looked for. A statement has a condition for each, and SQLite refuses one that is nested
+/// too deep.
+const MAX_WORDS: usize = 16;
+
+/// How long the words of a text are together, in characters.
+const MAX_CHARACTERS: usize = 256;
+
+/// What finds the rows of a text for a `Search`: the database itself, or an index beside it.
+///
+/// It gives no rows, but what narrows the query of the caller. So whatever it answers, a row that a scope hides stays
+/// hidden. An error of it reaches the log as it is, so none may name a value or the text.
+pub trait SearchEngine: Send + Sync + 'static {
+    /// What the text of the lookup finds.
+    #[unconfined]
+    fn find<'a>(&'a self, lookup: &'a Lookup) -> BoxedIn<'a, HttpResult<Hits>>;
+
+    /// Takes the documents into the index, each in place of an earlier one with its index and its key.
+    #[unconfined]
+    fn put<'a>(&'a self, documents: &'a [Document]) -> BoxedIn<'a, HttpResult<()>>;
+
+    /// Takes the documents with the keys out of the index. That one is not there is no error.
+    #[unconfined]
+    fn remove<'a>(&'a self, index: &'a str, keys: &'a [Value]) -> BoxedIn<'a, HttpResult<()>>;
+}
+
+/// What a `SearchEngine` is asked for. Its `Debug` leaves the text out, which came from a client.
+#[derive(Clone)]
+pub struct Lookup {
+    index: &'static str,
+    text: String,
+    limit: u32,
+    columns: Vec<Expr>,
+    dialect: Dialect,
+}
+
+impl Lookup {
+    /// The lookup for the words of the text, or `None` where it has no word.
+    pub(crate) fn of(
+        index: &'static str,
+        text: &str,
+        limit: u32,
+        columns: Vec<Expr>,
+        dialect: Dialect,
+    ) -> Option<Lookup> {
+        let text = read_words(text).join(" ");
+        if text.is_empty() { None } else { Some(Lookup { index, text, limit, columns, dialect }) }
+    }
+
+    /// The index of the model.
+    pub fn index(&self) -> &str {
+        self.index
+    }
+
+    /// The words to look for, one at least, with one blank between each two.
+    pub fn text(&self) -> &str {
+        &self.text
+    }
+
+    /// Each word of the text.
+    pub(crate) fn words(&self) -> impl Iterator<Item = &str> {
+        self.text.split(' ')
+    }
+
+    /// How many rows are wanted at most.
+    pub fn limit(&self) -> u32 {
+        self.limit
+    }
+
+    /// The columns that are searched, for an engine that answers with a condition.
+    pub fn columns(&self) -> &[Expr] {
+        &self.columns
+    }
+
+    /// What the database speaks that the rows are read from.
+    pub fn dialect(&self) -> Dialect {
+        self.dialect
+    }
+}
+
+impl fmt::Debug for Lookup {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "Lookup({:?}, at most {})", self.index, self.limit)
+    }
+}
+
+/// The words of a text of a client, up to the first one with which they are too many or too long. What has neither a
+/// letter nor a digit is no word. A control character ends one, since PostgreSQL takes no text with a zero byte.
+fn read_words(text: &str) -> Vec<&str> {
+    let mut words = Vec::new();
+    let mut room = MAX_CHARACTERS;
+    for word in text.split(|mark: char| mark.is_whitespace() || mark.is_control()) {
+        if !word.contains(char::is_alphanumeric) {
+            continue;
+        }
+        let length = word.chars().count();
+        if words.len() == MAX_WORDS || length > room {
+            break;
+        }
+        room -= length;
+        words.push(word);
+    }
+    words
+}
+
+/// What an index holds of a row: its key, and the columns that `Searchable::searched` names. Its `Debug` shows no
+/// value.
+#[derive(Debug, Clone, LoosePartialEq)]
+pub struct Document {
+    index: &'static str,
+    key: Value,
+    fields: Vec<(String, Value)>,
+}
+
+impl Document {
+    /// The document of the row with the columns.
+    pub(crate) fn of<M: Model>(index: &'static str, columns: &[Expr], row: &M) -> Result<Document, BuildError> {
+        let mut fields = Vec::new();
+        for column in columns {
+            fields.push((column.as_column()?.last().to_string(), Held::of(row, column).to_value()?));
+        }
+        Ok(Document { index, key: row.key().to_value()?, fields })
+    }
+
+    /// The index it belongs to.
+    pub fn index(&self) -> &str {
+        self.index
+    }
+
+    /// The key of the row.
+    pub fn key(&self) -> &Value {
+        &self.key
+    }
+
+    /// The name of each column with what the row holds in it. The value of an `Encrypted` column is the encrypted text.
+    pub fn fields(&self) -> &[(String, Value)] {
+        &self.fields
+    }
+}
+
+/// What a `SearchEngine` found.
+#[derive(Debug, Clone)]
+pub enum Hits {
+    /// The keys of the rows, the best first, from an index of its own.
+    Keys(Vec<Value>),
+    /// What tells the rows in the database itself.
+    Matching {
+        /// Whether a row is found.
+        condition: Expr<bool>,
+        /// How well, more for a better one, where the engine can tell.
+        relevance: Option<Expr<f64>>,
+    },
+}
