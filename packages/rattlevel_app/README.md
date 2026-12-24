@@ -85,7 +85,8 @@ config! {
   says. One that is not set is `production`, so what an application forgot to say opens nothing: a developer writes
   `APP_ENV=local` into the `.env`. Every package that treats production otherwise asks this type.
 - `Env::prefixed("REPORTS")` holds the variables that begin with `REPORTS_`, each by the rest of its name. So one type
-  reads several of a kind, such as two databases, and a fault still names the whole variable. A `FromEnv` written by
+  reads several of a kind, such as two databases, and a fault still names the whole variable. What says something of
+  the whole process has no prefix, such as `APP_ENV`, so its type reads it by `Env::unprefixed`. A `FromEnv` written by
   hand takes its faults from `Env::missing` and `Env::misfit`.
 - A test gives its own variables by `Env::of`.
 
