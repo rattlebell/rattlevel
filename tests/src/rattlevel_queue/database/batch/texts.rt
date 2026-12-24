@@ -1,0 +1,214 @@
+//! The text of every statement about chains and batches, as `database::texts` holds the others.
+
+use rattlebell__rattlevel_query::{Dialect, Value};
+use rattlebell__rattlevel_queue::{
+    BatchFollowers, DatabaseQueue, End, Followers, KeyLife, NewBatch, NewJob, Push, Pushed, QueueStore,
+};
+use rattlebell__serialize::json::to_string;
+
+use crate::database_tests::{answering, changed, text, Reply, DIALECTS};
+use crate::rattlevel_queue::database::support::{
+    batch_row, bound_rows, dropped_row, due_rows, ending_row, following_row, told,
+};
+use crate::rattlevel_queue::database::texts::{
+    DELETE_ALONE, DELETE_JOB, FAIL_ALONE, FIND_BOUND, FIND_DUE, INSERT_KEY, INSERT_UNIQUE_JOB, LEASE, LOCK_JOB, LOOK,
+    RETRY_ALONE, RETRY_ONE,
+};
+use crate::rattlevel_queue::fakes::on_store;
+use crate::rattlevel_queue::statements::{assert_texts, Forms, BEGIN};
+use crate::stores::queues::{
+    at, batch_id, chain_of, claim, fail, follower, id, ids_of, job, new_batch, order, push_of, unique_job, within,
+};
+
+pub fn run() {
+    let statements = statements();
+    let forms = Forms { texts: &statements, mysql: &[], sqlite: &SQLITE };
+    for dialect in DIALECTS {
+        assert_texts(&texts_of(dialect), &forms.due(dialect), dialect);
+    }
+}
+
+/// What `call_all` runs. No constant, since the check of the proofs refuses one that names others.
+fn statements() -> Vec<&'static str> {
+    vec![
+        // The push that opens a batch: the ids that are there, a job without a key, one with a key, and the counts.
+        BEGIN,
+        "insert into `job_batches` (`id`, `name`, `allows_failures`, `followers`) \
+         values (?, ?, ?, ?) on conflict do nothing",
+        "select `id` from `jobs` where `id` in (?, ?)",
+        INSERT_JOB,
+        INSERT_UNIQUE_JOB,
+        INSERT_KEY,
+        WRITE_COUNTS,
+        "select 1",
+        "commit",
+        // The push of a further job.
+        BEGIN,
+        LOCK_BATCH,
+        "select `id` from `jobs` where `id` in (?)",
+        INSERT_JOB,
+        WRITE_COUNTS,
+        "select 1",
+        "commit",
+        // The end of a job whose next one starts.
+        DELETE_ALONE,
+        BEGIN,
+        LOCK_JOB,
+        LOCK_BATCH,
+        DELETE_JOB,
+        INSERT_JOB,
+        WRITE_COUNTS,
+        "select 1",
+        "commit",
+        // The first failure: what follows the job, what follows the batch, and the jobs that wait.
+        FAIL_ALONE,
+        BEGIN,
+        LOCK_JOB,
+        LOCK_BATCH,
+        "update `jobs` set `due_at` = ?, `token` = ?, `attempts` = ?, `errors` = ?, \
+         `failed_at` = ?, `error` = ?, `followers` = ? where `id` in (?)",
+        INSERT_JOB,
+        "select `followers` is not null as `follows`, \
+         case when (octet_length(`followers`)) <= ? then `followers` end as `followers` \
+         from `job_batches` where `id` = ?",
+        "update `job_batches` set `total` = ?, `open` = ?, `failed` = ?, `is_cancelled` = ?, \
+         `ended_at` = ?, `followers` = ? where `id` = ?",
+        FIND_WAITING,
+        "update `jobs` set `due_at` = ? where `id` in (?)",
+        FIND_WAITING,
+        INSERT_JOB,
+        "select 1",
+        "commit",
+        // A cancel without a job that waits.
+        BEGIN,
+        LOCK_BATCH,
+        WRITE_COUNTS,
+        FIND_WAITING,
+        "select 1",
+        "commit",
+        // The claim that meets a job of a cancelled batch, and one behind it.
+        LOOK,
+        BEGIN,
+        FIND_DUE,
+        "select `id` from `job_batches` where `id` in (?) and `is_cancelled` = ?",
+        "select `id` as `handle`, `id` as `id`, \
+         case when (octet_length(`unique_key`)) <= ? then `unique_key` end as `unique_key`, \
+         `weight` as `weight` from `jobs` where `batch_id` = ? and `due_at` <= ? \
+         limit ? for update skip locked",
+        DELETE_JOB,
+        LOCK_BATCH,
+        "delete from `job_keys` where `key` in (?) and `job_id` in (?) and `ends_at` is null",
+        WRITE_COUNTS,
+        LEASE,
+        "select 1",
+        "commit",
+        // Another run of a job whose batch is open, and of one whose batch is gone.
+        BEGIN,
+        RETRY_ALONE,
+        FIND_BOUND,
+        LOCK_BATCH,
+        LOCK_BATCH,
+        RETRY_ONE,
+        "update `jobs` set `due_at` = ?, `dispatched_at` = ?, `attempts` = ?, `errors` = ?, \
+         `token` = ?, `failed_at` = ?, `error` = ?, `batch_id` = ? \
+         where `id` in (?) and `due_at` is null",
+        WRITE_COUNTS,
+        "select 1",
+        "commit",
+        // How far a batch is, and the end of the old ones.
+        "select substr(`name`, 1, ?) as `name`, `total` as `total`, `open` as `open`, \
+         `failed` as `failed`, `allows_failures` as `allows_failures`, \
+         `is_cancelled` as `is_cancelled`, `ended_at` as `ended_at` from `job_batches` where `id` = ?",
+        BEGIN,
+        "delete from `job_batches` where `ended_at` < ?",
+        "select 1",
+        "commit",
+    ]
+}
+
+const INSERT_JOB: &str = "insert into `jobs` (`id`, `queue`, `name`, `payload`, `due_at`, \
+     `dispatched_at`, `batch_id`, `weight`, `followers`) values (?, ?, ?, ?, ?, ?, ?, ?, ?) \
+     on conflict do nothing";
+
+const LOCK_BATCH: &str = "select substr(`name`, 1, ?) as `name`, `total` as `total`, `open` as `open`, \
+     `failed` as `failed`, `allows_failures` as `allows_failures`, `is_cancelled` as `is_cancelled`, \
+     `ended_at` as `ended_at` from `job_batches` where `id` = ? for update";
+
+const WRITE_COUNTS: &str = "update `job_batches` set `total` = ?, `open` = ?, `failed` = ?, \
+     `is_cancelled` = ?, `ended_at` = ? where `id` = ?";
+
+const FIND_WAITING: &str = "select `id` from `jobs` where `batch_id` = ? and `due_at` > ? \
+     and `token` is null limit ? for update skip locked";
+
+/// A job goes by the number of its row.
+const SQLITE: [(&str, &str); 4] = [
+    ("delete from `jobs` where `id` in (?)", "delete from `jobs` where `rowid` in (?)"),
+    ("`followers` = ? where `id` in (?)", "`followers` = ? where `rowid` in (?)"),
+    ("select `id` from `jobs` where `batch_id` = ?", "select `rowid` from `jobs` where `batch_id` = ?"),
+    ("set `due_at` = ? where `id` in (?)", "set `due_at` = ? where `rowid` in (?)"),
+];
+
+/// Each statement is one of the calls of `call_all`, in the order of these replies.
+fn replies() -> Vec<Vec<Reply>> {
+    let uuid = |number: u8| Value::Uuid(id(number).uuid());
+    let of_batch = |number: u8| ("batch_id", Value::Uuid(batch_id(number).uuid()));
+    let followers = Followers { next: vec![follower(2)], when_failed: vec![follower(3)] };
+    let behind = BatchFollowers { then: vec![follower(4)], when_failed: vec![follower(5)], ..Default::default() };
+    let behind = text(&to_string(&behind).unwrap());
+    let followers = text(&to_string(&followers).unwrap());
+    let chained = [("follows", Value::Bool(true)), ("followers", followers), of_batch(1)];
+    let failed = [&chained[..], &[("weight", Value::BigInt(2))]].concat();
+    let dropped = [("handle", uuid(1)), ("unique_key", text(&"ab".repeat(32))), ("weight", Value::BigInt(3))];
+    let bound = bound_rows(&[&[], &[("id", uuid(2)), of_batch(2)]]);
+    let none = || changed(0);
+    let one = || changed(1);
+    vec![
+        // The batch, the ids that are there, a job without a key, one with a key, and the counts.
+        vec![one(), none(), one(), one(), one(), one()],
+        // Further jobs: the row of the batch, the ids, the job, and the counts.
+        vec![batch_row(&[]), none(), one(), one()],
+        // The end of a job whose next one starts.
+        vec![none(), ending_row(&chained), batch_row(&[]), one(), one(), one()],
+        // The first failure: what follows the job, what follows the batch, and the jobs that wait.
+        vec![none(), ending_row(&failed), batch_row(&[]), one(), one()],
+        vec![following_row(&[("follows", Value::Bool(true)), ("followers", behind)]), one()],
+        vec![told(uuid(6)), one(), none(), one()],
+        // A cancel without a job that waits.
+        vec![batch_row(&[]), one(), none()],
+        // The claim that meets a job of a cancelled batch, and one behind it.
+        vec![told(Value::Bool(true)), claimed_rows(), told(of_batch(1).1), dropped_row(&dropped)],
+        vec![one(), batch_row(&[("is_cancelled", Value::Bool(true)), ("open", Value::BigInt(4))]), one(), one()],
+        vec![one()],
+        // Another run of a job whose batch is open, and of one whose batch is gone.
+        vec![none(), bound, batch_row(&[("failed", Value::BigInt(1))]), none(), one(), one(), one()],
+        vec![batch_row(&[]), changed(7)],
+    ]
+}
+
+/// A due job of the batch 1, and one of none.
+fn claimed_rows() -> Reply {
+    due_rows(vec![(1, "batch_id", Value::Uuid(batch_id(1).uuid())), (2, "errors", Value::Int(0))])
+}
+
+fn texts_of(dialect: Dialect) -> Vec<String> {
+    let fake = answering(dialect, replies().into_iter().flatten());
+    on_store(&fake, |store, _| async move { call_all(&store).await });
+    fake.texts()
+}
+
+async fn call_all(store: &DatabaseQueue) {
+    let member = |job: NewJob| within(batch_id(1), job);
+    let chained = NewJob { followers: chain_of([follower(2)]), ..job(1) };
+    let jobs = vec![member(chained), member(unique_job(3, "a", KeyLife::UntilOver))];
+    let behind = BatchFollowers { then: vec![follower(4)], ..Default::default() };
+    let opens = NewBatch { followers: behind, ..new_batch(1) };
+    assert_eq!(store.push(&Push { jobs, opens: Some(opens) }, at(0)).await.unwrap(), [Pushed::Written; 2]);
+    assert_eq!(store.push(&push_of([member(job(5))]), at(0)).await.unwrap(), [Pushed::Written]);
+    assert!(store.finish(claim(1), &End::Done, at(1)).await.unwrap().is_some());
+    assert!(store.finish(claim(1), &fail("away"), at(1)).await.unwrap().is_some());
+    assert!(store.cancel_batch(batch_id(1), at(1)).await.unwrap());
+    assert_eq!(ids_of(&store.claim(&order(9), at(1)).await.unwrap()), [id(2)]);
+    assert_eq!(store.retry(&[id(1), id(2)], at(2)).await.unwrap(), 2);
+    assert_eq!(store.batch(batch_id(1)).await.unwrap().unwrap().open, 3);
+    assert_eq!(store.prune_batches(at(3)).await.unwrap(), 7);
+}
