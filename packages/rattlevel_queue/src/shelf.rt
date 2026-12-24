@@ -1,17 +1,25 @@
 #![dialect(Rust)]
 
-//! Jobs in memory with their keys, for the stores that live in the process.
+//! Jobs in memory with their keys and batches, for the stores that live in the process.
 
-use std::collections::BTreeMap;
+mod keys;
+mod row;
+
+use std::collections::{BTreeMap, VecDeque};
 use std::sync::{Arc, Mutex};
 
 use rattlebell__datetime::DateTime;
 use rattlebell__rattlevel_http::{Error, Result};
 
-use crate::id::{ClaimToken, JobId};
-use crate::store::{Claim, ClaimOrder, ClaimedJob, End, FailedJob, NewJob, Pushed};
+use crate::batch::{check_open, count, takes_back, Change, Tally};
+use crate::follow::{to_count, BatchFollowers, Followers};
+use crate::id::{BatchId, JobId};
+use crate::settle::{settle, start_all, Ending, Settled};
+use crate::shelf::keys::Keys;
+use crate::shelf::row::{to_len, Place, Row};
+use crate::store::{BatchState, Claim, ClaimOrder, ClaimedJob, End, FailedJob, NewBatch, NewJob, Push, Pushed};
 use crate::tries::Counts;
-use crate::unique::{JobKey, KeyLife, UniqueKey};
+use crate::unique::KeyLife;
 
 /// A shelf behind a lock. A clone is the same shelf.
 #[derive(Clone)]
@@ -22,7 +30,16 @@ pub(crate) struct SharedShelf {
 impl SharedShelf {
     /// An empty one.
     pub fn new() -> SharedShelf {
-        SharedShelf { shelf: Arc::new(Mutex::new(Shelf::default())) }
+        SharedShelf::of(Shelf::default())
+    }
+
+    /// An empty one that keeps no job once it is over, not even by its key: one that is pushed again is a new job.
+    pub fn forgetful() -> SharedShelf {
+        SharedShelf::of(Shelf { is_forgetful: true, ..Shelf::default() })
+    }
+
+    fn of(shelf: Shelf) -> SharedShelf {
+        SharedShelf { shelf: Arc::new(Mutex::new(shelf)) }
     }
 
     /// Calls `act` with the shelf. It waits for no other call but for as long as one takes, so a drop can call it.
@@ -38,110 +55,159 @@ pub(crate) fn broken() -> Error {
     Error::internal("the queue in memory is broken")
 }
 
-/// The jobs with their keys, and what a store does with them, over values alone.
+/// The jobs with their keys and batches, and what a store does with them, over values alone.
 #[derive(Default)]
 pub(crate) struct Shelf {
     rows: BTreeMap<JobId, Row>,
-    keys: BTreeMap<JobKey, Held>,
+    keys: Keys,
+    batches: BTreeMap<BatchId, HeldBatch>,
+    /// The jobs that were written since somebody asked for them.
+    written: Vec<NewJob>,
+    is_forgetful: bool,
 }
 
-struct Row {
+struct HeldBatch {
     name: String,
-    queue: String,
-    payload: String,
-    dispatched_at: DateTime,
-    unique: Option<UniqueKey>,
-    counts: Counts,
-    place: Place,
-}
-
-enum Place {
-    /// It is due at the time, which is the end of the lease while a worker holds it.
-    Due { at: DateTime, claimed_by: Option<ClaimToken> },
-    Failed { at: DateTime, error: String },
-}
-
-/// Who holds a key.
-struct Held {
-    by: JobId,
-    life: KeyLife,
+    tally: Tally,
+    /// Those that have not started.
+    followers: BatchFollowers,
 }
 
 impl Shelf {
-    /// Adds the job, to `written` too, where it is new.
-    pub fn push(&mut self, job: &NewJob, now: DateTime, written: &mut Vec<NewJob>) -> Pushed {
+    /// The jobs that were written since the last call, those among them that followed others.
+    pub fn take_written(&mut self) -> Vec<NewJob> {
+        std::mem::take(&mut self.written)
+    }
+
+    pub fn push(&mut self, push: &Push, now: DateTime) -> Result<Vec<Pushed>> {
+        let opened = push.opens.as_ref().map(|new| new.id);
+        if opened.is_some_and(|id| self.batches.contains_key(&id)) {
+            return Ok(vec![Pushed::Written; push.jobs.len()]);
+        }
+        for id in push.jobs.iter().filter_map(|job| job.batch).filter(|id| Some(*id) != opened) {
+            check_open(id, self.tally_of(id))?;
+        }
+        let mut added: BTreeMap<BatchId, u64> = BTreeMap::new();
+        if let Some(NewBatch { id, name, allows_failures, followers }) = push.opens.clone() {
+            self.batches.insert(id, HeldBatch { name, tally: Tally::new(allows_failures), followers });
+            added.insert(id, 0);
+        }
+        let mut pushed = Vec::new();
+        for job in &push.jobs {
+            let count_before = self.rows.len();
+            pushed.push(self.add(job.clone(), now));
+            if let Some(id) = job.batch.filter(|_| self.rows.len() > count_before) {
+                let weight = added.entry(id).or_insert(0);
+                *weight = weight.saturating_add(job.followers.weight());
+            }
+        }
+        for (id, weight) in added {
+            self.count(id, Change::Added(weight), now);
+        }
+        Ok(pushed)
+    }
+
+    /// Writes the job where it is new and gets its key.
+    fn add(&mut self, job: NewJob, now: DateTime) -> Pushed {
         if self.rows.contains_key(&job.id) {
             return Pushed::Written;
         }
-        match job.unique.and_then(|unique| self.take_key(unique, job.id, now)) {
+        match job.unique.and_then(|unique| self.keys.take(unique, job.id, now)) {
             // It is done already, and its key outlasts it.
-            Some(holder) if holder == job.id => return Pushed::Written,
-            Some(_) => return Pushed::KeyHeld,
-            None => {}
+            Some(holder) if holder == job.id && !self.is_forgetful => return Pushed::Written,
+            Some(holder) if holder != job.id => return Pushed::KeyHeld,
+            _ => {}
         }
-        let NewJob { id, name, queue, payload, due_at, dispatched_at, unique } = job.clone();
-        let place = Place::Due { at: due_at, claimed_by: None };
-        self.rows.insert(id, Row { name, queue, payload, dispatched_at, unique, counts: Counts::default(), place });
-        written.push(job.clone());
+        self.written.push(job.clone());
+        self.rows.insert(job.id, Row::from(job));
         Pushed::Written
     }
 
-    /// Takes a job back that was just written.
-    pub fn withdraw(&mut self, job: &NewJob) {
-        self.rows.remove(&job.id);
-        if let Some(unique) = job.unique {
-            self.keys.remove(&unique.key);
+    /// Writes the jobs that follow others.
+    fn start(&mut self, jobs: Vec<NewJob>, now: DateTime) {
+        for job in jobs {
+            self.add(job, now);
         }
     }
 
-    /// Has the job hold the key where nobody does, and else tells who holds it, which may be the job itself. Every key
-    /// whose time is over goes, so that the shelf holds no more of them than there are in use.
-    pub fn take_key(&mut self, unique: UniqueKey, id: JobId, now: DateTime) -> Option<JobId> {
-        self.keys.retain(|_, held| !held.life.is_over(now));
-        let holder = self.keys.get(&unique.key).map(|held| held.by);
-        if holder.is_none() {
-            self.keys.insert(unique.key, Held { by: id, life: unique.life });
-        }
-        holder
+    fn tally_of(&self, id: BatchId) -> Option<Tally> {
+        self.batches.get(&id).map(|batch| batch.tally)
     }
 
-    /// Frees the key of a job that is over, unless the key outlasts it or another job has it.
-    pub fn free_key(&mut self, unique: UniqueKey, id: JobId) {
-        let is_its_own = |held: &Held| held.by == id && held.life == KeyLife::UntilOver;
-        if self.keys.get(&unique.key).is_some_and(is_its_own) {
-            self.keys.remove(&unique.key);
+    /// Changes the counts of the batch, where it is there, and starts what follows it by then.
+    fn count(&mut self, id: BatchId, change: Change, now: DateTime) {
+        let Some(batch) = self.batches.get_mut(&id) else {
+            return;
+        };
+        let was_cancelled = batch.tally.is_cancelled;
+        let (tally, starts) = count(batch.tally, change, now);
+        batch.tally = tally;
+        let starting = starts.take(&mut batch.followers);
+        if tally.is_cancelled && !was_cancelled {
+            self.hurry(id, now);
         }
+        self.start(start_all(starting, now), now);
+    }
+
+    /// Makes the jobs of a batch due that wait for a later time.
+    fn hurry(&mut self, id: BatchId, now: DateTime) {
+        self.rows.values_mut().filter(|row| row.batch == Some(id)).for_each(|row| row.hurry(now));
     }
 
     pub fn claim(&mut self, order: &ClaimOrder, now: DateTime) -> Vec<ClaimedJob> {
-        let of_queue = self.rows.iter().filter(|(_, row)| row.queue == order.queue);
-        let mut due: Vec<(DateTime, JobId)> = of_queue
-            .filter_map(|(id, row)| match &row.place {
-                Place::Due { at, .. } if *at <= now => Some((*at, *id)),
-                _ => None,
-            })
-            .collect();
-        due.sort();
-        due.truncate(to_len(order.limit));
+        let limit = to_len(order.limit);
         let mut claimed = Vec::new();
-        for (_, id) in due {
-            if let Some(row) = self.rows.get_mut(&id) {
-                claimed.push(row.give_to(id, order));
+        // Jobs that are dropped can stand before others, and start one that is due.
+        while claimed.is_empty() && limit > 0 {
+            let of_queue = self.rows.iter().filter(|(_, row)| row.queue == order.queue);
+            let mut due: Vec<(DateTime, JobId)> =
+                of_queue.filter_map(|(id, row)| row.is_due(now).map(|at| (at, *id))).collect();
+            if due.is_empty() {
+                break;
+            }
+            due.sort();
+            due.truncate(limit);
+            for (_, id) in due {
+                claimed.extend(self.take(id, order, now));
             }
         }
         claimed
     }
 
-    fn row_of(&mut self, claim: Claim) -> Option<&mut Row> {
-        let is_held = |row: &Row| match &row.place {
-            Place::Due { claimed_by, .. } => *claimed_by == Some(claim.token),
-            Place::Failed { .. } => false,
+    /// Gives the job to the worker of the order, whatever its time, or drops it where its batch is cancelled.
+    pub fn take(&mut self, id: JobId, order: &ClaimOrder, now: DateTime) -> Option<ClaimedJob> {
+        let batch = self.rows.get(&id)?.batch;
+        if batch.and_then(|batch| self.tally_of(batch)).is_some_and(|tally| tally.is_cancelled) {
+            self.drop_job(id, now);
+            return None;
+        }
+        self.rows.get_mut(&id).map(|row| row.give_to(id, order))
+    }
+
+    /// Takes the job out of the store without a run.
+    fn drop_job(&mut self, id: JobId, now: DateTime) {
+        let Some(row) = self.rows.remove(&id) else {
+            return;
         };
-        self.rows.get_mut(&claim.id).filter(|row| is_held(row))
+        if let Some(unique) = row.unique {
+            self.keys.free(unique, id);
+        }
+        if let Some(batch) = row.batch {
+            self.count(batch, Change::Dropped(row.followers.weight()), now);
+        }
+    }
+
+    /// Takes the jobs out of the store, whoever has them, and whatever that would start.
+    pub fn abandon(&mut self, ids: impl IntoIterator<Item = JobId>, now: DateTime) {
+        let mut left: VecDeque<JobId> = ids.into_iter().collect();
+        while let Some(id) = left.pop_front() {
+            self.drop_job(id, now);
+            left.extend(self.take_written().iter().map(|job| job.id));
+        }
     }
 
     pub fn extend(&mut self, claim: Claim, lease_end: DateTime) -> bool {
-        let Some(row) = self.row_of(claim) else {
+        let Some(row) = self.rows.get_mut(&claim.id).filter(|row| row.is_held_by(claim.token)) else {
             return false;
         };
         row.place = Place::Due { at: lease_end, claimed_by: Some(claim.token) };
@@ -149,28 +215,47 @@ impl Shelf {
     }
 
     pub fn finish(&mut self, claim: Claim, end: &End, now: DateTime) -> bool {
-        let Some(row) = self.row_of(claim) else {
+        let Some(row) = self.rows.get(&claim.id).filter(|row| row.is_held_by(claim.token)) else {
             return false;
         };
-        let unique = row.unique;
-        match end {
-            End::Later { due_at, counts, .. } => {
-                row.counts = *counts;
-                row.place = Place::Due { at: *due_at, claimed_by: None };
-                return true;
-            }
-            End::Failed { counts, error } => {
-                row.counts = *counts;
-                row.place = Place::Failed { at: now, error: error.clone() };
-            }
-            End::Done => {
-                self.rows.remove(&claim.id);
-            }
+        let tally = row.batch.and_then(|batch| self.tally_of(batch));
+        let (unique, batch) = (row.unique, row.batch.filter(|_| tally.is_some()));
+        let ending = Ending {
+            counts: row.counts,
+            weight: row.followers.weight(),
+            followers: Ok(row.followers.clone()),
+            batch,
+            is_cancelled: tally.is_some_and(|tally| tally.is_cancelled),
+        };
+        let Settled { end, kept, change, starts } = settle(ending, end, now);
+        let is_over = !matches!(end, End::Later { .. });
+        self.write_end(claim.id, end, kept, now);
+        if let Some(unique) = unique.filter(|_| is_over) {
+            self.keys.free(unique, claim.id);
         }
-        if let Some(unique) = unique {
-            self.free_key(unique, claim.id);
+        self.start(starts, now);
+        if let (Some(batch), Some(change)) = (batch, change) {
+            self.count(batch, change, now);
         }
         true
+    }
+
+    fn write_end(&mut self, id: JobId, end: End, kept: Option<Followers>, now: DateTime) {
+        let (counts, place) = match end {
+            End::Done => {
+                self.rows.remove(&id);
+                return;
+            }
+            End::Later { due_at, counts, .. } => (counts, Place::Due { at: due_at, claimed_by: None }),
+            End::Failed { counts, error } => (counts, Place::Failed { at: now, error }),
+        };
+        if let Some(row) = self.rows.get_mut(&id) {
+            row.counts = counts;
+            row.place = place;
+            if let Some(kept) = kept {
+                row.followers = kept;
+            }
+        }
     }
 
     pub fn failed(&self, before: Option<JobId>, limit: u32) -> Vec<FailedJob> {
@@ -184,67 +269,55 @@ impl Shelf {
             let Some(row) = self.rows.get(id).filter(|row| row.has_failed()) else {
                 continue;
             };
+            let batch = row.batch.filter(|batch| takes_back(self.tally_of(*batch)));
+            let weight = row.followers.weight();
             let until_over = row.unique.filter(|unique| unique.life == KeyLife::UntilOver);
-            if until_over.and_then(|unique| self.take_key(unique, *id, now)).is_some() {
+            if until_over.and_then(|unique| self.keys.take(unique, *id, now)).is_some() {
                 continue;
             }
             if let Some(row) = self.rows.get_mut(id) {
+                row.batch = batch;
                 row.counts = Counts::default();
                 row.dispatched_at = now;
                 row.place = Place::Due { at: now, claimed_by: None };
                 count = count.saturating_add(1);
+            }
+            if let Some(batch) = batch {
+                self.count(batch, Change::Retried(weight), now);
             }
         }
         count
     }
 
     pub fn forget(&mut self, ids: &[JobId]) -> u64 {
-        let mut count = 0u64;
+        let count_before = self.rows.len();
         for id in ids {
             if self.rows.get(id).is_some_and(Row::has_failed) {
                 self.rows.remove(id);
-                count = count.saturating_add(1);
             }
         }
-        count
-    }
-}
-
-impl Row {
-    fn has_failed(&self) -> bool {
-        matches!(&self.place, Place::Failed { .. })
+        to_count(count_before.saturating_sub(self.rows.len()))
     }
 
-    /// Has the worker of the order hold it.
-    fn give_to(&mut self, id: JobId, order: &ClaimOrder) -> ClaimedJob {
-        self.counts.attempts = self.counts.attempts.saturating_add(1);
-        self.place = Place::Due { at: order.lease_end, claimed_by: Some(order.token) };
-        ClaimedJob {
-            claim: Claim { id, token: order.token },
-            name: self.name.clone(),
-            queue: self.queue.clone(),
-            payload: (self.payload.len() <= to_len(order.max_payload)).then(|| self.payload.clone()),
-            counts: self.counts,
-            dispatched_at: self.dispatched_at,
-        }
+    pub fn batch(&self, id: BatchId) -> Option<BatchState> {
+        self.batches.get(&id).map(|batch| batch.tally.state(batch.name.clone()))
     }
 
-    fn failure(&self, id: JobId) -> Option<FailedJob> {
-        match &self.place {
-            Place::Due { .. } => None,
-            Place::Failed { at, error } => Some(FailedJob {
-                id,
-                name: self.name.clone(),
-                queue: self.queue.clone(),
-                counts: self.counts,
-                error: error.clone(),
-                dispatched_at: self.dispatched_at,
-                failed_at: *at,
-            }),
-        }
+    pub fn cancel_batch(&mut self, id: BatchId, now: DateTime) -> bool {
+        let Some(batch) = self.batches.get_mut(&id) else {
+            return false;
+        };
+        let Some(cancelled) = batch.tally.cancel() else {
+            return false;
+        };
+        batch.tally = cancelled;
+        self.hurry(id, now);
+        true
     }
-}
 
-fn to_len(limit: u32) -> usize {
-    usize::try_from(limit).unwrap_or(usize::MAX)
+    pub fn prune_batches(&mut self, before: DateTime) -> u64 {
+        let count_before = self.batches.len();
+        self.batches.retain(|_, batch| batch.tally.ended_at.is_none_or(|ended_at| ended_at >= before));
+        to_count(count_before.saturating_sub(self.batches.len()))
+    }
 }
