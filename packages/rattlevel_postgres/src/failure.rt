@@ -1,0 +1,90 @@
+#![dialect(Rust)]
+
+//! What an error of the client means to a program over any database. The texts of the server stay out, since it repeats
+//! values in them.
+
+use rattlebell__postgres_async::{
+    ConnectionError, Diagnostic, Error, OpenError, ProtocolErrorKind, ServerError, Severity,
+};
+use rattlebell__rattlevel_database::driver::{DriverError, FailureKind};
+
+/// The error of a call on a connection.
+pub(crate) fn read_error(error: Error) -> DriverError {
+    match error {
+        Error::Server(error) => read_server_error(&error, kind_of(&error.diagnostic)),
+        Error::TimedOut => DriverError::new(FailureKind::TimedOut),
+        Error::Socket(_) => DriverError::new(FailureKind::ConnectionLost),
+        Error::Ended(ConnectionError::Protocol(error)) if error.kind == ProtocolErrorKind::TooLong => {
+            DriverError::new(FailureKind::AnswerTooLarge)
+        }
+        Error::Ended(ConnectionError::Protocol(error)) if error.kind == ProtocolErrorKind::Copy => {
+            DriverError::new(FailureKind::ConnectionLost)
+                .with_detail("the statement started a COPY, which only the connection of the client can run")
+        }
+        Error::Ended(_) => DriverError::new(FailureKind::ConnectionLost),
+        Error::Request(_) => {
+            DriverError::new(FailureKind::Other).with_detail("the statement fits into no message of the protocol")
+        }
+        Error::RolledBack => DriverError::new(FailureKind::TransactionFailed),
+        Error::ResultTooLarge => DriverError::new(FailureKind::AnswerTooLarge),
+        Error::Column(_) => {
+            DriverError::new(FailureKind::Other).with_detail("the server sent a value that its type does not hold")
+        }
+        Error::Open(error) => read_open_error(error),
+        Error::TransactionOpen | Error::NotACopy => {
+            DriverError::new(FailureKind::Other).with_detail("the connection is in another state than the call needs")
+        }
+    }
+}
+
+/// Why there is no connection.
+pub(crate) fn read_open_error(error: OpenError) -> DriverError {
+    let detail = match error {
+        OpenError::Refused(error) => {
+            return read_server_error(&error, FailureKind::Unreachable).with_detail("the server refused the login");
+        }
+        OpenError::TimedOut => "no answer came in time",
+        OpenError::Unreachable(_) => "nothing answers at the host and the port",
+        OpenError::Socket(_) => "the connection ended during the login",
+        OpenError::NoTls => "the server offers no TLS, which a server on another machine needs unless it is disabled",
+        OpenError::TlsAnswer(_) => "what answers at the host and the port is no PostgreSQL",
+        OpenError::ServerName(_) => "the host is no name that a certificate can be for",
+        OpenError::Roots(_) => "the certificates to check that of the server against cannot be read",
+        OpenError::Tls(_) => "the certificate of the server does not hold, or it is older than PostgreSQL 18",
+        OpenError::Ended(_) => "the login failed: the password is missing, or the server cannot prove to know it",
+        OpenError::Options(_) => "the user, the database, the password, or a setting cannot be sent",
+        OpenError::Random(_) => "the system gave no random bytes",
+    };
+    DriverError::new(FailureKind::Unreachable).with_detail(detail)
+}
+
+/// All that the server says of an error but its words.
+fn read_server_error(error: &ServerError, kind: FailureKind) -> DriverError {
+    let Diagnostic { code, constraint, position, .. } = &*error.diagnostic;
+    let mut found = DriverError::new(kind).with_code(code.as_str());
+    if let Some(constraint) = constraint {
+        found = found.with_constraint(constraint);
+    }
+    if let Some(position) = position {
+        found = found.with_position(*position);
+    }
+    found
+}
+
+/// The kind of an error by its SQLSTATE.
+fn kind_of(diagnostic: &Diagnostic) -> FailureKind {
+    match diagnostic.code.as_str() {
+        _ if matches!(diagnostic.severity, Severity::Fatal | Severity::Panic) => FailureKind::ConnectionLost,
+        "23505" => FailureKind::UniqueViolation,
+        // The second one is that of `on delete restrict` from PostgreSQL 18 on.
+        "23503" | "23001" => FailureKind::ForeignKeyViolation,
+        "23514" => FailureKind::CheckViolation,
+        "23502" => FailureKind::NotNullViolation,
+        "40P01" => FailureKind::Deadlock,
+        "40001" => FailureKind::SerializationFailure,
+        "55P03" => FailureKind::LockUnavailable,
+        "25P02" => FailureKind::TransactionFailed,
+        "57014" => FailureKind::Cancelled,
+        _ => FailureKind::Other,
+    }
+}
