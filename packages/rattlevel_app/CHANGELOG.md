@@ -15,4 +15,4 @@ What changed for a user of `rattlebell__rattlevel_app` in each release, the newe
 - add the console (#29)
 - add a deadline for several futures, and the lottery (#31)
 - let a section written by hand tell every fault at once (#30)
-- read variables by their prefix, and log an error of the program, and a line behind one that broke off whole (#34)
+- read variables by their prefix, log an error of the program, and begin a new line after one that broke off (#34)
