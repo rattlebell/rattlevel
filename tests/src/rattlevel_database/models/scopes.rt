@@ -1,0 +1,178 @@
+//! The conditions that hold for every query of a model, and the queries that leave them out.
+
+use rattlebell__datetime::DateTime;
+use rattlebell__rattlevel_database::{
+    Carried, Database, DatabaseError, FakeCall, Model, ModelQuery, NotDeleted, Scope,
+};
+use rattlebell__rattlevel_http::{Result as HttpResult, Status};
+use rattlebell__rattlevel_query::{table, Dialect, Expr, Table};
+
+use crate::rattlevel_database::models::fixture::{at, rows, Note, OfTenant, Post, Tenant, User};
+use crate::rattlevel_database::support::{on_bench, Bench};
+
+pub fn run() {
+    of_the_tenant();
+    without_a_tenant();
+    in_a_transaction();
+    left_out_by_name();
+    deleted_rows();
+    around_a_choice();
+    in_another_query();
+    marks_in_one_attribute();
+}
+
+const OF_TENANT: &str = "\"notes\".\"tenant_id\" = $1";
+const NOT_DELETED: &str = "\"notes\".\"deleted_at\" is null";
+
+fn note() -> Note {
+    Note { id: 1, tenant_id: 7, text: "a".to_string(), deleted_at: None }
+}
+
+/// The condition of the last statement that the driver got.
+fn last_condition(bench: &Bench) -> String {
+    let texts = bench.fake.texts();
+    texts.last().unwrap().split_once(" where ").map_or("", |(_, condition)| condition).to_string()
+}
+
+/// What the query asks beside the columns.
+async fn condition_of(bench: &Bench, database: &Database, query: ModelQuery<Note>) -> String {
+    bench.fake.reply(rows::<Note>(&[]));
+    query.all(database).await.unwrap();
+    last_condition(bench)
+}
+
+fn of_the_tenant() {
+    on_bench(Dialect::Postgres, |bench| async move {
+        let database = bench.database().with(Tenant { id: 7 });
+        bench.fake.reply(rows(&[note()]));
+        assert_eq!(Note::query().all(&database).await.unwrap(), [note()]);
+        assert_eq!(last_condition(&bench), [OF_TENANT, " and ", NOT_DELETED].concat());
+        bench.fake.reply(rows::<Note>(&[]));
+        // Another tenant's row is none, also by its key.
+        assert_eq!(Note::find(&database, 1).await.unwrap(), None);
+        let by_key = table("notes").select(Note::columns()).filter(Note::id().eq(1)).limit(1);
+        let due = by_key.filter(Note::tenant_id().eq(7)).filter(Note::deleted_at().is_null());
+        let due = FakeCall::Run(vec![due.build(Dialect::Postgres).unwrap()]);
+        assert!(bench.fake.asked().iter().any(|asked| *asked.call() == due));
+        // A later value takes the place of the one before, in the new database alone.
+        let other = database.with(Tenant { id: 8 });
+        assert_eq!(other.carried().get::<Tenant>().unwrap().id, 8);
+        assert_eq!(database.carried().get::<Tenant>().unwrap().id, 7);
+    });
+}
+
+fn without_a_tenant() {
+    on_bench(Dialect::Postgres, |bench| async move {
+        let database = bench.database();
+        let fault = Note::query().all(&database).await.err().unwrap();
+        assert_eq!(fault.status(), Status::INTERNAL_SERVER_ERROR);
+        assert!(Note::find(&database, 1).await.is_err());
+        assert!(Note::find_many(&database, [1, 2]).await.is_err());
+        assert!(Note::query().count(&database).await.is_err());
+        assert!(Note::query().exists(&database).await.is_err());
+        // It fails before the server hears of it.
+        assert_eq!(bench.fake.texts(), Vec::<String>::new());
+        let missing = database.carried().get::<Tenant>().err().unwrap();
+        assert!(matches!(missing, DatabaseError::NotCarried(name) if name.ends_with("Tenant")));
+        assert!(missing.to_string().contains("which a scope asks for"));
+    });
+}
+
+fn in_a_transaction() {
+    on_bench(Dialect::Postgres, |bench| async move {
+        let database = bench.database().with(Tenant { id: 7 });
+        bench.fake.reply(rows(&[note()]));
+        let found = database.transaction(|database| async move { Note::query().all(&database).await }).await;
+        assert_eq!(found.unwrap(), [note()]);
+    });
+}
+
+fn left_out_by_name() {
+    on_bench(Dialect::Postgres, |bench| async move {
+        let database = bench.database();
+        let query = Note::query().without::<OfTenant>();
+        assert_eq!(condition_of(&bench, &database, query.clone()).await, NOT_DELETED);
+        assert_eq!(condition_of(&bench, &database, query.without::<NotDeleted>()).await, "");
+    });
+}
+
+fn deleted_rows() {
+    on_bench(Dialect::Postgres, |bench| async move {
+        let database = bench.database().with(Tenant { id: 7 });
+        let with_deleted = Note::query().with_deleted();
+        assert_eq!(condition_of(&bench, &database, with_deleted).await, OF_TENANT);
+        let only_deleted = Note::query().only_deleted();
+        let text = ["\"notes\".\"deleted_at\" is not null and ", OF_TENANT].concat();
+        assert_eq!(condition_of(&bench, &database, only_deleted).await, text);
+    });
+}
+
+/// A scope holds for the whole condition of a query, a choice between two included.
+fn around_a_choice() {
+    on_bench(Dialect::Postgres, |bench| async move {
+        let database = bench.database();
+        let query = Note::query().without::<OfTenant>().filter(Note::id().eq(1) | Note::id().eq(2));
+        let text = ["(\"notes\".\"id\" = $1 or \"notes\".\"id\" = $2) and ", NOT_DELETED].concat();
+        assert_eq!(condition_of(&bench, &database, query).await, text);
+    });
+}
+
+fn in_another_query() {
+    on_bench(Dialect::Postgres, |bench| async move {
+        let database = bench.database();
+        let writers = Post::query().filter(Post::votes().gt(5)).to_query(&database).unwrap().select(Post::user_id());
+        bench.fake.reply(rows::<User>(&[]));
+        User::query().filter(User::id().is_in_query(writers)).all(&database).await.unwrap();
+        let inner = "select \"posts\".\"user_id\" from \"posts\" where \"posts\".\"votes\" > $1";
+        let text = ["\"users\".\"id\" in (", inner, " and \"posts\".\"deleted_at\" is null)"].concat();
+        assert_eq!(last_condition(&bench), text);
+    });
+}
+
+/// Several marks in one attribute, in any order, and one beside another attribute.
+#[derive(Debug, Clone, PartialEq, Model)]
+#[database(scopes(Recent, Long), table = "log.entries")]
+struct Entry {
+    #[database(rename = "number", key)]
+    id: i64,
+    #[database(created, rename = "written_at")]
+    #[database(updated)]
+    at: Option<DateTime>,
+    /// Null until then.
+    #[database(deleted, rename = "gone_at")]
+    gone: Option<DateTime>,
+}
+
+struct Recent;
+
+impl Scope<Entry> for Recent {
+    fn condition(_carried: &Carried) -> HttpResult<Expr<bool>> {
+        Ok(Entry::at().gt(at(5)))
+    }
+}
+
+struct Long;
+
+impl Scope<Entry> for Long {
+    fn condition(_carried: &Carried) -> HttpResult<Expr<bool>> {
+        Ok(Entry::id().gt(9))
+    }
+}
+
+fn marks_in_one_attribute() {
+    on_bench(Dialect::MySql, |bench| async move {
+        let entry = Entry { id: 10, at: Some(at(6)), gone: None };
+        bench.fake.reply(rows(&[entry.clone()]));
+        assert_eq!(Entry::find(&bench.database(), 10).await.unwrap(), Some(entry));
+        let columns = "`log`.`entries`.`number`, `log`.`entries`.`written_at`, `log`.`entries`.`gone_at`";
+        let conditions = [
+            "`log`.`entries`.`number` = ?",
+            "`log`.`entries`.`written_at` > ?",
+            "`log`.`entries`.`number` > ?",
+            "`log`.`entries`.`gone_at` is null",
+        ];
+        let text =
+            ["select ", columns, " from `log`.`entries` where ", &conditions.join(" and "), " limit ?"].concat();
+        assert_eq!(bench.fake.texts(), [text]);
+    });
+}
