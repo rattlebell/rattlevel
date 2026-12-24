@@ -1,0 +1,207 @@
+#![dialect(Rust)]
+
+//! Which migrations a command moves, from the list of the application and the record of the database.
+
+use std::lang::rust::native::{Eq, Hash, Ord, PartialEq, PartialOrd};
+
+use rattlebell__rattlevel_query::{BuildError, Dialect};
+
+use crate::error::DatabaseError;
+use crate::migrations::error::MigrationFault;
+use crate::migrations::migration::{Declare, Direction, Migration};
+use crate::migrations::record::{RanMigration, MAX_NAME_LENGTH};
+
+/// What a `Migrator` is asked to do.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum MigrationCommand {
+    /// Runs each migration that did not run yet, in the order of the list, as one batch.
+    Run,
+    /// The same with a batch for each, so that each can be taken back by itself.
+    RunStepwise,
+    /// Takes migrations back, the last one first.
+    RollBack(RollBack),
+    /// Takes back every migration.
+    Reset,
+    /// Takes back every migration, and then runs all.
+    Refresh,
+    /// Drops every table of the database, whoever made it, and then runs all migrations.
+    Fresh,
+}
+
+/// Which migrations are taken back.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum RollBack {
+    /// Those of the last batch.
+    LastBatch,
+    /// So many of those that ran last, whatever their batches.
+    Steps(usize),
+    /// Those of the batch with this number.
+    Batch(i64),
+}
+
+/// Where a migration stands.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct MigrationStatus {
+    name: String,
+    batch: Option<i64>,
+    state: MigrationState,
+}
+
+/// Whether a migration ran.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum MigrationState {
+    /// It ran.
+    Ran,
+    /// It did not run yet.
+    Pending,
+    /// It did not run yet, and one behind it in the list did. So it runs after that one here, while on a new database
+    /// it runs before.
+    PendingBehind,
+    /// It ran, and the list does not have it.
+    Unregistered,
+}
+
+impl MigrationStatus {
+    /// The name of the migration.
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    /// The batch it ran in, or `None` where it did not run.
+    pub fn batch(&self) -> Option<i64> {
+        self.batch
+    }
+
+    /// Whether it ran.
+    pub fn state(&self) -> MigrationState {
+        self.state
+    }
+}
+
+/// A migration that is to run or to be taken back.
+pub(crate) struct Move<'a> {
+    pub(crate) name: &'a str,
+    pub(crate) direction: Direction,
+    pub(crate) batch: i64,
+    pub(crate) declare: Declare,
+    pub(crate) is_in_transaction: bool,
+}
+
+/// The moves of the command, in their order. An error says why one of them cannot be made, before any is.
+pub(crate) fn plan_moves<'a>(
+    migrations: &'a [Migration],
+    ran: &[RanMigration],
+    command: MigrationCommand,
+    dialect: Dialect,
+) -> Result<Vec<Move<'a>>, MigrationFault> {
+    let last_batch = ran.iter().map(|ran| ran.batch).max().unwrap_or(0);
+    let next = last_batch.saturating_add(1);
+    match command {
+        MigrationCommand::Run => plan_ups(&find_pending(migrations, ran), next, false, dialect),
+        MigrationCommand::RunStepwise => plan_ups(&find_pending(migrations, ran), next, true, dialect),
+        MigrationCommand::RollBack(which) => {
+            let mut last = sort_last_first(migrations, ran);
+            match which {
+                RollBack::LastBatch => last.retain(|ran| ran.batch == last_batch),
+                RollBack::Steps(count) => last.truncate(count),
+                RollBack::Batch(batch) => last.retain(|ran| ran.batch == batch),
+            }
+            plan_downs(migrations, &last)
+        }
+        MigrationCommand::Reset => plan_downs(migrations, &sort_last_first(migrations, ran)),
+        MigrationCommand::Refresh => {
+            let mut moves = plan_downs(migrations, &sort_last_first(migrations, ran))?;
+            moves.extend(plan_ups(&find_pending(migrations, &[]), 1, false, dialect)?);
+            Ok(moves)
+        }
+        MigrationCommand::Fresh => plan_ups(&find_pending(migrations, &[]), 1, false, dialect),
+    }
+}
+
+/// Where each migration of the list stands, and behind them those that the record alone has.
+pub(crate) fn find_status(migrations: &[Migration], ran: &[RanMigration]) -> Vec<MigrationStatus> {
+    let last_ran = migrations.iter().rposition(|migration| find_ran(ran, migration.name()).is_some());
+    let registered = migrations.iter().enumerate().map(|(index, migration)| {
+        let batch = find_ran(ran, migration.name()).map(|ran| ran.batch);
+        let state = match batch {
+            Some(_) => MigrationState::Ran,
+            None if last_ran.is_some_and(|last| index < last) => MigrationState::PendingBehind,
+            None => MigrationState::Pending,
+        };
+        MigrationStatus { name: migration.name().to_string(), batch, state }
+    });
+    let mut others: Vec<&RanMigration> =
+        ran.iter().filter(|ran| find_position(migrations, &ran.name).is_none()).collect();
+    others.sort_by(|left, right| (left.batch, &left.name).cmp(&(right.batch, &right.name)));
+    let unregistered = others.into_iter().map(|ran| MigrationStatus {
+        name: ran.name.clone(),
+        batch: Some(ran.batch),
+        state: MigrationState::Unregistered,
+    });
+    registered.chain(unregistered).collect()
+}
+
+fn find_ran<'a>(ran: &'a [RanMigration], name: &str) -> Option<&'a RanMigration> {
+    ran.iter().find(|ran| ran.name == name)
+}
+
+fn find_position(migrations: &[Migration], name: &str) -> Option<usize> {
+    migrations.iter().position(|migration| migration.name() == name)
+}
+
+fn find_pending<'a>(migrations: &'a [Migration], ran: &[RanMigration]) -> Vec<&'a Migration> {
+    migrations.iter().filter(|migration| find_ran(ran, migration.name()).is_none()).collect()
+}
+
+/// The rows of the record from the one that ran last. The migrations of a batch ran in the order of the list. One that
+/// the list does not have counts as the last of its batch, so that a command that may have to take it back says so.
+fn sort_last_first<'a>(migrations: &[Migration], ran: &'a [RanMigration]) -> Vec<&'a RanMigration> {
+    let place = |ran: &RanMigration| (ran.batch, find_position(migrations, &ran.name).unwrap_or(usize::MAX));
+    let mut last: Vec<&RanMigration> = ran.iter().collect();
+    last.sort_by(|left, right| place(right).cmp(&place(left)));
+    last
+}
+
+fn plan_ups<'a>(
+    pending: &[&'a Migration],
+    first_batch: i64,
+    is_stepwise: bool,
+    dialect: Dialect,
+) -> Result<Vec<Move<'a>>, MigrationFault> {
+    let mut batch = first_batch;
+    let mut moves = Vec::new();
+    for migration in pending {
+        let name = migration.name();
+        // The record would refuse it once the migration ran, and MySQL could take nothing back by then.
+        if name.chars().count() > MAX_NAME_LENGTH as usize {
+            let error = BuildError::NameTooLong { name: name.to_string(), dialect };
+            return Err(MigrationFault::Statement { name: name.to_string(), error: DatabaseError::Build(error) });
+        }
+        let is_in_transaction = migration.is_in_transaction();
+        moves.push(Move { name, direction: Direction::Up, batch, declare: migration.up(), is_in_transaction });
+        if is_stepwise {
+            batch = batch.saturating_add(1);
+        }
+    }
+    Ok(moves)
+}
+
+fn plan_downs<'a>(migrations: &'a [Migration], ran: &[&RanMigration]) -> Result<Vec<Move<'a>>, MigrationFault> {
+    let mut moves = Vec::new();
+    for ran in ran {
+        let Some(migration) = migrations.iter().find(|migration| migration.name() == ran.name) else {
+            return Err(MigrationFault::Unregistered { name: ran.name.clone() });
+        };
+        let Some(declare) = migration.down() else {
+            return Err(MigrationFault::OneWay { name: ran.name.clone() });
+        };
+        moves.push(Move {
+            name: migration.name(),
+            direction: Direction::Down,
+            batch: ran.batch,
+            declare,
+            is_in_transaction: migration.is_in_transaction(),
+        });
+    }
+    Ok(moves)
+}

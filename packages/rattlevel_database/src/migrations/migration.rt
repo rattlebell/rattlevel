@@ -1,0 +1,184 @@
+#![dialect(Rust)]
+
+//! What an application writes down as a migration, and what became of one.
+
+use std::fmt;
+use std::lang::rust::native::{Eq, Hash, Ord, PartialEq, PartialOrd};
+
+use rattlebell__rattlevel_http::{AsyncFunction, Result as HttpResult};
+use rattlebell__rattlevel_query::schema::Change;
+use rattlebell__rattlevel_query::Dialect;
+
+use crate::database::Database;
+use crate::session::Work;
+use crate::to_statement::ToStatement;
+
+/// A function that writes the steps of a migration down.
+pub(crate) type Declare = fn(&mut Steps);
+
+/// A change of the database under a name, by which it runs once.
+///
+/// ```
+/// fn create_users(steps: &mut Steps) {
+///     steps.change(create("users").add(id("id")).add(string("email", 255)).add(unique("email")));
+/// }
+///
+/// fn drop_users(steps: &mut Steps) {
+///     steps.change(drop("users"));
+/// }
+///
+/// Migration::new("2026_12_24_create_users", create_users, drop_users)
+/// ```
+///
+/// Its functions only write down what is to happen, so they are called for a preview too. What has to ask the database
+/// first is a `Steps::work`.
+///
+/// It runs in one transaction, but for the databases that cannot change a schema in one, which are MySQL and MariaDB.
+/// There a migration that fails leaves the steps before the failure, so a small one is easier to mend.
+pub struct Migration {
+    name: String,
+    up: Declare,
+    down: Option<Declare>,
+    is_in_transaction: bool,
+}
+
+impl Migration {
+    /// The migration whose steps are those of `up`, and which `down` takes back. The name is never changed once it ran
+    /// anywhere, and has at most 255 characters.
+    pub fn new(name: &str, up: fn(&mut Steps), down: fn(&mut Steps)) -> Migration {
+        Migration { name: name.to_string(), up, down: Some(down), is_in_transaction: true }
+    }
+
+    /// The migration that nothing takes back, such as one that removes a column with its values. A command that would
+    /// have to is refused before it changes anything.
+    pub fn one_way(name: &str, up: fn(&mut Steps)) -> Migration {
+        Migration { name: name.to_string(), up, down: None, is_in_transaction: true }
+    }
+
+    /// The migration without a transaction around its steps, for a statement that runs in none, such as
+    /// `create index concurrently` of PostgreSQL. Each change of the schema has one of its own then. A failure leaves
+    /// the steps before it, so give such a migration one step.
+    pub fn outside_transaction(mut self) -> Migration {
+        self.is_in_transaction = false;
+        self
+    }
+
+    pub(crate) fn name(&self) -> &str {
+        &self.name
+    }
+
+    pub(crate) fn up(&self) -> Declare {
+        self.up
+    }
+
+    pub(crate) fn down(&self) -> Option<Declare> {
+        self.down
+    }
+
+    pub(crate) fn is_in_transaction(&self) -> bool {
+        self.is_in_transaction
+    }
+}
+
+/// What a migration does, one step after the other.
+pub struct Steps {
+    steps: Vec<Step>,
+}
+
+/// One step of a migration.
+pub(crate) enum Step {
+    Change(Box<SchemaChange>),
+    Run(Box<dyn ToStatement>),
+    Work { text: String, work: Box<dyn Fn(Database) -> Work + Send + Sync> },
+}
+
+/// A change of the schema that goes from thread to thread.
+pub(crate) type SchemaChange = dyn Change + Send + Sync;
+
+impl Steps {
+    /// The steps that the function writes down.
+    #[unconfined]
+    pub(crate) fn declared_by(declare: Declare) -> Vec<Step> {
+        let mut steps = Steps { steps: Vec::new() };
+        declare(&mut steps);
+        steps.steps
+    }
+
+    /// Changes the schema, by what `create`, `alter`, `rename`, `drop`, or `drop_if_exists` of
+    /// `rattlebell__rattlevel_query::schema` begins.
+    pub fn change(&mut self, change: impl Change + Send + Sync + 'static) {
+        self.steps.push(Step::Change(Box::new(change)));
+    }
+
+    /// Runs a statement: a change of rows, or raw SQL for what the schema builder does not have.
+    pub fn run(&mut self, statement: impl ToStatement + 'static) {
+        self.steps.push(Step::Run(Box::new(statement)));
+    }
+
+    /// Calls an async function with the database, for a change of rows that has to read them first. A preview shows
+    /// the text in its place, so say there what it does.
+    ///
+    /// The `Database` is the one in the transaction of the migration, and its calls have no deadline.
+    #[unconfined]
+    pub fn work(&mut self, text: &str, work: impl AsyncFunction<(Database,), Output = HttpResult<()>>) {
+        let work = Box::new(move |database: Database| work.run_with((database,)));
+        self.steps.push(Step::Work { text: text.to_string(), work });
+    }
+}
+
+impl Step {
+    /// Whether the foreign keys have to be off around the transaction of the step.
+    pub(crate) fn should_switch_foreign_keys(&self, dialect: Dialect) -> bool {
+        matches!(self, Step::Change(change) if change.should_switch_foreign_keys(dialect))
+    }
+}
+
+/// Which way a migration goes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Direction {
+    /// Its steps run.
+    Up,
+    /// Its steps are taken back.
+    Down,
+}
+
+/// A migration that ran or was taken back.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct MovedMigration {
+    name: String,
+    direction: Direction,
+    batch: i64,
+}
+
+impl MovedMigration {
+    pub(crate) fn new(name: &str, direction: Direction, batch: i64) -> MovedMigration {
+        MovedMigration { name: name.to_string(), direction, batch }
+    }
+
+    /// The name of the migration.
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    /// Whether it ran or was taken back.
+    pub fn direction(&self) -> Direction {
+        self.direction
+    }
+
+    /// The batch it belongs to, or did before it was taken back. All that one command ran is one batch.
+    pub fn batch(&self) -> i64 {
+        self.batch
+    }
+}
+
+impl fmt::Display for Direction {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", if *self == Direction::Up { "up" } else { "down" })
+    }
+}
+
+impl fmt::Display for MovedMigration {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{} {}", self.direction, self.name)
+    }
+}
