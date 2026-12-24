@@ -11,3 +11,4 @@ What changed for a user of `rattlebell__rattlevel_database` in each release, the
 - tell the connection a `Database` is on (#58)
 - add models: structs that are rows of a table, with typed columns, scopes, soft deletes, and encrypted values (#59)
 - add the relationships of models, loaded ahead for many rows at once, and a child within its parent from a path (#60)
+- add the events of models, and factories that make rows of them
