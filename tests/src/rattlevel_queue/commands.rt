@@ -1,0 +1,226 @@
+//! The commands of a queue: what each does, what it says, and which words it refuses.
+
+use beasync::block_on;
+use rattlebell__datetime::DateTime;
+use rattlebell__rattlevel_app::{Application, Ran, Services};
+use rattlebell__rattlevel_database::connection_names;
+use rattlebell__rattlevel_queue::{
+    commands, ClaimedJob, Counts, Dispatch, End, JobId, MemoryQueue, Queue, QueueSettings, QueueStore, TestClock,
+    Worker, WorkerSettings,
+};
+
+use crate::rattlevel_queue::support::{claim_from, queued_id, start, AppQueues, Emails, Greet, Urgent};
+use crate::rattlevel_queue::workplace::{plays, Play, Stage};
+use crate::support::{bare_application, refuse, run_command, Gate, Output, Steps};
+
+pub fn run() {
+    works();
+    refused_orders();
+    shows_failed();
+    runs_again();
+    forgets();
+    refused_choices();
+    page_by_page();
+    services_of_the_jobs();
+}
+
+connection_names! {
+    names Connections {
+        Reports = "reports";
+    }
+}
+
+/// A queue with a second connection, and what its commands say.
+struct Desk {
+    store: MemoryQueue,
+    reports: MemoryQueue,
+    clock: TestClock,
+    queue: Queue,
+    stage: Stage,
+}
+
+impl Desk {
+    fn new() -> Desk {
+        let (store, reports, clock) = (MemoryQueue::new(), MemoryQueue::new(), TestClock::at(start()));
+        let settings = QueueSettings::new(store.clone())
+            .names::<AppQueues>()
+            .connection_names::<Connections>()
+            .connection(Reports, reports.clone())
+            .clock(clock.clone());
+        let stage = Stage { steps: Steps::new(), gate: Gate::new() };
+        Desk { store, reports, clock, queue: Queue::open(settings).unwrap(), stage }
+    }
+
+    fn application(&self) -> Application {
+        let services = Services::new()
+            .value(WorkerSettings::new())
+            .value(plays())
+            .value(self.stage.clone())
+            .value(self.queue.clone())
+            .single(Worker::open);
+        bare_application(&Output::new()).services(services).commands(commands(&plays()))
+    }
+
+    fn run(&self, words: &[&str], answers: &[&str]) -> Ran {
+        run_command(self.application(), words, answers)
+    }
+
+    /// The line that the command says, which has to go well.
+    fn line(&self, words: &[&str]) -> String {
+        let ran = self.run(words, &[]);
+        assert_eq!((ran.code(), ran.errors()), (0, ""));
+        ran.output().to_string()
+    }
+
+    /// What the command says that has to refuse its words.
+    fn refusal(&self, words: &[&str]) -> String {
+        let ran = self.run(words, &[]);
+        assert!(ran.code() != 0 && ran.output().is_empty(), "{:?}", ran);
+        ran.errors().to_string()
+    }
+
+    /// The ids of so many jobs that failed at the time of the clock.
+    fn fail(&self, count: u64) -> Vec<JobId> {
+        block_on(fail(&self.queue, &self.store, count, self.clock.now()))
+    }
+
+    fn count_failed(&self) -> usize {
+        block_on(self.queue.failed(None, 1_000)).unwrap().len()
+    }
+}
+
+async fn fail(queue: &Queue, store: &MemoryQueue, count: u64, now: DateTime) -> Vec<JobId> {
+    let jobs = (0..count).map(|guest| Dispatch::of(Greet { guest })).collect();
+    let ids = queue.dispatch_all(jobs).await.unwrap().into_iter().map(queued_id).collect();
+    let claimed: Vec<ClaimedJob> = claim_all(store, now).await;
+    for job in claimed {
+        let end = End::Failed { counts: Counts { attempts: 3, errors: 2 }, error: "it is away".to_string() };
+        assert!(store.finish(job.claim, &end, now).await.unwrap());
+    }
+    ids
+}
+
+async fn claim_all(store: &MemoryQueue, now: DateTime) -> Vec<ClaimedJob> {
+    let mut claimed = Vec::new();
+    loop {
+        let page = claim_from(store, "default", now).await;
+        if page.is_empty() {
+            return claimed;
+        }
+        claimed.extend(page);
+    }
+}
+
+fn works() {
+    let desk = Desk::new();
+    let act = |act: &str| Dispatch::of(Play { act: act.to_string() });
+    let named = vec![act("a").on_queue(Urgent), act("b").on_queue(Emails)];
+    block_on(desk.queue.dispatch_all(named)).unwrap();
+    let others = vec![act("default"), act("fail-for-good"), act("again 5")];
+    block_on(desk.queue.dispatch_all(others)).unwrap();
+    block_on(desk.queue.on(Reports).unwrap().dispatch(act("report"))).unwrap();
+    let words = ["queue:work", "--until-empty", "--queue", "emails, urgent", "--jobs", "1"];
+    assert_eq!(desk.line(&words), "2 done, 0 to come again, 0 failed\n");
+    assert_eq!(desk.stage.steps.take(), ["b", "a"]);
+    assert_eq!(desk.line(&["queue:work", "--until-empty"]), "1 done, 1 to come again, 1 failed\n");
+    assert_eq!(desk.stage.steps.take(), ["default"]);
+    let line = desk.line(&["queue:work", "--until-empty", "--connection=reports"]);
+    assert_eq!(line, "1 done, 0 to come again, 0 failed\n");
+    assert_eq!(desk.stage.steps.take(), ["report"]);
+}
+
+fn refused_orders() {
+    let desk = Desk::new();
+    let refusal = desk.refusal(&["queue:work", "--queue", "urgent,mails"]);
+    assert_eq!(refusal, "error: the queue \"mails\" is not declared, only urgent, emails, default\n");
+    let refusal = desk.refusal(&["queue:work", "--queue", "urgent,"]);
+    assert_eq!(refusal, "error: the queue \"\" is not declared, only urgent, emails, default\n");
+    let refusal = desk.refusal(&["queue:failed", "--connection", "report"]);
+    assert_eq!(refusal, "error: the connection \"report\" is not declared, only default, reports\n");
+    assert_eq!(desk.refusal(&["queue:work", "--jobs=0"]), "error: a worker runs 1 to 10000 jobs at once, not 0\n");
+}
+
+fn shows_failed() {
+    let desk = Desk::new();
+    assert_eq!(desk.line(&["queue:failed"]), "Failed jobs shown: 0\n");
+    let ids = desk.fail(3);
+    let shown = desk.line(&["queue:failed", "--limit", "2"]);
+    let lines: Vec<&str> = shown.lines().collect();
+    assert_eq!(lines.len(), 4, "{}", shown);
+    let names: Vec<&str> = lines[0].split_whitespace().collect();
+    assert_eq!(names, ["id", "job", "queue", "attempts", "failed_at", "error"]);
+    let cells: Vec<&str> = lines[1].split_whitespace().collect();
+    assert_eq!(cells, [&ids[2].to_string(), "greet", "default", "3", "2026-03-29T00:30:00.25Z", "it", "is", "away"]);
+    assert!(lines[2].starts_with(&ids[1].to_string()));
+    assert_eq!(lines[3], "Failed jobs shown: 2");
+    assert_eq!(desk.line(&["queue:failed", "--connection", "reports"]), "Failed jobs shown: 0\n");
+}
+
+fn runs_again() {
+    let desk = Desk::new();
+    let ids = desk.fail(3);
+    let (first, unknown) = (ids[0].to_string(), "00000000-0000-0000-0000-000000000000");
+    assert_eq!(desk.line(&["queue:retry", &first, unknown]), "Failed jobs that run again: 1\n");
+    assert_eq!(block_on(claim_all(&desk.store, start())).len(), 1);
+    assert_eq!(desk.line(&["queue:retry", "--all"]), "Failed jobs that run again: 2\n");
+    assert_eq!((desk.count_failed(), block_on(claim_all(&desk.store, start())).len()), (0, 2));
+}
+
+fn forgets() {
+    let desk = Desk::new();
+    let old = desk.fail(2);
+    desk.clock.move_by(std::time::Duration::from_secs(86_400));
+    desk.fail(2);
+    assert_eq!(desk.line(&["queue:forget", &old[0].to_string()]), "Failed jobs that are forgotten: 1\n");
+    assert_eq!(desk.line(&["queue:forget", "--before", "2026-03-29"]), "Failed jobs that are forgotten: 0\n");
+    assert_eq!(desk.line(&["queue:forget", "--before", "2026-03-30"]), "Failed jobs that are forgotten: 1\n");
+
+    // The safe answer stands where nobody is asked.
+    for answers in [&[][..], &["no"]] {
+        let ran = desk.run(&["queue:forget", "--all"], answers);
+        assert_eq!((ran.code(), ran.output()), (0, "Every failed job stays.\n"));
+        assert!(ran.errors().contains("Forget all of these failed jobs for good?"));
+    }
+    assert_eq!(desk.count_failed(), 2);
+    let ran = desk.run(&["queue:forget", "--all"], &["yes"]);
+    assert_eq!((ran.code(), ran.output()), (0, "Failed jobs that are forgotten: 2\n"));
+    assert_eq!(desk.count_failed(), 0);
+}
+
+fn refused_choices() {
+    let desk = Desk::new();
+    let id = desk.fail(1)[0].to_string();
+    for words in [&["queue:retry"][..], &["queue:retry", "--all", &id]] {
+        assert_eq!(desk.refusal(words), "error: name the jobs either by their ids or by --all\n");
+    }
+    let before = "--before=2026-04-01";
+    for words in [&["queue:forget"][..], &["queue:forget", "--all", &id], &["queue:forget", before, &id]] {
+        assert_eq!(desk.refusal(words), "error: name the jobs either by their ids or by --all, or --before\n");
+    }
+    assert!(desk.refusal(&["queue:retry", "seven"]).starts_with("ID: "));
+    let refusal = desk.refusal(&["queue:forget", "--before", "yesterday"]);
+    assert!(refusal.contains("--before: ") && refusal.contains("2026-12-23T08:00:00Z"), "{}", refusal);
+    assert_eq!(desk.count_failed(), 1);
+}
+
+/// More of them than a command asks the store for at once.
+fn page_by_page() {
+    let desk = Desk::new();
+    desk.fail(250);
+    assert!(desk.line(&["queue:failed", "--limit", "120"]).ends_with("Failed jobs shown: 120\n"));
+    assert_eq!(desk.line(&["queue:retry", "--all"]), "Failed jobs that run again: 250\n");
+    assert_eq!(block_on(claim_all(&desk.store, start())).len(), 250);
+    assert_eq!(block_on(desk.reports.failed(None, 10)).unwrap().len(), 0);
+}
+
+/// The start tells what a handler lacks, and not the attempt, which each call brings.
+fn services_of_the_jobs() {
+    let services = Services::new()
+        .value(WorkerSettings::new())
+        .value(plays())
+        .value(Desk::new().queue)
+        .single(Worker::open);
+    let application = bare_application(&Output::new()).services(services).commands(commands(&plays()));
+    let fault = format!("{:?}", refuse(application));
+    assert!(fault.contains("the job play") && fault.contains("the job dawdle") && fault.contains("Stage"), "{}", fault);
+}
