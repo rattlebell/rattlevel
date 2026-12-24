@@ -164,10 +164,6 @@ any other error.
 server of your own does the same, since `Response::into_wire` gives the answer for one. It costs a boxed future for each
 read and each write.
 
-What opens such a socket is an `AnyConnector`, over any `Connector` of [`net_async`][net_async]. A package for a client
-keeps one for all its servers, since a clone is the same connector, and can name the type of its connection. It costs a
-boxed future more for each connect.
-
 - Every middleware runs as for another request, before the connection changes hands: a login, a limit, and the log,
   which sees the 101. One that gives the response another status or another body takes the upgrade back.
 - The client gets the headers that the upgrade was made with, and none that a middleware adds, such as a cookie.
@@ -487,6 +483,13 @@ folder, by `..` or by a link, is the same 404 as a missing one, and so is a hidd
 - A file that somebody uploaded goes out by `files.send(&name).await?.as_download(&shown_name)`, so that the browser
   saves it. A page or an SVG among such files would run its scripts in the name of the site.
 - `media_type_of` tells the content type of a file by the ending of its name, for any other place that sends one.
+
+## Connections to other servers
+
+A package for the client of another server, such as the driver of a database, takes any `Connector` of
+[`net_async`][net_async] and keeps it as an `AnyConnector`, whose sockets are each an `AnySocket`. So it can name the
+type of its connection, and one connector serves all its servers, since a clone is the same one. It costs a boxed future
+for each connect, each read, and each write.
 
 ## What an application has to know
 
