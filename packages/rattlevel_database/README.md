@@ -295,11 +295,12 @@ for moved in migrator.run(MigrationCommand::Run).await? {
 | `Fresh` | drops all that the database holds, whoever made it, and runs all |
 
 - **`Fresh` drops** every table, view, sequence, type, routine, and event in the schema of the connection, on PostgreSQL
-  in every schema on the search path. The record goes first, so whatever stops the rest, none says that a migration ran
-  whose tables are gone. On PostgreSQL whatever rests on one of them or on the record goes too, also in another schema,
-  such as a view or the column of a type. What stays is an extension with all that belongs to it, each schema itself,
-  and what else lies in one that is not on the search path. A migration that makes something there has to clear it away
-  itself first, such as by `drop schema if exists audit cascade`.
+  in every schema on the search path. It drops all of it or nothing on PostgreSQL and SQLite. On MySQL and MariaDB each
+  drop stands by itself, and the record goes first: a `Fresh` that stops there leaves some of the tables and no record,
+  so the next command has to be a `Fresh` too. On PostgreSQL whatever rests on one of them or on the record goes too,
+  also in another schema, such as a view or the column of a type. What stays is an extension with all that belongs to
+  it, each schema itself, and what else lies in one that is not on the search path. A migration that makes something
+  there has to clear it away itself first, such as by `drop schema if exists audit cascade`.
 - `status()` says of each migration whether it ran and in which batch, is pending, is pending behind one that ran later,
   or ran and is not in the list. `preview(command)` gives the statements that a command would run. Both take no lock and
   only read, also on a database without a record.
