@@ -1,0 +1,448 @@
+//! What a request leaves for the page that comes next: the flash data, and the errors and the old input of a form.
+
+use std::time::Duration;
+
+use rattlebell__rattlevel_app::{Application, Service, Services};
+use rattlebell__rattlevel_auth::{session_keys, Auth, Records, Session, Sessions, SignInFailure};
+use rattlebell__rattlevel_http::rattlebell__json::Value;
+use rattlebell__rattlevel_http::{
+    input, Anyone, FaultKind, FieldErrors, Flash, Form, InputErrors, InputFault, IntoResponse, Method, Next, Path,
+    Query, Redirect, Reply, Request, RequestBuilder, Response, Result, Status, Valid,
+};
+use rattlebell__serialize::{json, Deserialize};
+
+use super::encryption::new_keys;
+use super::shop::{pages, way_of, Customers, Shop, ADA, BOB, PASSWORD};
+use super::support::{on_site, Browser, Hold, Site, Spy};
+use crate::support::{application, Output};
+
+pub fn run() {
+    back_to_the_form();
+    no_way_back();
+    forms_of_a_get();
+    flash_data_of_a_redirect();
+    flash_data_of_another_answer();
+    over_a_further_redirect();
+    several_for_one_page();
+    ends();
+    two_requests_at_once();
+    ends_of_the_session();
+    sign_ins();
+    late_requests();
+    no_room();
+}
+
+session_keys! {
+    Text: String = "text";
+}
+
+input! {
+    struct Note by Anyone {
+        title: String = [required, max_length(5)],
+        text: String,
+    }
+}
+
+input! {
+    struct Search by Anyone {
+        page: u8,
+    }
+}
+
+/// The site of the notes.
+struct Desk {
+    hold: Hold,
+    output: Output,
+    spy: Spy,
+}
+
+impl Desk {
+    fn new() -> Desk {
+        Desk { hold: Hold::new(), output: Output::new(), spy: Spy::new() }
+    }
+
+    fn application(&self, sessions: Sessions) -> Application {
+        let routes = application(&self.output, move |routes| {
+            routes.middleware(sessions);
+            for page in ["/form", "/list", "/other"] {
+                routes.get(page, show);
+            }
+            routes.post("/form", store).middleware(set_cookie);
+            routes.get("/search", |_: Valid<Search>| async { "found" });
+            routes.any("/do/{steps}", act);
+            routes.any("/slow/{steps}", act_and_wait);
+        });
+        let services = Services::new().value(Records::new(self.spy.clone())).value(new_keys());
+        routes.services(services.value(self.hold.clone()))
+    }
+
+    /// The warnings of the log.
+    fn warnings(&self) -> Vec<String> {
+        self.output.lines().into_iter().filter(|line| line.starts_with("WARN")).collect()
+    }
+}
+
+/// The errors and the flash data that came to the page.
+async fn show(errors: FieldErrors, flash: Flash) -> Result<String> {
+    Ok(format!("{} {}", json::to_string(&errors)?, Value::Object(flash.values().clone())))
+}
+
+const NOTHING: &str = "{} {}";
+
+/// Something behind the session that sets a cookie of its own, whatever becomes of the form.
+async fn set_cookie(request: Request, next: Next) -> Result<Response> {
+    Ok(next.run(request).await.with_header("set-cookie", "seen=1; Path=/")?)
+}
+
+async fn store(session: Session, _: Valid<Note>) -> Result<Redirect> {
+    session.flash("status", &"Saved.")?;
+    Ok(Redirect::to("/list")?)
+}
+
+/// Where the answer leads, and by what. Without a target it is a page.
+#[derive(Deserialize)]
+struct Way {
+    to: Option<String>,
+    by: Option<String>,
+}
+
+/// Does each of the steps, which stand with a comma between two.
+async fn act(session: Session, Path(steps): Path<String>, Query(way): Query<Way>) -> Result<Response> {
+    apply(&session, &steps)?;
+    answer(way)
+}
+
+/// The same, and then waits until the test lets it go on.
+async fn act_and_wait(
+    session: Session,
+    Path(steps): Path<String>,
+    Query(way): Query<Way>,
+    Service(hold): Service<Hold>,
+) -> Result<Response> {
+    apply(&session, &steps)?;
+    hold.pass().await?;
+    answer(way)
+}
+
+fn apply(session: &Session, steps: &str) -> Result<()> {
+    for step in steps.split(',') {
+        match step.split_once('=') {
+            Some(("flash", name)) => session.flash(name, &1_u8)?,
+            Some(("flash-long", length)) => session.flash("long", &"a".repeat(length.parse()?))?,
+            Some(("fill", length)) => session.put(Text, &"a".repeat(length.parse()?))?,
+            _ => match step {
+                "renew" => session.renew()?,
+                "end" => session.end()?,
+                "look" => {}
+                _ => panic!("no step {}", step),
+            },
+        }
+    }
+    Ok(())
+}
+
+fn answer(way: Way) -> Result<Response> {
+    let Some(target) = way.to else {
+        return Ok("a page".into_response());
+    };
+    Ok(match way.by.as_deref() {
+        None => Redirect::to(&target)?.into_response(),
+        Some("away") => Redirect::away(&target)?.into_response(),
+        Some(header) => Response::new(Status::CONFLICT, "").with_header(header, target)?,
+    })
+}
+
+/// A request of a browser that is to show the answer.
+fn visit(method: Method, target: &str) -> RequestBuilder {
+    Request::builder(method, target).header("host", "example.com").header("accept", "text/html,*/*;q=0.8")
+}
+
+/// The text of the page.
+async fn open(browser: &Browser, target: &str) -> String {
+    let reply = browser.send(visit(Method::Get, target)).await;
+    assert_eq!(reply.status().code(), 200, "{}", target);
+    reply.text().unwrap().to_string()
+}
+
+/// Does the steps by a form, which has to succeed.
+async fn send_steps(browser: &Browser, steps: &str) -> Reply {
+    let reply = browser.send(visit(Method::Post, &format!("/do/{}", steps))).await;
+    assert!(matches!(reply.status().code(), 200 | 303 | 307 | 409), "{}", reply.text().unwrap());
+    reply
+}
+
+/// Sends the note from the form at `/form`.
+async fn send_note(browser: &Browser, title: &str, text: &str) -> Reply {
+    send_note_from(browser, "https://example.com/form", title, text).await
+}
+
+/// The same from the page of the URL.
+async fn send_note_from(browser: &Browser, page: &str, title: &str, text: &str) -> Reply {
+    let request = visit(Method::Post, "/form").header("referer", page);
+    browser.send(request.form(&[("title", title), ("text", text)])).await
+}
+
+/// Runs the test with a new browser on the site of the desk.
+fn on_desk<F: Future<Output = ()>, T: FnOnce(Site, Desk) -> F>(test: T) {
+    let desk = Desk::new();
+    on_site(desk.application(Sessions::in_records()), |site| test(site, desk));
+}
+
+const REQUIRED: &str = "{\"title\":[\"This field is required.\"]}";
+
+fn back_to_the_form() {
+    on_desk(|site, desk| async move {
+        let browser = site.browser();
+        assert_eq!(open(&browser, "/form").await, NOTHING);
+        assert_eq!(way_of(&send_note(&browser, "", "a \"text\"").await), "/form");
+        assert_eq!(browser.cookie("seen").as_deref(), Some("1"));
+        // Another page takes nothing of it away.
+        assert_eq!(open(&browser, "/other").await, NOTHING);
+        let shown = open(&browser, "/form").await;
+        assert_eq!(shown, format!("{} {}", REQUIRED, "{\"old_input\":{\"text\":\"a \\\"text\\\"\",\"title\":\"\"}}"));
+        assert_eq!(open(&browser, "/form").await, NOTHING);
+
+        // The query of the form belongs to its page.
+        let page = "https://example.com/form?of=1";
+        assert_eq!(way_of(&send_note_from(&browser, page, "", "b").await), "/form?of=1");
+        assert_eq!(open(&browser, "/form").await, NOTHING);
+        assert!(open(&browser, "/form?of=1").await.starts_with(REQUIRED));
+
+        assert_eq!(way_of(&send_note(&browser, "a", "b").await), "/list");
+        assert_eq!(open(&browser, "/list").await, "{} {\"status\":\"Saved.\"}");
+        assert!(desk.warnings().is_empty());
+        // What a visitor had filled in stands in the store no longer than it is needed.
+        assert!(!desk.spy.last().data().contains("title"));
+    });
+}
+
+fn no_way_back() {
+    on_desk(|site, _| async move {
+        let browser = site.browser();
+        let note = [("title", ""), ("text", "b")];
+        let json = Request::builder(Method::Post, "/form").header("host", "example.com");
+        let json = json.header("referer", "https://example.com/form").header("accept", "application/json");
+        let reply = browser.send(json.form(&note)).await;
+        assert_eq!((reply.status().code(), reply.text().unwrap().contains(REQUIRED)), (422, true));
+        assert_eq!(browser.send(visit(Method::Post, "/form").form(&note)).await.status().code(), 422);
+        for page in [
+            "https://evil.example/form",
+            "https://example.com.evil.example/form",
+            "https://example.com",
+            "https://example.com//evil.example/form",
+            "/form",
+            "about:blank",
+            "",
+        ] {
+            let reply = send_note_from(&browser, page, "", "b").await;
+            assert_eq!((reply.status().code(), reply.header("location")), (422, None), "{}", page);
+        }
+        assert_eq!(open(&browser, "/form").await, NOTHING);
+        assert_eq!(browser.cookie(super::support::SESSION), None);
+    });
+}
+
+/// A page that is itself what a form asks for leads back to where its visitor came from, and never to itself.
+fn forms_of_a_get() {
+    on_desk(|site, _| async move {
+        let browser = site.browser();
+        let search = |page: &str| visit(Method::Get, "/search?page=x").header("referer", page);
+        assert_eq!(way_of(&browser.send(search("https://example.com/list")).await), "/list");
+        assert!(open(&browser, "/list").await.contains("{\"old_input\":{\"page\":\"x\"}}"));
+        let reply = browser.send(search("https://example.com/search?page=x")).await;
+        assert_eq!(reply.status().code(), 422);
+    });
+}
+
+fn flash_data_of_a_redirect() {
+    on_desk(|site, _| async move {
+        let browser = site.browser();
+        send_steps(&browser, "flash=a?to=/list").await;
+        assert_eq!(open(&browser, "/other").await, NOTHING);
+        // A script that asks for JSON shows nothing.
+        assert_eq!(browser.read("/list").await, NOTHING);
+        assert_eq!(open(&browser, "/list").await, "{} {\"a\":1}");
+        assert_eq!(open(&browser, "/list").await, NOTHING);
+        // The fragment is for the browser alone.
+        send_steps(&browser, "flash=a?to=/list%23end").await;
+        assert_eq!(open(&browser, "/list").await, "{} {\"a\":1}");
+    });
+}
+
+/// Without a page that the answer names it is the next one.
+fn flash_data_of_another_answer() {
+    on_desk(|site, _| async move {
+        let browser = site.browser();
+        for steps in ["flash=a", "flash=a?by=away&to=https://example.com/list"] {
+            send_steps(&browser, steps).await;
+            // A form shows nothing.
+            send_steps(&browser, "look").await;
+            assert_eq!(open(&browser, "/other").await, "{} {\"a\":1}", "{}", steps);
+            assert_eq!(open(&browser, "/list").await, NOTHING);
+        }
+    });
+}
+
+/// A page that only sends the browser on has shown nothing.
+fn over_a_further_redirect() {
+    on_desk(|site, _| async move {
+        let browser = site.browser();
+        for by in ["", "&by=x-inertia-location", "&by=x-inertia-redirect"] {
+            let further = format!("/do/flash=b?to=/list{}", by);
+            send_steps(&browser, &format!("flash=a?to={}", further.replace('?', "%3F").replace('&', "%26"))).await;
+            browser.send(visit(Method::Get, &further)).await;
+            assert_eq!(open(&browser, "/list").await, "{} {\"a\":1,\"b\":1}", "{}", further);
+        }
+        // A form that is refused on the way to its page finds its errors there all the same.
+        send_note_from(&browser, "https://example.com/do/look?to=/list", "", "b").await;
+        browser.send(visit(Method::Get, "/do/look?to=/list")).await;
+        assert!(open(&browser, "/list").await.starts_with(REQUIRED));
+    });
+}
+
+fn several_for_one_page() {
+    on_desk(|site, _| async move {
+        let browser = site.browser();
+        send_steps(&browser, "flash=a,flash=b?to=/form").await;
+        send_steps(&browser, "flash=b,flash=c?to=/form").await;
+        send_note(&browser, "", "first").await;
+        // The last form counts alone.
+        send_note(&browser, "too long", "second").await;
+        let shown = open(&browser, "/form").await;
+        assert!(shown.starts_with("{\"title\":[\"This must have at most 5 characters.\"]} "), "{}", shown);
+        assert!(shown.contains("\"a\":1,\"b\":1,\"c\":1") && shown.contains("second"), "{}", shown);
+        assert!(!shown.contains("first"), "{}", shown);
+        // Another page has none of it, and the next one gets what names no page too.
+        send_steps(&browser, "flash=a").await;
+        send_steps(&browser, "flash=b?to=/list").await;
+        assert_eq!(open(&browser, "/list").await, "{} {\"a\":1,\"b\":1}");
+    });
+}
+
+fn ends() {
+    on_desk(|site, desk| async move {
+        let browser = site.browser();
+        send_steps(&browser, "flash=a?to=/list").await;
+        desk.spy.let_pass(Duration::from_secs(290)).await;
+        send_steps(&browser, "flash=b?to=/other").await;
+        desk.spy.let_pass(Duration::from_secs(20)).await;
+        assert_eq!(open(&browser, "/list").await, NOTHING);
+        // What is over goes with the next one that is left.
+        send_steps(&browser, "flash=c?to=/form").await;
+        assert!(!desk.spy.last().data().contains("/list"));
+        assert_eq!(open(&browser, "/other").await, "{} {\"b\":1}");
+    });
+}
+
+fn two_requests_at_once() {
+    on_desk(|site, desk| async move {
+        let browser = site.browser();
+        send_steps(&browser, "flash=a?to=/slow/look").await;
+        let slow = browser.send(visit(Method::Get, "/slow/look"));
+        desk.hold.overtake(&site.handle, slow, send_steps(&browser, "flash=b?to=/list")).await;
+        assert_eq!(open(&browser, "/list").await, "{} {\"b\":1}");
+
+        let slow = browser.send(visit(Method::Post, "/slow/flash=a?to=/list"));
+        desk.hold.overtake(&site.handle, slow, send_steps(&browser, "flash=b?to=/list")).await;
+        assert_eq!(open(&browser, "/list").await, "{} {\"a\":1,\"b\":1}");
+        assert!(desk.warnings().is_empty(), "{:?}", desk.warnings());
+    });
+}
+
+/// The end of a session takes along what stood in it, and what comes after that is of the next one.
+fn ends_of_the_session() {
+    on_desk(|site, desk| async move {
+        let browser = site.browser();
+        send_steps(&browser, "flash=a,renew?to=/list").await;
+        assert_eq!(open(&browser, "/list").await, "{} {\"a\":1}");
+        send_steps(&browser, "flash=a,end,flash=b?to=/list").await;
+        assert_eq!(open(&browser, "/list").await, "{} {\"b\":1}");
+        send_steps(&browser, "flash=a?to=/do/end%3Fto=/list").await;
+        browser.send(visit(Method::Get, "/do/end?to=/list")).await;
+        assert_eq!(open(&browser, "/list").await, NOTHING);
+        assert!(desk.warnings().is_empty(), "{:?}", desk.warnings());
+    });
+}
+
+#[derive(Deserialize)]
+struct SignInForm {
+    mail: String,
+    password: String,
+}
+
+/// The sign in of the README, which says beside a field what was wrong.
+async fn sign_in(auth: Auth<Customers>, Form(form): Form<SignInForm>) -> Result<Redirect> {
+    let tried = auth.attempt(&form.mail, &form.password).await;
+    if let Err(SignInFailure::Refused) = &tried {
+        let kind = FaultKind::new("sign_in", "The mail or the password is wrong.");
+        let errors = InputErrors::new(vec![InputFault::new(kind).in_key("mail")]);
+        return Err(errors.with_old_input(vec![("mail".to_string(), form.mail)]).into_error());
+    }
+    tried?;
+    Ok(Redirect::to("/form")?)
+}
+
+fn sign_ins() {
+    let shop = Shop::new();
+    let application = shop.application(|routes| {
+        pages(routes);
+        routes.get("/form", show);
+        routes.post("/form", sign_in);
+        routes.any("/do/{steps}", act);
+    });
+    on_site(application, |site| async move {
+        let browser = site.browser();
+        let send = |target: &str, mail: &str, password: &str| {
+            let request = visit(Method::Post, target).header("referer", "https://example.com/form");
+            browser.send(request.form(&[("mail", mail), ("password", password)]))
+        };
+        assert_eq!(way_of(&send("/sign-in", ADA, "wrong").await), "/form");
+        assert_eq!(open(&browser, "/form").await, "{\"\":[\"The name or the password is wrong.\"]} {}");
+        assert_eq!(way_of(&send("/form", ADA, "wrong").await), "/form");
+        let errors = "{\"mail\":[\"The mail or the password is wrong.\"]}";
+        let old_input = "{\"old_input\":{\"mail\":\"ada@example.com\"}}";
+        assert_eq!(open(&browser, "/form").await, [errors, old_input].join(" "));
+
+        // What was left for a guest is for the user too, and what was left for a user is for no other one.
+        send_steps(&browser, "flash=a?to=/form").await;
+        assert_eq!(way_of(&send("/form", ADA, PASSWORD).await), "/form");
+        assert_eq!(open(&browser, "/form").await, "{} {\"a\":1}");
+        send_steps(&browser, "flash=a?to=/form").await;
+        assert_eq!(way_of(&send("/form", BOB, PASSWORD).await), "/form");
+        assert_eq!(open(&browser, "/form").await, NOTHING);
+    });
+}
+
+/// A request with the id from before leaves nothing, so a form gets its answer at once.
+fn late_requests() {
+    on_desk(|site, _| async move {
+        let browser = site.browser();
+        send_steps(&browser, "fill=1").await;
+        let late = browser.copy();
+        send_steps(&browser, "renew").await;
+        assert_eq!(send_note(&late, "", "b").await.status().code(), 422);
+        assert_eq!(open(&browser, "/form").await, NOTHING);
+    });
+}
+
+fn no_room() {
+    let desk = Desk::new();
+    on_site(desk.application(Sessions::in_cookie()), |site| async move {
+        let browser = site.browser();
+        send_steps(&browser, "fill=1000").await;
+        // The errors matter more than what was filled in.
+        assert_eq!(way_of(&send_note(&browser, "", &"b".repeat(1000)).await), "/form");
+        assert_eq!(open(&browser, "/form").await, format!("{} {{}}", REQUIRED));
+        assert!(desk.warnings().is_empty(), "{:?}", desk.warnings());
+
+        send_steps(&browser, "fill=1950").await;
+        let reply = send_note(&browser, "", "b").await;
+        assert_eq!((reply.status().code(), reply.text().unwrap().contains("This field is required.")), (422, true));
+        send_steps(&browser, "flash-long=1000?to=/list").await;
+        assert_eq!(open(&browser, "/list").await, NOTHING);
+        let warnings = desk.warnings();
+        assert_eq!(warnings.len(), 2, "{:?}", warnings);
+        assert!(warnings[0].contains("no room for the errors of a form"), "{}", warnings[0]);
+        assert!(warnings[1].contains("no room for the flash data"), "{}", warnings[1]);
+    });
+}
