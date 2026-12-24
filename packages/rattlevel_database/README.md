@@ -2,8 +2,9 @@
 
 Databases for the web framework rattlevel: it runs what [`rattlevel_query`][rattlevel_query] builds. It holds the
 connections of an application, gives each request a `Database`, reads rows as types, and runs transactions. On top of
-that it answers lists in pages, checks an input against the rows, and changes the schema by migrations. It names no
-database and no socket: a driver is a package of its own, and this one holds the traits it implements.
+that it has models, which are structs that are rows of a table, answers lists in pages, checks an input against the
+rows, and changes the schema by migrations. It names no database and no socket: a driver is a package of its own, and
+this one holds the traits it implements.
 
 Built without proofs so far: its functions are partial, so a `#[total]` caller cannot call them yet. Under 0.x a minor
 version may break the API.
@@ -66,6 +67,7 @@ stands, and in the transaction of a test too.
 | `transaction`, `begin`, `after_commit` | see "Transactions" |
 | `on(name)` | the `Database` on another connection |
 | `with_deadline(..)` | the same with another deadline for each call |
+| `with(value)`, `carried()` | the same with a value for the scopes of models, and the values it has, see "Scopes" |
 | `hold()` | the same on one connection, for what belongs to a session of the server |
 | `raw()` | the connection of the driver itself |
 
@@ -196,6 +198,410 @@ let next = listing.next_url().map(|path| urls.absolute(path)).transpose()?;
 ```
 
 For work on all rows of a query there is `chunks`, which reads them by the same keys and needs no request.
+
+## Models
+
+A model is a struct that is a row of a table. Its columns are named once, in the struct, and every statement takes them
+from there. It is a plain value, which knows no connection and none of its changes. So each call that asks the database
+takes a `&Database`, and runs in a transaction as it stands.
+
+### Declaring a model
+
+```rust
+use rattlebell__datetime::DateTime;
+use rattlebell__rattlevel_database::Model;
+use rattlebell__rattlevel_query::Uuid;
+
+#[derive(Debug, Clone, Model)]
+#[database(table = "posts")]
+pub struct Post {
+    #[database(key)]
+    pub id: Uuid,
+    pub user_id: i64,
+    pub slug: String,
+    #[database(rename = "headline")]
+    pub title: String,
+    pub body: Option<String>,
+    pub votes: i64,
+    #[database(created)]
+    pub created_at: DateTime,
+    #[database(updated)]
+    pub updated_at: DateTime,
+    #[database(deleted)]
+    pub deleted_at: Option<DateTime>,
+}
+```
+
+Each field is a column and becomes a function that gives it: `Post::title()` is an `Expr<String>`, as a column of
+`table!` is. A misspelled column does not compile, and neither does a value of another type.
+
+| In `#[database(..)]` | On | Says |
+| --- | --- | --- |
+| `table = "posts"` | the struct | the table. Every model names it |
+| `scopes(OfTenant)` | the struct | the conditions that hold for every query, see "Scopes" |
+| `key` | a field of a type below | which column tells a row from every other one |
+| `created` | a `DateTime` or an `Option` of it | the program writes the time with the first write of a row |
+| `updated` | the same | the program writes the time with each write of a row |
+| `deleted` | an `Option<DateTime>` | a deleted row stays and holds the time, see "Deleted rows" |
+| `rename = "headline"` | a field | the name of the column, where it is not that of the field |
+
+- **The type of the key says who makes it**: the server for `i32`, `i64`, and `u64`, the program for a `Uuid`, of
+  version 7, and a `Ulid`, and the caller for a `String`. There is no key of several columns.
+- The times come from the clock of the machine. A time and a key that the caller names win over those of the program.
+- A row is read by the columns of the struct and never by `*`, so the table may have others.
+- A struct without a `key` is a `TableRow` and no `Model`, such as the row of a table between two others.
+  `ModelQuery::<PostTag>::new()` reads, changes, and deletes such rows, and
+  `database.run(&table(PostTag::table()).insert([row]))` writes a new one.
+
+The derive takes a struct with named fields and no type parameters, each field a column. For any other form, such as a
+field of two columns, write what it writes. `table!` gives the columns:
+
+```rust
+use rattlebell__rattlevel_database::{KeyOrigin, Model, ModelKey, Moment, ScopeEntry, Stamps, TableRow};
+
+table! { pub struct Prices("prices") { id: i64, amount: i64, currency: String } }
+
+#[derive(Debug, Clone)]
+pub struct Price {
+    pub id: i64,
+    pub cost: Money,
+}
+
+impl Table for Price {
+    fn table() -> Name {
+        Prices::table()
+    }
+
+    fn columns() -> Vec<Expr> {
+        Prices::columns()
+    }
+}
+
+impl FromRow for Price {
+    fn from_row(row: &Row) -> Result<Price, RowError> {
+        Ok(Price { id: row.get("id")?, cost: Money { amount: row.get("amount")?, currency: row.get("currency")? } })
+    }
+}
+
+impl TableRow for Price {
+    // The value of each of the columns, by which an update finds what differs.
+    fn value_of(&self, column: &str) -> Option<Result<Value, BuildError>> {
+        match column {
+            "id" => Some(self.id.to_value()),
+            "amount" => Some(self.cost.amount.to_value()),
+            "currency" => Some(self.cost.currency.to_value()),
+            _ => None,
+        }
+    }
+
+    // `ScopeEntry::of::<Price, OfTenant>()` for each scope, and `NotDeleted` among them beside a `SoftDelete`.
+    fn scopes() -> Vec<ScopeEntry> {
+        Vec::new()
+    }
+
+    // The columns `created`, `updated`, and `deleted`.
+    fn stamps() -> Stamps {
+        Stamps::default()
+    }
+
+    fn new_key(moment: &Moment) -> Option<(Expr, KeyOrigin)> {
+        Some((Prices::id().as_type(), i64::origin(moment)))
+    }
+
+    fn type_name() -> &'static str {
+        "Price"
+    }
+}
+
+impl Model for Price {
+    type Key = i64;
+
+    fn key_column() -> Expr<i64> {
+        Prices::id()
+    }
+
+    fn key(&self) -> i64 {
+        self.id
+    }
+}
+```
+
+### Reading and writing
+
+```rust
+let post = Post::find_or_404(&database, id).await?;
+let popular = Post::query()
+    .filter(Post::votes().gt(10))
+    .order_by(Post::created_at().desc())
+    .limit(20)
+    .all(&database)
+    .await?;
+
+let row = [Post::user_id().set(7), Post::slug().set("new"), Post::title().set("New"), Post::votes().set(0)];
+let post = Post::create(&database, row).await?;
+let post = post.update(&database, Post::title().set("Newer")).await?;
+let post = post.increment(&database, Post::votes(), 1).await?;
+let mut edit = post.edit();
+edit.title.push('!');
+let post = edit.save(&database).await?;
+post.delete(&database).await?;
+```
+
+A query is a value, and nothing runs before its last call, which takes the `Database`. Each write of one row but a
+delete gives the row as it is stored.
+
+| Call | Asks | Scopes | Writes `updated` |
+| --- | --- | --- | --- |
+| `find`, `find_or_404`, `find_many` | a query by the key, `find_many` several for a long list | hold | |
+| `query()` and then `all`, `first`, `one`, `exists`, `count`, `value`, `column`, `aggregate` | one query | hold | |
+| `fresh` | a query by the key | do not hold | |
+| `create` | an insert | give nothing | yes |
+| `update`, `edit()` and then `save` | an update of the columns that differ, and nothing where none does | do not hold | yes |
+| `increment`, `decrement` | an update in which the database counts | do not hold | yes |
+| `delete`, `restore` | an update of the mark `deleted`; without the mark, `delete` removes the row | do not hold | yes |
+| `delete_for_good` | a delete | do not hold | |
+| `first_or_create` | a query, and where it finds none an insert | hold for the query | for a new row |
+| `update_or_create` | the same, and the update of a row it found | hold for the query | yes |
+| `insert_all`, `upsert` | inserts, as few as the parameters allow, all or none | give nothing | yes |
+| `query()` and then `update`, `increment`, `decrement`, `delete`, `restore` | one statement for all rows | hold | yes |
+| `query()` and then `delete_for_good` | one delete | hold | |
+
+- **A write of one row goes by its key alone**, since whoever has the row has found it. Where the row is gone, that is
+  a 404, but for `delete` and `delete_for_good`, which wanted no more.
+- MySQL gives no row back, and MariaDB none for an update. There the row is read again in the same transaction.
+- **`update` compares with the row in your hand** and not with the stored one: a change to a value that it has already
+  writes nothing, whatever another request wrote since. `fresh` reads the row again.
+- **The writes by a query, `insert_all`, and `upsert` read no row.** They give a count.
+- `change(|query| ..)` reaches whatever else a `Query` of [`rattlevel_query`][rattlevel_query] can do, and
+  `to_query(&database)` gives that query with its scopes, such as for a condition of another one.
+
+**`first_or_create` rests on a unique index** over the columns it looks by. Two requests can both find nothing. The
+index then refuses the later insert, and that call finds the row of the earlier one. Without the index there are two
+rows. The insert has a savepoint of its own, so a transaction around the call goes on. But a transaction at repeatable
+read, the default of MySQL, sees nothing that was committed after its first read. There the call cannot find the row of
+the other one, and gives the violation of the index as its error. Call it outside of such a transaction, or begin that
+one at `IsolationLevel::ReadCommitted`.
+
+**`upsert(&database, rows, unique, changed)`** inserts rows, and gives the `changed` columns of a row that is there
+already their new values. Four things to know:
+
+- The count is that of the server, and MySQL and MariaDB count a row that they changed twice.
+- MySQL and MariaDB go by any unique index of the table, the key too, whatever `unique` names.
+- No scope holds. So the unique index of a table with tenants has to hold the tenant, or one of them writes into the row
+  of another.
+- A row that was deleted softly gets the values and stays deleted.
+
+### What a request may set
+
+```rust
+#[derive(Deserialize, IntoAssignments)]
+#[database(columns = Post)]
+struct EditPost {
+    title: String,
+    body: Option<String>,
+    #[database(optional)]
+    slug: Option<String>,
+}
+
+async fn edit_post(
+    Service(database): Service<Database>,
+    Found(post): Found<Post>,
+    Json(edit): Json<EditPost>,
+) -> Result<Json<PostView>> {
+    Ok(Json(show(post.update(&database, edit).await?)))
+}
+```
+
+**Nothing guards against mass assignment, because nothing is assigned but the fields of a struct of its own.** A client
+that sends `votes` here changes nothing, since `EditPost` has no such field. A model itself is nothing to insert, so one
+that was read from a request cannot be written by accident.
+
+- **A plain `Option` writes NULL for `None`.** A client that leaves out `body` empties the column.
+- With `#[database(optional)]` a `None` leaves the column as it is. An `Option<Option<T>>` with it tells the two apart:
+  `Some(None)` is NULL.
+- Each field is held to a column of the model by its name and its type, else it does not compile.
+
+**A model is no response either.** It has no `Serialize`, so no column that is added later reaches a client by itself. A
+type of its own names what a client gets:
+
+```rust
+#[derive(Serialize)]
+struct PostView {
+    title: String,
+    body: Option<String>,
+}
+
+fn show(post: Post) -> PostView {
+    PostView { title: post.title, body: post.body }
+}
+```
+
+### Deleted rows
+
+With the mark `deleted` a deleted row stays in its table and holds the time. Every query leaves it out:
+
+```rust
+let bin = Post::query().only_deleted().all(&database).await?;
+let all = Post::query().with_deleted().count(&database).await?;
+let post = post.restore(&database).await?;
+post.delete_for_good(&database).await?;
+```
+
+**A unique index counts the deleted rows too**, so the slug of a deleted post stays taken. Where it is to be free again,
+the index has to leave them out. PostgreSQL and SQLite have an index over a part of the rows for that:
+
+```sql
+create unique index posts_slug_unique on posts (slug) where deleted_at is null
+```
+
+MySQL and MariaDB have none. There a generated column that is NULL for a deleted row does it, since a unique index lets
+rows with a NULL stand beside each other. The model needs no field for it:
+
+```rust
+alter("posts")
+    .add(small_integer("is_there").nullable().generated_stored(sql!("case when deleted_at is null then 1 end")))
+    .add(unique(["slug", "is_there"]))
+```
+
+A `restore` whose value was taken meanwhile is refused by the index.
+
+### Scopes
+
+A condition that a caller asks for is a function, `fn popular(posts: ModelQuery<Post>) -> ModelQuery<Post>`. One that
+always holds is a type with the trait `Scope`, which the model names:
+
+```rust
+#[derive(Debug, Clone, Model)]
+#[database(table = "invoices", scopes(OfTenant))]
+pub struct Invoice {
+    #[database(key)]
+    pub id: i64,
+    pub tenant_id: i64,
+    pub total: i64,
+}
+
+#[derive(Clone)]
+pub struct Tenant {
+    pub id: i64,
+}
+
+pub struct OfTenant;
+
+impl Scope<Invoice> for OfTenant {
+    fn condition(carried: &Carried) -> Result<Expr<bool>> {
+        Ok(Invoice::tenant_id().eq(carried.get::<Tenant>()?.id))
+    }
+}
+
+let database = database.with(Tenant { id: 5 });
+let invoices = Invoice::query().filter(Invoice::total().gt(100)).all(&database).await?;
+let of_every_tenant = Invoice::query().without::<OfTenant>().count(&database).await?;
+```
+
+- **`with(value)` gives a `Database` that carries the value**, one of each type, into its transactions too. The one it
+  was called on stays without.
+- **A scope whose value is missing is an error**, and nothing is asked. It is never a query over every tenant.
+- A scope holds whatever the query says beside it, a choice by `|` included, until `without` names it.
+- **`create`, `insert_all`, and `upsert` take nothing from a scope.** The caller names the tenant as every other
+  column. One that is forgotten is refused by the database, where the column takes no NULL and has no default.
+
+So that each handler gets a `Database` with its tenant, put a factory of your own in the place of
+`Database::for_request`. Here a middleware has put the `Tenant` into the extensions of the request:
+
+```rust
+async fn database_of_tenant(
+    databases: Databases,
+    log: Log,
+    context: Context,
+    parts: RequestParts,
+) -> Result<Database> {
+    let database = Database::for_request(databases, log, context).await?;
+    Ok(match parts.extensions().get::<Tenant>() {
+        Some(tenant) => database.with(tenant.clone()),
+        None => database,
+    })
+}
+
+let services = Services::new().value(databases).scoped(database_of_tenant);
+```
+
+### Encrypted values
+
+An `Encrypted<T>` is a `T` that its column holds as an encrypted text. This package has no cryptography: the
+application gives a `Cipher`, whose doc shows one over the `AppKeys` of `rattlevel_auth`.
+
+```rust
+#[derive(Debug, Clone, Model)]
+#[database(table = "users")]
+pub struct User {
+    #[database(key)]
+    pub id: i64,
+    pub phone: Option<Encrypted<String>>,
+}
+
+let phone = Encrypted::seal(&cipher, User::phone(), &number)?;
+let user = user.update(&database, User::phone().set(phone)).await?;
+let number: Option<String> = user.phone.map(|phone| phone.open(&cipher, User::phone())).transpose()?;
+```
+
+- The value is in the clear only where the program calls `open`. The `Debug` of a model shows `Encrypted(..)`.
+- **The text belongs to its column**, `users.phone`, and opens in no other. So encrypt the values anew when the table or
+  the column gets another name.
+- The same value gives another text each time. So the database can neither find nor order by it, no unique index holds,
+  and an `update` always writes a value that was sealed anew.
+- **It has no comparison**, so a model with such a field derives no `PartialEq`.
+- The text is longer than the value: make the column a `text`.
+
+### A model from the path
+
+```rust
+// routes.get("/posts/{post}", show_post);
+async fn show_post(Found(post): Found<Post>) -> Json<PostView> {
+    Json(show(post))
+}
+```
+
+`Found<Post>` reads the parameter with the name of the struct, `{post}`, or `{blog_post}` for a `BlogPost`, and finds
+the row by its key with every scope. A missing row, a deleted one, one of another tenant, and a text that is no key are
+the same 404. **It says that the row is there and not that the client may see it.** That is up to a scope or to the
+handler.
+
+A type of your own with the trait `PathModel` names another parameter and another column:
+
+```rust
+pub struct PostBySlug;
+
+impl PathModel for PostBySlug {
+    type Model = Post;
+
+    fn parameter() -> String {
+        "slug".to_string()
+    }
+
+    fn condition(text: &str) -> Option<Expr<bool>> {
+        Some(Post::slug().eq(text.to_string()))
+    }
+}
+
+// routes.get("/articles/{slug}", read_article);
+async fn read_article(Found(post): Found<PostBySlug>) -> Json<PostView> { … }
+```
+
+A route without the parameter and an application without a `Service<Database>` are faults of the start.
+
+### Pages of models
+
+`paginate`, `simple_paginate`, `cursor_paginate`, and `chunks` stand on the query of a model too. `map` turns each model
+into what the client gets, without which a `Listing` of models is no response:
+
+```rust
+async fn list_posts(Service(database): Service<Database>, list: ListRequest) -> Result<Listing<PostView, Counted>> {
+    let posts = Post::query().order_by((Post::created_at().desc(), Post::id()));
+    Ok(posts.paginate(&database, 20, &list).await?.map(show))
+}
+```
+
+The key stands last in the order, since two posts can have one time. All else is as "Lists of pages" says.
 
 ## Rules for an input
 
@@ -439,6 +845,18 @@ of a migrator waits by it, and its `reset` detaches what was attached.
 - A name of a connection is a type, as the name of a route is. What takes a list of names from an application gives the
   `NameFault` of `rattlevel_http`.
 - `after_commit` is the place for a job or an event of a queue: it knows of each transaction, the one of a test too.
+- **`Database::with` carries a value of the request to where only the `Database` goes.** `Carried` holds one value of
+  each type, so give yours a type of its own and no bare `i64`. Every clone, `on`, and each transaction have it too. A
+  `Scope` reads it by `carried.get::<T>()?`, whose error names the type and is a 500, and any other code by
+  `database.carried()`.
+- **`Cipher` is what `rattlevel_auth` or an application implements** for `Encrypted`. The `purpose` it gets is the name
+  of the column with its table. A text has to open for its own purpose alone, and no error may name the text, since it
+  goes into the log.
+- **A package with a model of its own** derives it as an application does, and depends on this package and on
+  [`rattlevel_query`][rattlevel_query]. It brings the migration of its table as a function that the application puts
+  into its list. Its functions take the `&Database` as an argument, so that their writes stand in the transaction of the
+  caller. Where a model of it has a scope that asks for a value, its README names the value that an application gives
+  `with`.
 
 `Database`, `Databases`, the settings, `Transaction`, `RowStream`, `Chunks`, `RawConnection`, and `FakeDriver` hold
 connections, tasks, or closures, so they are no values and have no comparison and no `Debug`. `Answer`, `Asked`, and
@@ -449,10 +867,18 @@ and `PageLink` shows no item and nothing that a client sent. `MigrationError`, `
 `SeedError` can hold an `Error` of `rattlevel_http`, which has no comparison, so they have none, and their `Debug`
 shows the text of their `Display`.
 
+Of the models, `Encrypted` has no comparison, since two texts of one value differ, and its `Debug` shows nothing of it.
+`Carried` holds values of any type, so it has neither a comparison nor a `Debug`. A `ModelQuery` is a statement under
+construction, an `Edit` is a row under change, and a `Found` is an argument of a handler, so they are no values and have
+neither. `NotDeleted` only names a scope and has no value.
+
 ## Not here
 
 - No driver: each is a package of its own.
-- No models yet, and no commands of a console: a migrator and the seeders give values that such a command prints.
+- No relationships between models yet: a `join`, or a condition with the query of another model, `is_in_query`, does it
+  by hand.
+- No key of a model over several columns.
+- No commands of a console: a migrator and the seeders give values that such a command prints.
 - No HTML for the links of a list: `page_links` gives what a template shows.
 - No prepared statement that a program holds by hand: the driver keeps them.
 
