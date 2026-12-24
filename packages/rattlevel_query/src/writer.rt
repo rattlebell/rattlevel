@@ -109,7 +109,7 @@ pub(crate) enum Known {
     /// are the schema of the table the rows are from.
     ByLastPart(Name),
     /// The same, where the name with the schema means these rows whatever their query reads beside them, and whatever a
-    /// query around it reads.
+    /// query around it reads. In a query within, the name never means a row from outside of theirs.
     OwnRows(Name),
     /// The changed row behind `returning` on SQLite, which knows it by the last part of the name of its table alone.
     Changed(Name),
@@ -125,8 +125,8 @@ enum Meaning {
     Rows,
     /// Perhaps a table that a query reads, so it stands as it is. Where it is none, the database answers an error.
     ReadTable,
-    /// The rows known by the last part, which another source hides that is called the same: SQLite would answer a row
-    /// of that one.
+    /// The rows known by the last part, which another source hides that is called the same: the last part would name a
+    /// row of that one, and the whole name perhaps a row of a query further out. So the name is an error.
     Hidden,
 }
 
@@ -145,6 +145,22 @@ impl Known {
         matches!(self, Known::Changed(name) if name == table)
     }
 
+    /// Whether this is `table` itself, by its whole name.
+    fn is_table(&self, table: &Name) -> bool {
+        matches!(self, Known::AsNamed(name) if name == table)
+    }
+
+    /// Whether this is something else than rows of `table` that is called the same but for the schema. SQLite tells
+    /// upper from lower case in no name.
+    fn hides_rows_of(&self, table: &Name) -> bool {
+        match self {
+            Known::AsNamed(name) | Known::ByLastPart(name) | Known::OwnRows(name) | Known::Changed(name) => {
+                name != table && name.last().eq_ignore_ascii_case(table.last())
+            }
+            Known::Unknown => false,
+        }
+    }
+
     /// Whether `table` as it stands can name this.
     fn may_be(&self, table: &Name) -> bool {
         match self {
@@ -154,21 +170,34 @@ impl Known {
         }
     }
 
-    /// What the name `table` means beside this, where it means `around` without it. SQLite tells upper from lower case
-    /// in no name.
+    /// What the name `table` means beside this, where it means `around` without it.
     fn meaning(&self, table: &Name, around: Meaning) -> Meaning {
-        let is_called = |name: &Name| name.last().eq_ignore_ascii_case(table.last());
         match (self, around) {
             (_, Meaning::Rows | Meaning::Hidden) if self.is_read_by_last_part(table) => Meaning::Rows,
-            (Known::ByLastPart(name) | Known::OwnRows(name), _) if name != table && is_called(name) => Meaning::Hidden,
+            (Known::ByLastPart(_) | Known::OwnRows(_), _) if self.hides_rows_of(table) => Meaning::Hidden,
             (Known::AsNamed(name), _) if name.may_be(table) => Meaning::ReadTable,
             // Raw SQL may read whatever table, and one of another schema is not this one. Neither shows what stands
             // around the query.
-            (Known::AsNamed(name), Meaning::Rows) if is_called(name) => Meaning::ReadTable,
+            (Known::AsNamed(_), Meaning::Rows) if self.hides_rows_of(table) => Meaning::ReadTable,
             (Known::Unknown, Meaning::Rows) => Meaning::ReadTable,
             _ => around,
         }
     }
+}
+
+/// What the name `table` means in the innermost of `within`, the queries within one whose own rows it means, where none
+/// of them reads the table itself. The whole name could reach a row outside of the own rows, so it is never kept.
+fn meaning_within_own_rows(within: &[Vec<Known>], table: &Name) -> Meaning {
+    // The innermost query that reads something called like the table decides, since the last part names that.
+    for scope in within.iter().rev() {
+        if scope.iter().any(|known| known.hides_rows_of(table)) {
+            return Meaning::Hidden;
+        }
+        if scope.iter().any(|known| known.is_read_by_last_part(table)) {
+            return Meaning::Rows;
+        }
+    }
+    Meaning::Rows
 }
 
 /// What the name `table` means in the innermost of `scopes`.
@@ -177,17 +206,21 @@ fn meaning_in(scopes: &[Vec<Known>], table: &Name) -> Meaning {
     if table.parts().len() < 2 {
         return Meaning::ReadTable;
     }
-    // Nothing around the innermost query whose own rows the name means counts.
-    let start = scopes.iter().rposition(|scope| scope.iter().any(|known| known.is_own_rows(table)));
-    let scopes = start.and_then(|start| scopes.get(start..)).unwrap_or(scopes);
+    let mut scopes = scopes;
     let mut meaning = None;
+    // Nothing around the innermost query whose own rows the name means counts, and no source beside those rows takes
+    // the name from them. Where one has the same name, the database answers an error.
+    let own = scopes.iter().rposition(|scope| scope.iter().any(|known| known.is_own_rows(table)));
+    if let Some(within) = own.and_then(|own| scopes.get(own + 1..)) {
+        let reads_table = |scope: &Vec<Known>| scope.iter().any(|known| known.is_table(table));
+        let Some(from_table) = within.iter().position(reads_table).and_then(|first| within.get(first..)) else {
+            return meaning_within_own_rows(within, table);
+        };
+        // From the query that reads the table itself on, the name means what it does without own rows.
+        scopes = from_table;
+        meaning = Some(Meaning::Rows);
+    }
     for scope in scopes {
-        // No source beside these rows takes the name from them. Where one has the same name, the database answers an
-        // error.
-        if scope.iter().any(|known| known.is_own_rows(table)) {
-            meaning = Some(Meaning::Rows);
-            continue;
-        }
         if meaning.is_none() {
             if scope.iter().any(|known| known.is_read_by_last_part(table) || known.is_changed(table)) {
                 meaning = Some(Meaning::Rows);
