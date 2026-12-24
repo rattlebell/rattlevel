@@ -9,4 +9,4 @@ What changed for a user of `rattlebell__rattlevel_app` in each release, the newe
 - add the package rattlebell__rattlevel_app (#4)
 - tell in which environment an application runs (#17)
 - add the cache, locks, and work that goes on after the response (#14)
-- add the rate limit (#19)
+- add the rate limit (#22)
