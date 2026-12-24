@@ -20,11 +20,12 @@ use crate::error::DatabaseError;
 use crate::event::count_rows;
 use crate::step::TransactionStep;
 
-/// How long a call whose caller is gone, or the rest of its answer, may go on before it is cancelled.
+/// How long a call whose caller is gone, or the rest of an answer that nobody reads, may go on before it is cancelled.
 const GRACE_MILLIS: u64 = 100;
 
-/// How long a `Recovery` may take with all that belongs to it. A connection that takes longer is closed.
-const WAY_BACK_SECS: u64 = 5;
+/// How long it may take until a connection is ready for its next call, by `Connection::check` or `Connection::reset`
+/// with the cancel between two of them. One that takes longer is closed.
+const RECOVERY_SECS: u64 = 5;
 
 /// A connection as its pool keeps it.
 pub(crate) struct Kept {
@@ -68,7 +69,8 @@ impl Loan {
         self.is_cut = false;
     }
 
-    /// Whether a call was dropped or timed out before its answer, so that nobody knows what became of it.
+    /// Whether the last call did not come to its end, a stream with rows still to come among them, or the driver could
+    /// not say what is open behind it. So nobody knows how the connection stands.
     pub(crate) fn is_cut(&self) -> bool {
         self.is_cut
     }
@@ -94,8 +96,8 @@ impl Loan {
         Ok(is_gone)
     }
 
-    /// Ends what a reader left of an answer, and leaves the transaction as it is. Where that fails or takes too long,
-    /// the loan stays cut.
+    /// Ends what is left of the answer of a stream that did not come to its end, and leaves the transaction as it is.
+    /// Where that fails or takes too long, the loan stays cut.
     #[unconfined]
     pub(crate) async fn end_left_answer(&mut self) {
         let handle = self.handle.clone();
@@ -103,7 +105,8 @@ impl Loan {
         let Ok(connection) = self.connection() else {
             return;
         };
-        if within_way_back(&handle, end_left(&handle, connection, Recovery::Check)).await.is_ok() {
+        let recovery = end_left(&handle, connection, |connection| connection.check());
+        if within_recovery_time(&handle, recovery).await.is_ok() {
             self.end_call();
         }
     }
@@ -161,7 +164,7 @@ pub(crate) async fn within<F: Future>(
 
 /// The output of a call whose caller is gone, where it comes to its end in the time that is left to it.
 #[unconfined]
-pub(crate) async fn within_grace<F: Future>(handle: &Handle, call: F) -> Option<F::Output> {
+async fn within_grace<F: Future>(handle: &Handle, call: F) -> Option<F::Output> {
     timeout(handle, Duration::from_millis(GRACE_MILLIS), call).await.ok()
 }
 
@@ -180,52 +183,40 @@ async fn give_back(handle: Handle, mut lent: Lent, is_cut: bool) {
     let kept = DerefMut::deref_mut(&mut *lent);
     let connection = &mut *kept.connection;
     let outcome = if is_cut {
-        within_way_back(&handle, end_left(&handle, connection, Recovery::Reset)).await
+        within_recovery_time(&handle, end_left(&handle, connection, |connection| connection.reset())).await
     } else {
-        within_way_back(&handle, connection.reset()).await
+        within_recovery_time(&handle, connection.reset()).await
     };
     kept.is_clean = outcome.is_ok();
     kept.idle = Stopwatch::start();
 }
 
-/// The call that makes a connection ready for the next one, whatever the last one left. Both first take the rest of its
-/// answer.
-#[derive(Clone, Copy)]
-enum Recovery {
-    /// For another caller, who finds it as new.
-    Reset,
-    /// For the same session, whose transaction goes on.
-    Check,
-}
-
-impl Recovery {
-    #[unconfined]
-    fn run(self, connection: &mut dyn Connection) -> DriverFuture<'_, ()> {
-        match self {
-            Recovery::Reset => connection.reset(),
-            Recovery::Check => connection.check(),
-        }
-    }
-}
-
-/// Ends what a caller who is gone left on the connection, by a cancel where it does not end within the grace.
+/// Ends what a call or a stream that did not come to its end left on the connection, by a cancel where it does not end
+/// within the grace.
+///
+/// `recover` is `Connection::check` for the same session, whose transaction goes on, and `Connection::reset` for
+/// another caller. Both first take the rest of the answer.
 #[unconfined]
-async fn end_left(handle: &Handle, connection: &mut dyn Connection, recovery: Recovery) -> Result<(), DriverError> {
+async fn end_left(
+    handle: &Handle,
+    connection: &mut dyn Connection,
+    recover: fn(&mut dyn Connection) -> DriverFuture<'_, ()>,
+) -> Result<(), DriverError> {
     // Most calls that were cut end by themselves a moment later, which spares the server the cancel.
-    if let Some(outcome) = within_grace(handle, recovery.run(connection)).await {
+    if let Some(outcome) = within_grace(handle, recover(connection)).await {
         return outcome;
     }
     if let Some(canceller) = connection.canceller() {
         canceller.cancel().await?;
     }
-    recovery.run(connection).await
+    recover(connection).await
 }
 
-/// The outcome of a recovery, or the error of one that took too long.
+/// The outcome of what makes a connection ready for its next call, or the error of one that took too long.
 #[unconfined]
-async fn within_way_back<F: Future<Output = Result<(), DriverError>>>(
+async fn within_recovery_time<F: Future<Output = Result<(), DriverError>>>(
     handle: &Handle,
     recovery: F,
 ) -> Result<(), DriverError> {
-    within(handle, Some(Duration::from_secs(WAY_BACK_SECS)), recovery).await.unwrap_or_else(Err)
+    within(handle, Some(Duration::from_secs(RECOVERY_SECS)), recovery).await.unwrap_or_else(Err)
 }
