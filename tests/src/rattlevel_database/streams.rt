@@ -19,10 +19,8 @@ pub fn run() {
     errors_of_a_stream();
     rows_of_another_type();
     readers_that_leave();
-    readers_that_leave_a_long_answer();
+    streams_that_end_early();
     left_answers_that_do_not_end();
-    readers_that_leave_a_call();
-    portions_that_fail();
     busy_connections();
     deadline_of_a_portion();
     portions_by_keys();
@@ -49,11 +47,45 @@ async fn drain(rows: &mut RowStream<(i64,)>) -> Vec<i64> {
 /// How `calls` shows a stream of `open` on PostgreSQL.
 const STREAM: &str = "stream select \"id\" from \"things\"";
 
-/// Reads the first row of a stream, and leaves the others.
-async fn leave(bench: &Bench, database: &Database) {
+/// How a stream ends before its answer does.
+#[derive(Clone, Copy)]
+enum Ending {
+    /// Its reader leaves between two portions.
+    ReaderLeaves,
+    /// Its reader leaves while the server works on a portion.
+    ReaderLeavesACall,
+    /// Its second portion fails. That need not be the end of the answer, such as where the driver cannot read a value.
+    PortionFails,
+}
+
+/// Opens a stream of four portions, and ends it early.
+async fn end_early(bench: &Bench, database: &Database, how: Ending) {
     bench.fake.reply(ids(0..2_000));
-    let mut rows = open(database).await;
-    assert_eq!(rows.next().await, Ok(Some((0,))));
+    match how {
+        Ending::ReaderLeaves => {
+            let mut rows = open(database).await;
+            assert_eq!(rows.next().await, Ok(Some((0,))));
+        }
+        Ending::ReaderLeavesACall => {
+            let second = hold_second_portion(bench);
+            let mut rows = open(database).await;
+            assert_eq!(rows.next().await, Ok(Some((0,))));
+            second.reached(&bench.handle).await;
+        }
+        Ending::PortionFails => {
+            hold_second_portion(bench).fail(FailureKind::Other);
+            let mut rows = open(database).await;
+            for id in 0..500 {
+                assert_eq!(rows.next().await, Ok(Some((id,))));
+            }
+            assert_eq!(rows.next().await.unwrap_err().kind(), Some(FailureKind::Other));
+        }
+    }
+}
+
+fn hold_second_portion(bench: &Bench) -> Held {
+    bench.gated.hold("portion").release();
+    bench.gated.hold("portion")
 }
 
 fn many_rows() {
@@ -153,19 +185,11 @@ fn readers_that_leave() {
         // The rest of the answer ends within the grace, so nothing is there to cancel.
         assert!(!calls(&bench.fake).contains(&"cancel".to_string()));
     });
-    // A transaction goes on behind it, once the connection has taken the rest.
-    on_bench(Dialect::Postgres, |bench| async move {
-        let transaction = bench.database().begin().await.unwrap();
-        leave(&bench, &transaction).await;
-        change(&bench, &transaction, "a").await;
-        transaction.commit().await.unwrap();
-        assert_eq!(calls(&bench.fake)[1..6], ["begin", STREAM, "check", "a", "select 1; commit"]);
-    });
     // An error in the rest can have ended the transaction, so the question for that comes behind it.
     on_bench(Dialect::MySql, |bench| async move {
         let transaction = bench.database().begin().await.unwrap();
         let (check, question) = (bench.gated.hold("check"), bench.gated.hold("is gone"));
-        leave(&bench, &transaction).await;
+        end_early(&bench, &transaction, Ending::ReaderLeaves).await;
         check.reached(&bench.handle).await;
         assert!(!question.is_reached());
         check.release();
@@ -175,22 +199,35 @@ fn readers_that_leave() {
     });
 }
 
-/// The rest of the answer does not end within the grace.
-fn readers_that_leave_a_long_answer() {
-    on_bench(Dialect::MySql, |bench| async move {
-        let _never_ready = bench.gated.hold("reset");
-        leave(&bench, &bench.database()).await;
-        change(&bench, &bench.database(), "a").await;
-        assert_eq!(calls(&bench.fake)[2..5], ["cancel", "reset", "a"]);
-    });
-    on_bench(Dialect::MySql, |bench| async move {
-        let transaction = bench.database().begin().await.unwrap();
-        let _never_ready = bench.gated.hold("check");
-        leave(&bench, &transaction).await;
-        change(&bench, &transaction, "a").await;
-        transaction.commit().await.unwrap();
-        assert_eq!(calls(&bench.fake)[3..7], ["cancel", "check", "a", "commit"]);
-    });
+/// The connection takes the rest of the answer, and the session goes on behind it the same way however the stream
+/// ended, so it does not depend on the moment at which a reader leaves. A long rest does not end within the grace, and
+/// is cancelled.
+fn streams_that_end_early() {
+    let rests: [(bool, &[&str]); 2] = [(false, &[]), (true, &["cancel"])];
+    for how in [Ending::ReaderLeaves, Ending::ReaderLeavesACall, Ending::PortionFails] {
+        for (dialect, commit) in [(Dialect::Postgres, "select 1; commit"), (Dialect::MySql, "commit")] {
+            for (is_long, cancel) in rests {
+                let in_transaction = [cancel, &["check", "a", commit]].concat();
+                on_bench(dialect, |bench| async move {
+                    let transaction = bench.database().begin().await.unwrap();
+                    let _never_ready = is_long.then(|| bench.gated.hold("check"));
+                    end_early(&bench, &transaction, how).await;
+                    change(&bench, &transaction, "a").await;
+                    transaction.commit().await.unwrap();
+                    // Behind `connect`, `begin`, and the stream.
+                    assert_eq!(calls(&bench.fake)[3..3 + in_transaction.len()], in_transaction[..]);
+                });
+                let on_the_pool = [cancel, &["reset", "a"]].concat();
+                on_bench(dialect, |bench| async move {
+                    let _never_ready = is_long.then(|| bench.gated.hold("reset"));
+                    end_early(&bench, &bench.database(), how).await;
+                    change(&bench, &bench.database(), "a").await;
+                    // Behind `connect` and the stream.
+                    assert_eq!(calls(&bench.fake)[2..2 + on_the_pool.len()], on_the_pool[..]);
+                });
+            }
+        }
+    }
 }
 
 /// Nobody knows what is left on the connection then, so the transaction ends with it.
@@ -201,68 +238,12 @@ fn left_answers_that_do_not_end() {
             let transaction = bench.database().begin().await.unwrap();
             let held: Vec<Held> = (0..hanging).map(|_| bench.gated.hold("check")).collect();
             bench.fake.fail_next(failing, DriverError::new(FailureKind::ConnectionLost));
-            leave(&bench, &transaction).await;
+            end_early(&bench, &transaction, Ending::ReaderLeaves).await;
             assert_eq!(transaction.run(&raw("a")).await, Err(DatabaseError::Ended));
             assert!(held.iter().all(Held::is_reached));
             assert_eq!(bench.close().await[3..], [due, "reset", "close"]);
         });
     }
-}
-
-/// The server works on a portion when the reader leaves. The call ends the way the rest of a stream does, so the
-/// session does not depend on the moment at which a reader leaves.
-fn readers_that_leave_a_call() {
-    for is_long in [false, true] {
-        on_bench(Dialect::Postgres, |bench| async move {
-            let transaction = bench.database().begin().await.unwrap();
-            bench.fake.reply(ids(0..2_000));
-            bench.gated.hold("portion").release();
-            let held = bench.gated.hold("portion");
-            let mut rows = open(&transaction).await;
-            assert_eq!(rows.next().await, Ok(Some((0,))));
-            held.reached(&bench.handle).await;
-            let _never_ready = is_long.then(|| bench.gated.hold("check"));
-            drop(rows);
-            change(&bench, &transaction, "a").await;
-            transaction.commit().await.unwrap();
-            let due: &[&str] = if is_long { &["cancel", "check", "a"] } else { &["check", "a"] };
-            assert_eq!(calls(&bench.fake)[3..3 + due.len()], *due);
-        });
-    }
-}
-
-/// A portion that fails need not be the end of the answer, such as one with a value that the driver cannot read. So
-/// the rest goes the same way as behind a reader who left, and the reader who stayed gets the error.
-fn portions_that_fail() {
-    for is_long in [false, true] {
-        on_bench(Dialect::MySql, |bench| async move {
-            let transaction = bench.database().begin().await.unwrap();
-            let _never_ready = is_long.then(|| bench.gated.hold("check"));
-            fail_second_portion(&bench, &transaction).await;
-            change(&bench, &transaction, "a").await;
-            transaction.commit().await.unwrap();
-            let due: &[&str] = if is_long { &["cancel", "check", "a"] } else { &["check", "a"] };
-            assert_eq!(calls(&bench.fake)[3..3 + due.len()], *due);
-        });
-    }
-    on_bench(Dialect::MySql, |bench| async move {
-        let _never_ready = bench.gated.hold("reset");
-        fail_second_portion(&bench, &bench.database()).await;
-        change(&bench, &bench.database(), "a").await;
-        assert_eq!(calls(&bench.fake)[2..5], ["cancel", "reset", "a"]);
-    });
-}
-
-/// Reads a stream up to its second portion, which fails.
-async fn fail_second_portion(bench: &Bench, database: &Database) {
-    bench.fake.reply(ids(0..2_000));
-    bench.gated.hold("portion").release();
-    bench.gated.hold("portion").fail(FailureKind::Other);
-    let mut rows = open(database).await;
-    for id in 0..500 {
-        assert_eq!(rows.next().await, Ok(Some((id,))));
-    }
-    assert_eq!(rows.next().await.unwrap_err().kind(), Some(FailureKind::Other));
 }
 
 fn busy_connections() {
@@ -430,7 +411,7 @@ fn calls_on_the_ground() {
     // The savepoint around a stream that was left goes once the connection has taken the rest of the answer.
     on_bench(Dialect::Postgres, |bench| async move {
         let database = bench.databases.in_test_transaction().database();
-        leave(&bench, &database).await;
+        end_early(&bench, &database, Ending::ReaderLeaves).await;
         change(&bench, &database, "a").await;
         assert_eq!(calls(&bench.fake)[2..], [guard, STREAM, "check", release, guard, "a", release]);
     });
