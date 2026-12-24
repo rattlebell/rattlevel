@@ -167,6 +167,8 @@ leaves a crate undecided, and so fails, at forms that `bell build` takes. `rattl
   `S: Any, F: AsyncFunction<Args, Output = Result<S>>` in `rattlevel_app`.
 - **A program that spawns the future of a large generic `async fn`**, such as `Application::serve`: "no proof can be
   generated yet for sending this future". Await or `join` it, and say so in its doc.
+- **A function without `#[unconfined]` that drops a value whose `Drop` does IO**, also one it takes by value and passes
+  on: `bell build` does not notice it. Mark each function such a value ends in.
 - **A pointer to a generic function**, such as `read::<T>` kept in a struct: "no proof can be generated yet for a
   pointer to a function that needs `T` or its bounds to last". Bound the type by `T: 'static`.
 - **A function that makes a trait object of what does IO** and has no mark itself, be it a type with an

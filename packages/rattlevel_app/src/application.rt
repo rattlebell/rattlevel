@@ -15,6 +15,7 @@ use rattlebell__http_async::Settings;
 use rattlebell__rattlevel_http::{impl_fault, AsyncFunction, BuildFault, Dispatcher, Error, Router};
 use rattlebell__tracing::EndedSpan;
 
+use crate::background::{Background, BackgroundWork};
 use crate::log::{describe_error, Log, Logger};
 use crate::server::serve_connections;
 use crate::services::{Container, Job, ServiceArguments, ServiceFault, Services};
@@ -41,8 +42,9 @@ const APPLICATION: &str = "application";
 /// of any request, so they can need no scoped service.
 ///
 /// The hooks form one list: at the start those of `on_start` run in its order, after the single services are built, and
-/// at the stop those of `on_stop` run against it, after the last request and the last tick. So an `on_stop` undoes what
-/// stands before it, and where a hook of the start fails, those that stand before that one run alone.
+/// at the stop those of `on_stop` run against it, after the last request and the last tick, and each after the work
+/// that was left in the `Background` until then. So an `on_stop` undoes what stands before it, and where a hook of the
+/// start fails, those that stand before that one run alone.
 pub struct Application {
     router: Router,
     services: Services,
@@ -164,16 +166,24 @@ impl Application {
         let log = self.logger.log();
         let jobs: Vec<&Job> =
             self.steps.iter().map(|step| &step.job).chain(self.ticks.iter().map(|tick| &tick.job)).collect();
-        let (container, services) = self.services.plan(handle, &log, &jobs);
+        let background = BackgroundWork::new(handle);
+        let given = Services::new()
+            .value(handle.clone())
+            .given(log.clone(), |_, log| log.clone())
+            .given(background.service(&log), Background::within);
+        let (container, services) = self.services.plan(given, &jobs);
         let dispatcher = match self.router.state(container.clone()).build() {
             Ok(dispatcher) if services.is_empty() => dispatcher,
             Ok(_) => return Err(StartFault::Refused { services, routes: Vec::new() }),
             Err(errors) => return Err(StartFault::Refused { services, routes: errors.faults().to_vec() }),
         };
         if let Err((step, error)) = container.build_singles().await {
+            // A factory may have left some.
+            background.close().await;
             return Err(StartFault::Failed { step, error });
         }
-        let mut hooks = Hooks { steps: self.steps, container: container.clone(), log: log.named(APPLICATION) };
+        let log_of_hooks = log.named(APPLICATION);
+        let mut hooks = Hooks { steps: self.steps, container: container.clone(), background, log: log_of_hooks };
         hooks.start().await?;
         let dispatcher = dispatcher.wrapped_in(Trace { log: log.clone(), on_span: self.on_span });
         let ticking = Ticking::start(handle, self.ticks, &container, &log);
@@ -200,8 +210,8 @@ impl Application {
 
     /// Starts the application, listens on `address`, and serves it until the process gets `SIGTERM` or `SIGINT`. Then
     /// it stops in order: it takes no new connection, lets the requests under way end for at most `Deadlines::stop`,
-    /// runs each tick a last time, and runs the hooks of the stop. An address that cannot be listened on is told after
-    /// the start, and the application is stopped in order then too.
+    /// runs each tick a last time, and runs the hooks of the stop, each once no work is left in the background. An
+    /// address that cannot be listened on is told after the start, and the application is stopped in order then too.
     ///
     /// A second signal ends `run` at once, whatever the application does, with the fault that ended the application
     /// before, or else with `RunError::Cut`. What still runs then ends with the process, so this is the last call of
@@ -276,10 +286,12 @@ enum Progress {
     Cut,
 }
 
-/// The hooks of an application whose single services are built.
+/// The hooks of an application whose single services are built, with the work in the background, which ends before each
+/// hook of the stop and after the last.
 struct Hooks {
     steps: Vec<Step>,
     container: Container,
+    background: BackgroundWork,
     log: Log,
 }
 
@@ -301,7 +313,9 @@ impl Hooks {
         Ok(())
     }
 
-    /// Runs the hooks of the stop from the last to the first, whatever each gives, and gives the first fault.
+    /// Runs the hooks of the stop from the last to the first, whatever each gives, and gives the first fault. Before
+    /// each it waits for the work in the background, which may need what the hook takes apart, and at the end for the
+    /// rest.
     #[unconfined]
     async fn stop(&mut self) -> Result<(), StopFault> {
         let mut first_fault = Ok(());
@@ -309,6 +323,7 @@ impl Hooks {
             if step.moment == Moment::Start {
                 continue;
             }
+            self.background.finish().await;
             if let Err(error) = step.job.run(&self.container).await {
                 let name = step.job.name();
                 self.log.with("hook", name).with("error", describe_error(&error)).error("a hook of the stop failed");
@@ -317,11 +332,13 @@ impl Hooks {
                 }
             }
         }
+        self.background.close().await;
         first_fault
     }
 }
 
-/// An application that started. Dropped without `stop`, it cancels its ticks and runs no hook.
+/// An application that started. Dropped without `stop`, it cancels its ticks and its work in the background, and runs
+/// no hook.
 pub struct Started {
     dispatcher: Dispatcher,
     ticking: Ticking,
@@ -334,8 +351,8 @@ impl Started {
         &self.dispatcher
     }
 
-    /// Runs each tick a last time, then the hooks of the stop, the last one first. One that fails is logged, the
-    /// others run all the same, and the first fault is given back.
+    /// Runs each tick a last time, then the hooks of the stop, the last one first, each once no work runs in the
+    /// background. One that fails is logged, the others run all the same, and the first fault is given back.
     #[unconfined]
     pub async fn stop(self) -> Result<(), StopFault> {
         let mut hooks = self.hooks;
