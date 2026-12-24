@@ -20,11 +20,6 @@ const TURN_SECS: u64 = 30;
 /// How long a wait lasts at least before the run looks again by itself.
 const LOOK_AGAIN_SECS: u64 = 300;
 
-/// What was kept of a wait whose time was over, and of one that got its signal. The value of that stays with the
-/// signal, so that a run holds it once.
-const TIME_OVER: &str = "false";
-const SIGNALLED: &str = "true";
-
 /// What a turn does at a step with work.
 pub(crate) enum MetWork {
     /// It takes the result.
@@ -34,6 +29,8 @@ pub(crate) enum MetWork {
     /// It ends, since the pause behind the last attempt is not over. Something else has woken the run, such as a
     /// signal, and must not use the attempts up.
     Pause(Duration),
+    /// It ends, since the step failed for good with this error. What was to follow that was not kept.
+    Failed(String),
     /// It ends, since the run is undone, which begins nothing new.
     Stop,
     /// It refuses the step, which was a wait when it was kept.
@@ -45,10 +42,11 @@ pub(crate) fn meet_work(kept: Option<KeptStep>, is_undone: bool, now: DateTime) 
         Some(KeptStep { state: StepState::Over(result), .. }) => return MetWork::Take(result),
         _ if is_undone => return MetWork::Stop,
         Some(KeptStep { state: StepState::Waits { .. }, .. }) => return MetWork::Changed,
-        Some(KeptStep { state: StepState::Failed { until, .. }, .. }) if now < until => {
+        Some(KeptStep { state: StepState::Failed { error }, .. }) => return MetWork::Failed(error),
+        Some(KeptStep { state: StepState::Retries { until, .. }, .. }) if now < until => {
             return MetWork::Pause(between(now, until));
         }
-        Some(KeptStep { state: StepState::Failed { .. }, counts, .. }) => counts,
+        Some(KeptStep { state: StepState::Retries { .. }, counts, .. }) => counts,
         None => Counts::default(),
     };
     MetWork::Try(Counts { attempts: counts.attempts.saturating_add(1), ..counts })
@@ -56,7 +54,8 @@ pub(crate) fn meet_work(kept: Option<KeptStep>, is_undone: bool, now: DateTime) 
 
 /// What a turn does at a wait.
 pub(crate) enum MetWait {
-    /// It goes on, with or without the signal.
+    /// It goes on, with or without the signal, which is all that was kept of the wait. The value stays with the signal,
+    /// so that a run holds it once.
     Over { is_signalled: bool },
     /// The same, which is to be kept first.
     Ends { is_signalled: bool },
@@ -68,34 +67,51 @@ pub(crate) enum MetWait {
     Changed,
 }
 
-/// `until` is the end of a wait that is new, since a kept one has its own. A signal that is there counts, also where it
-/// came behind that end, since whoever sent it was told that the run has it.
+/// What a wait waits for beside its end.
+#[derive(Clone, Copy)]
+pub(crate) enum Awaited {
+    /// Nothing, so the wait is over as soon as its end has come.
+    Time,
+    /// A signal. One that is there counts, also where it came behind the end, since whoever sent it was told that the
+    /// run has it.
+    ///
+    /// A turn knows the signals alone that were there when it began. One that came since then, such as while an earlier
+    /// step ran, would be lost where the wait ended without it. So that takes a turn that found the wait kept, and that
+    /// began at its end or behind it. A wait that is new is kept first, and the next turn looks, at once where the end
+    /// has come. That one ends it also by a clock that stands still.
+    Signal {
+        /// Whether the turn has it.
+        is_there: bool,
+        /// When the turn began.
+        began_at: DateTime,
+    },
+}
+
+/// `until` is the end of a wait that is new, since a kept one has its own.
 pub(crate) fn meet_wait(
     kept: Option<&KeptStep>,
     is_undone: bool,
     until: Option<DateTime>,
-    is_signalled: bool,
+    awaited: Awaited,
     now: DateTime,
 ) -> MetWait {
     let (since, until) = match kept.map(|step| &step.state) {
-        Some(StepState::Over(text)) if text == SIGNALLED => return MetWait::Over { is_signalled: true },
-        Some(StepState::Over(text)) if text == TIME_OVER => return MetWait::Over { is_signalled: false },
-        Some(StepState::Over(_)) => return MetWait::Changed,
+        Some(StepState::Over(text)) => {
+            return text.parse::<bool>().map_or(MetWait::Changed, |is_signalled| MetWait::Over { is_signalled });
+        }
         _ if is_undone => return MetWait::Stop,
-        Some(StepState::Failed { .. }) => return MetWait::Changed,
+        Some(StepState::Retries { .. } | StepState::Failed { .. }) => return MetWait::Changed,
         Some(StepState::Waits { since, until }) => (*since, *until),
         None => (now, until),
     };
-    if is_signalled || until.is_some_and(|until| until <= now) {
-        return MetWait::Ends { is_signalled };
+    let is_new = kept.is_none();
+    let has_ended_by = |time: DateTime| until.is_some_and(|until| until <= time);
+    match awaited {
+        Awaited::Signal { is_there: true, .. } => MetWait::Ends { is_signalled: true },
+        Awaited::Signal { began_at, .. } if !is_new && has_ended_by(began_at) => MetWait::Ends { is_signalled: false },
+        Awaited::Time if has_ended_by(now) => MetWait::Ends { is_signalled: false },
+        _ => MetWait::Waits { since, until, is_new, pause: pause_of_wait(since, until, now) },
     }
-    MetWait::Waits { since, until, is_new: kept.is_none(), pause: pause_of_wait(since, until, now) }
-}
-
-/// What is kept of a wait that is over.
-pub(crate) fn answer_of_wait(is_signalled: bool) -> String {
-    let answer = if is_signalled { SIGNALLED } else { TIME_OVER };
-    answer.to_string()
 }
 
 /// How long until the run looks again: to the end of the wait, or for half as long as it has waited by then. A wake can

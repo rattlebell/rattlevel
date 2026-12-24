@@ -1,12 +1,15 @@
 //! The turns of a run: what runs once and what again, how a wait goes on, and in which order steps are undone.
 
+use std::future::ready;
 use std::time::Duration;
 
 use beasync::Handle;
-use rattlebell__rattlevel_queue::{End, RunState};
+use rattlebell__rattlevel_queue::{End, RunEnd, RunState, Turn, WorkflowStore};
 
-use crate::rattlevel_queue::workflow::hall::{done, Hall};
-use crate::support::{until, with_runtime};
+use crate::rattlevel_queue::workflow::hall::{done, Call, Hall};
+use crate::rattlevel_queue::workplace::Mood;
+use crate::stores::runs::over;
+use crate::support::with_runtime;
 
 pub fn run() {
     steps();
@@ -17,29 +20,30 @@ pub fn run() {
     looks_again();
     long_turn();
     signals();
+    waits_of_no_time();
     signal_that_does_not_read();
     undoes_again();
     two_at_a_time();
     not_kept();
+    full();
     overtaken();
 }
 
 const HOUR: u64 = 3_600;
 
-/// Runs the acts to the end of their run, an hour after each turn, and gives what the steps left and where the run is.
-async fn play(handle: &Handle, acts: &[&str]) -> (String, Hall, RunState) {
-    let hall = Hall::open(handle).await;
+/// Runs the acts to the end of their run, an hour after each turn, and gives what the steps left and that end.
+async fn play(hall: &Hall, acts: &[&str]) -> (String, RunEnd) {
     let id = hall.start(acts).await;
     let mut news = vec![hall.work().await];
-    while matches!(hall.state(id).await, RunState::Running | RunState::Undoing(_)) {
+    while !matches!(hall.state(id).await, RunState::Ended { .. }) {
         news.push(hall.work_after(HOUR).await);
         assert!(news.len() < 50, "the run does not end");
     }
-    let state = match hall.state(id).await {
-        RunState::Failed(_) => RunState::Failed(hall.error(id).await),
+    let end = match hall.end(id).await {
+        RunEnd::Failed(_) => RunEnd::Failed(hall.error(id).await),
         other => other,
     };
-    (news.join(" ").trim().to_string(), hall, state)
+    (news.join(" ").trim().to_string(), end)
 }
 
 /// What stands outside of a step is repeated in each turn, and a finished step is not.
@@ -53,8 +57,8 @@ fn steps() {
             (vec!["undoable a", "do b"], "a b", "a b"),
             (vec!["do a", "until s 0", "do b"], "a b", "a b"),
         ] {
-            let (left, _, state) = play(&handle, &acts).await;
-            assert_eq!((left.as_str(), state), (news, done(output)), "{:?}", acts);
+            let (left, end) = play(&Hall::open(&handle).await, &acts).await;
+            assert_eq!((left.as_str(), end), (news, done(output)), "{:?}", acts);
         }
     });
 }
@@ -67,7 +71,7 @@ fn failures() {
     with_runtime(|handle| async move {
         for (acts, news, error) in [
             (vec!["flaky a 9"], "a a a", format!("the step \"a\" failed: {}", limit)),
-            (vec!["do a", "fail b", "do c"], "a", String::from("the step \"b\" failed: the shop is gone")),
+            (vec!["do a", "fail b", "do c"], "a b", String::from("the step \"b\" failed: the shop is gone")),
             (vec!["do a", "give-up x"], "a", away()),
             (vec!["undoable a", "do b", "undoable c", "give-up x"], "a b c undo-c undo-a", away()),
             (vec!["undoable a", "sleep s 60", "undoable b", "give-up x"], "a b undo-b undo-a", away()),
@@ -95,8 +99,11 @@ fn failures() {
             ),
             (
                 vec!["undoable a", "big b"],
-                "a undo-a",
-                String::from("the result of the step \"b\" in the run ID has 1048578 bytes, and may have 1048576"),
+                "a b undo-a",
+                String::from(
+                    "the step \"b\" failed: the result of the step \"b\" in the run ID has 1048578 bytes, and may have \
+                     1048576",
+                ),
             ),
             (
                 vec!["hang a"],
@@ -106,8 +113,9 @@ fn failures() {
                 ),
             ),
         ] {
-            let (left, hall, state) = play(&handle, &acts).await;
-            assert_eq!((left.as_str(), state), (news, RunState::Failed(error)), "{:?}", acts);
+            let hall = Hall::open(&handle).await;
+            let (left, end) = play(&hall, &acts).await;
+            assert_eq!((left.as_str(), end), (news, RunEnd::Failed(error)), "{:?}", acts);
             // The row of the run has the error, and its job is no failed one.
             assert!(hall.place.queue.failed(None, 9).await.unwrap().is_empty());
         }
@@ -156,7 +164,7 @@ fn woken_in_a_pause() {
         assert!(hall.runs.signal(id, "again", &true).await.unwrap());
         assert_eq!(hall.work_after(19).await, "");
         assert_eq!(hall.work_after(1).await, "a");
-        assert_eq!(hall.state(id).await, done("a"));
+        assert_eq!(hall.end(id).await, done("a"));
 
         let id = hall.start(&["undoable b 1", "give-up x"]).await;
         assert_eq!(hall.work().await, "b undo-b");
@@ -190,7 +198,15 @@ fn waits() {
         assert_eq!(hall.work_after(3_599).await, "");
         assert_eq!(hall.state(id).await, RunState::Running);
         assert_eq!(hall.work_after(1).await, "c");
-        assert_eq!(hall.state(id).await, done("a b c"));
+        assert_eq!(hall.end(id).await, done("a b c"));
+        // A time between two microseconds, which no clock of a queue ever shows. One that never came would give the run
+        // turns without an end, so the store bounds them.
+        let hall = Hall::open(&handle).await;
+        let id = hall.start(&["past later 60", "do a"]).await;
+        assert_eq!(hall.work().await, "");
+        hall.place.store.claims(&[vec![Mood::Works; 99], vec![Mood::Fails]].concat());
+        assert_eq!(hall.work_after(60).await, "a");
+        assert_eq!(hall.end(id).await, done("a"));
     });
 }
 
@@ -201,7 +217,7 @@ fn long_turn() {
             let hall = Hall::open(&handle).await;
             let id = hall.start(&acts).await;
             hall.work().await;
-            assert_eq!((hall.state(id).await, hall.place.store.ends().len()), (done("b"), turns), "{:?}", acts);
+            assert_eq!((hall.end(id).await, hall.place.store.ends().len()), (done("b"), turns), "{:?}", acts);
         }
     });
 }
@@ -216,28 +232,54 @@ fn signals() {
         assert!(hall.runs.signal(id, "approved", &String::from("no")).await.unwrap());
         hall.work().await;
         hall.work_after(60).await;
-        assert_eq!(hall.state(id).await, done("yes"));
+        assert_eq!(hall.end(id).await, done("yes"));
         // Behind it, which wakes the run at once. Its answer stays, though another turn asks for it.
         let id = hall.start(&["within approved 600", "sleep s 60", "do a"]).await;
         hall.work().await;
         assert!(hall.runs.signal(id, "approved", &yes).await.unwrap());
         hall.work().await;
         assert_eq!(hall.work_after(60).await, "a");
-        assert_eq!(hall.state(id).await, done("yes a"));
+        assert_eq!(hall.end(id).await, done("yes a"));
         // Never, or once the answer is kept.
         let id = hall.start(&["within approved 60", "sleep s 60", "do a"]).await;
         hall.work().await;
         hall.work_after(60).await;
         assert!(hall.runs.signal(id, "approved", &yes).await.unwrap());
         hall.work_after(60).await;
-        assert_eq!(hall.state(id).await, done("nobody a"));
+        assert_eq!(hall.end(id).await, done("nobody a"));
         // Behind the time, but before anybody looked.
         let id = hall.start(&["within approved 60"]).await;
         hall.work().await;
         hall.place.clock.move_by(Duration::from_secs(61));
         assert!(hall.runs.signal(id, "approved", &yes).await.unwrap());
         hall.work().await;
-        assert_eq!(hall.state(id).await, done("yes"));
+        assert_eq!(hall.end(id).await, done("yes"));
+        // While an earlier step runs of the turn that begins the wait, which is over at once.
+        let hall = Hall::open(&handle).await;
+        let id = hall.start(&["gate a", "within approved 0"]).await;
+        let send = async { assert!(hall.runs.signal(id, "approved", &yes).await.unwrap()) };
+        hall.work_through_gate(Box::pin(send)).await;
+        assert_eq!(hall.end(id).await, done("yes"));
+        // In a turn that finds the wait kept, and begins before its end and meets it behind that.
+        let hall = Hall::open(&handle).await;
+        let id = hall.start(&["slip approved 60", "within approved 60"]).await;
+        assert_eq!(hall.work().await, "slip");
+        assert!(hall.runs.signal(id, "other", &yes).await.unwrap());
+        assert_eq!(hall.work().await, "slip slip");
+        assert_eq!(hall.end(id).await, done("slipped"));
+    });
+}
+
+/// A wait for a signal that is over at once is kept by one turn and ended by the next, by a clock that stands still. A
+/// sleep takes one turn.
+fn waits_of_no_time() {
+    with_runtime(|handle| async move {
+        for (act, turns, output) in [("within s 0", 2, "nobody"), ("sleep s 0", 1, "")] {
+            let hall = Hall::open(&handle).await;
+            let id = hall.start(&[act]).await;
+            hall.work().await;
+            assert_eq!((hall.end(id).await, hall.place.store.ends().len()), (done(output), turns), "{}", act);
+        }
     });
 }
 
@@ -271,29 +313,64 @@ fn two_at_a_time() {
     with_runtime(|handle| async move {
         let hall = Hall::open(&handle).await;
         let id = hall.start(&["both a"]).await;
-        let working = hall.place.work();
-        until(&handle, "the first step", || hall.place.steps.count() == 1).await;
-        hall.place.gate.open(1);
-        until(&handle, "the end of the run", || !hall.place.lines_with("the job is done").is_empty()).await;
-        hall.place.stop(working).await;
+        hall.work_through_gate(Box::pin(ready(()))).await;
         assert_eq!(hall.news(), "begin end");
         let refusal = "the step \"a-too\" of the run ID begins while another one is under way";
         assert_eq!(hall.error(id).await, refusal);
     });
 }
 
-/// Work whose result was not kept runs again, as an attempt of the job. An end that was not kept does no work again.
+/// Work whose result was not kept runs again, as an attempt of the job. An end that was not kept does no work again,
+/// and a step that failed for good does not either, where what follows that was not kept.
 fn not_kept() {
+    let limit = "it had 3 attempts and may have 3: the mail server is away";
+    let undoing = format!("the step \"undo a\" failed: {}, and no step before that one was undone", limit);
+    let size = "the result of the step \"a\" in the run ID has 1048578 bytes, and may have 1048576";
     with_runtime(|handle| async move {
         let hall = Hall::open(&handle).await;
         let id = hall.start(&["do a", "do b"]).await;
-        hall.store.refuse("keep_step");
+        hall.store.refuse(Call::KeepStep);
         assert_eq!(hall.work().await, "a");
-        hall.store.refuse("end");
+        hall.store.refuse(Call::End);
         assert_eq!(hall.work_after(10).await, "a b");
         assert_eq!(hall.work_after(20).await, "");
-        assert_eq!(hall.state(id).await, done("a b"));
+        assert_eq!(hall.end(id).await, done("a b"));
         assert_eq!(hall.place.lines_with("the store of the runs is away").len(), 2);
+
+        for (acts, call, news, error) in [
+            // Another attempt would go well.
+            (vec!["flaky a 3"], Call::Undo, "a a a", format!("the step \"a\" failed: {}", limit)),
+            (vec!["fail a"], Call::Undo, "a", String::from("the step \"a\" failed: the shop is gone")),
+            (vec!["big a"], Call::Undo, "a", format!("the step \"a\" failed: {}", size)),
+            (
+                vec!["undoable a 3", "give-up x"],
+                Call::End,
+                "a undo-a undo-a undo-a",
+                format!("the guest is away; {}", undoing),
+            ),
+        ] {
+            let hall = Hall::open(&handle).await;
+            hall.store.refuse(call);
+            let (left, end) = play(&hall, &acts).await;
+            assert_eq!((left.as_str(), end), (news, RunEnd::Failed(error)), "{:?}", acts);
+            assert_eq!(hall.place.lines_with("the store of the runs is away").len(), 1);
+        }
+    });
+}
+
+/// A run without room for the result of a step has none for its error either, and fails by it all the same.
+fn full() {
+    with_runtime(|handle| async move {
+        let hall = Hall::open(&handle).await;
+        let id = hall.start(&["do a"]).await;
+        let before = Turn { run: id, number: 0 };
+        for number in 0..32 {
+            let step = over(&number.to_string(), &"x".repeat(1 << 20));
+            assert!(hall.store.memory.keep_step(before, &step).await.unwrap());
+        }
+        assert_eq!(hall.work().await, "a");
+        let rule = "the run ID may have 33554432 bytes of results, errors, and signals, and no more";
+        assert_eq!(hall.error(id).await, format!("the step \"a\" failed: {}", rule));
     });
 }
 
