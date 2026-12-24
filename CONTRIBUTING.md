@@ -174,7 +174,8 @@ leaves a crate undecided, and so fails, at forms that `bell build` takes. `rattl
 - **A function that makes a trait object of what does IO** and has no mark itself, be it a type with an
   `#[unconfined]` method or a closure that calls one, such as a `Box<dyn FnOnce(&mut Request)>` that asks a database:
   "the function around this uses" it, "which may do any IO". Making the object counts as its IO, though nothing is
-  called, so mark the function and what calls it.
+  called, so mark the function and what calls it. The same holds for a method that gives `&mut dyn Any` of a type whose
+  `Drop` does IO, such as a connection: mark it in the trait and in each impl.
 - **A macro of a package that writes a function with IO, called in a library**: it can neither write the mark
   `#[unconfined]` nor take it from its caller. So `input!` works in a program, which needs no mark, and in no library.
   Say so in the doc of such a macro.
