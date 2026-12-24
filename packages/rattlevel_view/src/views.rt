@@ -13,19 +13,18 @@ use beasync::Handle;
 use rattlebell__json::Value as JsonValue;
 use rattlebell__rattlevel_app::{FileFault, Service};
 use rattlebell__rattlevel_http::{
-    impl_fault, to_json_value, Error, Extract, Faults, FieldErrors, Flash, Html, IntoResponse, Request, Response, Result,
-    RouteFacts,
+    impl_fault, Error, Extract, Faults, FieldErrors, Flash, Html, IntoResponse, Request, Response, Result, RouteFacts,
 };
 use rattlebell__serialize::Serialize;
 use rattlebell__template::{parse, Html as TrustedHtml, Record, Templates, Value};
 
-use crate::head::Head;
+use crate::head::{describe_placeless, Head};
 use crate::markup::Markup;
 use crate::names::{ViewName, ViewNames};
 use crate::nonce::Nonce;
 use crate::shared::SharedData;
-use crate::values::{first_texts, flash_values, lay_over, to_template, NameFault, Named, Reader};
-use crate::views::folder::read_folder;
+use crate::values::{first_texts, lay_over, serialize_for_template, to_record, to_template, NameFault, Named};
+use crate::views::folder::{read_folder, Unread};
 use crate::vite::Vite;
 
 /// Why the views of an application cannot be used.
@@ -68,9 +67,7 @@ impl fmt::Display for ViewFault {
             ViewFault::Template(fault) => write!(f, "a template does not read: {}", fault),
             ViewFault::Missing(name) => write!(f, "the view `{}` has no template", name),
             ViewFault::Value(fault) => write!(f, "{}", fault),
-            ViewFault::TitleTemplate(template) => {
-                write!(f, "the template of titles `{}` does not say where its `{{title}}` stands", template)
-            }
+            ViewFault::TitleTemplate(template) => write!(f, "{}", describe_placeless(template)),
         }
     }
 }
@@ -83,14 +80,20 @@ struct Source {
     texts: Vec<(String, String)>,
 }
 
-/// What the views of every request share.
+/// What came out of a `Source`.
+struct Reading {
+    /// Each text with its name, in the order of the names, and each name once.
+    texts: Vec<(String, String)>,
+    unread: Vec<Unread>,
+}
+
+/// What an application says of its views, for every request.
 struct Setup {
     source: Source,
     is_reloading: bool,
     values: Vec<(String, Value)>,
     head: Head,
     vite: Option<Vite>,
-    markup: Markup,
 }
 
 /// What a request gives each page that answers it.
@@ -125,30 +128,29 @@ struct RequestData {
 pub struct Views {
     setup: Arc<Setup>,
     templates: Arc<Templates>,
+    markup: Arc<Markup>,
     request: RequestData,
 }
 
 /// What `Views` are read from. Its functions come in any order, and `read` ends them.
 pub struct ViewsBuilder {
-    source: Source,
-    is_reloading: bool,
+    /// Without its values, which `values` holds until `read`.
+    setup: Setup,
     names: Vec<&'static str>,
     values: Named<Value>,
-    head: Head,
-    vite: Option<Vite>,
 }
 
 impl ViewsBuilder {
     /// Reads each `.html` below the folder. Its name is the path below the folder without the `.html`, such as
     /// `products/list`. What starts with a dot is left out.
     pub fn folder(mut self, folder: impl AsRef<Path>) -> ViewsBuilder {
-        self.source.folder = Some(folder.as_ref().to_path_buf());
+        self.setup.source.folder = Some(folder.as_ref().to_path_buf());
         self
     }
 
     /// Adds templates of the program itself, each a name and its text, such as those of a package or of a test.
     pub fn texts(mut self, texts: &[(&str, &str)]) -> ViewsBuilder {
-        self.source.texts.extend(texts.iter().map(|(name, text)| (name.to_string(), text.to_string())));
+        self.setup.source.texts.extend(texts.iter().map(|(name, text)| (name.to_string(), text.to_string())));
         self
     }
 
@@ -160,26 +162,26 @@ impl ViewsBuilder {
 
     /// Gives a value to every view, which one of the same name of a middleware or of the page hides.
     pub fn share<T: Serialize>(mut self, name: &str, value: &T) -> ViewsBuilder {
-        self.values.put(name, to_json_value(value).map(|value| to_template(&value)));
+        self.values.put(name, serialize_for_template(value));
         self
     }
 
     /// The lowest layer of the head of every page.
     pub fn head(mut self, head: Head) -> ViewsBuilder {
-        self.head = head;
+        self.setup.head = head;
         self
     }
 
     /// The assets that a template writes with `{{ vite["src/main.tsx"] }}`.
     pub fn vite(mut self, vite: Vite) -> ViewsBuilder {
-        self.vite = Some(vite);
+        self.setup.vite = Some(vite);
         self
     }
 
     /// Whether the folder is read anew at each request, so that a developer sees a change without a start. It costs
     /// more than most requests do, and a template that does not read is then an internal error of the request.
     pub fn reloading(mut self, is_reloading: bool) -> ViewsBuilder {
-        self.is_reloading = is_reloading;
+        self.setup.is_reloading = is_reloading;
         self
     }
 
@@ -187,54 +189,64 @@ impl ViewsBuilder {
     #[unconfined]
     pub fn read(self) -> Result<Views, Faults<ViewFault>> {
         let mut faults = Vec::new();
-        let texts = self.source.read(&mut faults);
-        // A name whose file does not read is there, so the names wait until every file does.
-        if faults.is_empty() {
-            let is_missing = |name: &&'static str| !texts.iter().any(|text| text.0.as_str() == *name);
-            faults.extend(self.names.iter().copied().filter(is_missing).map(ViewFault::Missing));
-        }
-        if let Some(template) = self.head.faulty_title_template() {
+        let reading = self.setup.source.read(&mut faults);
+        faults.extend(self.names.iter().copied().filter(|name| reading.lacks(name)).map(ViewFault::Missing));
+        if let Some(template) = self.setup.head.placeless_title_template() {
             faults.push(ViewFault::TitleTemplate(template.to_string()));
         }
-        let values = self.values.finish().unwrap_or_else(|refused| {
-            faults.extend(refused.faults().iter().cloned().map(ViewFault::Value));
-            Vec::new()
-        });
-        let templates = parse_all(&texts);
+        let values = self.values.finish_into(&mut faults, ViewFault::Value);
+        let templates = reading.parse(&mut faults);
         let markup = Markup::read().map_err(ViewFault::Template);
-        faults.extend(templates.as_ref().err().cloned());
         faults.extend(markup.as_ref().err().cloned());
         Faults::check(faults)?;
-        let setup = Setup {
-            source: self.source,
-            is_reloading: self.is_reloading,
-            values,
-            head: self.head,
-            vite: self.vite,
-            markup: markup?,
-        };
-        Ok(Views { setup: Arc::new(setup), templates: Arc::new(templates?), request: RequestData::of_nobody() })
+        Ok(Views {
+            setup: Arc::new(Setup { values, ..self.setup }),
+            templates: Arc::new(templates?),
+            markup: Arc::new(markup?),
+            request: RequestData::of_nobody(),
+        })
     }
 }
 
 impl Source {
-    /// Every text with its name, and in `faults` what could not be read.
+    /// Every text, and in `faults` what could not be read and which names stand more than once.
     #[unconfined]
-    fn read(&self, faults: &mut Vec<ViewFault>) -> Vec<(String, String)> {
+    fn read(&self, faults: &mut Vec<ViewFault>) -> Reading {
         let mut texts = self.texts.clone();
+        let mut unread = Vec::new();
         if let Some(folder) = &self.folder {
-            read_folder(folder, &mut texts, faults);
+            let (of_folder, left) = read_folder(folder);
+            texts.extend(of_folder);
+            unread = left;
         }
+        faults.extend(unread.iter().map(|part| part.fault.clone()));
         texts.sort();
-        let twice = texts.windows(2).filter(|pair| pair[0].0 == pair[1].0).map(|pair| pair[0].0.clone());
-        faults.extend(twice.map(ViewFault::Twice));
-        texts
+        let names: Vec<&str> = texts.iter().map(|text| text.0.as_str()).collect();
+        let twice = names.windows(2).filter(|pair| pair.first() == pair.last()).filter_map(|pair| pair.first());
+        faults.extend(twice.map(|name| ViewFault::Twice(name.to_string())));
+        // `parse` would refuse the second one before it reads any, and so hide what is wrong with the others.
+        texts.dedup_by(|later, earlier| later.0 == earlier.0);
+        Reading { texts, unread }
     }
 }
 
-fn parse_all(texts: &[(String, String)]) -> Result<Templates, ViewFault> {
-    let texts: Vec<(&str, &str)> = texts.iter().map(|(name, text)| (name.as_str(), text.as_str())).collect();
-    parse(&texts).map_err(|fault| ViewFault::Template(fault.to_string()))
+impl Reading {
+    /// Whether no template has the name, and none that is unread may have it.
+    fn lacks(&self, name: &str) -> bool {
+        !self.texts.iter().any(|text| text.0 == name) && !self.unread.iter().any(|part| part.may_hold(name))
+    }
+
+    /// The templates, or in `faults` why they do not read. Where a part is unread, nothing is parsed, since a template
+    /// that names one of that part would be a second fault: the `Err` is then the first one, which `Source::read` told.
+    fn parse(&self, faults: &mut Vec<ViewFault>) -> Result<Templates, ViewFault> {
+        if let Some(part) = self.unread.first() {
+            return Err(part.fault.clone());
+        }
+        let texts: Vec<(&str, &str)> = self.texts.iter().map(|(name, text)| (name.as_str(), text.as_str())).collect();
+        let templates = parse(&texts).map_err(|fault| ViewFault::Template(fault.to_string()));
+        faults.extend(templates.as_ref().err().cloned());
+        templates
+    }
 }
 
 impl RequestData {
@@ -263,19 +275,19 @@ impl RequestData {
 impl Views {
     /// Starts the views of an application.
     pub fn builder() -> ViewsBuilder {
-        ViewsBuilder {
+        let setup = Setup {
             source: Source { folder: None, texts: Vec::new() },
             is_reloading: false,
-            names: Vec::new(),
-            values: Named::new(Reader::Template),
+            values: Vec::new(),
             head: Head::new(),
             vite: None,
-        }
+        };
+        ViewsBuilder { setup, names: Vec::new(), values: Named::new() }
     }
 
     /// A page of the view, to which a handler gives its values.
     pub fn view<N: ViewName>(&self, _name: N) -> View {
-        View { views: self.clone(), name: N::TEXT, values: Named::new(Reader::Template), head: Head::new() }
+        View { views: self.clone(), name: N::TEXT, values: Named::new(), head: Head::new() }
     }
 
     /// Whether there is a template of the name.
@@ -300,7 +312,8 @@ impl Views {
 
     /// The flash data, if there is any.
     pub(crate) fn flash(&self) -> Option<JsonValue> {
-        if self.request.flash.is_empty() { None } else { Some(flash_values(&self.request.flash)) }
+        let flash = &self.request.flash;
+        if flash.is_empty() { None } else { Some(JsonValue::Object(flash.values().clone())) }
     }
 
     /// The template of a page of Inertia, whose head is written already, with the HTML of its component.
@@ -309,7 +322,7 @@ impl Views {
     }
 
     pub(crate) fn markup(&self) -> &Markup {
-        &self.setup.markup
+        &self.markup
     }
 
     /// The template with the values, over those of the request and of the application.
@@ -319,7 +332,7 @@ impl Views {
         };
         let nonce = self.request.nonce.as_ref();
         let vite = match &self.setup.vite {
-            Some(vite) => vite.write(&self.setup.markup, nonce)?,
+            Some(vite) => vite.write(&self.markup, nonce)?,
             None => Record::new(),
         };
         let values = lay_over(values, lay_over(self.request.shared.values().finish()?, self.setup.values.clone()));
@@ -329,14 +342,14 @@ impl Views {
             .with("vite", vite)
             .with("nonce", nonce.map_or(Value::Null, |nonce| Value::from(nonce.as_str())))
             .with("errors", to_template(&self.errors()?))
-            .with("flash", to_template(&flash_values(&self.request.flash)));
+            .with("flash", to_record(self.request.flash.values()));
         Ok(template.render(&values)?)
     }
 
     /// The elements of the head of a page over the layers below it.
     pub(crate) fn write_head(&self, head: Head, is_keyed: bool) -> Result<Vec<String>> {
         let below = self.request.shared.current_head().over(self.setup.head.clone());
-        head.over(below).write(&self.setup.markup, is_keyed)
+        head.over(below).write(&self.markup, is_keyed)
     }
 
     /// These views with their folder read anew.
@@ -345,9 +358,7 @@ impl Views {
         let setup = self.setup.clone();
         let reading = handle.spawn_blocking(move || {
             let mut faults = Vec::new();
-            let texts = setup.source.read(&mut faults);
-            let templates = parse_all(&texts);
-            faults.extend(templates.as_ref().err().cloned());
+            let templates = setup.source.read(&mut faults).parse(&mut faults);
             Faults::check(faults)?;
             Ok::<Templates, Faults<ViewFault>>(templates?)
         });
@@ -386,7 +397,7 @@ pub struct View {
 impl View {
     /// The same with a value, in place of an earlier one of its name. It is escaped wherever the template writes it.
     pub fn with<T: Serialize>(mut self, name: &str, value: &T) -> View {
-        self.values.put(name, to_json_value(value).map(|value| to_template(&value)));
+        self.values.put(name, serialize_for_template(value));
         self
     }
 

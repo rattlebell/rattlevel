@@ -9,11 +9,12 @@ use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use beasync::Handle;
-use rattlebell__http_client_async::{Client, Connector, Deadlines, Limits, Settings, SettingsError, Trust};
+use rattlebell__http_client_async::{Client, Connector, Deadlines, Limits, Settings, Trust};
 use rattlebell__json::Value as JsonValue;
 use rattlebell__rattlevel_app::Log;
-use rattlebell__rattlevel_http::Redirect;
 use rattlebell__serialize::{json, Deserialize};
+
+use crate::address::BaseAddress;
 
 /// The most bytes the answer of the process may have, those of the largest page a template writes.
 const MAX_ANSWER_BYTES: usize = 16 << 20;
@@ -24,10 +25,10 @@ const IDLE_SECS: u64 = 4;
 
 /// The process that renders the components of an application, such as `node dist/ssr/ssr.js`.
 pub(crate) struct ServerProcess {
-    address: String,
-    connect: Box<dyn Fn(&Handle) -> Result<Client, SettingsError> + Send + Sync>,
-    /// Made with the first page, since a client needs the runtime, which starts after the settings of a page.
-    client: OnceLock<Result<Client, String>>,
+    address: BaseAddress,
+    /// The client, made with the first page, since it needs the runtime, which starts after the settings of a page. To
+    /// drop one is IO, which behind a `dyn` stays the matter of the function that makes it.
+    client: Box<dyn Fn(&Handle) -> Result<Client, String> + Send + Sync>,
 }
 
 /// A page with its component, as HTML.
@@ -41,28 +42,19 @@ pub(crate) struct ServerPage {
 }
 
 impl ServerProcess {
-    /// The process at an address of `http`, which has the deadline for each page.
+    /// The process at a URL of `http`, which has the deadline for each page. The `Err` is an address that is none.
     #[unconfined]
-    pub fn new<C: Connector>(connector: C, address: &str, deadline: Duration) -> ServerProcess {
+    pub fn new<C: Connector>(connector: C, address: &str, deadline: Duration) -> Result<ServerProcess, String> {
+        let base = BaseAddress::of_url(address)?;
+        if !base.has_scheme("http") {
+            return Err(address.to_string());
+        }
         let connector = Arc::new(connector);
-        let connect = move |handle: &Handle| {
-            let settings = Settings {
-                deadlines: Deadlines { connect: deadline, head: deadline, pause: deadline, whole: deadline },
-                limits: Limits { idle_time: Duration::from_secs(IDLE_SECS), ..Limits::default() },
-                // What a page holds goes to this process alone.
-                redirects: None,
-                trust: Trust::Only(Vec::new()),
-                ..Settings::default()
-            };
-            Client::new(handle, Shared(connector.clone()), settings)
+        let made = OnceLock::new();
+        let client = move |handle: &Handle| -> Result<Client, String> {
+            made.get_or_init(|| connect(handle, connector.clone(), deadline)).clone()
         };
-        ServerProcess { address: address.to_string(), connect: Box::new(connect), client: OnceLock::new() }
-    }
-
-    /// The address, if it is none that a path can stand behind.
-    pub fn faulty_address(&self) -> Option<&str> {
-        let is_whole = Redirect::away(&self.address).is_ok() && !self.address.contains(['?', '#']);
-        if is_whole && self.address.starts_with("http://") { None } else { Some(&self.address) }
+        Ok(ServerProcess { address: base, client: Box::new(client) })
     }
 
     /// The page with its component, or `None` with a warning in the log where the process fails, is late, or gives what
@@ -80,8 +72,8 @@ impl ServerProcess {
 
     #[unconfined]
     async fn ask(&self, handle: &Handle, page: &JsonValue) -> Result<ServerPage, String> {
-        let client = self.client.get_or_init(|| (self.connect)(handle).map_err(|fault| fault.to_string())).clone()?;
-        let url = [self.address.trim_end_matches('/'), "/render"].concat();
+        let client = (self.client)(handle)?;
+        let url = self.address.join("render");
         let mut answer = client.post(&url).with_json(page).send().await.map_err(|fault| fault.to_string())?;
         if !answer.is_success() {
             return Err(format!("the process answered with the status {}", answer.status()));
@@ -90,6 +82,21 @@ impl ServerProcess {
         // The text of the fault could name a part of the answer, which holds what the page does.
         json::from_str::<ServerPage>(&text).map_err(|_| "its answer does not read".to_string())
     }
+}
+
+#[unconfined]
+fn connect<C: Connector>(handle: &Handle, connector: Arc<C>, deadline: Duration) -> Result<Client, String> {
+    let settings = Settings {
+        // `whole` holds the other three. With the same time for each, which one ends first would be a race, and with it
+        // what the log says.
+        deadlines: Deadlines { connect: Duration::MAX, head: Duration::MAX, pause: Duration::MAX, whole: deadline },
+        limits: Limits { idle_time: Duration::from_secs(IDLE_SECS), ..Limits::default() },
+        // What a page holds goes to this process alone.
+        redirects: None,
+        trust: Trust::Only(Vec::new()),
+        ..Settings::default()
+    };
+    Client::new(handle, Shared(connector), settings).map_err(|fault| fault.to_string())
 }
 
 /// The connector that each client gets, since the function that makes one may be called again.
