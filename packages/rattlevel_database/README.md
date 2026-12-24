@@ -177,7 +177,8 @@ each as a `Listing`, which is a response in JSON and a value to read:
 - **What a client sends wrong is a 400** that names the parameter and not its value: a `page` that is no number from 1
   or lies beyond what a database counts, a parameter that stands twice, a token that is none for these keys, and more
   than 1000 parameters. A page behind the last one is an empty list. What is wrong with the query itself is a 500.
-- **`map`** turns each item into what the client may see. `page()` gives the `Page` with its items, its number, and its
+- **`map`** turns each item into what the client may see, and `try_map` does it by a call that can fail, such as one
+  that opens an `Encrypted` field. `page()` gives the `Page` with its items, its number, and its
   total, and `next_url`, `previous_url`, `url_of`, and `page_links` the links.
 - **The links repeat no parameter of the request but those that `keep` names**, so nothing that a client adds unasked
   goes on from page to page. `keep(&["filter"])` keeps `filter[city]` too.
@@ -293,12 +294,12 @@ impl TableRow for Price {
         }
     }
 
-    // `ScopeEntry::of::<Price, OfTenant>()` for each scope, and `NotDeleted` among them beside a `SoftDelete`.
+    // `ScopeEntry::of::<Price, OfTenant>()` for each scope.
     fn scopes() -> Vec<ScopeEntry> {
         Vec::new()
     }
 
-    // The columns `created`, `updated`, and `deleted`.
+    // The columns `created`, `updated`, and `deleted`. The last one alone has a deleted row stay in its table.
     fn stamps() -> Stamps {
         Stamps::default()
     }
@@ -324,6 +325,9 @@ impl Model for Price {
     }
 }
 ```
+
+One with a column `deleted` among its `Stamps` implements `SoftDelete` too, whose `deleted_at` gives the time of a row.
+That brings the calls of "Deleted rows" to it.
 
 ### Reading and writing
 
@@ -367,7 +371,8 @@ delete gives the row as it is stored.
 
 - **A write of one row goes by its key alone**, since whoever has the row has found it. Where the row is gone, that is
   a 404, but for `delete` and `delete_for_good`, which wanted no more.
-- MySQL gives no row back, and MariaDB none for an update. There the row is read again in the same transaction.
+- MySQL gives no row back, and MariaDB none for an update. There the row is read again in the same transaction, behind
+  an update with a lock, so that it is the latest one.
 - **`update` compares with the row in your hand** and not with the stored one: a change to a value that it has already
   writes nothing, whatever another request wrote since. `fresh` reads the row again.
 - **The writes by a query, `insert_all`, and `upsert` read no row.** They give a count.
@@ -437,7 +442,8 @@ fn show(post: Post) -> PostView {
 
 ### Deleted rows
 
-With the mark `deleted` a deleted row stays in its table and holds the time. Every query leaves it out:
+With the mark `deleted` a deleted row stays in its table and holds the time, which `deleted_at()` of `SoftDelete` gives
+to code over any such model. Every query leaves it out:
 
 ```rust
 let bin = Post::query().only_deleted().all(&database).await?;
@@ -869,7 +875,9 @@ shows the text of their `Display`.
 Of the models, `Encrypted` has no comparison, since two texts of one value differ, and its `Debug` shows nothing of it.
 `Carried` holds values of any type, so it has neither a comparison nor a `Debug`. A `ModelQuery` is a statement under
 construction, an `Edit` is a row under change, and a `Found` is an argument of a handler, so they are no values and have
-neither. `NotDeleted` only names a scope and has no value.
+neither. `NotDeleted` only names a scope and has no value. Neither have the four types that a model written by hand
+names: a `ScopeEntry` holds a function, `Stamps` hold expressions, which have no comparison, a `KeyOrigin` can hold a
+`Value`, whose comparison is only loose, and the key of a row, and a `Moment` holds the random bytes of a key.
 
 ## Not here
 
