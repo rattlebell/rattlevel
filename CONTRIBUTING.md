@@ -126,7 +126,8 @@ These have no counterpart in `rattlebell/io`, whose packages stand alone. Here o
    `std::error::Error` whose `Debug` shows its `Display`, so that a `main` takes it by `?` and prints it readably.
    `impl_display!` writes that `Display` from one text for each variant.
 5. **No detail of an internal error reaches a client**, and no value a client sent reaches the log, since it may be
-   personal. An error keeps the two texts apart.
+   personal. An error keeps the two texts apart. `impl_text_form!` writes the `Serialize` and the `Deserialize` of a
+   value that goes as its text, and its error names nothing of what was read.
 
 ## The verified build
 
