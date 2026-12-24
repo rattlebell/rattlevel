@@ -1,12 +1,15 @@
 //! What a query of a model writes into the rows it finds.
 
 use rattlebell__rattlevel_app::Service;
-use rattlebell__rattlevel_database::{Database, FailureKind, FakeCall, Model, ModelQuery};
-use rattlebell__rattlevel_http::{read_clock, Result as HttpResult, Routes, Status};
-use rattlebell__rattlevel_query::{Assignment, Dialect, IntoAssignments, Parameters, PostgresParameter, Table};
+use rattlebell__rattlevel_database::{Database, FailureKind, Model, ModelQuery};
+use rattlebell__rattlevel_http::{Result as HttpResult, Routes, Status};
+use rattlebell__rattlevel_query::{Assignment, Dialect, IntoAssignments, PostgresParameter, Table};
 
-use crate::rattlevel_database::models::fixture::{at, Note, OfTenant, Post, PostTag, State, Tenant, User};
-use crate::rattlevel_database::support::{changed, failed, on_bench, Bench, DIALECTS};
+use crate::database_tests::{quote, DIALECTS};
+use crate::rattlevel_database::models::fixture::{
+    at, bound, time_of_now, Note, OfTenant, Post, PostTag, State, Tenant, User,
+};
+use crate::rattlevel_database::support::{changed, failed, on_bench};
 
 pub fn run() {
     changes_of_rows();
@@ -36,48 +39,19 @@ struct PostChanges {
     state: Option<State>,
 }
 
-/// What the last statement binds on PostgreSQL.
-fn bound(bench: &Bench) -> Vec<PostgresParameter> {
-    let asked = bench.fake.asked();
-    let statement = asked.iter().rev().find_map(|asked| match asked.call() {
-        FakeCall::Run(statements) => statements.last(),
-        _ => None,
-    });
-    let Parameters::Postgres(parameters) = statement.unwrap().parameters() else {
-        panic!("the statement is none for PostgreSQL");
-    };
-    parameters.clone()
-}
-
-/// The seconds of the clock since 1970.
-fn now() -> i64 {
-    let since = read_clock().unwrap().duration_since(std::time::SystemTime::UNIX_EPOCH).unwrap();
-    i64::try_from(since.as_secs()).unwrap()
-}
-
 fn popular() -> ModelQuery<Post> {
     Post::query().filter(Post::votes().gt(10))
 }
 
 fn changes_of_rows() {
-    let cases = [
-        (
-            Dialect::Postgres,
-            "update \"posts\" set \"headline\" = $1, \"state\" = $2, \"updated_at\" = $3 \
-             where \"posts\".\"votes\" > $4 and \"posts\".\"deleted_at\" is null",
-        ),
-        (
-            Dialect::MySql,
-            "update `posts` set `headline` = ?, `state` = ?, `updated_at` = ? \
-             where `posts`.`votes` > ? and `posts`.`deleted_at` is null",
-        ),
-    ];
-    for (dialect, text) in cases {
+    for dialect in DIALECTS {
         on_bench(dialect, |bench| async move {
             bench.fake.reply(changed(3));
             let changes = [Post::title().set("New"), Post::state().set(State::Published)];
             assert_eq!(popular().update(&bench.database(), changes).await.unwrap(), 3);
-            assert_eq!(bench.fake.texts(), [text]);
+            let due = "update `posts` set `headline` = ?, `state` = ?, `updated_at` = ? \
+                       where `posts`.`votes` > ? and `posts`.`deleted_at` is null";
+            assert_eq!(bench.fake.texts(), [quote(dialect, due)]);
         });
     }
     // A model without such a time, and a row without a key.
@@ -99,19 +73,17 @@ fn changes_of_rows() {
 fn time_of_the_change() {
     on_bench(Dialect::Postgres, |bench| async move {
         let database = bench.database();
-        let before = now();
         bench.fake.reply(changed(1));
         Post::query().update(&database, Post::votes().set(1)).await.unwrap();
-        let [_, PostgresParameter::Timestamptz(time)] = bound(&bench)[..] else {
-            panic!("the change binds no time");
-        };
-        assert!((before..=now()).contains(&time.unix_seconds()));
+        let values = bound(&bench, 0);
+        assert_eq!(values.len(), 2);
+        time_of_now(&values[1]);
         // One that the caller names wins.
         bench.fake.reply(changed(1));
         Post::query().update(&database, Post::updated_at().set(at(5))).await.unwrap();
         let text = "update \"posts\" set \"updated_at\" = $1 where \"posts\".\"deleted_at\" is null";
         assert_eq!(bench.fake.texts()[1], text);
-        assert!(bound(&bench) == [PostgresParameter::Timestamptz(at(5))]);
+        assert!(bound(&bench, 1) == [PostgresParameter::Timestamptz(at(5))]);
     });
 }
 
@@ -129,133 +101,74 @@ fn changes_without_a_column() {
 }
 
 fn counted_in_the_database() {
-    let cases = [
-        (
-            Dialect::Postgres,
-            [
-                "update \"posts\" set \"votes\" = \"posts\".\"votes\" + $1, \"updated_at\" = $2 \
-                 where \"posts\".\"votes\" > $3 and \"posts\".\"deleted_at\" is null",
-                "update \"posts\" set \"votes\" = \"posts\".\"votes\" - $1, \"updated_at\" = $2 \
-                 where \"posts\".\"votes\" > $3 and \"posts\".\"deleted_at\" is null",
-            ],
-        ),
-        (
-            Dialect::MySql,
-            [
-                "update `posts` set `votes` = `posts`.`votes` + ?, `updated_at` = ? \
-                 where `posts`.`votes` > ? and `posts`.`deleted_at` is null",
-                "update `posts` set `votes` = `posts`.`votes` - ?, `updated_at` = ? \
-                 where `posts`.`votes` > ? and `posts`.`deleted_at` is null",
-            ],
-        ),
-    ];
-    for (dialect, texts) in cases {
+    for dialect in DIALECTS {
         on_bench(dialect, |bench| async move {
             let database = bench.database();
             bench.fake.reply(changed(4));
             bench.fake.reply(changed(5));
             assert_eq!(popular().increment(&database, Post::votes(), 2).await.unwrap(), 4);
             assert_eq!(popular().decrement(&database, Post::votes(), 3).await.unwrap(), 5);
-            assert_eq!(bench.fake.texts(), texts);
+            let due = [
+                "update `posts` set `votes` = `posts`.`votes` + ?, `updated_at` = ? \
+                 where `posts`.`votes` > ? and `posts`.`deleted_at` is null",
+                "update `posts` set `votes` = `posts`.`votes` - ?, `updated_at` = ? \
+                 where `posts`.`votes` > ? and `posts`.`deleted_at` is null",
+            ];
+            assert_eq!(bench.fake.texts(), due.map(|text| quote(dialect, text)));
         });
     }
 }
 
 fn deleted_rows() {
-    let cases = [
-        (Dialect::Postgres, "delete from \"users\" where \"users\".\"name\" = $1"),
-        (Dialect::MySql, "delete from `users` where `users`.`name` = ?"),
-    ];
-    for (dialect, text) in cases {
+    for dialect in DIALECTS {
         on_bench(dialect, |bench| async move {
             bench.fake.reply(changed(2));
             let ada = User::query().filter(User::name().eq("Ada"));
             assert_eq!(ada.delete(&bench.database()).await.unwrap(), 2);
-            assert_eq!(bench.fake.texts(), [text]);
+            let due = "delete from `users` where `users`.`name` = ?";
+            assert_eq!(bench.fake.texts(), [quote(dialect, due)]);
         });
     }
 }
 
 fn deleted_rows_of_a_model_that_keeps_them() {
-    let cases = [
-        (
-            Dialect::Postgres,
-            "update \"posts\" set \"deleted_at\" = $1, \"updated_at\" = $2 \
-             where \"posts\".\"votes\" > $3 and \"posts\".\"deleted_at\" is null",
-        ),
-        (
-            Dialect::MySql,
-            "update `posts` set `deleted_at` = ?, `updated_at` = ? \
-             where `posts`.`votes` > ? and `posts`.`deleted_at` is null",
-        ),
-    ];
-    for (dialect, text) in cases {
+    for dialect in DIALECTS {
         on_bench(dialect, |bench| async move {
             bench.fake.reply(changed(2));
             assert_eq!(popular().delete(&bench.database()).await.unwrap(), 2);
-            assert_eq!(bench.fake.texts(), [text]);
+            let due = "update `posts` set `deleted_at` = ?, `updated_at` = ? \
+                       where `posts`.`votes` > ? and `posts`.`deleted_at` is null";
+            assert_eq!(bench.fake.texts(), [quote(dialect, due)]);
         });
     }
     on_bench(Dialect::Postgres, |bench| async move {
-        let before = now();
         bench.fake.reply(changed(2));
         Post::query().delete(&bench.database()).await.unwrap();
-        let [PostgresParameter::Timestamptz(deleted), PostgresParameter::Timestamptz(updated)] = bound(&bench)[..]
-        else {
-            panic!("the deletion binds other values than its two times");
-        };
-        assert_eq!(deleted, updated);
-        assert!((before..=now()).contains(&deleted.unix_seconds()));
+        let values = bound(&bench, 0);
+        assert_eq!(values.len(), 2);
+        assert_eq!(time_of_now(&values[0]), time_of_now(&values[1]));
     });
 }
 
 fn rows_brought_back() {
-    let cases = [
-        (
-            Dialect::Postgres,
-            "update \"posts\" set \"deleted_at\" = $1, \"updated_at\" = $2 \
-             where \"posts\".\"votes\" > $3 and \"posts\".\"deleted_at\" is not null",
-        ),
-        (
-            Dialect::MySql,
-            "update `posts` set `deleted_at` = ?, `updated_at` = ? \
-             where `posts`.`votes` > ? and `posts`.`deleted_at` is not null",
-        ),
-    ];
-    for (dialect, text) in cases {
+    for dialect in DIALECTS {
         on_bench(dialect, |bench| async move {
             bench.fake.reply(changed(2));
             assert_eq!(popular().restore(&bench.database()).await.unwrap(), 2);
-            assert_eq!(bench.fake.texts(), [text]);
+            let due = "update `posts` set `deleted_at` = ?, `updated_at` = ? \
+                       where `posts`.`votes` > ? and `posts`.`deleted_at` is not null";
+            assert_eq!(bench.fake.texts(), [quote(dialect, due)]);
         });
     }
     on_bench(Dialect::Postgres, |bench| async move {
         bench.fake.reply(changed(1));
         Post::query().restore(&bench.database()).await.unwrap();
-        assert!(matches!(bound(&bench)[..], [PostgresParameter::Null, PostgresParameter::Timestamptz(_)]));
+        assert!(matches!(bound(&bench, 0)[..], [PostgresParameter::Null, PostgresParameter::Timestamptz(_)]));
     });
 }
 
 fn rows_removed_for_good() {
-    let cases = [
-        (
-            Dialect::Postgres,
-            [
-                "delete from \"posts\" where \"posts\".\"deleted_at\" is not null and \"posts\".\"deleted_at\" < $1",
-                "delete from \"posts\" where \"posts\".\"deleted_at\" is null",
-                "delete from \"posts\"",
-            ],
-        ),
-        (
-            Dialect::MySql,
-            [
-                "delete from `posts` where `posts`.`deleted_at` is not null and `posts`.`deleted_at` < ?",
-                "delete from `posts` where `posts`.`deleted_at` is null",
-                "delete from `posts`",
-            ],
-        ),
-    ];
-    for (dialect, texts) in cases {
+    for dialect in DIALECTS {
         on_bench(dialect, |bench| async move {
             let database = bench.database();
             for count in 1..4 {
@@ -265,7 +178,12 @@ fn rows_removed_for_good() {
             assert_eq!(old.delete_for_good(&database).await.unwrap(), 1);
             assert_eq!(Post::query().delete_for_good(&database).await.unwrap(), 2);
             assert_eq!(Post::query().with_deleted().delete_for_good(&database).await.unwrap(), 3);
-            assert_eq!(bench.fake.texts(), texts);
+            let due = [
+                "delete from `posts` where `posts`.`deleted_at` is not null and `posts`.`deleted_at` < ?",
+                "delete from `posts` where `posts`.`deleted_at` is null",
+                "delete from `posts`",
+            ];
+            assert_eq!(bench.fake.texts(), due.map(|text| quote(dialect, text)));
         });
     }
 }
@@ -304,7 +222,7 @@ fn rows_of_the_tenant() {
     on_bench(Dialect::Postgres, |bench| async move {
         bench.fake.reply(changed(1));
         Note::query().delete_for_good(&bench.database().with(Tenant { id: 7 })).await.unwrap();
-        assert!(bound(&bench) == [PostgresParameter::Int8(7)]);
+        assert!(bound(&bench, 0) == [PostgresParameter::Int8(7)]);
     });
 }
 
