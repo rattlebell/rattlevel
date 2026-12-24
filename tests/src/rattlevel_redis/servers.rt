@@ -13,18 +13,21 @@ use beasync::{join, Handle};
 use rattlebell__rattlevel_app::{
     Background, Cache, Counters, EndedSpan, Held, Limit, Locks, RateLimiter, SpanKind, Tracer, Value,
 };
+use rattlebell__rattlevel_auth::{Record, RecordId, RecordStore, UnixMillis};
 use rattlebell__rattlevel_http::{Error, Result};
 use rattlebell__rattlevel_redis::rattlebell__redis_async::commands::{blpop, exists, get, publish, rpush, set, Wait};
 use rattlebell__rattlevel_redis::rattlebell__redis_async::{
     Client, Command, Deadlines, FromReply, Request, Settings, SubscriberEvent,
 };
 use rattlebell__rattlevel_redis::{
-    beasync_sockets, redis_connector, ConnectionConfig, Redis, RedisConfig, RedisFault, RedisLocks, RedisStore,
+    beasync_sockets, redis_connector, ConnectionConfig, Redis, RedisConfig, RedisFault, RedisLocks, RedisRecords,
+    RedisStore,
 };
 
+use crate::stores::records::{holds_a_store, id, record, time};
 use crate::stores::{hold_cache_store, hold_lock_store};
 use crate::support::{
-    application, hour, replies_of, soon, until_async, with_background, with_spans, Output, Steps,
+    application, hour, replies_of, soon, until_async, with_background, with_runtime, with_spans, Output, Steps,
 };
 
 beasync_sockets!(Stream);
@@ -38,6 +41,8 @@ pub fn run() {
     with_server(late);
     with_server(beside_a_wait);
     with_server(two_applications);
+    with_server(many_records);
+    with_server(broken_records);
     with_server(throws_out_keys);
     with_server(users);
     with_server(database);
@@ -104,6 +109,10 @@ impl Bench {
         Locks::new(RedisLocks::open(redis.clone()).await.unwrap(), self.handle.clone())
     }
 
+    async fn records(&self, redis: &Redis) -> RedisRecords {
+        RedisRecords::open(redis.clone()).await.unwrap()
+    }
+
     /// Sends the words of the line to the server as one command.
     async fn send<T: FromReply>(&self, line: &str) -> T {
         let mut words = line.split(' ');
@@ -166,6 +175,16 @@ fn check_detail(error: &Error, unwanted: &[&str]) {
     }
 }
 
+/// A session of the user 7 that ends so many seconds after the time of the tests.
+fn session(number: u8, version: u64, ends_at: u64, data: &str) -> Record {
+    record(number, "session", Some("users:7"), version, time(ends_at), data.to_string())
+}
+
+async fn ids_of_user(records: &RedisRecords) -> Vec<RecordId> {
+    let listed = records.list("session".parse().unwrap(), "users:7".parse().unwrap()).await.unwrap();
+    listed.iter().map(Record::id).collect()
+}
+
 /// The promises that every store holds, each case behind a prefix of its own.
 fn shared_promises() {
     let (tracer, _) = take_tracer();
@@ -173,6 +192,7 @@ fn shared_promises() {
     let new_prefix = || format!("shared-{}:", count.fetch_add(1, Ordering::SeqCst));
     hold_cache_store(|handle| open_store(handle, tracer.clone(), new_prefix()));
     hold_lock_store(|handle| open_locks(handle, tracer.clone(), new_prefix()));
+    with_runtime(|handle| hold_records(handle, tracer, new_prefix()));
 }
 
 async fn open_store(handle: Handle, tracer: Tracer, prefix: String) -> RedisStore {
@@ -181,6 +201,15 @@ async fn open_store(handle: Handle, tracer: Tracer, prefix: String) -> RedisStor
 
 async fn open_locks(handle: Handle, tracer: Tracer, prefix: String) -> RedisLocks {
     RedisLocks::open(Redis::open(&handle, Connecting, &config(&prefix), tracer).await.unwrap()).await.unwrap()
+}
+
+/// Holds the store of the records to its trait, which leaves no key behind.
+async fn hold_records(handle: Handle, tracer: Tracer, prefix: String) {
+    let redis = Redis::open(&handle, Connecting, &config(&prefix), tracer).await.unwrap();
+    holds_a_store(RedisRecords::open(redis.clone()).await.unwrap()).await;
+    let pattern = redis.key("*");
+    let left: Vec<String> = redis.client().run(Request::new(Command::new("KEYS").arg(&pattern))).await.unwrap();
+    assert!(left.is_empty(), "{:?}", left);
 }
 
 async fn cut_between_calls(bench: Bench) {
@@ -223,11 +252,15 @@ async fn cut_during_a_call(bench: Bench) {
 
 /// A server without room for one more byte still reads, and an application over it goes on where it can.
 async fn full(bench: Bench) {
-    let cache = bench.cache(&bench.open(config("full:")).await);
+    let redis = bench.open(config("full:")).await;
+    let (cache, records) = (bench.cache(&redis), bench.records(&redis).await);
     let (counters, limiter) = (cache.counters("visits"), RateLimiter::new(cache.clone()));
     let limits = [Limit::new("login", 5, hour()).by("secret-client")];
     cache.put("kept", &1u8, hour()).await.unwrap();
     counters.add("k", 41, hour()).await.unwrap();
+    for (number, ends_at) in [(1, 5), (2, 6), (3, 7)] {
+        assert!(records.save(session(number, 1, ends_at, "kept")).await.unwrap());
+    }
 
     bench.send::<()>("CONFIG SET maxmemory 1").await;
     let refused = [
@@ -235,10 +268,18 @@ async fn full(bench: Bench) {
         counters.add("k", 4711, hour()).await.err(),
         counters.add("secret-key", 4711, hour()).await.err(),
         limiter.take(&limits).await.err(),
+        records.save(session(1, 2, 8, "secret-value")).await.err(),
+        records.save(session(4, 1, 8, "secret-value")).await.err(),
     ];
     for error in refused {
-        check_detail(&error.unwrap(), &["secret", "4711", "full:", "visits"]);
+        check_detail(&error.unwrap(), &["secret", "4711", "full:", "visits", "users"]);
     }
+    // A refused write changed nothing, and what makes room goes on.
+    assert_eq!(records.find(id(1)).await.unwrap(), Some(session(1, 1, 5, "kept")));
+    assert_eq!(ids_of_user(&records).await, [id(1), id(2), id(3)]);
+    assert!(records.remove(id(3), 1).await.unwrap());
+    assert_eq!(records.remove_ended(time(5)).await.unwrap(), 1);
+    assert_eq!(ids_of_user(&records).await, [id(2)]);
     assert_eq!(cache.get::<u8>("kept").await.unwrap(), Some(1));
     assert_eq!(number_of(&counters, "k").await, 41);
     let made = cache.get_or_make("secret-key", hour(), async { Ok("secret-value".to_string()) }).await;
@@ -250,6 +291,7 @@ async fn full(bench: Bench) {
     cache.put("kept", &2u8, hour()).await.unwrap();
     assert_eq!(*counters.add("k", 1, hour()).await.unwrap().value(), 42);
     assert!(!limiter.take(&limits).await.unwrap().is_exceeded());
+    assert!(records.save(session(2, 2, 8, "newer")).await.unwrap());
 }
 
 /// The server holds its answers back for longer than `soon` waits, so each `Err` comes by the deadline alone.
@@ -322,6 +364,7 @@ async fn keep_apart(bench: &Bench, prefix: &str, other_prefix: &str) {
     let applications = [bench.open(config(prefix)).await, bench.open(config(other_prefix)).await];
     let caches = applications.each_ref().map(|redis| bench.cache(redis));
     let locks = [bench.locks(&applications[0]).await, bench.locks(&applications[1]).await];
+    let records = [bench.records(&applications[0]).await, bench.records(&applications[1]).await];
     // The key of a value, had it no prefix.
     bench.admin.run(set(b"value:k", b"bare")).await.unwrap();
     for (number, (cache, locks)) in (1i64..).zip(caches.iter().zip(&locks)) {
@@ -330,6 +373,9 @@ async fn keep_apart(bench: &Bench, prefix: &str, other_prefix: &str) {
         assert_eq!(*cache.counters("visits").add("k", number, hour()).await.unwrap().value(), number);
         assert!(locks.take("report", hour()).await.unwrap().is_some());
     }
+    for (records, ends_at) in records.iter().zip([1, 2]) {
+        assert!(records.save(session(1, 1, ends_at, "")).await.unwrap());
+    }
     caches[0].clear().await.unwrap();
     assert_eq!(caches[0].get::<i64>("k").await.unwrap(), None);
     assert_eq!(caches[1].get::<i64>("k").await.unwrap(), Some(2));
@@ -337,24 +383,74 @@ async fn keep_apart(bench: &Bench, prefix: &str, other_prefix: &str) {
         assert_eq!(number_of(&cache.counters("visits"), "k").await, number);
         assert!(locks.take("report", hour()).await.unwrap().is_none());
     }
+    // The `clear` above left the records alone, and what one application removes stays with the other.
+    for (records, ends_at) in records.iter().zip([1, 2]) {
+        assert_eq!(records.find(id(1)).await.unwrap(), Some(session(1, 1, ends_at, "")));
+    }
+    assert_eq!(records[0].remove_ended(time(2)).await.unwrap(), 1);
+    assert_eq!((ids_of_user(&records[0]).await, ids_of_user(&records[1]).await), (vec![], vec![id(1)]));
     let bare: Option<String> = bench.admin.run(get(b"value:k")).await.unwrap();
     assert_eq!(bare.as_deref(), Some("bare"));
+}
+
+/// More records than one page of `list` and one step of `remove_ended` take, each there once and in its order.
+async fn many_records(bench: Bench) {
+    let records = bench.records(&bench.open(config("many:")).await).await;
+    let ids: Vec<RecordId> = (0..1_050u32).map(|number| format!("{:064x}", number).parse().unwrap()).collect();
+    let (kind, owner) = ("session".parse().unwrap(), "users:7".parse().unwrap());
+    for id in &ids {
+        // The last one has the last end there is, which is no exact score.
+        let ends_at = if Some(id) == ids.last() { UnixMillis::new(u64::MAX) } else { time(1) };
+        let record = Record::new(*id, "session".parse().unwrap(), "users:7".parse().ok(), 1, ends_at, String::new());
+        assert!(records.save(record).await.unwrap());
+    }
+    let listed = records.list(kind, owner).await.unwrap();
+    assert_eq!(listed.iter().map(Record::id).collect::<Vec<RecordId>>(), ids);
+    assert_eq!(listed.last().unwrap().ends_at(), UnixMillis::new(u64::MAX));
+    // A page that is full may be the last one.
+    for id in &ids[1_000..1_049] {
+        assert!(records.remove(*id, 1).await.unwrap());
+    }
+    assert_eq!(records.remove_ended(time(1)).await.unwrap(), 1_000);
+    assert_eq!(ids_of_user(&records).await, ids[1_049..]);
+}
+
+/// A record that is gone or that another program wrote over costs an `Err` at most, which shows nothing of it.
+async fn broken_records(bench: Bench) {
+    let records = bench.records(&bench.open(config("broken:")).await).await;
+    for number in [1, 2] {
+        assert!(records.save(session(number, 1, 1, "secret")).await.unwrap());
+    }
+    assert_eq!(bench.send::<u64>(&format!("DEL broken:record:{}", id(1))).await, 1);
+    assert_eq!(ids_of_user(&records).await, [id(2)]);
+    bench.send::<u64>(&format!("HSET broken:record:{} version secret", id(2))).await;
+    check_detail(&records.find(id(2)).await.unwrap_err(), &["secret", "users"]);
+    bench.send::<u64>(&format!("HDEL broken:record:{} version", id(2))).await;
+    check_detail(&records.find(id(2)).await.unwrap_err(), &["secret", "users"]);
+    // Both are over by now, so nothing of them stays.
+    assert_eq!(records.remove_ended(time(1)).await.unwrap(), 2);
+    assert!(ids_of_user(&records).await.is_empty());
 }
 
 async fn throws_out_keys(bench: Bench) {
     let redis = bench.open(config("evicts:")).await;
     bench.send::<()>("CONFIG SET maxmemory-policy allkeys-lru").await;
-    let fault = RedisLocks::open(redis.clone()).await.err().unwrap();
-    let text = fault.to_string();
-    assert!(text.contains("`default`") && text.contains("allkeys-lru"), "{}", text);
-    match fault {
-        RedisFault::Evicts { name, policy } => assert_eq!((&*name, &*policy), ("default", "allkeys-lru")),
-        _ => panic!("another fault: {}", text),
+    let faults =
+        [RedisLocks::open(redis.clone()).await.err().unwrap(), RedisRecords::open(redis.clone()).await.err().unwrap()];
+    for fault in faults {
+        let text = fault.to_string();
+        assert!(text.contains("`default`") && text.contains("allkeys-lru"), "{}", text);
+        match fault {
+            RedisFault::Evicts { name, policy } => assert_eq!((&*name, &*policy), ("default", "allkeys-lru")),
+            _ => panic!("another fault: {}", text),
+        }
     }
     let unchecked = Locks::new(RedisLocks::unchecked(redis.clone()), bench.handle.clone());
     assert!(unchecked.take("report", hour()).await.unwrap().is_some());
+    assert!(RedisRecords::unchecked(redis.clone()).save(session(1, 1, 1, "")).await.unwrap());
     bench.send::<()>("CONFIG SET maxmemory-policy noeviction").await;
-    assert!(RedisLocks::open(redis).await.is_ok());
+    assert!(RedisLocks::open(redis.clone()).await.is_ok());
+    assert!(RedisRecords::open(redis).await.is_ok());
 }
 
 /// A user without the right to `INFO`, and one whom the server does not know.
@@ -408,6 +504,7 @@ async fn spans(bench: Bench) {
     let further = ConnectionConfig::new(settings()).with_prefix("secret-locks:");
     let redis = bench.open(config("secret-cache:").with("further", further)).await;
     let (cache, locks) = (bench.cache(&redis), bench.locks(&redis.connection("further").unwrap()).await);
+    let records = bench.records(&redis).await;
     bench.spans.lock().unwrap().clear();
 
     for is_cleared in [false, true] {
@@ -432,6 +529,17 @@ async fn spans(bench: Bench) {
     check_spans(&bench, "further", &["EVALSHA extend"]);
     assert!(lock.release().await.unwrap());
     check_spans(&bench, "further", &["EVALSHA unlock"]);
+
+    assert!(records.save(session(1, 1, 1, "secret-value")).await.unwrap());
+    check_spans(&bench, "default", &["EVALSHA save"]);
+    assert_eq!(ids_of_user(&records).await, [id(1)]);
+    check_spans(&bench, "default", &["EVALSHA list"]);
+    assert!(records.find(id(1)).await.unwrap().is_some());
+    check_spans(&bench, "default", &["HGETALL"]);
+    assert!(records.remove(id(1), 1).await.unwrap());
+    check_spans(&bench, "default", &["EVALSHA remove"]);
+    records.remove_ended(time(1)).await.unwrap();
+    check_spans(&bench, "default", &["EVALSHA remove_ended"]);
 }
 
 async fn closed(bench: Bench) {
