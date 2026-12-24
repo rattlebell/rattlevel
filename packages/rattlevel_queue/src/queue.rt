@@ -3,29 +3,26 @@
 //! The queues of an application: where their jobs go, and what became of those that failed.
 
 use std::collections::BTreeSet;
-use std::future::ready;
 use std::sync::Arc;
 
-use beasync::sync::oneshot::{channel, Sender};
-use beasync::{race, Either};
 use rattlebell__datetime::DateTime;
 use rattlebell__rattlevel_database::{ConnectionName, ConnectionNames, Connections, Database};
-use rattlebell__rattlevel_http::{Error, Faults, Result};
+use rattlebell__rattlevel_http::{add_once, Boxed, Error, Faults, Result};
 
 use crate::batch::Batch;
 use crate::clock::{Clock, TestClock};
+use crate::commit::after_commit;
 use crate::dispatch::{Bounds, Dispatch, Dispatched};
 use crate::fault::QueueFault;
 use crate::follow::FollowerLists;
 use crate::id::{BatchId, JobId};
 use crate::names::{check_stored_names, DefaultQueue, QueueName, QueueNames};
+use crate::pages::Walk;
+use crate::sizes::to_len;
 use crate::store::{BatchState, FailedJob, Push, Pushed, QueueStore, Woken};
 
 /// A mebibyte.
 const MAX_PAYLOAD_BYTES: u32 = 1_048_576;
-
-/// How many failed jobs a walk over them asks the store for at a time.
-const MAX_PAGE: u32 = 100;
 
 /// The stores of an application, the names of its queues, and what a job may weigh. `Queue::open` takes it.
 ///
@@ -129,9 +126,7 @@ impl Queue {
     #[unconfined]
     pub fn open(mut settings: QueueSettings) -> Result<Queue, Faults<QueueFault>> {
         settings.check()?;
-        if !settings.names.contains(&DefaultQueue::TEXT) {
-            settings.names.push(DefaultQueue::TEXT);
-        }
+        add_once(&mut settings.names, DefaultQueue::TEXT);
         let store = settings.stores.default().clone();
         Ok(Queue { shared: Arc::new(settings), store, database: None })
     }
@@ -283,8 +278,7 @@ impl Queue {
     }
 
     fn bounds(&self) -> Bounds<'_> {
-        let max_payload = usize::try_from(self.shared.max_payload).unwrap_or(usize::MAX);
-        Bounds { queues: &self.shared.names, max_payload }
+        Bounds { queues: &self.shared.names, max_payload: to_len(self.shared.max_payload) }
     }
 
     /// Hands the push to the store, in the transaction of `with` or behind it, and tells what became of each job.
@@ -302,12 +296,9 @@ impl Queue {
         if let Some(store) = self.store.within(database) {
             return tell(&ids, &store.push(&push, now).await?);
         }
-        let (sender, receiver) = channel();
-        database.after_commit(push_later(self.store.clone(), push, now, sender)).await?;
-        // Outside of a transaction it is over by now.
-        match race(receiver, ready(())).await {
-            Either::First(pushed) => tell(&ids, &pushed.map_err(|_| no_answer())??),
-            Either::Second(()) => Ok(ids.into_iter().map(Dispatched::AfterCommit).collect()),
+        match after_commit(database, push_later(self.store.clone(), push, now)).await? {
+            Some(pushed) => tell(&ids, &pushed),
+            None => Ok(ids.into_iter().map(Dispatched::AfterCommit).collect()),
         }
     }
 
@@ -341,8 +332,8 @@ impl Queue {
     /// may run again already.
     #[unconfined]
     pub async fn retry_all(&self) -> Result<u64> {
-        let (mut count, mut pages) = (0u64, self.failed_pages());
-        while let Some(page) = pages.next(MAX_PAGE).await? {
+        let (mut count, mut walk) = (0u64, Walk::over_all());
+        while let Some(page) = self.next_failed(&mut walk).await? {
             let ids: Vec<JobId> = page.iter().map(|job| job.id).collect();
             count = count.saturating_add(self.retry(&ids).await?);
         }
@@ -353,8 +344,8 @@ impl Queue {
     /// so after an `Err` some may be gone already.
     #[unconfined]
     pub async fn forget_all(&self, before: Option<DateTime>) -> Result<u64> {
-        let (mut count, mut pages) = (0u64, self.failed_pages());
-        while let Some(page) = pages.next(MAX_PAGE).await? {
+        let (mut count, mut walk) = (0u64, Walk::over_all());
+        while let Some(page) = self.next_failed(&mut walk).await? {
             let is_old = |job: &&FailedJob| before.is_none_or(|before| job.failed_at < before);
             let ids: Vec<JobId> = page.iter().filter(is_old).map(|job| job.id).collect();
             count = count.saturating_add(self.forget(&ids).await?);
@@ -362,9 +353,16 @@ impl Queue {
         Ok(count)
     }
 
+    /// The next page of a walk over the failed jobs, or `None` where that is over. One that fails again meanwhile
+    /// stands in no later page.
     #[unconfined]
-    pub(crate) fn failed_pages(&self) -> FailedPages {
-        FailedPages { queue: self.clone(), last: None }
+    pub(crate) async fn next_failed(&self, walk: &mut Walk) -> Result<Option<Vec<FailedJob>>> {
+        let Some((before, limit)) = walk.next() else {
+            return Ok(None);
+        };
+        let page = self.failed(before, limit).await?;
+        walk.pass(page.last().map(|job| job.id), page.len());
+        Ok((!page.is_empty()).then_some(page))
     }
 
     /// Where it reads and changes jobs that are there already: in the transaction of `with`, where the store can.
@@ -394,40 +392,10 @@ impl Queue {
     }
 }
 
-/// The failed jobs of a queue page by page, each once. One that fails again meanwhile stands in no later page, so a
-/// walk comes to its end.
-pub(crate) struct FailedPages {
-    queue: Queue,
-    /// The last one of the page before.
-    last: Option<JobId>,
-}
-
-impl FailedPages {
-    /// The next page, of so many at most and of no more than `MAX_PAGE`, or `None` behind the last one and for a limit
-    /// of 0.
-    #[unconfined]
-    pub async fn next(&mut self, limit: u32) -> Result<Option<Vec<FailedJob>>> {
-        let page = self.queue.failed(self.last, limit.min(MAX_PAGE)).await?;
-        let Some(last) = page.last() else {
-            return Ok(None);
-        };
-        self.last = Some(last.id);
-        Ok(Some(page))
-    }
-}
-
-/// Pushes the jobs and tells whoever still waits. Where nobody does, the error goes to who runs this, which logs it.
+/// The push as work for behind a commit.
 #[unconfined]
-async fn push_later(
-    store: Arc<dyn QueueStore>,
-    push: Push,
-    now: DateTime,
-    sender: Sender<Result<Vec<Pushed>>>,
-) -> Result<()> {
-    match sender.send(store.push(&push, now).await) {
-        Ok(()) => Ok(()),
-        Err(unheard) => unheard.map(|_| ()),
-    }
+fn push_later(store: Arc<dyn QueueStore>, push: Push, now: DateTime) -> Boxed<Result<Vec<Pushed>>> {
+    Box::pin(async move { store.push(&push, now).await })
 }
 
 /// The ids of the jobs, and of those that follow them or the batch.
