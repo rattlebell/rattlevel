@@ -9,14 +9,14 @@ use std::sync::Arc;
 use beasync::sync::oneshot::{channel, Sender};
 use beasync::{race, Either};
 use rattlebell__datetime::DateTime;
-use rattlebell__rattlevel_database::{ConnectionName, ConnectionNames, Database, DefaultConnection};
-use rattlebell__rattlevel_http::{check_names, Error, Faults, Result};
+use rattlebell__rattlevel_database::{ConnectionName, ConnectionNames, Connections, Database};
+use rattlebell__rattlevel_http::{Error, Faults, Result};
 
 use crate::clock::{Clock, TestClock};
 use crate::dispatch::{Dispatch, Dispatched};
-use crate::fault::{check_stored_names, QueueFault};
+use crate::fault::QueueFault;
 use crate::id::JobId;
-use crate::names::{DefaultQueue, QueueName, QueueNames};
+use crate::names::{check_stored_names, DefaultQueue, QueueName, QueueNames};
 use crate::store::{FailedJob, NewJob, Pushed, QueueStore};
 
 /// A mebibyte.
@@ -34,11 +34,7 @@ const MAX_PAGE: u32 = 100;
 ///     .connection(Reports, DatabaseQueue::new(reports).on(Reports));
 /// ```
 pub struct QueueSettings {
-    /// That of the name `DefaultConnection`.
-    default: Arc<dyn QueueStore>,
-    others: Vec<(&'static str, Arc<dyn QueueStore>)>,
-    /// The names that `others` have to have.
-    connections: Vec<&'static str>,
+    stores: Connections<Arc<dyn QueueStore>>,
     names: Vec<&'static str>,
     max_payload: u32,
     clock: Clock,
@@ -50,9 +46,7 @@ impl QueueSettings {
     #[unconfined]
     pub fn new(store: impl QueueStore) -> QueueSettings {
         QueueSettings {
-            default: Arc::new(store),
-            others: Vec::new(),
-            connections: Vec::new(),
+            stores: Connections::new(Arc::new(store)),
             names: Vec::new(),
             max_payload: MAX_PAYLOAD_BYTES,
             clock: Clock::Machine,
@@ -62,14 +56,14 @@ impl QueueSettings {
     /// Adds a store under the name of a connection.
     #[unconfined]
     pub fn connection<N: ConnectionName>(mut self, _name: N, store: impl QueueStore) -> QueueSettings {
-        self.others.push((N::TEXT, Arc::new(store)));
+        self.stores.add::<N>(Arc::new(store));
         self
     }
 
     /// Declares the names of `N`, which `connection_names!` of rattlevel_database wrote. Each has to have a store, and
     /// a store can take no other.
     pub fn connection_names<N: ConnectionNames>(mut self) -> QueueSettings {
-        self.connections.extend(N::all());
+        self.stores.declare::<N>();
         self
     }
 
@@ -94,11 +88,8 @@ impl QueueSettings {
 
     /// Every fault that a start can see.
     fn check(&self) -> Result<(), Faults<QueueFault>> {
-        let default = [DefaultConnection::TEXT];
-        let declared: Vec<&str> = default.into_iter().chain(self.connections.iter().copied()).collect();
-        let taken: Vec<&str> = default.into_iter().chain(self.others.iter().map(|(name, _)| *name)).collect();
-        let connections = check_names("connection", Some(&declared), &taken).into_iter().map(QueueFault::Name);
-        let mut faults: Vec<QueueFault> = connections.chain(check_stored_names("queue", &self.names)).collect();
+        let names = self.stores.check().into_iter().chain(check_stored_names("queue", &self.names));
+        let mut faults: Vec<QueueFault> = names.map(QueueFault::Name).collect();
         if self.max_payload == 0 {
             faults.push(QueueFault::NoPayload);
         }
@@ -130,7 +121,7 @@ pub struct Queue {
 }
 
 struct Shared {
-    stores: Vec<(&'static str, Arc<dyn QueueStore>)>,
+    stores: Connections<Arc<dyn QueueStore>>,
     names: Vec<&'static str>,
     max_payload: u32,
     clock: Clock,
@@ -141,12 +132,11 @@ impl Queue {
     #[unconfined]
     pub fn open(settings: QueueSettings) -> Result<Queue, Faults<QueueFault>> {
         settings.check()?;
-        let QueueSettings { default: store, others, mut names, max_payload, clock, .. } = settings;
+        let QueueSettings { stores, mut names, max_payload, clock } = settings;
         if !names.contains(&DefaultQueue::TEXT) {
             names.push(DefaultQueue::TEXT);
         }
-        let mut stores = vec![(DefaultConnection::TEXT, store.clone())];
-        stores.extend(others);
+        let store = stores.default().clone();
         Ok(Queue { shared: Arc::new(Shared { stores, names, max_payload, clock }), store, database: None })
     }
 
@@ -160,10 +150,7 @@ impl Queue {
     #[unconfined]
     pub(crate) fn on_connection(&self, name: &str) -> Result<Queue> {
         let stores = &self.shared.stores;
-        let Some((_, store)) = stores.iter().find(|(own, _)| *own == name) else {
-            let declared: Vec<&str> = stores.iter().map(|(own, _)| *own).collect();
-            return Err(undeclared("connection", name, &declared));
-        };
+        let store = stores.find(name).ok_or_else(|| undeclared("connection", name, &stores.names()))?;
         Ok(Queue { store: store.clone(), ..self.clone() })
     }
 
