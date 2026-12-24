@@ -213,7 +213,8 @@ A prop that every page needs comes from `InertiaAppBuilder::share`, or from a mi
 middleware that holds a value reaches the page of an error too, after a page that failed; one that a future loads
 reaches the first page alone. The component gets `errors` as a prop on every page, and the flash data beside the props.
 A prop that fails to load answers the request in place of the page. A partial reload alone goes without one that is
-`rescued`, and leaves a warning in the log.
+`rescued`, and leaves a warning in the log: with the text of an error of the program, a 5xx, and with the status alone
+for one of a client, whose text can hold what that client sent.
 
 ### Errors, history, and rendering on the server
 
