@@ -123,7 +123,7 @@ prefix `__Host-`. A browser takes `http://localhost` for secure too; for another
   the server did not give is not taken.
 - **Nothing is written before the response is made**, and then everything at once, also where the response is an error.
   A handler that hands its `Session` to a task gets `SessionFault::Closed` from a change after that.
-- **No shared cache keeps the page of a visitor.** A response that sets the cookie, or says nothing of caches, gets
+- **No shared cache keeps the page of a visitor.** A response that sets any cookie, or says nothing of caches, gets
   `cache-control: private, no-cache`.
 
 ### Two requests at once
@@ -138,6 +138,9 @@ request learns that another one wrote first. Its changes then run again on what 
 - A session that ended or got a new id in the meantime takes no change any more, and the log warns.
 - After eight tries the request gets a 503.
 
+A session that gets a new id is written under it before the record of the old one goes. So where the store fails in
+between, the visitor still has the old one.
+
 ### Two kinds of visitors
 
 Customers and staff take one `Sessions` each, on a group of routes of their own and under two names of the cookie:
@@ -148,7 +151,7 @@ Customers and staff take one `Sessions` each, on a group of routes of their own 
 `Records` is the one place where the server keeps what a secret of a client opens. The sessions stand there today, and
 the tokens and the sign ins that come next will too, so an application needs one table for all of them.
 `Records::in_memory()` is for a program that runs as one process and may forget them: it holds at most 64 MiB, and where
-that is full, guests lose their session before anyone who is signed in.
+that is full, guests lose their session for a new one, and nobody who is signed in does.
 
 Any other place is a `RecordStore`, a trait with five async functions:
 
@@ -158,7 +161,7 @@ Any other place is a `RecordStore`, a trait with five async functions:
 | `kind`    | what it is for, such as `session`, at most 32 bytes of ASCII                 |
 | `owner`   | whose it is, such as `users:7`, at most 255 bytes, or nobody's               |
 | `version` | 1 for a new one, and one more with each write, a number of 64 bits           |
-| `ends_at` | the end, in whole milliseconds                                               |
+| `ends_at` | the end, a `UnixMillis`: the milliseconds since 1970, a number of 64 bits    |
 | `data`    | a text of JSON, at most a little more than 64 KiB                            |
 
 In a table the `id` is the primary key, `list` asks for an index over the owner and the kind, and `remove_ended` for one
@@ -181,7 +184,8 @@ what the browser says of the page:
 
 `Csrf::trust` names an origin that may send too, and `Csrf::except` a path that no browser calls, such as a webhook.
 `Csrf::with_cookie` gives an old browser the token in the cookie `XSRF-TOKEN`, which Inertia and axios send back. A
-request with a bearer token passes, since no browser adds one by itself.
+request with a bearer token passes, since no browser adds one by itself, and gets no such cookie, as one to an excepted
+path does not.
 
 `GET`, `HEAD`, `OPTIONS`, and `TRACE` pass always, so a handler of them changes nothing. Behind a proxy name it by
 `TrustedProxies` of `rattlevel_http`, and name your hosts by `TrustedHosts`, since step 2 rests on both.
@@ -201,6 +205,9 @@ match passwords.verify(&password, &hash).await? {
 
 - The hash is Argon2id with 19 MiB and 2 passes, as OWASP recommends. `Passwords::with_params` raises both. A hash from
   before stays good and says `Outdated`, so that the application stores a new one at the next sign in.
+- A stored hash may ask for 128 MiB and 10 passes at most, or for what the service itself uses, so that nobody who can
+  write one takes the machine down. One above that is an error and not a wrong password. Whoever lowers the parameters
+  from above that admits the older hashes by `Passwords::with_limits`.
 - Hashing takes tens of milliseconds by its design. It runs beside the threads that serve, as many at once as the
   machine has processors. A hundred more wait, and whoever comes past that gets a 503.
 - `verify_unknown` takes the time of a check where there is no hash. Call it for a name that nobody has, or the time of
@@ -214,9 +221,9 @@ match passwords.verify(&password, &hash).await? {
   taking something for valid.
 - A `ProtectedCookie` is good for whoever has it until its end, any number of times. What must end earlier belongs into
   a session.
-- `AppKey`, `AppKeys`, `CsrfToken`, `Decrypted`, `ProtectedCookie`, `Passwords`, `Records`, and `Session` hold secrets
-  or shared state, so they have neither a `Debug` nor a comparison. The `Debug` of a `Record` leaves out its owner and
-  its data.
+- `AppKey`, `AppKeys`, `CsrfToken`, `Decrypted`, `MemoryRecords`, `Passwords`, `ProtectedCookie`, `Records`, and
+  `Session` hold secrets or shared state, so they have neither a `Debug` nor a comparison. The `Debug` of a `Record`
+  leaves out its owner and its data.
 
 ## Not here
 
