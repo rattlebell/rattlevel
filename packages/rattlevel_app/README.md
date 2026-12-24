@@ -569,12 +569,15 @@ function promises. These bind all of it:
 
 A `Relay` carries texts from one process of an application to all of them, such as an event for the pages whose
 connections another process holds. `MemoryRelay` is the one for a single process: what it publishes, it receives, and
-`other_end` stands for another process in a test. One between processes, such as over the publish and subscribe of
-Redis, is a package of its own, which implements `publish` and `receive`. The docs of the trait hold what each promises.
-These bind both:
+`other_end` stands for another process in a test. `RedisRelay` of [`rattlevel_redis`][rattlevel_redis] is the one
+between processes, over the publish and subscribe of Redis. One over something else is a package of its own, which
+implements `publish` and `receive`. The docs of the trait hold what each promises. These bind all of them:
 
 - **A relay carries what may be missed.** A text arrives at most once, those of one publisher in their order, and one
   that is published while a process does not listen never reaches it. What must arrive belongs into a queue.
+- **What waits for its reader is bounded**, by `MemoryRelay::MAX_BYTES`, 16 MiB, and by `MemoryRelay::MAX_TEXTS`,
+  262,144. `RedisRelay` holds to the same two. Past them a `MemoryRelay` refuses the text with an `Err` of `publish`,
+  while `RedisRelay`, whose publisher cannot know what waits elsewhere, loses it and says so by an `Err` of `receive`.
 - The rest is that of a store: a relay keeps applications apart that share a server, and no error of it holds a text.
 
 ## Another try
@@ -664,4 +667,5 @@ Apache License 2.0, see [LICENSE](LICENSE).
 
 [net_async]: https://rattlebell.com/packages/rattlebell__net_async
 [rattlevel_http]: https://rattlebell.com/packages/rattlebell__rattlevel_http
+[rattlevel_redis]: https://rattlebell.com/packages/rattlebell__rattlevel_redis
 [hello]: https://github.com/rattlebell/rattlevel/tree/main/examples/hello

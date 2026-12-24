@@ -271,15 +271,42 @@ An id of a connection has 128 random bits, so it is longer than those of Pusher,
 ## Several processes
 
 A page is connected to one process, and an event can happen in another. So each message goes over a `Relay` of
-[`rattlevel_app`][rattlevel_app], and every process hands to its own pages what the relay brings:
+[`rattlevel_app`][rattlevel_app], and every process hands to its own pages what the relay brings. `RedisRelay` of
+[`rattlevel_redis`][rattlevel_redis] is one between processes:
 
 ```rust
-SocketServer::new(&config.broadcast, &channels, &config.pages).relay(relay)
+async fn open_relay(redis: Redis) -> Result<RedisRelay> {
+    Ok(RedisRelay::open(redis).await?)
+}
+
+async fn open_sockets(
+    config: AppConfig,
+    channels: Channels,
+    relay: RedisRelay,
+    handle: Handle,
+    background: Background,
+    stopping: Stopping,
+    log: Log,
+) -> Result<Sockets> {
+    let server = SocketServer::new(&config.broadcast, &channels, &config.pages).relay(relay);
+    server.run_with((handle, background, stopping, log)).await
+}
+
+let services = Services::new()
+    .value(config)
+    .value(channels)
+    .single(open_redis)
+    .single(open_relay)
+    .single(open_sockets)
+    .single(open_broadcaster);
 ```
 
+The relay is itself a service, so a factory of the application builds the server over it. `run_with` is that of
+`AsyncFunction` of `rattlevel_http`, by which a `SocketServer` that is listed alone is a factory too. `open_redis`
+stands in the README of `rattlevel_redis`.
+
 - **`MemoryRelay` is the default, for one process.** One between processes implements the trait `Relay` alone, `publish`
-  and `receive` over texts, and nothing of this package has to be known there. Publish and subscribe of
-  `rattlevel_redis` is meant for it, and its README says why that package has no `Relay` yet.
+  and `receive` over texts, and nothing of this package has to be known there.
 - A command of the application is a process of its own. What it broadcasts reaches the pages by a relay between
   processes or by a server beside the application, and by a `MemoryRelay` nobody.
 - **A presence channel knows the pages of its own process alone.** Two processes would each tell their own members.
@@ -418,3 +445,4 @@ protocol as a page does: it connects, subscribes with the proof of the endpoint,
 Apache License 2.0, see [LICENSE](LICENSE).
 
 [rattlevel_app]: https://rattlebell.com/packages/rattlebell__rattlevel_app
+[rattlevel_redis]: https://rattlebell.com/packages/rattlebell__rattlevel_redis
