@@ -276,9 +276,10 @@ and no `Csrf` does start, so put it there yourself: nothing else asks where a fo
 - **`remember`** lets a browser come back after its session has ended, for 30 days from the call and from each time that
   it comes back. Its cookie holds a token that changes as it is used, at most once a minute. A token that comes back
   more than a minute after its change was copied: the user is signed out everywhere, and the log warns. That also
-  happens to a browser which never got the answer with the new token and comes back later than that. A request that
-  offers to speak another protocol, as a WebSocket begins, changes no token. A browser that comes back has proven
-  nothing yet, so `confirmed_or_to` asks it for the password.
+  happens to a browser which never got the answer with the new token and comes back later than that. A browser that
+  comes back has proven nothing yet, so `confirmed_or_to` asks it for the password. A request that offers to speak
+  another protocol, as a WebSocket begins, has the user for itself alone: it leaves the session as it is, and changes
+  the token only where the answer is no 101.
 - What an action does shows in `SignedIn` and `Identity` from the next request on.
 
 Two kinds of users, such as customers and staff, are two types with `Account`, each with its `Users`, a `Guard`, and
