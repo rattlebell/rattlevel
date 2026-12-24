@@ -266,8 +266,8 @@ SocketServer::new(&config.broadcast, &channels, &config.pages).relay(relay)
 ```
 
 - **`MemoryRelay` is the default, for one process.** One between processes implements the trait `Relay` alone, `publish`
-  and `receive` over texts, and is a package of its own: publish and subscribe of `rattlevel_redis` is meant for it.
-  Nothing of this package has to be known there.
+  and `receive` over texts, and nothing of this package has to be known there. Publish and subscribe of
+  `rattlevel_redis` is meant for it, and its README says why that package has no `Relay` yet.
 - A command of the application is a process of its own. What it broadcasts reaches the pages by a relay between
   processes or by a server beside the application, and by a `MemoryRelay` nobody.
 - **A presence channel knows the pages of its own process alone.** Two processes would each tell their own members.
@@ -319,11 +319,21 @@ it: **a broadcast tells who is there now, and keeps nothing.**
 ## A queue, and the end of a transaction
 
 The two halves of `send` are the seam for both. `Broadcaster::compose(&event)` gives the checked `Message`, or `None`
-where the event is not due, and `deliver(&message)` sends it. A `Message` serializes, and reading it back checks it
-again. So a job of `rattlevel_queue` carries it, and `rattlevel_database` keeps it until the transaction commits, once
-these packages are there. Until then an application fires its event after the commit.
+where the event is not due, and `deliver(&message)` sends it.
 
-`deliver` gives the bare `BroadcastError`, so a job puts the `Retry` into the extensions of its own error:
+**After a commit**, by `after_commit` of `rattlevel_database`, which drops the message where the transaction is rolled
+back. A message that does not hold still ends the transaction, since it is composed within:
+
+```rust
+if let Some(message) = Broadcaster::compose(&OrderPaid { order, buyer, page: None })? {
+    let broadcaster = broadcaster.clone();
+    database.after_commit(async move { Ok(broadcaster.deliver(&message).await?) }).await?;
+}
+```
+
+**By a queue**: a `Message` serializes, and reading it back checks it again. So a job of `rattlevel_queue` carries it,
+once that package is there. `deliver` gives the bare `BroadcastError`, so a job puts the `Retry` into the extensions of
+its own error:
 
 ```rust
 broadcaster.deliver(&message).await.map_err(|error| error.retry().into_error(&error.to_string(), error))?;
@@ -387,7 +397,7 @@ protocol as a page does: it connects, subscribes with the proof of the endpoint,
 
 - No presence across processes, see above.
 - No encrypted and no cache channels, no sign-in of a user, no webhooks, and no transport over HTTP.
-- No queue and no wait for a commit, which come with `rattlevel_queue` and `rattlevel_database` over the seam above.
+- No queue, which comes with `rattlevel_queue` over the seam above.
 - No client for browsers: `pusher-js` and `laravel-echo` are published and maintained.
 - No way to close the connection of a user from the server, and no end of a signature.
 
