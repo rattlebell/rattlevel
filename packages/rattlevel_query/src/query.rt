@@ -4,8 +4,8 @@ use crate::dialect::Dialect;
 use crate::error::BuildError;
 use crate::expression::{count_rows, value, Expr, ExprList, Operand, OrderList, SelectList};
 use crate::tree::{
-    CommonTable, Distinct, Join, JoinKind, LockStrength, LockWait, Node, Origin, Query, RowLock, SetOperator, Source,
-    SubQuery, Tree,
+    CommonTable, Distinct, Join, JoinKind, LockStrength, LockWait, Node, Order, Origin, Query, RowLock, SetOperator,
+    Source, SubQuery, Tree,
 };
 use crate::writer::Statement;
 
@@ -24,7 +24,7 @@ pub use source::{source, IntoSource};
 pub use truncate::Truncate;
 pub use update::Update;
 
-/// The name of a query whose rows an aggregate reads as a table.
+/// The name of a query whose rows an aggregate reads as a table, where `Query::known_as` has none.
 const AGGREGATED_NAME: &str = "aggregated";
 
 /// A query of `source`: a table by its name, a `Table`, or a `Source`.
@@ -38,7 +38,10 @@ pub fn select(columns: impl SelectList) -> Query {
 }
 
 /// Whether `query` answers a row.
-pub fn exists(query: Query) -> Expr<bool> {
+pub fn exists(mut query: Query) -> Expr<bool> {
+    if query.has_groups() {
+        query.answer_least();
+    }
     Expr::of(Node::Exists(SubQuery::new(query)))
 }
 
@@ -102,6 +105,11 @@ impl Query {
     }
 
     /// Answers the groups alone for which `condition` holds.
+    ///
+    /// MySQL and MariaDB know a column that is no key of the groups there only where the query answers it. `count` and
+    /// `exists` see to that for a column by its name. Select one that stands in raw SQL, such as `sql!("votes > 5")`,
+    /// or beside a group of raw SQL. The column within a key that is an expression, such as `lower(name)`, they know in
+    /// no such condition: one on that key belongs into `filter`.
     pub fn having(mut self, condition: impl Operand<bool>) -> Query {
         push_condition(&mut self.group_filters, condition);
         self
@@ -125,6 +133,18 @@ impl Query {
         self
     }
 
+    /// Takes the orders out and leaves none behind, for who wraps the query and orders the rows around it, as a window
+    /// that numbers them does.
+    pub fn take_orders(&mut self) -> Vec<Order> {
+        std::mem::take(&mut self.orders)
+    }
+
+    /// Takes the limit out and leaves none behind, for who wraps the query and limits the rows around it. The offset
+    /// stays.
+    pub fn take_limit(&mut self) -> Option<u64> {
+        self.limit.take()
+    }
+
     /// Locks the rows it reads. SQLite has no lock of a row.
     pub fn lock(mut self, lock: RowLock) -> Query {
         self.lock = Some(lock);
@@ -143,6 +163,17 @@ impl Query {
     }
 
     /// The rows of both queries, equal ones once.
+    ///
+    /// A clause that follows, but an order and a limit, reads the union as a table. The name of that table is the one
+    /// under which the columns of the first query are known: the alias of its source, or the name of its table without
+    /// the schema. So `Users::id()` still names a column there, and so does one named with the schema of that table:
+    /// `log.entries.number` is written as `entries.number`, unless the query, or a query or a change around it, also
+    /// reads `log.entries` itself or raw SQL without an alias, where the name stands as it is. Behind the `returning`
+    /// of a change of `log.entries` it is an `Err` on SQLite, which knows the changed row by `entries` alone.
+    ///
+    /// The columns of a table the first query joins are reached under that name too, and an expression by its alias
+    /// alone. Joining a table of that same name needs an alias. The name of a union that starts with raw SQL is
+    /// `combined`. All of this holds for the other set operators too.
     pub fn union(self, other: Query) -> Query {
         self.combine(SetOperator::Union, other)
     }
@@ -172,24 +203,26 @@ impl Query {
         Source {
             origin: Origin::Query { query: SubQuery::new(self), is_lateral: false },
             alias: Some(alias.into()),
-            columns: Vec::new(),
+            ..Source::default()
         }
     }
 
     /// The query of how many rows this one answers, as the column `count`.
     pub fn count(mut self) -> Query {
-        // Every column of a join may have two of one name, which no table has, and nobody reads them here.
-        let decides_by_columns = !matches!(self.distinct, Distinct::None) || self.is_plain_compound();
-        if self.columns.is_empty() && !decides_by_columns {
-            self.columns.push(value(1).alias("one"));
-        }
+        self.answer_least();
         self.aggregate(count_rows().alias("count"))
     }
 
     /// The query of `aggregates` over the rows of this one, in place of its columns.
     ///
     /// A query with groups, an aggregate, `distinct`, a limit, or a union is read as a table, so the names in
-    /// `aggregates` are then those of its rows. There an expression has a name by its alias alone.
+    /// `aggregates` are then those of its rows. The table has the name under which the columns of the query are known:
+    /// the alias of its source, or the name of its table without the schema, and for a union that of its first query.
+    /// So `Posts::votes().sum()` works there too, and so does a column named with the schema of that table:
+    /// `log.entries.number` is written as `entries.number`, also within a query that reads `log.entries` itself. A
+    /// union with a condition or a join around it is a table already, whose names mean what `union` says. The columns
+    /// of a joined table are reached under the name of the first one, and an expression by its alias alone. Over raw
+    /// SQL or no source the name is `aggregated`.
     pub fn aggregate(mut self, aggregates: impl SelectList) -> Query {
         self.lock = None;
         // The order changes no aggregate, unless it decides which rows there are.
@@ -204,7 +237,8 @@ impl Query {
             return self;
         }
         self.name_columns_apart();
-        table(self.named(AGGREGATED_NAME)).select(aggregates)
+        let name = self.known_as().map_or_else(|| String::from(AGGREGATED_NAME), |name| String::from(name.last()));
+        table(Source { is_aggregated: true, ..self.named(name) }).select(aggregates)
     }
 
     /// The query of whether this one answers a row, as the column `exists`.
@@ -215,6 +249,23 @@ impl Query {
     /// The statement for the database.
     pub fn build(&self, dialect: Dialect) -> Result<Statement, BuildError> {
         Statement::build(dialect, |writer| self.write(writer))
+    }
+
+    /// Answers as many rows as before with as little in them as it can, for who reads no column. Some columns have no
+    /// place there: a join may have two of one name, and PostgreSQL and MySQL refuse one beside groups that is none of
+    /// their keys, and so a star. The order goes too, since it may name a column that is no longer answered, and it
+    /// decides which rows a limit keeps, never how many.
+    fn answer_least(&mut self) {
+        if self.decides_by_columns() {
+            return;
+        }
+        self.orders.clear();
+        self.leave_out_plain_columns();
+        if self.columns.is_empty() {
+            // SQLite takes a condition on the one group of all rows beside an aggregate alone. And a group by the place
+            // of an aggregate is an error everywhere, where one by the place of a value would be another group.
+            self.columns.push(if self.has_groups() { count_rows().alias("one") } else { value(1).alias("one") });
+        }
     }
 
     fn join_as(

@@ -9,9 +9,9 @@ use crate::tree::order::Order;
 use crate::tree::raw::{write_raw, RawPart};
 use crate::tree::{depth_over, expressions, Level, Node, Part, Tree, MAX_DEPTH};
 use crate::value::Value;
-use crate::writer::Writer;
+use crate::writer::{Known, Writer};
 
-/// The name of a union as a table, where one is due and the application gave none.
+/// The name of a union as a table, where one is due and `Query::known_as` has none.
 const COMPOUND_NAME: &str = "combined";
 /// The name of one side of a union that has to stand as a table of its own.
 const SIDE_NAME: &str = "side";
@@ -76,6 +76,9 @@ pub struct Source {
     pub(crate) alias: Option<String>,
     /// What a query of this source alone answers in place of every column, or none for that.
     pub(crate) columns: Vec<Selected>,
+    /// Whether it is the query under an aggregate, whose names mean its rows, also where a query around it reads the
+    /// same table.
+    pub(crate) is_aggregated: bool,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -168,6 +171,12 @@ impl SubQuery {
 }
 
 impl Query {
+    /// The name under which the columns of the query are known, with the schema: that of its source. Where the query is
+    /// read as a table, that table gets the last part.
+    pub(crate) fn known_as(&self) -> Option<Name> {
+        self.source.known_as()
+    }
+
     /// Whether the query is a union and nothing more than its order and its limit.
     pub(crate) fn is_plain_compound(&self) -> bool {
         let allowed = ["with", "order by", "limit", "offset"];
@@ -206,6 +215,55 @@ impl Query {
         ];
         let is_due = |(clause, stands): &&(&'static str, bool)| *stands && !allowed.contains(clause);
         clauses.iter().find(is_due).map(|(clause, _)| *clause)
+    }
+
+    /// Whether the query makes groups of its rows. A condition on groups makes one of all rows where nothing else says
+    /// which ones there are.
+    pub(crate) fn has_groups(&self) -> bool {
+        !self.groups.is_empty() || !self.group_filters.is_empty()
+    }
+
+    /// Whether a group is raw SQL, which may name a column by its place, as in `group by 1`.
+    pub(crate) fn has_raw_group(&self) -> bool {
+        self.groups.iter().any(Tree::holds_raw)
+    }
+
+    /// Whether other columns can make other rows of the answer: equal rows come once, or a group may name a selected
+    /// column by its place.
+    pub(crate) fn decides_by_columns(&self) -> bool {
+        !matches!(self.distinct, Distinct::None)
+            || self.is_plain_compound()
+            || !self.columns.is_empty() && self.has_raw_group()
+    }
+
+    /// Leaves out each plain column without an alias, for who reads no column. One that a condition of the groups may
+    /// name stays, and where none is left the columns that the conditions name come in, since MySQL and MariaDB look
+    /// for them among the answered ones. One that a group reads within an expression stays out: it is no key by itself,
+    /// which PostgreSQL and MySQL refuse. What a group of raw SQL reads is not known, so none comes in beside it.
+    pub(crate) fn leave_out_plain_columns(&mut self) {
+        let conditions = &self.group_filters;
+        let mut names: Vec<&Name> = Vec::new();
+        for name in conditions.iter().flat_map(Tree::columns_of_one_row) {
+            if !names.contains(&name) {
+                names.push(name);
+            }
+        }
+        let may_be_named = |column: &Name| {
+            let is_same = |name: &&Name| name.last().to_lowercase() == column.last().to_lowercase();
+            names.iter().any(is_same) || conditions.iter().any(Tree::holds_raw)
+        };
+        self.columns.retain(|selected| match selected.expression.root() {
+            Node::Column(name) if selected.alias.is_none() => may_be_named(name),
+            _ => true,
+        });
+        if !self.columns.is_empty() || self.has_raw_group() {
+            return;
+        }
+        let expressions = self.groups.iter().filter(|group| !matches!(group.root(), Node::Column(_)));
+        let within: Vec<&Name> = expressions.flat_map(Tree::columns_of_one_row).collect();
+        names.retain(|name| !within.iter().any(|read| read.may_be(name)));
+        let column = |name: &Name| Selected { expression: Tree::new(Node::Column(name.clone())), alias: None };
+        self.columns = names.into_iter().map(column).collect();
     }
 
     /// Gives each answered column a name that no other has, since MySQL and MariaDB take no two columns of one
@@ -260,7 +318,21 @@ impl Query {
         parts
     }
 
+    /// What the query reads, as its columns can name it.
+    pub(crate) fn known_sources(&self) -> Vec<Known> {
+        // The queries of a union have sources of their own, and it has none.
+        if self.is_plain_compound() {
+            return Vec::new();
+        }
+        let sources = std::iter::once(&self.source).chain(self.joins.iter().map(|join| &join.source));
+        sources.filter_map(Source::known).collect()
+    }
+
     pub(crate) fn write(&self, writer: &mut Writer) -> Result<(), BuildError> {
+        writer.push_query(self.known_sources(), |writer| self.write_clauses(writer))
+    }
+
+    fn write_clauses(&self, writer: &mut Writer) -> Result<(), BuildError> {
         write_common_tables(&self.common_tables, writer)?;
         match &self.source.origin {
             Origin::Compound { first, rest } if self.is_plain_compound() => write_compound(first, rest, writer)?,
@@ -350,12 +422,42 @@ impl Source {
         match (&self.alias, &self.origin) {
             (Some(alias), _) => matches!(table, [part] if part == alias),
             (None, Origin::Table(name)) => name.parts().ends_with(table),
+            (None, Origin::Compound { first, .. }) => matches!(table, [part] if part == compound_name(first).last()),
             (None, _) => false,
         }
     }
 
+    /// The alias, else the name of the table, else that of the first query of a union. Raw SQL and no source have none.
+    /// An alias that is the last part of the name of the query under it, as `Query::aggregate` gives one, stands for
+    /// that whole name.
+    fn known_as(&self) -> Option<Name> {
+        match (&self.alias, &self.origin) {
+            (Some(alias), Origin::Query { query, .. }) => {
+                let of_query = query.query.known_as().filter(|name| name.last() == alias);
+                of_query.or_else(|| Some(Name::of_parts(&[alias.clone()])))
+            }
+            (Some(alias), _) => Some(Name::of_parts(&[alias.clone()])),
+            (None, Origin::Table(name)) => Some(name.clone()),
+            (None, Origin::Compound { first, .. }) => first.query.known_as(),
+            (None, Origin::None | Origin::Raw(_) | Origin::Query { .. }) => None,
+        }
+    }
+
+    /// How columns can name this source, or None without one.
+    fn known(&self) -> Option<Known> {
+        match (&self.alias, &self.origin) {
+            (None, Origin::Table(name)) => Some(Known::AsNamed(name.clone())),
+            // SQLite knows a table under an alias by its schema too, so one that is its own name changes nothing.
+            (Some(alias), Origin::Table(name)) if alias == name.last() => Some(Known::AsNamed(name.clone())),
+            (None, Origin::Raw(_)) => Some(Known::Unknown),
+            (None, Origin::Compound { first, .. }) => Some(Known::ByLastPart(compound_name(first))),
+            _ if self.is_aggregated => self.known_as().map(Known::Aggregated),
+            _ => self.known_as().map(Known::ByLastPart),
+        }
+    }
+
     pub(crate) fn write(&self, writer: &mut Writer) -> Result<(), BuildError> {
-        let mut alias = self.alias.as_deref();
+        let mut alias = self.alias.clone();
         match &self.origin {
             Origin::None => {}
             Origin::Table(name) => writer.push_name(name)?,
@@ -364,15 +466,18 @@ impl Source {
                 if *is_lateral {
                     writer.require(Feature::LateralJoin)?;
                     writer.push("lateral ");
+                    query.write_in_parentheses(writer)?;
+                } else {
+                    writer.push_apart(|writer| query.write_in_parentheses(writer))?;
                 }
-                query.write_in_parentheses(writer)?;
             }
             Origin::Compound { first, rest } => {
-                writer.push_enclosed("(", ")", |writer| write_compound(first, rest, writer))?;
-                alias = alias.or(Some(COMPOUND_NAME));
+                let write = |writer: &mut Writer| write_compound(first, rest, writer);
+                writer.push_apart(|writer| writer.push_enclosed("(", ")", write))?;
+                alias = alias.or_else(|| Some(String::from(compound_name(first).last())));
             }
         }
-        alias.map_or(Ok(()), |alias| writer.push_alias(alias))
+        alias.map_or(Ok(()), |alias| writer.push_alias(&alias))
     }
 }
 
@@ -414,6 +519,11 @@ impl RowLock {
     }
 }
 
+/// The name of a union as a table, where the application gave none: the last part, behind the schema of its rows.
+fn compound_name(first: &SubQuery) -> Name {
+    first.query.known_as().unwrap_or_else(|| Name::of_parts(&[String::from(COMPOUND_NAME)]))
+}
+
 /// The queries of a union without parentheses around it, as the body of a recursive query needs it.
 fn write_compound(
     first: &SubQuery,
@@ -448,7 +558,7 @@ pub(crate) fn write_common_tables(tables: &[CommonTable], writer: &mut Writer) -
     writer.push_list(tables, ", ", |table, writer| {
         writer.push_part(&table.name)?;
         writer.push(" as ");
-        table.query.write_in_parentheses(writer)
+        writer.push_apart(|writer| table.query.write_in_parentheses(writer))
     })?;
     writer.push(" ");
     Ok(())
