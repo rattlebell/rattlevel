@@ -84,7 +84,7 @@ fn build_application(config: &AppConfig) -> std::result::Result<Application, Box
             site.middleware(Sessions::in_records());
             site.middleware(Csrf::new().trust(&config.pages));
             site.post("/orders/{order}/pay", pay);
-            sign_subscriptions(site, &config.broadcast, &channels, &config.pages);
+            sign_subscriptions(site, &config.broadcast, &channels);
         });
         serve_sockets(routes);
     });
@@ -169,18 +169,18 @@ let channels = Channels::new(|list| {
 })?;
 
 async fn enter_room(
-    session: Session,
+    SignedIn(customer): SignedIn<Customer>,
     Path(room): Path<String>,
     Service(rooms): Service<Rooms>,
 ) -> Result<Option<Member>> {
-    let guest = rooms.guest(&room, session.get(UserId)).await?;
-    Ok(guest.map(|guest| Member::new(guest.id).with("name", &guest.name)))
+    let is_let_in = rooms.has_guest(&room, customer.id).await?;
+    Ok(is_let_in.then(|| Member::new(customer.id).with("name", &customer.name)))
 }
 ```
 
 - **A function takes its arguments as a handler does**: the parameters of the pattern by `Path`, the services by
-  `Service`, and who asks from the session, or by the extractor of the user once `rattlevel_auth` has one. An `Err` of
-  it is what the page gets.
+  `Service`, and who asks by `SignedIn` or `Identity` of `rattlevel_auth`, or from the `Session`, as in the first
+  example. An `Err` of it is what the page gets, such as the 401 of `SignedIn` for a guest.
 - For a private channel it gives a `bool`. For a presence channel it gives a `Member`, the id of the user and what the
   others see of them, or `None` for who may not enter. That is up to 1 KiB as JSON, nested up to 30 deep, and the
   endpoint answers more with a 500. A user with two open pages is one member.
@@ -194,10 +194,23 @@ async fn enter_room(
   on as they are, with the id of the user on a presence channel. So a page takes them for what another page says, and
   what the application has to know goes by a request.
 
-`sign_subscriptions` adds `POST /broadcasting/auth`, where a page asks for a private or a presence channel. It stands
-behind `Sessions`, and brings its own `Csrf`, which trusts the own site and the `PageOrigins` it is given. The answer is
-the signature that the protocol wants, an HMAC-SHA256 over the id of the connection, the channel, and the member. So it
-is good for this page and this channel alone, and the server compares it in constant time.
+`sign_subscriptions` adds `POST /broadcasting/auth`, where a page asks for a private or a presence channel. It stands in
+the group of the pages that ask, as every form of them does:
+
+```rust
+routes.group(|site| {
+    site.middleware(Sessions::in_records());
+    site.middleware(Csrf::new().trust(&config.pages));
+    site.middleware(<Guard<Customers>>::by_session());
+    sign_subscriptions(site, &config.broadcast, &channels);
+});
+```
+
+- A missing `Sessions` is a fault of the start, and so is a missing `Guard` where a function takes the user. **A missing
+  `Csrf` is told by nobody**, since `rattlevel_auth` does not say at the start whether it is there. So put it before the
+  `Guard`, where that package wants it, and let it trust the `PageOrigins` whose pages may ask from another site.
+- The answer is the signature that the protocol wants, an HMAC-SHA256 over the id of the connection, the channel, and
+  the member. So it is good for this page and this channel alone, and the server compares it in constant time.
 
 ## The server within the application
 
@@ -207,7 +220,7 @@ listed once, and one without the other is a fault of the start or a server that 
 - **The pages that may connect are a list without a default**, the `PageOrigins`, and the own site stands in it too. A
   page of another one is refused with a 403 before the connection stands, and so is one with the origin `null`. A
   program that is no browser sends no origin and passes: what protects a channel is its function.
-- An application keeps this one list for the endpoint, for the server, and for its `Cors`, as in the example.
+- An application keeps this one list for the server, for its `Csrf`, and for its `Cors`.
 - Everything that a client can grow has a bound, set by `limits(SocketLimits::default().connections(800))` and the like:
 
 | Bound                   | Default                  | Past it                                                  |
