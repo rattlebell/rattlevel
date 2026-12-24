@@ -9,13 +9,14 @@ use rattlebell__rattlevel_app::StoreFuture;
 use rattlebell__rattlevel_database::Database;
 use rattlebell__rattlevel_http::Result;
 
-use crate::database::batches::{drop_due, find_cancelled};
-use crate::database::finish::fail_row;
-use crate::database::rows::{read_claimed, BrokenRow};
+use crate::database::batches::{find_cancelled, DroppedJobs, LockedBatches};
+use crate::database::finish::{fail_row, find_broken};
+use crate::database::rows::{read_claimed, BrokenRow, EndingRow};
 use crate::database::site::{rows, Site};
 use crate::database::statements::{find_due, has_due, lease};
 use crate::id::{BatchId, JobId};
 use crate::store::{ClaimOrder, ClaimedJob};
+use crate::tally::Change;
 
 /// The most jobs of one claim.
 const MAX_JOBS: u32 = 1_000;
@@ -72,18 +73,55 @@ fn take<'a>(database: Database, order: &'a ClaimOrder, limit: u32, now: DateTime
         let batches: BTreeSet<BatchId> = taken.jobs.iter().filter_map(|job| job.batch).collect();
         let cancelled = find_cancelled(&database, batches.into_iter().collect()).await?;
         taken.jobs.retain(|job| job.batch.is_none_or(|batch| !cancelled.contains(&batch)));
-        for batch in cancelled {
-            // Those behind it go too, since a batch can have far more jobs than a worker has seats.
-            taken.over = taken.over.saturating_add(drop_due(&database, batch, now).await?);
-        }
-        for BrokenRow { handle, reason } in broken {
-            fail_row(&database, handle, reason, now).await?;
-            taken.over = taken.over.saturating_add(1);
-        }
+        taken.over = clear_away(&database, cancelled, broken, now).await?;
         if !taken.jobs.is_empty() {
             let ids: Vec<JobId> = taken.jobs.iter().map(|job| job.claim.id).collect();
             database.run(&lease(&ids, order)).await?;
         }
         Ok(taken)
     })
+}
+
+/// Drops the jobs of the cancelled batches that are due, and lets the broken rows fail. It tells how many rows are over
+/// by that.
+///
+/// It locks every job before the first batch, and every batch before the first key, so that two claims never wait for
+/// each other.
+#[unconfined]
+async fn clear_away(
+    database: &Database,
+    cancelled: Vec<BatchId>,
+    broken: Vec<BrokenRow>,
+    now: DateTime,
+) -> Result<usize> {
+    let mut over = broken.len();
+    let mut batches: BTreeSet<BatchId> = BTreeSet::new();
+    let mut dropped: Vec<DroppedJobs> = Vec::new();
+    for batch in cancelled {
+        // Those behind it go too, since a batch can have far more jobs than a worker has seats.
+        let jobs = DroppedJobs::take_out(database, batch, now).await?;
+        if jobs.count() > 0 {
+            over = over.saturating_add(jobs.count());
+            batches.insert(batch);
+            dropped.push(jobs);
+        }
+    }
+    let mut failing: Vec<(EndingRow, String)> = Vec::new();
+    for BrokenRow { handle, reason } in broken {
+        // It is gone where it was one of those that were dropped.
+        if let Some(row) = find_broken(database, handle).await? {
+            batches.extend(row.batch);
+            failing.push((row, reason));
+        }
+    }
+    let mut locked = LockedBatches::lock(database, batches).await?;
+    for jobs in &dropped {
+        jobs.free_keys(database).await?;
+        locked.add(jobs.batch, jobs.weight());
+    }
+    locked.with_weight().change(database, Change::Dropped, now).await?;
+    for (row, reason) in failing {
+        fail_row(database, row, reason, now).await?;
+    }
+    Ok(over)
 }

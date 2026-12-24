@@ -46,15 +46,19 @@ fn finish_whole<'a>(
     })
 }
 
-/// Lets the job in the row fail, which the transaction has locked, whatever the row holds.
+/// The job in the row that is no whole one, whatever it holds, or `None` where it is gone.
 #[unconfined]
-pub(crate) async fn fail_row(database: &Database, handle: Value, reason: String, now: DateTime) -> Result<()> {
+pub(crate) async fn find_broken(database: &Database, handle: Value) -> Result<Option<EndingRow>> {
     let dialect = database.dialect();
-    for row in rows(database, &lock_ending(at(vec![handle], dialect), dialect)).await? {
-        let row = read_ending(&row);
-        let end = End::Failed { counts: row.counts, error: reason.clone() };
-        end_row(database, row, &end, now).await?;
-    }
+    let found = rows(database, &lock_ending(at(vec![handle], dialect), dialect)).await?;
+    Ok(found.first().map(read_ending))
+}
+
+/// Lets the job in the row fail, which the transaction has locked.
+#[unconfined]
+pub(crate) async fn fail_row(database: &Database, row: EndingRow, reason: String, now: DateTime) -> Result<()> {
+    let end = End::Failed { counts: row.counts, error: reason };
+    end_row(database, row, &end, now).await?;
     Ok(())
 }
 
@@ -63,25 +67,18 @@ pub(crate) async fn fail_row(database: &Database, handle: Value, reason: String,
 async fn end_row(database: &Database, row: EndingRow, end: &End, now: DateTime) -> Result<Ended> {
     let EndingRow { handle, counts, frees_key, batch, weight, followers } = row;
     let dialect = database.dialect();
-    let tally = match batch {
-        Some(id) => batches::lock(database, id).await?,
+    let batch = match batch {
+        Some(id) => batches::lock(database, id).await?.map(|tally| (id, tally)),
         None => None,
     };
-    let ending = Ending {
-        counts,
-        weight,
-        followers,
-        batch: batch.filter(|_| tally.is_some()),
-        is_cancelled: tally.is_some_and(|tally| tally.is_cancelled),
-    };
-    let Settled { end, ended, kept, change, starts } = settle(ending, end, now);
+    let Settled { end, ended, kept, change, starts } = settle(Ending { counts, weight, followers, batch }, end, now);
     if frees_key && !matches!(end, End::Later { .. }) {
         database.run(&free_key(&handle, dialect)).await?;
     }
     database.run(&end_statement(at(vec![handle], dialect), &end, kept.as_ref(), now, dialect)?).await?;
-    insert_jobs(database, &starts.iter().collect::<Vec<&NewJob>>()).await?;
-    if let (Some(id), Some(tally), Some(change)) = (batch, tally, change) {
-        batches::change(database, id, tally, change, now).await?;
+    let written = insert_jobs(database, &starts.iter().collect::<Vec<&NewJob>>()).await?;
+    if let (Some((id, tally)), Some(change)) = (batch, change) {
+        batches::change(database, id, tally, change.once_written(written), now).await?;
     }
     Ok(ended)
 }
