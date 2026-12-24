@@ -2,7 +2,703 @@
 
 //! The text of a mail out of its HTML.
 
+/// The most elements that are followed at once. One that stands deeper only breaks a line.
+const MAX_DEPTH: usize = 100;
+
+/// The most blanks before a line of a list, so that the text of a deep list grows no faster than its HTML.
+const MAX_INDENT: usize = 16;
+
+const MAX_UNDERLINE: usize = 72;
+
+/// The longest name in `CHARACTERS`, with the `;` behind it.
+const MAX_REFERENCE: usize = 8;
+
+/// Elements whose content is no HTML and not to be read.
+const RAW_ELEMENTS: [&str; 8] = ["iframe", "noembed", "noframes", "script", "style", "textarea", "title", "xmp"];
+
+/// Elements that have no content, and so no end.
+const VOID_ELEMENTS: [&str; 14] = [
+    "area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "param", "source", "track", "wbr",
+];
+
+/// What stands in a `head`. Every other element ends it, as in a browser.
+const HEAD_ELEMENTS: [&str; 5] = ["base", "link", "meta", "noscript", "template"];
+
+const HEADINGS: [&str; 6] = ["h1", "h2", "h3", "h4", "h5", "h6"];
+
+/// The named character references that occur in mails.
+const CHARACTERS: [(&str, char); 72] = [
+    ("amp", '&'),
+    ("lt", '<'),
+    ("gt", '>'),
+    ("quot", '"'),
+    ("apos", '\''),
+    ("nbsp", '\u{a0}'),
+    ("ensp", '\u{2002}'),
+    ("emsp", '\u{2003}'),
+    ("thinsp", '\u{2009}'),
+    ("shy", '\u{ad}'),
+    ("zwnj", '\u{200c}'),
+    ("zwj", '\u{200d}'),
+    ("ndash", '\u{2013}'),
+    ("mdash", '\u{2014}'),
+    ("lsquo", '\u{2018}'),
+    ("rsquo", '\u{2019}'),
+    ("sbquo", '\u{201a}'),
+    ("ldquo", '\u{201c}'),
+    ("rdquo", '\u{201d}'),
+    ("bdquo", '\u{201e}'),
+    ("lsaquo", '\u{2039}'),
+    ("rsaquo", '\u{203a}'),
+    ("laquo", '\u{ab}'),
+    ("raquo", '\u{bb}'),
+    ("hellip", '\u{2026}'),
+    ("bull", '\u{2022}'),
+    ("middot", '\u{b7}'),
+    ("euro", '\u{20ac}'),
+    ("pound", '\u{a3}'),
+    ("yen", '\u{a5}'),
+    ("cent", '\u{a2}'),
+    ("copy", '\u{a9}'),
+    ("reg", '\u{ae}'),
+    ("trade", '\u{2122}'),
+    ("sect", '\u{a7}'),
+    ("deg", '\u{b0}'),
+    ("plusmn", '\u{b1}'),
+    ("times", '\u{d7}'),
+    ("divide", '\u{f7}'),
+    ("minus", '\u{2212}'),
+    ("frac12", '\u{bd}'),
+    ("frac14", '\u{bc}'),
+    ("larr", '\u{2190}'),
+    ("rarr", '\u{2192}'),
+    ("uarr", '\u{2191}'),
+    ("darr", '\u{2193}'),
+    ("check", '\u{2713}'),
+    ("iexcl", '\u{a1}'),
+    ("iquest", '\u{bf}'),
+    ("auml", '\u{e4}'),
+    ("ouml", '\u{f6}'),
+    ("uuml", '\u{fc}'),
+    ("Auml", '\u{c4}'),
+    ("Ouml", '\u{d6}'),
+    ("Uuml", '\u{dc}'),
+    ("szlig", '\u{df}'),
+    ("agrave", '\u{e0}'),
+    ("aacute", '\u{e1}'),
+    ("acirc", '\u{e2}'),
+    ("aring", '\u{e5}'),
+    ("aelig", '\u{e6}'),
+    ("ccedil", '\u{e7}'),
+    ("egrave", '\u{e8}'),
+    ("eacute", '\u{e9}'),
+    ("ecirc", '\u{ea}'),
+    ("iacute", '\u{ed}'),
+    ("ntilde", '\u{f1}'),
+    ("oacute", '\u{f3}'),
+    ("ocirc", '\u{f4}'),
+    ("oslash", '\u{f8}'),
+    ("uacute", '\u{fa}'),
+    ("Eacute", '\u{c9}'),
+];
+
 /// The text that a reader sees of the HTML, for a client that shows none.
+///
+/// It takes any text, broken HTML too, in one pass, and never fails. The lines end in `\n`, and none ends in a blank.
+/// At most one empty line stands between two, and none at the start or the end.
 pub(crate) fn plain_text(html: &str) -> String {
-    html.to_string()
+    let mut tokens = Tokens { html, at: 0 };
+    let mut page = Page::default();
+    while let Some(token) = tokens.next() {
+        match token {
+            Token::Text(text) => page.write(text),
+            Token::Start(tag) => page.start(&tag),
+            Token::End(name) => page.end(&name),
+        }
+    }
+    page.close_to(0);
+    page.lines.text
+}
+
+enum Token<'a> {
+    Text(&'a str),
+    Start(Tag<'a>),
+    End(String),
+}
+
+/// A start tag, with the attributes that count for the text as they are written.
+#[derive(Default)]
+struct Tag<'a> {
+    /// In lower case.
+    name: String,
+    is_hidden: bool,
+    href: Option<&'a str>,
+    alt: Option<&'a str>,
+    role: Option<&'a str>,
+    start: Option<&'a str>,
+    style: Option<&'a str>,
+}
+
+impl<'a> Tag<'a> {
+    /// Takes an attribute. The first of a name counts, as in a browser.
+    fn set(&mut self, name: &str, value: &'a str) {
+        let slot = match name.to_ascii_lowercase().as_str() {
+            "hidden" => {
+                self.is_hidden = true;
+                return;
+            }
+            "aria-hidden" => {
+                self.is_hidden |= value.trim().eq_ignore_ascii_case("true");
+                return;
+            }
+            "href" => &mut self.href,
+            "alt" => &mut self.alt,
+            "role" => &mut self.role,
+            "start" => &mut self.start,
+            "style" => &mut self.style,
+            _ => return,
+        };
+        if slot.is_none() {
+            *slot = Some(value);
+        }
+    }
+
+    fn is_left_out(&self) -> bool {
+        self.is_hidden || matches!(self.name.as_str(), "head" | "template") || self.style.is_some_and(hides)
+    }
+
+    /// Whether it is a table that places its content on the page and says nothing by its rows.
+    fn is_layout(&self) -> bool {
+        self.role.is_some_and(|role| matches!(role.trim().to_ascii_lowercase().as_str(), "presentation" | "none"))
+    }
+}
+
+/// Whether the last `display` of the declarations is `none`.
+fn hides(style: &str) -> bool {
+    let style: String = decode(style).chars().filter(|character| !character.is_whitespace()).collect();
+    let style = style.to_ascii_lowercase();
+    let display = style.split(';').filter_map(|declaration| declaration.strip_prefix("display:")).last();
+    display.is_some_and(|display| display.starts_with("none"))
+}
+
+/// Reads HTML from its start to its end, and never the same byte for two tokens.
+struct Tokens<'a> {
+    html: &'a str,
+    at: usize,
+}
+
+impl<'a> Tokens<'a> {
+    fn next(&mut self) -> Option<Token<'a>> {
+        loop {
+            let rest = self.html.get(self.at..).filter(|rest| !rest.is_empty())?;
+            let mut bytes = rest.bytes();
+            let is_open = bytes.next() == Some(b'<');
+            match bytes.next() {
+                Some(b'!') if is_open && rest.starts_with("<!--") => {
+                    // The two hyphens of the start can be those of the end, as in `<!-->`.
+                    let end = rest.get(2..).and_then(|comment| comment.find("-->"));
+                    self.at += end.map_or(rest.len(), |end| end + 5);
+                }
+                Some(b'/') if is_open && rest.as_bytes().get(2).is_some_and(|byte| byte.is_ascii_alphabetic()) => {
+                    self.at += 2;
+                    return Some(Token::End(self.read_tag()?.name));
+                }
+                Some(b'!' | b'?' | b'/') if is_open => {
+                    self.at += rest.find('>').map_or(rest.len(), |end| end + 1);
+                }
+                Some(byte) if is_open && byte.is_ascii_alphabetic() => {
+                    self.at += 1;
+                    let tag = self.read_tag()?;
+                    if !RAW_ELEMENTS.contains(&tag.name.as_str()) {
+                        return Some(Token::Start(tag));
+                    }
+                    self.skip_raw(&tag.name);
+                }
+                _ => {
+                    let end = rest.bytes().skip(1).position(|byte| byte == b'<').map_or(rest.len(), |end| end + 1);
+                    self.at += end;
+                    return rest.get(..end).map(Token::Text);
+                }
+            }
+        }
+    }
+
+    /// Reads a tag from its name to its `>`. One without an end is none, and then nothing is left.
+    fn read_tag(&mut self) -> Option<Tag<'a>> {
+        let name = self.take_while(|byte| !is_blank(byte) && !matches!(byte, b'/' | b'>'));
+        let mut tag = Tag { name: name.to_ascii_lowercase(), ..Tag::default() };
+        loop {
+            self.take_while(|byte| is_blank(byte) || byte == b'/');
+            if self.peek()? == b'>' {
+                self.at += 1;
+                return Some(tag);
+            }
+            let name = self.take_while(|byte| !is_blank(byte) && !matches!(byte, b'/' | b'>' | b'='));
+            self.take_while(is_blank);
+            let value = if self.peek()? == b'=' { self.read_value()? } else { "" };
+            tag.set(name, value);
+        }
+    }
+
+    /// Reads the value of an attribute from its `=`.
+    fn read_value(&mut self) -> Option<&'a str> {
+        self.at += 1;
+        self.take_while(is_blank);
+        let quote = self.peek()?;
+        if !matches!(quote, b'"' | b'\'') {
+            return Some(self.take_while(|byte| !is_blank(byte) && byte != b'>'));
+        }
+        self.at += 1;
+        let value = self.take_while(|byte| byte != quote);
+        self.peek()?;
+        self.at += 1;
+        Some(value)
+    }
+
+    /// Goes to the end tag of the element, or to the end of the text where it has none.
+    fn skip_raw(&mut self, name: &str) {
+        loop {
+            self.take_while(|byte| byte != b'<');
+            let Some(rest) = self.html.as_bytes().get(self.at..).filter(|rest| !rest.is_empty()) else { return };
+            let is_end = rest.get(1) == Some(&b'/')
+                && rest.get(2..name.len() + 2).is_some_and(|found| found.eq_ignore_ascii_case(name.as_bytes()))
+                && rest.get(name.len() + 2).is_none_or(|byte| is_blank(*byte) || matches!(*byte, b'/' | b'>'));
+            if is_end {
+                return;
+            }
+            self.at += 1;
+        }
+    }
+
+    fn peek(&self) -> Option<u8> {
+        self.html.as_bytes().get(self.at).copied()
+    }
+
+    /// Takes the bytes that `is_part` holds for. It has to hold for all or for none that are not ASCII.
+    fn take_while(&mut self, is_part: impl Fn(u8) -> bool) -> &'a str {
+        let start = self.at;
+        while self.peek().is_some_and(|byte| is_part(byte)) {
+            self.at += 1;
+        }
+        self.html.get(start..self.at).unwrap_or("")
+    }
+}
+
+fn is_blank(byte: u8) -> bool {
+    matches!(byte, b' ' | b'\t' | b'\n' | b'\r' | 0x0c)
+}
+
+/// The text with its character references read. One that is not known stays as it is.
+fn decode(text: &str) -> String {
+    let mut decoded = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(at) = rest.find('&') {
+        let (before, reference) = rest.split_at(at);
+        decoded.push_str(before);
+        let (character, length) = read_reference(reference).unwrap_or(('&', 1));
+        decoded.push(character);
+        rest = reference.get(length..).unwrap_or("");
+    }
+    decoded.push_str(rest);
+    decoded
+}
+
+/// The character of the reference at the start of the text, and how many bytes it takes.
+fn read_reference(text: &str) -> Option<(char, usize)> {
+    let Some(number) = text.strip_prefix("&#") else {
+        let end = text.bytes().take(MAX_REFERENCE + 1).position(|byte| byte == b';')?;
+        let name = text.get(1..end)?;
+        let (_, character) = CHARACTERS.iter().find(|entry| entry.0 == name)?;
+        return Some((*character, end + 1));
+    };
+    let (digits, radix, start) = match number.strip_prefix(['x', 'X']) {
+        Some(digits) => (digits, 16, 3),
+        None => (number, 10, 2),
+    };
+    let mut code: u32 = 0;
+    let mut end = start;
+    for digit in digits.chars().map_while(|character| character.to_digit(radix)) {
+        code = code.saturating_mul(radix).saturating_add(digit);
+        end += 1;
+    }
+    if end == start {
+        return None;
+    }
+    let is_closed = text.as_bytes().get(end) == Some(&b';');
+    Some((char::from_u32(code).unwrap_or('\u{fffd}'), end + usize::from(is_closed)))
+}
+
+/// An element that is open.
+struct Element {
+    name: String,
+    /// The line breaks that part it from what follows.
+    margin: usize,
+    /// How long the text was at its start.
+    start: usize,
+    /// The number of the next entry of an ordered list.
+    next_number: Option<u32>,
+    is_layout: bool,
+    /// The style around it.
+    outer_style: Style,
+}
+
+/// The elements around the place that is read, and the lines written so far.
+#[derive(Default)]
+struct Page {
+    open: Vec<Element>,
+    /// How many elements are open beyond `MAX_DEPTH`.
+    beyond: usize,
+    /// The place in `open` of the outermost element that is left out.
+    hidden_from: Option<usize>,
+    lines: Lines,
+}
+
+impl Page {
+    fn write(&mut self, text: &str) {
+        if self.hidden_from.is_none() {
+            self.lines.write(&decode(text));
+        }
+    }
+
+    fn start(&mut self, tag: &Tag<'_>) {
+        let name = tag.name.as_str();
+        if self.open.last().is_some_and(|element| element.name == "head") && !HEAD_ELEMENTS.contains(&name) {
+            self.close_to(self.open.len().saturating_sub(1));
+        }
+        if self.beyond == 0 {
+            let (ended, within) = ended_by(name);
+            self.close(ended, within);
+        }
+        let is_left_out = tag.is_left_out();
+        let is_shown = self.hidden_from.is_none() && !is_left_out;
+        if VOID_ELEMENTS.contains(&name) {
+            match name {
+                "br" if is_shown => self.lines.break_line(),
+                "hr" if is_shown => self.lines.part(2),
+                "img" if is_shown => self.write(tag.alt.unwrap_or("")),
+                _ => {}
+            }
+            return;
+        }
+        let is_followed = self.is_followed(name);
+        if self.open.len() >= MAX_DEPTH {
+            self.beyond += usize::from(is_followed);
+            if is_shown {
+                self.lines.part(self.margin_here(name));
+            }
+            return;
+        }
+        if !is_followed && !is_left_out {
+            return;
+        }
+        let mut element = Element {
+            name: tag.name.clone(),
+            margin: self.margin_here(name),
+            start: self.lines.text.len(),
+            next_number: None,
+            is_layout: tag.is_layout(),
+            outer_style: self.lines.style,
+        };
+        if is_shown {
+            self.enter(tag, &mut element);
+        } else if self.hidden_from.is_none() {
+            self.hidden_from = Some(self.open.len());
+        }
+        self.open.push(element);
+    }
+
+    /// Writes what the start of an element makes of the lines.
+    fn enter(&mut self, tag: &Tag<'_>, element: &mut Element) {
+        let mut marker = None;
+        match tag.name.as_str() {
+            "a" => self.lines.link = Some(Link { address: address_of(tag.href.unwrap_or("")), text_start: None }),
+            "pre" => self.lines.style.is_pre = true,
+            "ol" => element.next_number = Some(tag.start.and_then(|start| start.trim().parse().ok()).unwrap_or(1)),
+            "li" => marker = Some(self.next_marker()),
+            "td" | "th" if self.is_in_data() => {
+                let row = self.open.iter().rev().find(|element| matches!(element.name.as_str(), "tr" | "table"));
+                if let Some(row) = row.filter(|row| row.name == "tr") {
+                    element.margin = 0;
+                    self.lines.is_cell_start = true;
+                    self.lines.has_gap |= row.start < self.lines.text.len();
+                }
+            }
+            _ => {}
+        }
+        self.lines.part(element.margin);
+        if let Some(marker) = marker {
+            self.lines.style.indent = (self.lines.style.indent + marker.len()).min(MAX_INDENT);
+            self.lines.marker = Some(marker);
+        }
+    }
+
+    fn end(&mut self, name: &str) {
+        if self.beyond == 0 {
+            let scope: &[&str] = match name {
+                "table" => &[],
+                "tr" | "td" | "th" | "tbody" | "thead" | "tfoot" => &["table"],
+                "li" => &["ul", "ol", "table", "td", "th"],
+                _ => &["table", "td", "th"],
+            };
+            if HEADINGS.contains(&name) {
+                self.close(&HEADINGS, scope);
+            } else {
+                self.close(&[name], scope);
+            }
+        } else if self.is_followed(name) {
+            self.beyond -= 1;
+            if self.hidden_from.is_none() {
+                self.lines.part(self.margin_here(name));
+            }
+        }
+    }
+
+    /// The margin of the element at this place: a list in a list follows its entry without an empty line.
+    fn margin_here(&self, name: &str) -> usize {
+        if matches!(name, "ul" | "ol") && self.lines.style.indent > 0 { 1 } else { margin_of(name) }
+    }
+
+    /// Ends the innermost element of one of the names, and those in it, where none of `within` stands between.
+    fn close(&mut self, names: &[&str], within: &[&str]) {
+        if names.is_empty() {
+            return;
+        }
+        for (index, element) in self.open.iter().enumerate().rev() {
+            let name = element.name.as_str();
+            if names.contains(&name) {
+                self.close_to(index);
+                return;
+            }
+            if within.contains(&name) {
+                return;
+            }
+        }
+    }
+
+    /// Ends the innermost elements until `count` are left.
+    fn close_to(&mut self, count: usize) {
+        while self.open.len() > count {
+            let Some(element) = self.open.pop() else { return };
+            match self.hidden_from {
+                None => self.leave(&element),
+                Some(index) if index == self.open.len() => self.hidden_from = None,
+                Some(_) => {}
+            }
+        }
+    }
+
+    /// Writes what the end of an element makes of the lines.
+    fn leave(&mut self, element: &Element) {
+        let has_text = self.lines.text.len() > element.start;
+        self.lines.style = element.outer_style;
+        match element.name.as_str() {
+            "a" => self.lines.end_link(),
+            "h1" if has_text && !self.is_in_data() => self.lines.underline('='),
+            "h2" if has_text && !self.is_in_data() => self.lines.underline('-'),
+            "li" => self.lines.marker = None,
+            "tr" if self.is_in_data() => self.lines.end_row(has_text),
+            _ => {}
+        }
+        self.lines.part(element.margin);
+    }
+
+    /// Whether an element of the name has to be known until its end. In one that is left out each is, to find that end.
+    fn is_followed(&self, name: &str) -> bool {
+        name == "a" || margin_of(name) > 0 || self.hidden_from.is_some()
+    }
+
+    /// Whether the innermost table says something by its rows.
+    fn is_in_data(&self) -> bool {
+        self.open.iter().rev().find(|element| element.name == "table").is_some_and(|table| !table.is_layout)
+    }
+
+    /// What stands before the next entry of the innermost list.
+    fn next_marker(&mut self) -> String {
+        let list = self.open.iter_mut().rev().find(|element| matches!(element.name.as_str(), "ul" | "ol" | "table"));
+        let Some(next_number) = list.and_then(|list| list.next_number.as_mut()) else {
+            return "- ".to_string();
+        };
+        let number = *next_number;
+        *next_number = number.saturating_add(1);
+        format!("{}. ", number)
+    }
+}
+
+/// The line breaks that part an element from what stands around it: 2 leave an empty line, and 0 none.
+fn margin_of(name: &str) -> usize {
+    match name {
+        "p" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "table" | "ul" | "ol" | "dl" | "pre" | "blockquote" => 2,
+        "figure" | "fieldset" => 2,
+        "address" | "article" | "aside" | "body" | "caption" | "center" | "dd" | "details" | "div" | "dt" => 1,
+        "figcaption" | "footer" | "form" | "header" | "html" | "legend" | "li" | "main" | "menu" | "nav" => 1,
+        "option" | "section" | "summary" | "td" | "th" | "tr" => 1,
+        _ => 0,
+    }
+}
+
+/// The elements that end where one of the name starts, and those that keep them from it.
+fn ended_by(name: &str) -> (&'static [&'static str], &'static [&'static str]) {
+    match name {
+        "li" => (&["li"], &["ul", "ol", "table", "td", "th"]),
+        "dd" | "dt" => (&["dd", "dt"], &["dl", "table", "td", "th"]),
+        "td" | "th" => (&["td", "th"], &["table"]),
+        "tr" | "tbody" | "thead" | "tfoot" => (&["tr"], &["table"]),
+        "a" => (&["a"], &["table", "td", "th"]),
+        _ if margin_of(name) > 0 => (&["p"], &["table", "td", "th"]),
+        _ => (&[], &[]),
+    }
+}
+
+/// The address of a link as a reader uses it. It is empty for one that leads nowhere from a text: a place in the mail,
+/// a part of it, a script, or an address that lacks its host.
+fn address_of(href: &str) -> String {
+    let href: String = decode(href).chars().filter(|character| is_visible(*character)).collect();
+    let href = href.trim();
+    let Some((scheme, rest)) = href.split_once(':') else { return String::new() };
+    let address = match scheme.to_ascii_lowercase().as_str() {
+        "http" | "https" => href,
+        "mailto" => rest.split('?').next().unwrap_or(""),
+        "tel" => rest,
+        _ => "",
+    };
+    address.trim().replace(' ', "%20")
+}
+
+/// Whether a reader sees the character, or it changes one that he sees.
+fn is_visible(character: char) -> bool {
+    !character.is_control() && !matches!(character, '\u{ad}' | '\u{34f}' | '\u{200b}' | '\u{feff}')
+}
+
+#[derive(Clone, Copy, Default)]
+struct Style {
+    /// The blanks before each line.
+    indent: usize,
+    /// Whether blanks and line breaks stay as they are.
+    is_pre: bool,
+}
+
+/// A link that is open.
+struct Link {
+    address: String,
+    /// Where its text starts, once it has one.
+    text_start: Option<usize>,
+}
+
+/// The text written so far. Blanks and line breaks wait until a character follows them, so none stands at an end.
+#[derive(Default)]
+struct Lines {
+    text: String,
+    breaks: usize,
+    blanks: usize,
+    /// Whether what follows is the start of a cell, which starts no line of its own.
+    is_cell_start: bool,
+    /// Whether that cell goes on in the line of the one before it, whatever breaks wait.
+    has_gap: bool,
+    marker: Option<String>,
+    style: Style,
+    link: Option<Link>,
+    /// How long the text was behind the address of the last link.
+    address_end: usize,
+}
+
+impl Lines {
+    fn write(&mut self, text: &str) {
+        for character in text.chars() {
+            match character {
+                '\n' if self.style.is_pre => self.break_line(),
+                '\t' if self.style.is_pre => self.blanks += 4,
+                ' ' | '\t' | '\n' | '\r' | '\u{c}' if !self.style.is_pre => self.blanks = self.blanks.max(1),
+                _ if character.is_whitespace() => self.blanks += 1,
+                _ if is_visible(character) => self.put(character),
+                _ => {}
+            }
+        }
+    }
+
+    fn put(&mut self, character: char) {
+        let is_line_start = self.text.is_empty() || self.breaks > 0;
+        if self.has_gap {
+            self.text.push_str("  ");
+        } else if is_line_start {
+            if !self.text.is_empty() {
+                self.push_times('\n', self.breaks);
+            }
+            let marker_length = self.marker.as_ref().map_or(0, |marker| marker.len());
+            self.push_times(' ', self.style.indent.saturating_sub(marker_length));
+        } else if self.address_end == self.text.len() && character.is_alphanumeric() {
+            // An address goes as far as the next blank.
+            self.blanks = self.blanks.max(1);
+        }
+        if let Some(marker) = self.marker.take() {
+            self.text.push_str(&marker);
+        }
+        if self.style.is_pre || !is_line_start && !self.has_gap {
+            self.push_times(' ', self.blanks);
+        }
+        self.is_cell_start = false;
+        self.has_gap = false;
+        self.breaks = 0;
+        self.blanks = 0;
+        let start = self.text.len();
+        if let Some(link) = &mut self.link {
+            link.text_start.get_or_insert(start);
+        }
+        self.text.push(character);
+    }
+
+    fn push_times(&mut self, character: char, count: usize) {
+        for _ in 0..count {
+            self.text.push(character);
+        }
+    }
+
+    fn break_line(&mut self) {
+        self.part((self.breaks + 1).min(2));
+    }
+
+    /// Lets what follows start on a line of its own, with an empty one before it where `margin` is 2.
+    fn part(&mut self, margin: usize) {
+        if margin > 0 && !self.is_cell_start {
+            self.breaks = self.breaks.max(margin);
+            self.blanks = 0;
+        }
+    }
+
+    /// Lets the next row follow without an empty line, whatever the last cell held. After a row without a text, a gap
+    /// that waits is one of the row around it.
+    fn end_row(&mut self, has_text: bool) {
+        if has_text {
+            self.has_gap = false;
+            self.breaks = 1;
+        }
+        self.is_cell_start = self.has_gap;
+    }
+
+    fn underline(&mut self, mark: char) {
+        let line = self.text.chars().rev().take(MAX_UNDERLINE).take_while(|character| *character != '\n');
+        let width = line.count().saturating_sub(self.style.indent).max(1);
+        self.text.push('\n');
+        self.push_times(' ', self.style.indent);
+        self.push_times(mark, width);
+    }
+
+    /// Writes the address of the link behind its text, unless the text is the address.
+    fn end_link(&mut self) {
+        let Some(link) = self.link.take().filter(|link| !link.address.is_empty()) else { return };
+        let address = link.address.as_str();
+        if let Some(start) = link.text_start {
+            let text = self.text.get(start..).unwrap_or("");
+            if text.trim_end_matches('/').eq_ignore_ascii_case(address.trim_end_matches('/')) {
+                return;
+            }
+            let is_announced = text.ends_with(':');
+            self.text.push_str(if is_announced { " " } else { ": " });
+            self.text.push_str(address);
+        } else {
+            for character in address.chars() {
+                self.put(character);
+            }
+        }
+        self.address_end = self.text.len();
+    }
 }
