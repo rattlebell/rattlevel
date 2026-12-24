@@ -1,0 +1,218 @@
+#![dialect(Rust)]
+
+//! The statements of the store of the runs, from their values alone. Each column is bounded where it is read, as those
+//! of the jobs are.
+
+use rattlebell__datetime::DateTime;
+use rattlebell__rattlevel_query::{
+    col, count_rows, set, sql, table, Assignments, Delete, Dialect, Expr, Insert, Query, RowLock, Selected, Update,
+    Value,
+};
+
+use crate::database::statements::{as_it_is, handle, is_id, locked, plain, size, storable, within};
+use crate::id::JobId;
+use crate::names::MAX_NAME_BYTES;
+use crate::verdict::bound;
+use crate::workflow::database::tables::{
+    CANCELLED, CANCELLING, DONE, FAILED, FAILING, OVER, RUNNING, RUNS, SIGNALS, STATE_LENGTH, STEPS, WAITS,
+    WAITS_UNTIL,
+};
+use crate::workflow::limits::{MAX_ENTRIES, MAX_ENTRY_NAME_BYTES, MAX_ERROR_BYTES, MAX_VALUE_BYTES};
+use crate::workflow::store::{KeptSignal, KeptStep, NewRun, RunEnd, StepState, Turn, UndoReason};
+
+/// How many ended runs go at once. Each may have a thousand steps.
+pub(crate) const RUNS_AT_ONCE: u64 = 100;
+
+fn runs() -> Query {
+    table(RUNS)
+}
+
+fn run_of(id: JobId) -> Query {
+    runs().filter(col("id").eq(id.uuid()))
+}
+
+fn text(column: &'static str, bytes: u32) -> Selected {
+    within(column, bytes).alias(column)
+}
+
+fn other(column: &'static str, dialect: Dialect) -> Selected {
+    plain(column, dialect).alias(column)
+}
+
+/// The error as it is kept.
+fn kept(error: &str) -> String {
+    bound(&storable(error))
+}
+
+/// The run without a turn, unless it is there.
+pub(crate) fn insert_run(run: &NewRun) -> Insert {
+    let row = set! {
+        id: run.id.uuid(),
+        name: &run.name,
+        version: run.version,
+        state: RUNNING,
+        started_at: run.started_at,
+    };
+    runs().insert([row]).or_ignore()
+}
+
+/// What `rows::read_run` reads of the runs.
+fn columns_of(runs: Query, dialect: Dialect) -> Query {
+    runs.select((
+        other("id", dialect),
+        text("name", u32::from(MAX_NAME_BYTES)),
+        other("version", dialect),
+        text("state", STATE_LENGTH),
+        other("turn", dialect),
+        text("error", MAX_ERROR_BYTES),
+        text("output", MAX_VALUE_BYTES),
+        other("started_at", dialect),
+        other("ended_at", dialect),
+    ))
+}
+
+pub(crate) fn find_run(id: JobId, dialect: Dialect) -> Query {
+    columns_of(run_of(id), dialect)
+}
+
+/// The same with a lock. Whoever has it has the steps and the signals of the run too.
+pub(crate) fn lock_run(id: JobId, dialect: Dialect) -> Query {
+    locked(find_run(id, dialect), RowLock::for_update(), dialect)
+}
+
+/// The runs whose id is one, the last one that began first.
+pub(crate) fn list_runs(before: Option<JobId>, limit: u32, dialect: Dialect) -> Query {
+    let mut found = columns_of(runs(), dialect);
+    if let Some(is_id) = is_id(dialect) {
+        found = found.filter(is_id);
+    }
+    if let Some(before) = before {
+        found = found.filter(col("id").lt(before.uuid()));
+    }
+    // With the table before it, it is the column, and not what the query calls by its name.
+    found.order_by(col([RUNS, "id"]).desc()).limit(u64::from(limit))
+}
+
+pub(crate) fn begin_turn(turn: Turn) -> Update {
+    run_of(turn.run).update(set! { turn: turn.number })
+}
+
+/// Has the run undone, whose row is locked.
+pub(crate) fn undo(id: JobId, reason: &UndoReason) -> Update {
+    let (state, error) = match reason {
+        UndoReason::Cancelled => (CANCELLING, None),
+        UndoReason::Failed(error) => (FAILING, Some(kept(error))),
+    };
+    run_of(id).update(set! { state: state, error: error })
+}
+
+/// Ends the run where the turn may end it so.
+pub(crate) fn end(turn: Turn, end: &RunEnd, now: DateTime) -> Update {
+    let (state, output, error) = match end {
+        RunEnd::Done(output) => (DONE, Some(output.as_str()), None),
+        RunEnd::Failed(error) => (FAILED, None, Some(kept(error))),
+        RunEnd::Cancelled => (CANCELLED, None, None),
+    };
+    let from = if state == DONE { vec![RUNNING] } else { vec![RUNNING, CANCELLING, FAILING] };
+    let held = run_of(turn.run).filter(col("turn").eq(turn.number)).filter(col("state").is_in(from));
+    held.update(set! { state: state, output: output, error: error, ended_at: now })
+}
+
+/// How much the run has of its steps, but for the one of the name, for `rows::read_load`.
+pub(crate) fn load_of_steps(run: JobId, besides: Option<&str>, dialect: Dialect) -> Query {
+    let size_or_zero = |column: &str| -> Expr<i64> { sql!("coalesce(" {size(column)} ", 0)").as_expr() };
+    load(STEPS, run, besides, size_or_zero("result") + size_or_zero("error"), dialect)
+}
+
+/// The same of its signals.
+pub(crate) fn load_of_signals(run: JobId, besides: Option<&str>, dialect: Dialect) -> Query {
+    load(SIGNALS, run, besides, size("value"), dialect)
+}
+
+fn load(name: &str, run: JobId, besides: Option<&str>, size: Expr<i64>, dialect: Dialect) -> Query {
+    let mut entries = entries_of(name, run);
+    if let Some(besides) = besides {
+        entries = entries.filter(col("name").ne(besides));
+    }
+    as_it_is(entries.select((count_rows().alias("count"), size.sum().alias("bytes"))), dialect)
+}
+
+fn entries_of(name: &str, run: JobId) -> Query {
+    table(name).filter(col("run_id").eq(run.uuid()))
+}
+
+/// The step at the place, or what became of it where its run has met it before.
+pub(crate) fn keep_step(run: JobId, place: u64, step: &KeptStep) -> Insert {
+    let place = i64::try_from(place).unwrap_or(i64::MAX);
+    let row = columns_of_step(step).set("run_id", run.uuid()).set("name", &step.name).set("place", place);
+    let columns = ("state", "attempts", "errors", "result", "error", "waits_since", "waits_until");
+    table(STEPS).insert([row]).on_conflict(("run_id", "name")).or_any_unique().update(columns)
+}
+
+fn columns_of_step(step: &KeptStep) -> Assignments {
+    let (state, result, error, since, until) = match &step.state {
+        StepState::Over(result) => (OVER, Some(result.as_str()), None, None, None),
+        StepState::Waits { since, until: None } => (WAITS, None, None, Some(*since), None),
+        StepState::Waits { since, until } => (WAITS_UNTIL, None, None, Some(*since), *until),
+        StepState::Failed(error) => (FAILED, None, Some(kept(error)), None, None),
+    };
+    set! {
+        state: state,
+        attempts: step.counts.attempts,
+        errors: step.counts.errors,
+        result: result,
+        error: error,
+        waits_since: since,
+        waits_until: until,
+    }
+}
+
+/// Every step of the run, for `rows::read_step`.
+pub(crate) fn find_steps(run: JobId, dialect: Dialect) -> Query {
+    let found = entries_of(STEPS, run).select((
+        text("name", u32::from(MAX_ENTRY_NAME_BYTES)),
+        text("state", STATE_LENGTH),
+        other("attempts", dialect),
+        other("errors", dialect),
+        text("result", MAX_VALUE_BYTES),
+        text("error", MAX_ERROR_BYTES),
+        other("waits_since", dialect),
+        other("waits_until", dialect),
+    ));
+    as_it_is(found.order_by("place").limit(u64::from(MAX_ENTRIES)), dialect)
+}
+
+/// The signal, unless the run has one of its name.
+pub(crate) fn insert_signal(run: JobId, signal: &KeptSignal) -> Insert {
+    let row = set! { run_id: run.uuid(), name: &signal.name, value: &signal.value, sent_at: signal.sent_at };
+    table(SIGNALS).insert([row]).or_ignore()
+}
+
+/// Every signal of the run, for `rows::read_signal`.
+pub(crate) fn find_signals(run: JobId, dialect: Dialect) -> Query {
+    let found = entries_of(SIGNALS, run).select((
+        text("name", u32::from(MAX_ENTRY_NAME_BYTES)),
+        text("value", MAX_VALUE_BYTES),
+        other("sent_at", dialect),
+    ));
+    let ordered = found.order_by((col([SIGNALS, "sent_at"]), col([SIGNALS, "name"])));
+    as_it_is(ordered.limit(u64::from(MAX_ENTRIES)), dialect)
+}
+
+/// The runs that ended before the time, but for those that somebody deletes at this moment: what names the row, and
+/// the id.
+pub(crate) fn find_ended(before: DateTime, dialect: Dialect) -> Query {
+    let ended = runs().filter(col("ended_at").lt(before));
+    let ended = ended.select((col(handle("id", dialect)).alias("handle"), other("id", dialect)));
+    let ordered = ended.order_by(col([RUNS, "ended_at"])).limit(RUNS_AT_ONCE);
+    locked(ordered, RowLock::for_update().skip_locked(), dialect)
+}
+
+/// Deletes the steps and the signals of the runs.
+pub(crate) fn delete_entries(ids: Vec<Value>) -> [Delete; 2] {
+    [STEPS, SIGNALS].map(|name| table(name).filter(col("run_id").is_in(ids.clone())).delete())
+}
+
+pub(crate) fn delete_runs(handles: Vec<Value>, dialect: Dialect) -> Delete {
+    runs().filter(col(handle("id", dialect)).is_in(handles)).delete()
+}

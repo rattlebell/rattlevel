@@ -1,0 +1,109 @@
+#![dialect(Rust)]
+
+//! The reading of the rows of the runs, whatever somebody wrote into them.
+
+use rattlebell__datetime::DateTime;
+use rattlebell__rattlevel_app::Retry;
+use rattlebell__rattlevel_http::{Error, Result};
+use rattlebell__rattlevel_query::{Row, RowError};
+
+use crate::database::rows::read_id;
+use crate::id::JobId;
+use crate::tries::Counts;
+use crate::workflow::database::tables::{
+    CANCELLED, CANCELLING, DONE, FAILED, FAILING, OVER, RUNNING, WAITS, WAITS_UNTIL,
+};
+use crate::workflow::limits::Load;
+use crate::workflow::store::{KeptRun, KeptSignal, KeptStep, NewRun, RunState, StepState, Turn, UndoReason};
+
+/// A run with its last turn.
+pub(crate) struct StoredRun {
+    pub run: KeptRun,
+    pub turn: Turn,
+}
+
+/// A row of a run, or an `Err` that names the run.
+pub(crate) fn read_run(row: &Row) -> Result<StoredRun> {
+    read_whole_run(row).map_err(|error| {
+        let run = match (read_id(row), row.get::<String>("name")) {
+            (Ok(id), Ok(name)) => format!("the run {} of the workflow {:?}", id, name),
+            (Ok(id), Err(_)) => format!("the run {}", id),
+            (Err(_), _) => String::from("a run"),
+        };
+        unread(&run, error)
+    })
+}
+
+fn read_whole_run(row: &Row) -> Result<StoredRun, RowError> {
+    let id = read_id(row)?;
+    let begun =
+        NewRun { id, name: row.get("name")?, version: row.get("version")?, started_at: row.get("started_at")? };
+    let state = read_run_state(row)?;
+    let ended_at = if state.has_ended() { Some(row.get::<DateTime>("ended_at")?) } else { None };
+    Ok(StoredRun { run: KeptRun { begun, state, ended_at }, turn: Turn { run: id, number: row.get("turn")? } })
+}
+
+fn read_run_state(row: &Row) -> Result<RunState, RowError> {
+    Ok(match row.get::<String>("state")?.as_str() {
+        RUNNING => RunState::Running,
+        CANCELLING => RunState::Undoing(UndoReason::Cancelled),
+        FAILING => RunState::Undoing(UndoReason::Failed(row.get("error")?)),
+        DONE => RunState::Done(row.get("output")?),
+        FAILED => RunState::Failed(row.get("error")?),
+        CANCELLED => RunState::Cancelled,
+        _ => return Err(unknown_state(row, "the state of a run")),
+    })
+}
+
+/// A row of a step of the run, or an `Err` that names both.
+pub(crate) fn read_step(row: &Row, run: JobId) -> Result<KeptStep> {
+    read_whole_step(row).map_err(|error| unread_entry("step", row, run, error))
+}
+
+fn read_whole_step(row: &Row) -> Result<KeptStep, RowError> {
+    Ok(KeptStep {
+        name: row.get("name")?,
+        counts: Counts { attempts: row.get("attempts")?, errors: row.get("errors")? },
+        state: match row.get::<String>("state")?.as_str() {
+            OVER => StepState::Over(row.get("result")?),
+            WAITS => StepState::Waits { since: row.get("waits_since")?, until: None },
+            WAITS_UNTIL => {
+                StepState::Waits { since: row.get("waits_since")?, until: Some(row.get::<DateTime>("waits_until")?) }
+            }
+            FAILED => StepState::Failed(row.get("error")?),
+            _ => return Err(unknown_state(row, "the state of a step")),
+        },
+    })
+}
+
+/// A row of a signal of the run, or an `Err` that names both.
+pub(crate) fn read_signal(row: &Row, run: JobId) -> Result<KeptSignal> {
+    let read = || -> Result<KeptSignal, RowError> {
+        Ok(KeptSignal { name: row.get("name")?, value: row.get("value")?, sent_at: row.get("sent_at")? })
+    };
+    read().map_err(|error| unread_entry("signal", row, run, error))
+}
+
+/// The row of a load. Without any entry it has no sum.
+pub(crate) fn read_load(row: &Row) -> Result<Load, RowError> {
+    Ok(Load { count: row.get("count")?, bytes: row.get::<Option<u64>>("bytes")?.unwrap_or(0) })
+}
+
+fn unknown_state(row: &Row, expected: &'static str) -> RowError {
+    match row.value("state") {
+        Ok(value) => RowError::Value { column: String::from("state"), error: value.unfit(expected) },
+        Err(error) => error,
+    }
+}
+
+fn unread_entry(kind: &str, row: &Row, run: JobId, error: RowError) -> Error {
+    match row.get::<String>("name") {
+        Ok(name) => unread(&format!("the {} {:?} of the run {}", kind, name, run), error),
+        Err(_) => unread(&format!("a {} of the run {}", kind, run), error),
+    }
+}
+
+/// No later try could read it better.
+fn unread(what: &str, error: RowError) -> Error {
+    Retry::Never.into_error(&format!("{} cannot be read: {}", what, error), error)
+}
