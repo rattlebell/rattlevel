@@ -15,3 +15,7 @@ What changed for a user of `rattlebell__rattlevel_app` in each release, the newe
 - add the console (#29)
 - let a section written by hand tell every fault at once (#30)
 - let a service write spans (#36)
+
+### Fixes
+
+- declare a stream that a client takes too (#39)
