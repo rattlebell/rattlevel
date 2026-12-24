@@ -228,6 +228,11 @@ What the databases do differently and this package does not hide:
   or renames such columns, and an insert from a query renames them, but not the ones behind a `star()`, such as one over
   a join of two tables with an `id`, nor those of a side of a union, whose names the rows show. Name the columns, with
   an `alias`.
+- Behind `returning` SQLite knows the changed row by no schema, so there `log.entries.number` is written without it. In
+  a query of that list the name means the changed row only where the query, and each one around it, reads no table
+  `entries` and no raw SQL without an alias. A table of that name keeps the schema, as raw SQL does: the name is then a
+  column of what the query reads, or an error of SQLite. Where another source has the alias `entries`, it is an `Err`.
+  Give the source another alias to reach the changed row.
 - A name longer than the database keeps is an `Err`: 63 bytes on PostgreSQL, 64 characters on MySQL and MariaDB.
 
 ### JSON
