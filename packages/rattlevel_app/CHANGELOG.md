@@ -17,4 +17,4 @@ What changed for a user of `rattlebell__rattlevel_app` in each release, the newe
 - let a section written by hand tell every fault at once (#30)
 - read variables by their prefix, log an error of the program, and begin a new line after one that broke off (#34)
 - tell all that has no end of its own that the application stops (#42)
-- add a relay between processes, say when another try makes sense, and log an error of the program (#44)
+- add a relay between processes, and say when another try makes sense (#44)
