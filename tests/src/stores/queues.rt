@@ -1,14 +1,17 @@
 //! What `QueueStore` promises, held through the store itself, and the values that a test asks a store with. A store
 //! takes the time as an argument, so no case waits.
 
+mod batches;
+mod chains;
+
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use rattlebell__datetime::DateTime;
 use rattlebell__rattlevel_query::Uuid;
 use rattlebell__rattlevel_queue::{
-    Claim, ClaimOrder, ClaimToken, ClaimedJob, Counts, End, FailedJob, JobId, JobKey, KeyLife, NewJob, Pushed,
-    QueueStore, UniqueKey,
+    BatchFollowers, BatchId, BatchState, Claim, ClaimOrder, ClaimToken, ClaimedJob, Counts, End, FailedJob, Follower,
+    Followers, JobId, JobKey, KeyLife, NewBatch, NewJob, Push, Pushed, QueueStore, Start, UniqueKey,
 };
 
 /// The time so many seconds after the start of a case, with a fraction as fine as a store has to keep.
@@ -43,7 +46,30 @@ pub fn job(number: u8) -> NewJob {
         due_at: at(0),
         dispatched_at: at(0),
         unique: None,
+        batch: None,
+        followers: Followers::default(),
     }
+}
+
+/// The push of the jobs alone.
+pub fn push_of(jobs: impl Into<Vec<NewJob>>) -> Push {
+    Push { jobs: jobs.into(), opens: None }
+}
+
+pub fn batch_id(number: u8) -> BatchId {
+    BatchId::from_uuid(Uuid::from_bytes([number; 16]))
+}
+
+/// The job of the number as one that follows, which may begin at once.
+pub fn follower(number: u8) -> Follower {
+    let NewJob { id, name, queue, payload, .. } = job(number);
+    Follower { id, name, queue, payload, start: Start::After(Duration::ZERO) }
+}
+
+/// A batch that a failure cancels, and that nothing follows.
+pub fn new_batch(number: u8) -> NewBatch {
+    let name = String::from("import guests");
+    NewBatch { id: batch_id(number), name, allows_failures: false, followers: BatchFollowers::default() }
 }
 
 pub fn unique_job(number: u8, key: &str, life: KeyLife) -> NewJob {
@@ -77,6 +103,8 @@ pub async fn hold_queue_store(store: Arc<dyn QueueStore>) {
     held_until_over(&bench).await;
     held_for_a_time(&bench).await;
     key_of_a_failed_job(&bench).await;
+    chains::hold(&bench).await;
+    batches::hold(&bench).await;
 }
 
 /// The store, with names that no run before had.
@@ -115,8 +143,35 @@ impl Bench {
         NewJob { unique: Some(UniqueKey { key: self.key(case), life }), ..self.job(number, case) }
     }
 
+    fn follower(&self, number: u8, case: &str) -> Follower {
+        Follower { id: self.id(number), queue: self.queue(case), ..follower(number) }
+    }
+
+    fn batch_id(&self, number: u8) -> BatchId {
+        BatchId::from_uuid(self.id(number).uuid())
+    }
+
     async fn push(&self, jobs: &[NewJob], seconds: i64) -> Vec<Pushed> {
-        self.store.push(jobs, at(seconds)).await.unwrap()
+        self.store.push(&push_of(jobs), at(seconds)).await.unwrap()
+    }
+
+    async fn batch(&self, number: u8) -> Option<BatchState> {
+        self.store.batch(self.batch_id(number)).await.unwrap()
+    }
+
+    /// The numbers of the jobs, in their order.
+    fn numbers(&self, claimed: &[ClaimedJob]) -> Vec<u8> {
+        let number_of = |job: &ClaimedJob| (0..=u8::MAX).find(|number| self.id(*number) == job.claim.id).unwrap();
+        claimed.iter().map(number_of).collect()
+    }
+
+    /// Claims all that is due, ends each as done, and gives their numbers.
+    async fn end_due(&self, case: &str, seconds: i64) -> Vec<u8> {
+        let claimed = self.claim(case, 100, 100, seconds).await;
+        for job in &claimed {
+            assert!(self.finish(job.claim, End::Done, seconds).await);
+        }
+        self.numbers(&claimed)
     }
 
     /// Claims as the worker does whose token has the number, with a lease of ten seconds.
@@ -210,6 +265,7 @@ async fn kept_as_it_is(bench: &Bench) {
         payload: Some(payload),
         counts: counts(1, 0),
         dispatched_at: at(-7),
+        batch: None,
     };
     assert_eq!(claimed, expected);
     assert!(bench.finish(claimed.claim, End::Done, 0).await);
