@@ -254,6 +254,11 @@ leaves a crate undecided, and so fails, at forms that `bell build` takes. `rattl
   `P: PathModel` and `C: PathModel`: it stays undecided, and its log begins "compared part by part, the two types first
   differ where one has `RattleDescriptions.Function.lasts_the_call`". Bound the parameters by the models themselves, as
   `P: Model` and `C: Model`.
+- **A bound on the parameter of a trait that leads back to that trait**, such as `trait LoadKinds<K: KindName>` beside a
+  `KindName` whose associated type is a `LoadKinds<Self>`, also over a third trait between the two: "proofs can't yet use
+  a bound on a trait's parameter that leads back to that trait", or "the bounds here lead back to themselves" where a
+  program declares one. Leave the parameter without a bound in the traits, and hand on as a parameter of its own what
+  the bound gave, as `models/kinds.rt` of `rattlevel_database` does.
 
 Where the verified build takes a part in no form, leave the part out and say so in the README of the package. No rule is
 loosened for it.
