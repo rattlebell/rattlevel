@@ -1,0 +1,113 @@
+//! What a cache and the locks ask a store with: the times and the keys, by a store that writes them down.
+
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use rattlebell__rattlevel_app::{
+    Cache, CacheStore, Held, KeyPrefix, LockOwner, LockStore, Locks, StoreFuture, StoreKey, TimeToLive,
+};
+
+use crate::lawful::holds_laws;
+use crate::support::{with_background, with_runtime, Output};
+
+pub fn run() {
+    times_to_live();
+    keys();
+}
+
+/// What a store was asked with. It keeps nothing, and each lock of it is free.
+#[derive(Clone)]
+struct Asked {
+    keys: Arc<Mutex<Vec<StoreKey>>>,
+    prefixes: Arc<Mutex<Vec<KeyPrefix>>>,
+    lives: Arc<Mutex<Vec<TimeToLive>>>,
+}
+
+impl Asked {
+    fn new() -> Asked {
+        Asked {
+            keys: Arc::new(Mutex::new(Vec::new())),
+            prefixes: Arc::new(Mutex::new(Vec::new())),
+            lives: Arc::new(Mutex::new(Vec::new())),
+        }
+    }
+
+    fn note(&self, key: &StoreKey, life: TimeToLive) {
+        self.keys.lock().unwrap().push(key.clone());
+        self.lives.lock().unwrap().push(life);
+    }
+}
+
+impl CacheStore for Asked {
+    fn read<'a>(&'a self, _: &'a StoreKey) -> StoreFuture<'a, Option<Held<String>>> {
+        Box::pin(async { Ok(None) })
+    }
+
+    fn write<'a>(&'a self, key: &'a StoreKey, _: &'a str, life: TimeToLive) -> StoreFuture<'a, ()> {
+        self.note(key, life);
+        Box::pin(async { Ok(()) })
+    }
+
+    fn remove<'a>(&'a self, _: &'a StoreKey) -> StoreFuture<'a, bool> {
+        Box::pin(async { Ok(false) })
+    }
+
+    fn clear<'a>(&'a self, prefix: &'a KeyPrefix) -> StoreFuture<'a, ()> {
+        self.prefixes.lock().unwrap().push(prefix.clone());
+        Box::pin(async { Ok(()) })
+    }
+
+    fn count<'a>(&'a self, key: &'a StoreKey, by: i64, life: TimeToLive) -> StoreFuture<'a, Held<i64>> {
+        self.note(key, life);
+        Box::pin(async move { Ok(Held::new(by, life.as_duration())) })
+    }
+}
+
+impl LockStore for Asked {
+    fn lock<'a>(&'a self, key: &'a StoreKey, _: &'a LockOwner, life: TimeToLive) -> StoreFuture<'a, bool> {
+        self.note(key, life);
+        Box::pin(async { Ok(true) })
+    }
+
+    fn extend<'a>(&'a self, key: &'a StoreKey, _: &'a LockOwner, life: TimeToLive) -> StoreFuture<'a, bool> {
+        self.note(key, life);
+        Box::pin(async { Ok(true) })
+    }
+
+    fn unlock<'a>(&'a self, _: &'a StoreKey, _: &'a LockOwner) -> StoreFuture<'a, bool> {
+        Box::pin(async { Ok(true) })
+    }
+}
+
+fn times_to_live() {
+    let asked = Asked::new();
+    let store = asked.clone();
+    with_runtime(|handle| async move {
+        let mut lock = Locks::new(store, handle).take("report", Duration::ZERO).await.unwrap().unwrap();
+        for nanos in [1, 999_999, 1_000_000, 1_000_001, 1_999_999_999] {
+            assert!(lock.extend(Duration::from_nanos(nanos)).await.unwrap());
+        }
+        assert!(lock.extend(Duration::MAX).await.unwrap());
+    });
+    let ten_years = 10 * 365 * 24 * 3600 * 1000;
+    let lives = asked.lives.lock().unwrap();
+    let millis: Vec<u64> = lives.iter().map(|life| life.as_millis()).collect();
+    assert_eq!(millis, [1, 1, 1, 1, 2, 2000, ten_years]);
+    assert_eq!(lives[6].as_duration(), Duration::from_millis(ten_years));
+    assert!(holds_laws(&lives[0], &lives[1], &lives[4]));
+}
+
+fn keys() {
+    let asked = Asked::new();
+    let store = asked.clone();
+    with_background(&Output::new(), |_, background| async move {
+        let cache = Cache::new(store, background);
+        for name in ["a", "a", "b"] {
+            cache.put(name, &1u8, Duration::from_secs(1)).await.unwrap();
+            cache.prefixed(name).clear().await.unwrap();
+        }
+    });
+    let (keys, prefixes) = (asked.keys.lock().unwrap(), asked.prefixes.lock().unwrap());
+    assert!(holds_laws(&keys[0], &keys[1], &keys[2]));
+    assert!(holds_laws(&prefixes[0], &prefixes[1], &prefixes[2]));
+}

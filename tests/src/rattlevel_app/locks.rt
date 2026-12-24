@@ -1,0 +1,178 @@
+//! `Locks`: that one alone has a lock until it releases it or its end comes, and the owners of locks.
+
+use std::future::Future;
+use std::time::Duration;
+
+use beasync::time::sleep;
+use beasync::{join, join_all, Handle};
+use rattlebell__rattlevel_app::{LockOwner, LockOwnerFault, Locks, MemoryLocks};
+
+use crate::lawful::{hashes_alike, holds_laws, is_same};
+use crate::support::{soon, with_runtime};
+
+pub fn run() {
+    one_alone();
+    one_of_many();
+    ends();
+    extended();
+    waited_for();
+    released_elsewhere();
+    names_of_clients();
+    more_than_fits();
+    owners();
+}
+
+const HOUR: Duration = Duration::from_secs(3600);
+
+fn with_locks<F: Future<Output = ()>, T: FnOnce(Handle, Locks) -> F>(test: T) {
+    with_runtime(|handle| test(handle.clone(), Locks::new(MemoryLocks::new(), handle)));
+}
+
+async fn is_free(locks: &Locks, name: &str) -> bool {
+    match locks.take(name, HOUR).await.unwrap() {
+        Some(lock) => lock.release().await.unwrap(),
+        None => false,
+    }
+}
+
+fn one_alone() {
+    with_locks(|_, locks| async move {
+        let lock = locks.take("report", HOUR).await.unwrap().unwrap();
+        assert!(!is_free(&locks.clone(), "report").await);
+        assert!(is_free(&locks, "other").await);
+        assert!(lock.left() <= HOUR && lock.left() > HOUR / 2);
+        assert_eq!(lock.release().await.unwrap(), true);
+        assert!(is_free(&locks, "report").await);
+
+        // Its drop frees nothing.
+        drop(locks.take("report", HOUR).await.unwrap().unwrap());
+        assert!(!is_free(&locks, "report").await);
+    });
+}
+
+fn one_of_many() {
+    with_locks(|handle, locks| async move {
+        let tasks = (0..100).map(|_| {
+            let locks = locks.clone();
+            handle.spawn(async move { locks.take("report", HOUR).await.unwrap().is_some() })
+        });
+        let taken = join_all(tasks.collect()).await;
+        assert_eq!(taken.into_iter().filter(|is_taken| *is_taken.as_ref().unwrap()).count(), 1);
+    });
+}
+
+/// Who had a lock past its end neither frees nor extends that of the next one.
+fn ends() {
+    with_locks(|handle, locks| async move {
+        let short = Duration::from_millis(2);
+        let mut late = locks.take("report", short).await.unwrap().unwrap();
+        let later = locks.take("other", short).await.unwrap().unwrap();
+        sleep(&handle, Duration::from_millis(10)).await;
+        assert_eq!(late.left(), Duration::ZERO);
+        // Also where nobody else has it.
+        assert_eq!(late.extend(HOUR).await.unwrap(), false);
+        assert_eq!(later.release().await.unwrap(), false);
+
+        let next = locks.take("report", HOUR).await.unwrap().unwrap();
+        assert_eq!(late.extend(HOUR).await.unwrap(), false);
+        assert_eq!(late.left(), Duration::ZERO);
+        assert_eq!(late.release().await.unwrap(), false);
+        assert!(!is_free(&locks, "report").await);
+        assert_eq!(next.release().await.unwrap(), true);
+    });
+}
+
+fn extended() {
+    with_locks(|handle, locks| async move {
+        let mut lock = locks.take("report", Duration::from_secs(20)).await.unwrap().unwrap();
+        assert_eq!(lock.extend(HOUR).await.unwrap(), true);
+        assert!(lock.left() > HOUR / 2);
+        // The new end counts from the call on, so it may come earlier too.
+        assert_eq!(lock.extend(Duration::from_millis(2)).await.unwrap(), true);
+        sleep(&handle, Duration::from_millis(10)).await;
+        assert!(is_free(&locks, "report").await);
+    });
+}
+
+fn waited_for() {
+    with_locks(|handle, locks| async move {
+        let lock = locks.take("report", HOUR).await.unwrap().unwrap();
+        let no_patience = locks.wait("report", HOUR, Duration::ZERO).await.unwrap();
+        assert!(no_patience.is_none());
+        assert!(locks.wait("report", HOUR, Duration::from_millis(5)).await.unwrap().is_none());
+
+        let releasing = async {
+            sleep(&handle, Duration::from_millis(5)).await;
+            assert!(lock.release().await.unwrap());
+        };
+        let waiting = locks.wait("report", Duration::from_millis(20), HOUR);
+        let (_, waited) = soon(&handle, "the lock", join(releasing, waiting)).await;
+        assert!(waited.unwrap().is_some());
+        // The end of a lock lets the next one in too.
+        assert!(soon(&handle, "the end", locks.wait("report", HOUR, HOUR)).await.unwrap().is_some());
+        // One that is free is there without a wait.
+        assert!(locks.wait("free", HOUR, Duration::ZERO).await.unwrap().is_some());
+    });
+}
+
+fn released_elsewhere() {
+    with_locks(|_, locks| async move {
+        let lock = locks.take("report", HOUR).await.unwrap().unwrap();
+        let other = locks.take("other", HOUR).await.unwrap().unwrap();
+        // The text of the owner is what goes to the other process.
+        let text = lock.owner().as_str().to_string();
+        drop(lock);
+        assert_eq!(locks.release("report", other.owner()).await.unwrap(), false);
+        assert_eq!(locks.release("other", &text.parse().unwrap()).await.unwrap(), false);
+        assert_eq!(locks.release("report", &text.parse().unwrap()).await.unwrap(), true);
+        assert_eq!(locks.release("report", &text.parse().unwrap()).await.unwrap(), false);
+        assert!(is_free(&locks, "report").await);
+    });
+}
+
+fn names_of_clients() {
+    with_locks(|_, locks| async move {
+        let long = "x".repeat(1000);
+        for name in ["", "a:b", "*", "\0", long.as_str()] {
+            let lock = locks.take(name, HOUR).await.unwrap().unwrap();
+            assert!(!is_free(&locks, name).await, "{:?}", name);
+            assert!(is_free(&locks, &[name, "a"].concat()).await, "{:?}", name);
+            assert!(lock.release().await.unwrap());
+        }
+    });
+}
+
+/// A store of locks never gives one up before its end, so one too many is an error.
+fn more_than_fits() {
+    with_locks(|handle, locks| async move {
+        let short = Duration::from_millis(300);
+        for number in 0..9_999 {
+            assert!(locks.take(&number.to_string(), HOUR).await.unwrap().is_some());
+        }
+        assert!(locks.take("last", short).await.unwrap().is_some());
+        assert!(locks.take("one more", HOUR).await.is_err());
+        assert!(locks.take("7", HOUR).await.unwrap().is_none());
+        // Those past their end make room.
+        sleep(&handle, short).await;
+        assert!(locks.take("one more", HOUR).await.unwrap().is_some());
+        assert!(locks.take("last", HOUR).await.is_err());
+    });
+}
+
+fn owners() {
+    let parse = |text: &str| text.parse::<LockOwner>();
+    let (first, second) = ("A".repeat(22), "-_09azAZ".repeat(3)[..22].to_string());
+    assert!(holds_laws(&parse(&second).unwrap(), &parse(&second).unwrap(), &parse(&first).unwrap()));
+    assert_eq!(parse(&second).unwrap().as_str(), second);
+    for text in ["", &"A".repeat(21), &"A".repeat(23), &"=".repeat(22), &"\u{e4}".repeat(11)] {
+        let fault = parse(text).unwrap_err();
+        assert!(is_same(&fault, &LockOwnerFault) && hashes_alike(&fault, &LockOwnerFault));
+        assert_eq!(fault.to_string(), "the text is not that of the owner of a lock");
+    }
+    with_locks(|_, locks| async move {
+        let owners = [locks.take("a", HOUR).await, locks.take("b", HOUR).await];
+        let [first, second] = owners.map(|lock| lock.unwrap().unwrap().owner().clone());
+        assert_ne!(first, second);
+        assert_eq!(first.as_str().parse::<LockOwner>().unwrap(), first);
+    });
+}
