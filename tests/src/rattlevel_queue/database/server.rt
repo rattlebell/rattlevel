@@ -1,15 +1,13 @@
-//! The store on a server: the contract outside and within a transaction, workers that meet at one key or one queue, and
+//! The store on a server: the contract outside and within a transaction, callers that meet at one key or one queue, and
 //! rows that somebody else wrote.
 
 use std::sync::Arc;
 
-use beasync::{join, join_all};
+use beasync::join;
 use rattlebell__rattlevel_database::migrations::{Migration, MigrationCommand, Migrator};
 use rattlebell__rattlevel_database::{Database, Databases, Transaction};
 use rattlebell__rattlevel_query::{col, set, table};
-use rattlebell__rattlevel_queue::{
-    migrations, ClaimOrder, ClaimedJob, DatabaseQueue, End, JobId, KeyLife, NewJob, Pushed,
-};
+use rattlebell__rattlevel_queue::{migrations, ClaimOrder, DatabaseQueue, End, KeyLife, Pushed};
 
 use crate::database_tests::{DatabaseTests, TestRun};
 use crate::rattlevel_queue::database::batch::races;
@@ -19,7 +17,8 @@ use crate::rattlevel_queue::workflow::hold_runs;
 use crate::rattlevel_queue::DATABASE;
 use crate::stores::hold_queue_store;
 use crate::stores::queues::{
-    at, claim, id, ids_of, job, numbered, order, push_of, token, unique_job, work_off, Store, WORKERS,
+    at, claim, claim_all, end_all, hold_queue_races, id, ids_of, job, numbered_jobs, order, push_of, push_one,
+    unique_job, Store,
 };
 
 /// The contract and the races over a database that has the tables.
@@ -48,14 +47,11 @@ async fn run_all(databases: Databases) -> String {
     hold_queue_store(store.within(&transaction).unwrap()).await;
     transaction.roll_back().await.unwrap();
 
-    one_key_at_once(&store).await;
-    ended_key_at_once(&store).await;
-    many_keys_at_once(&store).await;
+    hold_queue_races(&store).await;
     key_of_an_open_transaction(&database, &store).await;
     key_freed_in_an_open_transaction(&database, &store).await;
     goes_on_after_a_held_key(&database, &store).await;
     key_taken_behind_a_look(&database, &store).await;
-    each_job_once(&store).await;
     many_jobs(&database, &store).await;
     broken_rows(&database, &store).await;
     zero_byte(&store).await;
@@ -66,60 +62,6 @@ async fn run_all(databases: Databases) -> String {
     assert_eq!(count(&database, "jobs").await, 0);
     hold_runs(databases).await;
     String::from("the store of the queue holds what it promises")
-}
-
-async fn push_one(store: &Store, job: NewJob, seconds: i64) -> Pushed {
-    store.push(&push_of([job]), at(seconds)).await.unwrap()[0]
-}
-
-async fn claim_all(store: &Store) -> Vec<ClaimedJob> {
-    store.claim(&order(9), at(0)).await.unwrap()
-}
-
-async fn end_all(store: &Store) -> usize {
-    let claimed = claim_all(store).await;
-    for job in &claimed {
-        assert!(store.finish(job.claim, &End::Done, at(0)).await.unwrap().is_some());
-    }
-    claimed.len()
-}
-
-/// Pushes a job of each worker with the key, all at once, and tells how many were written.
-async fn push_at_once(store: &Store, key: &str, life: KeyLife, first: u8, seconds: i64) -> usize {
-    let jobs = (first..first + WORKERS).map(|number| unique_job(number, key, life));
-    let pushed = join_all(jobs.map(|job| push_one(store, job, seconds)).collect::<Vec<_>>()).await;
-    pushed.iter().filter(|pushed| **pushed == Pushed::Written).count()
-}
-
-async fn one_key_at_once(store: &Store) {
-    for _ in 0..10 {
-        assert_eq!(push_at_once(store, "one", KeyLife::UntilOver, 1, 0).await, 1);
-        assert_eq!(end_all(store).await, 1);
-    }
-}
-
-async fn ended_key_at_once(store: &Store) {
-    for round in 0..10 {
-        let life = KeyLife::Until(at(10 * round + 10));
-        // The key of the round before ends at this time.
-        assert_eq!(push_at_once(store, "ended", life, 1 + 20 * (round as u8 % 2), 10 * round).await, 1);
-        assert_eq!(end_all(store).await, 1);
-    }
-}
-
-/// Each worker pushes the same keys in another order.
-async fn many_keys_at_once(store: &Store) {
-    let written = join_all((0..WORKERS).map(|worker| push_all_keys(store, worker)).collect::<Vec<_>>()).await;
-    assert_eq!(written.iter().sum::<usize>(), usize::from(WORKERS));
-    assert_eq!(end_all(store).await, usize::from(WORKERS));
-}
-
-async fn push_all_keys(store: &Store, worker: u8) -> usize {
-    let key = |place: u8| ((place + worker) % WORKERS).to_string();
-    let keyed = |place: u8| unique_job(1 + WORKERS * worker + place, &key(place), KeyLife::UntilOver);
-    let jobs: Vec<NewJob> = (0..WORKERS).map(keyed).collect();
-    let pushed = store.push(&push_of(jobs), at(0)).await.unwrap();
-    pushed.iter().filter(|pushed| **pushed == Pushed::Written).count()
 }
 
 async fn end_transaction(transaction: Transaction, commits: bool) {
@@ -179,29 +121,10 @@ async fn key_taken_behind_a_look(database: &Database, store: &Store) {
     }
 }
 
-/// Workers that claim at once never get the same job, and leave none.
-async fn each_job_once(store: &Store) {
-    let jobs: Vec<NewJob> = (1..=200).map(job).collect();
-    store.push(&push_of(jobs.clone()), at(0)).await.unwrap();
-    let mut ids = join_all((0..WORKERS).map(|worker| work(store, worker)).collect::<Vec<_>>()).await.concat();
-    // A worker may stop while another one still has jobs, but none is left behind.
-    ids.sort();
-    assert_eq!(ids, jobs.iter().map(|job| job.id).collect::<Vec<_>>());
-}
-
-/// Works off what is due as the worker does whose token has the number, and tells which jobs it had.
-async fn work(store: &Store, worker: u8) -> Vec<JobId> {
-    let end = |job: &ClaimedJob| {
-        assert_eq!(job.claim.token, token(worker));
-        End::Done
-    };
-    ids_of(&work_off(store, &order(worker), end).await)
-}
-
 /// More than fit into one statement.
 async fn many_jobs(database: &Database, store: &Store) {
-    let jobs: Vec<NewJob> = (0..12_000).map(|number| NewJob { id: numbered(number), ..job(1) }).collect();
-    assert_eq!(store.push(&push_of(jobs), at(0)).await.unwrap().len(), 12_000);
+    let push = push_of(numbered_jobs(12_000));
+    assert_eq!(store.push(&push, at(0)).await.unwrap().len(), push.jobs.len());
     assert_eq!(count(database, "jobs").await, 12_000);
     database.run(&table("jobs").delete()).await.unwrap();
 }
