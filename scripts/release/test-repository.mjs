@@ -1,4 +1,6 @@
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
+import { once } from 'node:events';
+import { existsSync, readFileSync } from 'node:fs';
 import { cp, mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { devNull, tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
@@ -62,6 +64,48 @@ export const writeTestFiles = async (repositoryFolder, files) =>
     await writeFile(filePath, text, { mode: 0o755 });
   }
 };
+
+// Starts a script, or another program, in the folder of the repository, whose bin/ stands before the PATH and which is
+// the home too. A program in bin/ adds what it is asked to do to the file COMMAND_LOG, a line each.
+export const startTestScript = (repositoryFolder, [program, ...programArguments], environment = {}) =>
+{
+  const logPath = join(repositoryFolder, 'command.log');
+  const run = spawn(program, programArguments, {
+    cwd: repositoryFolder,
+    env: {
+      PATH: `${join(repositoryFolder, 'bin')}:${process.env.PATH}`,
+      HOME: repositoryFolder,
+      COMMAND_LOG: logPath,
+      ...environment,
+    },
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  const output = { stdout: '', stderr: '' };
+
+  run.stdout.on('data', (text) => (output.stdout += text));
+  run.stderr.on('data', (text) => (output.stderr += text));
+
+  const closed = once(run, 'close');
+
+  return {
+    endRun: () => run.kill('SIGTERM'),
+    waitForExit: async () =>
+    {
+      const [status] = await closed;
+
+      return { status: status, ...output };
+    },
+    // The lines of the log that start with one of the names, in their order.
+    readCommands: (...names) =>
+    {
+      const lines = existsSync(logPath) ? readFileSync(logPath, 'utf8').split('\n') : [];
+
+      return lines.filter((line) => names.some((name) => line.startsWith(`${name} `)));
+    },
+  };
+};
+
+export const runTestScript = (...startArguments) => startTestScript(...startArguments).waitForExit();
 
 // Commits the scripts and the package hex at 0.1.0 with the changelog to main, and moves origin/main there.
 export const commitTestPackage = async (repositoryFolder, changelog) =>

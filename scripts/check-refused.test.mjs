@@ -1,9 +1,7 @@
 import assert from 'node:assert/strict';
-import { spawnSync } from 'node:child_process';
-import { join } from 'node:path';
 import { describe, it } from 'node:test';
 
-import { withTestRepository, writeTestFiles } from './release/test-repository.mjs';
+import { runTestScript, withTestRepository, writeTestFiles } from './release/test-repository.mjs';
 
 // A bell that refuses a manifest or a lock whose path leads to no package, an install that may change the lock, and
 // each program with the errors it holds behind `//! `.
@@ -46,11 +44,9 @@ const checkProgram = (program) => withTestRepository(async (repositoryFolder) =>
     'tests/refused/hex/program.rt': program,
   });
 
-  const run = spawnSync(process.execPath, [join(repositoryFolder, 'scripts', 'check-refused.mjs')], {
-    encoding: 'utf8',
-  });
+  const { status, stderr } = await runTestScript(repositoryFolder, [process.execPath, 'scripts/check-refused.mjs']);
 
-  return { status: run.status, stderr: run.stderr };
+  return { status, stderr };
 });
 
 describe('check-refused.mjs', () =>

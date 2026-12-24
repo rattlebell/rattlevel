@@ -1,0 +1,221 @@
+import assert from 'node:assert/strict';
+import { join } from 'node:path';
+import { describe, it } from 'node:test';
+
+import { startTestScript, withTestRepository, writeTestFiles } from './release/test-repository.mjs';
+
+// A docker that runs the script of a container on the machine, with a home of its own and with each volume at the place
+// it comes from. INTERRUPTED_PROGRAM names a program at which Ctrl-C reaches the script that asked for the container.
+const docker = `#!/usr/bin/env bash
+set -eu
+shift
+while [[ $1 == --* ]]; do
+  case $1 in
+    --rm | --init) shift; continue ;;
+    --env) export "$2" ;;
+    --entrypoint) entrypoint=$2 ;;
+    --volume)
+      case $2 in
+        *:/checkout:ro) checkout=\${2%%:*} ;;
+        *:/bazel-disk-cache) cache=\${2%%:*}; mkdir -p "$cache" ;;
+      esac
+      ;;
+  esac
+  shift 2
+done
+shift
+if [ "$entrypoint" != sh ]; then
+  echo "$entrypoint $*" >>"$COMMAND_LOG"
+  exit
+fi
+if [ "\${INTERRUPTED_PROGRAM:-}" = "$PROGRAM" ]; then
+  kill -INT "$PPID"
+  exit 130
+fi
+script=\${2//\\/checkout/$checkout}
+script=\${script//\\/bazel-disk-cache/\${cache:-/no-cache}}
+shift 2
+HOME=$(mktemp -d "$(dirname "$COMMAND_LOG")/container.XXXXXX")
+cd "$HOME"
+sh -euc "$script" "$@"
+`;
+
+// A bell whose install fails in a program without a lock, and whose check logs its arguments, the modules of the
+// program, and the settings of Bazel, and ends with the status that a comment of the program names.
+const bell = `#!/usr/bin/env bash
+set -eu
+case $1 in
+  install) [ -e rattlebell.lock ] ;;
+  check)
+    modules=$(sed -n 's/^mod \\(.*\\);.*/\\1/p' src/main.rt)
+    echo "$*:" $modules $(cat "$HOME/.bazelrc" 2>/dev/null) >>"$COMMAND_LOG"
+    exit "$(sed -n 's/.*exits with //p' src/main.rt | grep . || echo 0)"
+    ;;
+esac
+`;
+
+// Two packages, the name of one of which starts with that of the other, and two examples.
+const checkoutFiles = {
+  'packages/hex/rattlebell.json': '{}',
+  'packages/hex_text/rattlebell.json': '{}',
+  'tests/rattlebell.lock': '{}',
+  'tests/src/main.rt': 'mod hex;\nmod hex_text;\nmod support;\n',
+  'examples/first/rattlebell.lock': '{}',
+  'examples/first/src/main.rt': 'mod first;\n',
+  'examples/second/rattlebell.lock': '{}',
+  'examples/second/src/main.rt': 'mod second;\n',
+};
+
+// Runs the script in a repository with these files, and returns what it answers, with each check of bell and each
+// change of an owner that it asked for. The variables of the environment come from the folder of the repository.
+const checkVerifiedBuild = (scriptArguments, files, buildEnvironment = () => ({})) =>
+  withTestRepository(async (repositoryFolder) =>
+  {
+    await writeTestFiles(repositoryFolder, { 'bin/docker': docker, 'bin/bell': bell, ...files });
+
+    const { waitForExit, readCommands } = startTestScript(
+      repositoryFolder,
+      ['scripts/check-verified-build.sh', ...scriptArguments],
+      buildEnvironment(repositoryFolder),
+    );
+
+    return { ...(await waitForExit()), commands: readCommands('check', 'check:', 'chown') };
+  });
+
+describe('check-verified-build.sh', () =>
+{
+  const jobsCases = [
+    { packageCount: 1, exampleCount: 0, jobCount: 1 },
+    { packageCount: 5, exampleCount: 1, jobCount: 6 },
+    { packageCount: 7, exampleCount: 1, jobCount: 8 },
+    { packageCount: 7, exampleCount: 2, jobCount: 8 },
+    { packageCount: 14, exampleCount: 1, jobCount: 8 },
+  ];
+
+  for (const { packageCount, exampleCount, jobCount } of jobsCases)
+  {
+    it(`deals ${packageCount} packages and ${exampleCount} examples out to ${jobCount} of 8 jobs`, async () =>
+    {
+      const parts = [
+        ...Array.from({ length: packageCount }, (_, i) => `packages/hex_${i}`),
+        ...Array.from({ length: exampleCount }, (_, i) => `examples/hex_${i}`),
+      ];
+      const files = Object.fromEntries(parts.map((part) => [`${part}/rattlebell.json`, '{}']));
+
+      const { status, stdout, stderr } = await checkVerifiedBuild(['jobs', '8'], files);
+      const jobs = stdout.trimEnd().split('\n').map((line) => line.split(' '));
+      const sizes = jobs.map((job) => job.length);
+
+      assert.deepEqual({ status, stderr }, { status: 0, stderr: '' });
+      assert.equal(jobs.length, jobCount);
+      assert.match(jobs[0][0], /^packages\//u);
+      assert.deepEqual(jobs.flat().sort(), parts.sort());
+      assert.ok(Math.max(...sizes) - Math.min(...sizes) <= 1, stdout);
+    });
+  }
+
+  it('checks the tests of each package alone, and each example, without a cache', async () =>
+  {
+    const { status, stderr, commands } = await checkVerifiedBuild([], checkoutFiles);
+
+    assert.deepEqual({ status, stderr }, { status: 0, stderr: '' });
+    assert.deepEqual(commands, [
+      'check: hex support',
+      'check: hex_text support',
+      'check: first',
+      'check: second',
+    ]);
+  });
+
+  it('checks only the parts it is given, and hands each other argument to bell', async () =>
+  {
+    const { status, stderr, commands } = await checkVerifiedBuild(
+      ['packages/hex_text/', 'examples/first', '--timeout', '1800'],
+      checkoutFiles,
+    );
+
+    assert.deepEqual({ status, stderr }, { status: 0, stderr: '' });
+    assert.deepEqual(commands, ['check --timeout 1800: hex_text support', 'check --timeout 1800: first']);
+  });
+
+  it('gives the folder of the cache to the user of the image, and names it to Bazel', async () =>
+  {
+    const { status, stderr, commands } = await checkVerifiedBuild(
+      ['packages/hex'],
+      checkoutFiles,
+      (repositoryFolder) => ({ BAZEL_DISK_CACHE: join(repositoryFolder, 'cache') }),
+    );
+
+    assert.deepEqual({ status, stderr }, { status: 0, stderr: '' });
+    assert.equal(commands.length, 2);
+    assert.equal(commands[0], 'chown -R checker /bazel-disk-cache');
+    assert.match(commands[1], /^check: hex support common --disk_cache=\/.*\/cache$/u);
+  });
+
+  it('goes on after each part that fails, names it, and exits with the status of the first', async () =>
+  {
+    const { status, stderr, commands } = await checkVerifiedBuild([], {
+      ...checkoutFiles,
+      'tests/src/main.rt': 'mod hex; // exits with 2\nmod hex_text;\nmod support;\n',
+      'examples/first/src/main.rt': 'mod first; // exits with 3\n',
+    });
+
+    assert.equal(status, 2);
+    assert.equal(
+      stderr,
+      'packages/hex: the verified build failed\nexamples/first: the verified build failed\n',
+    );
+    assert.equal(commands.length, 4);
+  });
+
+  it('fails after an install that fails, and goes on with the next program', async () =>
+  {
+    const { 'tests/rattlebell.lock': _, ...files } = checkoutFiles;
+    const { status, commands } = await checkVerifiedBuild([], files);
+
+    assert.equal(status, 1);
+    assert.deepEqual(commands, ['check: first', 'check: second']);
+  });
+
+  it('starts no other program after Ctrl-C', async () =>
+  {
+    const { status, commands } = await checkVerifiedBuild([], checkoutFiles, () => ({
+      INTERRUPTED_PROGRAM: 'examples/first',
+    }));
+
+    assert.equal(status, 130);
+    assert.deepEqual(commands, ['check: hex support', 'check: hex_text support']);
+  });
+
+  const refusedCases = [
+    {
+      name: 'a part that the checkout does not hold',
+      scriptArguments: ['packages/hex', 'packages/he'],
+      files: checkoutFiles,
+      text: /packages\/he is no package and no example of the checkout$/mu,
+    },
+    {
+      name: 'an empty checkout',
+      scriptArguments: [],
+      files: {},
+      text: /the checkout holds no package and no example$/mu,
+    },
+    {
+      name: 'to list the jobs of an empty checkout',
+      scriptArguments: ['jobs', '8'],
+      files: {},
+      text: /the checkout holds no package and no example$/mu,
+    },
+  ];
+
+  for (const { name, scriptArguments, files, text } of refusedCases)
+  {
+    it(`refuses ${name}`, async () =>
+    {
+      const { status, stdout, stderr, commands } = await checkVerifiedBuild(scriptArguments, files);
+
+      assert.match(stderr, text);
+      assert.deepEqual({ status, stdout, commands }, { status: 1, stdout: '', commands: [] });
+    });
+  }
+});

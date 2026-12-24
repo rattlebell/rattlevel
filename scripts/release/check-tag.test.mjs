@@ -1,5 +1,4 @@
 import assert from 'node:assert/strict';
-import { spawnSync } from 'node:child_process';
 import { describe, it } from 'node:test';
 
 import {
@@ -7,6 +6,7 @@ import {
   gitEnvironment,
   mergeTestPullRequest,
   runGit,
+  runTestScript,
   withTestRepository,
 } from './test-repository.mjs';
 
@@ -16,15 +16,7 @@ const fixPullRequest = { number: 20, title: 'fix(hex): refuse an odd count of di
 
 // By its relative path under an exported CDPATH, as a releaser may call it.
 const runCheckTag = (repositoryFolder, tag) =>
-{
-  const run = spawnSync('scripts/check-tag.sh', [tag], {
-    cwd: repositoryFolder,
-    encoding: 'utf8',
-    env: { ...gitEnvironment, CDPATH: '.' },
-  });
-
-  return { status: run.status, stdout: run.stdout, stderr: run.stderr };
-};
+  runTestScript(repositoryFolder, ['scripts/check-tag.sh', tag], { ...gitEnvironment, CDPATH: '.' });
 
 const assertAccepted = (run) =>
 {
@@ -46,7 +38,7 @@ describe('check-tag.sh', () =>
       await commitTestPackage(repositoryFolder, sectionChangelog);
       runGit(repositoryFolder, ['tag', 'hex-v0.1.0']);
 
-      assertAccepted(runCheckTag(repositoryFolder, 'hex-v0.1.0'));
+      assertAccepted(await runCheckTag(repositoryFolder, 'hex-v0.1.0'));
     });
   });
 
@@ -76,7 +68,7 @@ describe('check-tag.sh', () =>
         runGit(repositoryFolder, ['tag', 'hex-v0.1.0']);
 
         assertRefused(
-          runCheckTag(repositoryFolder, 'hex-v0.1.0'),
+          await runCheckTag(repositoryFolder, 'hex-v0.1.0'),
           /does not name #20: node scripts\/write-changelog\.mjs hex /u,
         );
       });
@@ -91,7 +83,7 @@ describe('check-tag.sh', () =>
         mergeTestPullRequest(repositoryFolder, testCase.pullRequest);
         runGit(repositoryFolder, ['tag', 'hex-v0.1.0']);
 
-        assertAccepted(runCheckTag(repositoryFolder, 'hex-v0.1.0'));
+        assertAccepted(await runCheckTag(repositoryFolder, 'hex-v0.1.0'));
       });
     });
   }
@@ -105,7 +97,7 @@ describe('check-tag.sh', () =>
       mergeTestPullRequest(repositoryFolder, fixPullRequest);
       runGit(repositoryFolder, ['checkout', '--quiet', 'hex-v0.1.0']);
 
-      assertAccepted(runCheckTag(repositoryFolder, 'hex-v0.1.0'));
+      assertAccepted(await runCheckTag(repositoryFolder, 'hex-v0.1.0'));
     });
   });
 
@@ -123,11 +115,14 @@ describe('check-tag.sh', () =>
       runGit(repositoryFolder, ['merge', '--quiet', '--no-ff', '--message', 'Merge the release', 'release/hex']);
       runGit(repositoryFolder, ['update-ref', 'refs/remotes/origin/main', 'main']);
 
-      assertRefused(runCheckTag(repositoryFolder, 'hex-v0.1.0'), /is not on the first-parent line of origin\/main: /u);
+      assertRefused(
+        await runCheckTag(repositoryFolder, 'hex-v0.1.0'),
+        /is not on the first-parent line of origin\/main: /u,
+      );
 
       runGit(repositoryFolder, ['tag', '--force', 'hex-v0.1.0', 'main']);
 
-      assertRefused(runCheckTag(repositoryFolder, 'hex-v0.1.0'), /does not name #20: /u);
+      assertRefused(await runCheckTag(repositoryFolder, 'hex-v0.1.0'), /does not name #20: /u);
     });
   });
 
@@ -161,7 +156,7 @@ describe('check-tag.sh', () =>
         await commitTestPackage(repositoryFolder, testCase.changelog);
         runGit(repositoryFolder, ['tag', testCase.tag]);
 
-        assertRefused(runCheckTag(repositoryFolder, testCase.tag), testCase.messagePattern);
+        assertRefused(await runCheckTag(repositoryFolder, testCase.tag), testCase.messagePattern);
       });
     });
   }
