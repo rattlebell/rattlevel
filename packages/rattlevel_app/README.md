@@ -69,6 +69,8 @@ config! {
 - **Every fault comes at once, by its key and never with its value**, such as `APP_PORT: expected an integer, found a
   text`, in the `Faults` of `rattlevel_http`. A program reads its configuration first, before it builds its router, and
   hands it on as an argument.
+- A section with a rule over several variables writes its `FromEnv` by hand. A `FieldReader` keeps what the variables
+  and the rule have wrong, so that these faults come at once too.
 - `Env::load` reads the variables of the process and below them those of the file `.env` in the folder the process runs
   in. The process wins. An empty variable counts as one that is not set.
 - In a `.env` file nothing is expanded: a `$` stands for itself. Its faulty lines come at once too, by their numbers,
