@@ -66,6 +66,9 @@ assert_eq!(raw.build(Dialect::Postgres).unwrap().text(), "votes * $1 > 10 and se
     `group_by`, `having`, `order_by`, `limit`, `offset`, `lock(RowLock)`, `with`, `with_recursive`, `union`,
     `union_all`, `intersect`, `except`, `when(is_wanted, change)`, and
     `build(dialect) -> Result<Statement, BuildError>`;
+  - the locks `RowLock::for_update()`, `for_no_key_update()`, and `for_share()`, each with `skip_locked()` or
+    `no_wait()`. Beside the second one another transaction can still write a row that names a locked one by a foreign
+    key. MySQL and MariaDB have no such lock, and take `for update`;
   - `is_distinct()`, `take_orders()`, and `take_limit()`, which tell and take out what stands in the query, for who
     wraps it;
   - `count()`, `aggregate(..)`, and `exists()`, the queries of these answers. Where one has to read the query as a table,
