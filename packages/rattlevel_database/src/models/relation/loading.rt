@@ -1,0 +1,132 @@
+#![dialect(Rust)]
+
+//! Reads the related rows of many parents at once.
+
+use std::collections::BTreeMap;
+
+use rattlebell__rattlevel_http::{BoxedIn, Result as HttpResult};
+use rattlebell__rattlevel_query::{row_number, table, Columns, Expr, Query, Row, RowError, Value, Window};
+
+use crate::database::Database;
+use crate::models::load::{Loads, Related};
+use crate::models::relation::cardinality::Cardinality;
+use crate::models::relation::keys::ParentKeys;
+use crate::models::relation::Relation;
+use crate::models::table_row::TableRow;
+use crate::to_statement::split_keys;
+
+/// The name of the query that numbers the rows of each parent.
+const NUMBERED: &str = "related";
+/// The column that holds the number.
+const PLACE: &str = "place";
+
+impl<P: TableRow, C: TableRow, N: Cardinality<L::Item>, L: Loads<C>> Related<P> for Relation<P, C, N, L> {
+    type Loaded = N::Loaded;
+
+    #[unconfined]
+    fn load_for<'a>(
+        &'a self,
+        database: &'a Database,
+        parents: &'a [P],
+    ) -> BoxedIn<'a, HttpResult<Vec<N::Loaded>>> {
+        Box::pin(async move {
+            let keys = ParentKeys::of(parents, &self.near, self.read_key)?;
+            let reading = Reading::of(self, database)?;
+            let distinct = keys.distinct();
+            let mut models = Vec::new();
+            let mut places = Vec::new();
+            for part in split_keys(&distinct, &reading.query(&[]), database.dialect())? {
+                let rows: Vec<Row> = database.all(&reading.query(part)).await?;
+                for row in rows {
+                    let (model, beside, far) = reading.cut(row)?;
+                    models.push(C::from_row(&model)?);
+                    places.push(((self.read_key)(&far)?, beside));
+                }
+            }
+            // What is loaded beside the related rows takes one question for those of all parts.
+            let items = self.query.loads().load(database, models).await?;
+            let mut found: BTreeMap<String, Vec<(L::Item, Row)>> = BTreeMap::new();
+            for (item, (key, beside)) in items.into_iter().zip(places) {
+                found.entry(key).or_default().push((item, beside));
+            }
+            let mut loaded = Vec::new();
+            for rows in keys.deal(&found) {
+                loaded.push(self.cardinality.gather(rows.cloned().unwrap_or_default())?);
+            }
+            Ok(loaded)
+        })
+    }
+}
+
+/// How the rows of a relationship are read. The columns of an answer go by their places, since a table between and the
+/// related one may each have a column of one name: first those of the model, then those beside it, and last the one that
+/// holds the key of the parent.
+struct Reading {
+    /// The related rows of every parent, without the columns.
+    related: Query,
+    /// How many of each parent are read.
+    limit: Option<u64>,
+    model: Vec<Expr>,
+    beside: Vec<Expr>,
+    far: Expr,
+    model_names: Columns,
+    beside_names: Columns,
+}
+
+impl Reading {
+    fn of<P: TableRow, C: TableRow, N: Cardinality<L::Item>, L: Loads<C>>(
+        relation: &Relation<P, C, N, L>,
+        database: &Database,
+    ) -> HttpResult<Reading> {
+        let mut related = relation.query.to_query(database)?;
+        let mut limit = related.take_limit();
+        if limit.is_none() && has_orders(&related) {
+            limit = relation.cardinality.most();
+        }
+        let (model, beside) = (C::columns(), relation.cardinality.beside());
+        let (model_names, beside_names) = (names_of(&model)?, names_of(&beside)?);
+        Ok(Reading { related, limit, model, beside, far: relation.far.clone(), model_names, beside_names })
+    }
+
+    /// The statement for the parents of the keys.
+    fn query(&self, keys: &[Value]) -> Query {
+        let mut query = self.related.clone().filter(self.far.clone().is_in(keys.iter().cloned()));
+        let columns = self.model.iter().chain(&self.beside).chain([&self.far]).cloned();
+        let Some(limit) = self.limit else {
+            return query.select(columns.collect::<Vec<Expr>>());
+        };
+        let orders = query.take_orders();
+        let mut names: Vec<Expr> = Vec::new();
+        for (place, column) in columns.enumerate() {
+            let name = format!("c{}", place);
+            names.push(Expr::column(name.as_str()));
+            query = query.select(column.alias(name));
+        }
+        let window = Window::new().partition_by(self.far.clone()).order_by(orders);
+        let numbered = query.select(row_number().over(window).alias(PLACE)).named(NUMBERED);
+        let place = Expr::<u64>::column(PLACE);
+        table(numbered).filter(place.clone().le(limit)).select(names).order_by(place)
+    }
+
+    /// The row of the model, the one beside it, and the key of the parent.
+    fn cut(&self, row: Row) -> Result<(Row, Row, Value), RowError> {
+        let mut values = row.values().to_vec();
+        let expected = self.model.len() + self.beside.len() + 1;
+        let found = values.len();
+        let far = values.pop().filter(|_| found == expected).ok_or(RowError::WrongCount { expected, found })?;
+        let beside = values.split_off(self.model.len());
+        Ok((Row::new(self.model_names.clone(), values)?, Row::new(self.beside_names.clone(), beside)?, far))
+    }
+}
+
+fn has_orders(query: &Query) -> bool {
+    !query.clone().take_orders().is_empty()
+}
+
+fn names_of(columns: &[Expr]) -> HttpResult<Columns> {
+    let mut names = Vec::new();
+    for column in columns {
+        names.push(column.as_column()?.last().to_string());
+    }
+    Ok(Columns::new(names))
+}
