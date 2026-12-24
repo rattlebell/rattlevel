@@ -1,0 +1,213 @@
+//! What goes out: `Payload`, `Member`, `Message` and its way back, the values of live props, and `SocketId`.
+
+use rattlebell__rattlevel_broadcast::{
+    live_on, live_on_channel, Broadcast, CausingSocket, Channel, ClientFault, Member, Message, MessageFault, Payload,
+    PayloadFault, SocketId, SocketIdFault,
+};
+use rattlebell__rattlevel_http::Result;
+use rattlebell__serialize::{json, Patch, Serialize};
+
+use super::support::{presence, private, public, Nested};
+use crate::lawful::{hashes_alike, holds_laws, is_less, is_same};
+use crate::support::router::{client_of, send_built};
+use crate::support::get;
+
+pub fn run() {
+    payloads();
+    faults_of_a_payload();
+    members();
+    messages();
+    faults_of_a_message();
+    read_back();
+    live_props();
+    sockets();
+    causing_socket();
+    laws();
+}
+
+#[derive(Serialize)]
+struct Item {
+    name: &'static str,
+    count: u8,
+}
+
+fn payloads() {
+    let payload = Payload::new()
+        .with("order", &7)
+        .with("items", &vec![Item { name: "a \"b\"", count: 2 }])
+        .with("note", &None::<String>)
+        .with("left", &Patch::<u8>::Missing)
+        .with("total \u{20ac}", &4200);
+    let text = "{\"order\":7,\"items\":[{\"name\":\"a \\\"b\\\"\",\"count\":2}],\"note\":null,\"total \u{20ac}\":4200}";
+    assert_eq!(payload.to_json().as_deref(), Ok(text));
+    assert_eq!(payload.read::<u32>("order"), Some(7));
+    assert_eq!((payload.read::<u32>("items"), payload.read::<u32>("left")), (None, None));
+    assert_eq!(Payload::from_json(text), Ok(payload.clone()));
+    // What it says can be personal.
+    assert_eq!(format!("{:?}", payload), "Payload(order, items, note, total \u{20ac})");
+    assert_eq!(Payload::default().to_json().as_deref(), Ok("{}"));
+}
+
+fn faults_of_a_payload() {
+    let repeated = Payload::new().with("a", &1).with("a", &2).with("b", &f64::NAN);
+    assert_eq!(repeated.to_json(), Err(PayloadFault::Repeated { field: "a".to_string() }));
+    let Err(PayloadFault::Unwritable { field, .. }) = Payload::new().with("a", &1).with("b", &f64::NAN).to_json() else {
+        panic!("a number that is not finite has a form");
+    };
+    assert_eq!(field, "b");
+    for text in ["", "[]", "7", "{", r#"{"a":1,"a":2}"#] {
+        assert_eq!(Payload::from_json(text), Err(PayloadFault::NoObject), "{}", text);
+    }
+}
+
+fn members() {
+    let member = Member::new(7).with("name", &"Ada");
+    assert_eq!((member.id(), member.info().read::<String>("name")), ("7", Some("Ada".to_string())));
+    assert_eq!(member, Member::new("7").with("name", &"Ada"));
+    let shown = format!("{:?}", member);
+    assert!(shown.contains('7') && !shown.contains("Ada"), "{}", shown);
+}
+
+fn messages() {
+    let channels = vec![private("orders.7"), public("status"), private("orders.7")];
+    let message = Message::new("order.paid", channels, Payload::new().with("total", &1)).unwrap();
+    // A channel that is named twice hears it once.
+    assert_eq!(message.channels(), [private("orders.7"), public("status")]);
+    assert_eq!((message.event(), message.payload().read::<u32>("total")), ("order.paid", Some(1)));
+    assert_eq!(message.left_out(), None);
+    let socket: SocketId = "1.2".parse().unwrap();
+    assert_eq!(message.clone().leaving_out(Some(socket)).left_out(), Some(socket));
+    assert_eq!(message.clone().leaving_out(Some(socket)).leaving_out(None), message);
+}
+
+fn faults_of_a_message() {
+    let fault_of = |event: &str, channels: Vec<Channel>, payload: Payload| Message::new(event, channels, payload).err();
+    let long = "a".repeat(201);
+    for event in ["", "pusher:ping", "pusher_internal:a", "client-a", "a\nb", long.as_str()] {
+        assert_eq!(fault_of(event, vec![public("a")], Payload::new()), Some(MessageFault::EventName), "{}", event);
+    }
+    for event in ["order.paid", "App\\Events\\OrderPaid", ".a", "clients", "a b", &long[..200]] {
+        assert_eq!(fault_of(event, vec![public("a")], Payload::new()), None, "{}", event);
+    }
+    assert_eq!(fault_of("a", Vec::new(), Payload::new()), Some(MessageFault::NoChannel));
+    let channels = |count: usize| (0..count).map(|number| public(&format!("a.{}", number))).collect::<Vec<Channel>>();
+    assert_eq!(fault_of("a", channels(100), Payload::new()), None);
+    assert_eq!(fault_of("a", channels(101), Payload::new()), Some(MessageFault::TooManyChannels));
+    let unwritable = Payload::new().with("a", &1).with("a", &1);
+    let fault = PayloadFault::Repeated { field: "a".to_string() };
+    assert_eq!(fault_of("a", channels(1), unwritable), Some(MessageFault::Payload(fault)));
+    // The object around the text takes eight bytes.
+    let text = |length: usize| Payload::new().with("a", &"a".repeat(length));
+    assert_eq!(fault_of("a", channels(1), text(262_144 - 8)), None);
+    assert_eq!(fault_of("a", channels(1), text(262_144 - 7)), Some(MessageFault::TooLong));
+}
+
+/// The form of a message in the job of a queue or a row of a table. The literal is the known answer.
+fn read_back() {
+    let message = Message::new("order.paid", vec![private("orders.7")], Payload::new().with("total", &1)).unwrap();
+    let text = r#"{"event":"order.paid","channels":["private-orders.7"],"payload":"{\"total\":1}","left_out":"1.2"}"#;
+    let message = message.leaving_out(Some("1.2".parse().unwrap()));
+    assert_eq!(json::to_string(&message).unwrap(), text);
+    assert_eq!(json::from_str::<Message>(text).unwrap(), message);
+    // Nobody gets past the checks by a text.
+    for (part, other) in [
+        ("order.paid", "pusher:error"),
+        (r#""private-orders.7""#, ""),
+        ("private-orders.7", "marmalade jam"),
+        (r#"{\"total\":1}"#, "marmalade"),
+        ("1.2", "marmalade"),
+    ] {
+        let error = json::from_str::<Message>(&text.replace(part, other)).err().unwrap().to_string();
+        assert!(!error.contains("marmalade"), "{}", error);
+    }
+    // One that nests as deep as it may goes there and back too, and a deeper one does not go out.
+    let nested = |depth: usize| {
+        Message::new("a", vec![public("a")], Payload::new().with("b", &1).with("a", &Nested::new(depth)))
+    };
+    let deepest = nested(127).unwrap();
+    assert_eq!(json::from_str::<Message>(&json::to_string(&deepest).unwrap()).unwrap(), deepest);
+    let fault = PayloadFault::Unreadable { field: "a".to_string() };
+    assert_eq!(nested(128), Err(MessageFault::Payload(fault)));
+}
+
+struct OrderPaid {
+    order: u64,
+}
+
+impl Broadcast for OrderPaid {
+    const NAME: &'static str = "order.paid";
+
+    fn channels(&self) -> Result<Vec<Channel>> {
+        Ok(vec![Channel::private(&format!("orders.{}", self.order))?, Channel::public("orders")?])
+    }
+
+    fn payload(&self) -> Payload {
+        Payload::new().with("order", &self.order).with_live_props(Payload::new().with("total", &4200))
+    }
+}
+
+/// In the form that the client of Inertia reads.
+fn live_props() {
+    let event = OrderPaid { order: 7 };
+    let expected = [
+        r#"[{"channel":{"name":"orders.7","type":"private"},"events":["order.paid"]},"#,
+        r#"{"channel":{"name":"orders","type":"public"},"events":["order.paid"]}]"#,
+    ];
+    assert_eq!(json::to_string(&live_on(&event).unwrap()).unwrap(), expected.concat());
+    let listener = live_on_channel::<OrderPaid>(presence("rooms.1"));
+    let expected = r#"{"channel":{"name":"rooms.1","type":"presence"},"events":["order.paid"]}"#;
+    assert_eq!(json::to_string(&listener).unwrap(), expected);
+    assert_eq!(event.payload().to_json().as_deref(), Ok(r#"{"order":7,"__inertia":{"props":{"total":4200}}}"#));
+    let broken = Payload::new().with_live_props(Payload::new().with("a", &1).with("a", &1));
+    assert_eq!(broken.to_json(), Err(PayloadFault::Repeated { field: "a".to_string() }));
+}
+
+fn sockets() {
+    for text in ["1.2", "0.0", "18446744073709551615.18446744073709551615"] {
+        let socket: SocketId = text.parse().unwrap();
+        assert_eq!(socket.to_string(), text);
+        assert_eq!(json::from_str::<SocketId>(&json::to_string(&socket).unwrap()).unwrap(), socket);
+    }
+    let cases = ["", ".", "1", "1.", ".1", "1.2.3", "01.2", "+1.2", "-1.2", "1.2 ", "a.b", "18446744073709551616.0"];
+    for text in cases {
+        assert_eq!(text.parse::<SocketId>(), Err(SocketIdFault), "{}", text);
+    }
+}
+
+/// A broken header is as good as none.
+fn causing_socket() {
+    let client = client_of(|routes| {
+        routes.get("/", |CausingSocket(socket): CausingSocket| async move {
+            socket.map_or("none".to_string(), |socket| socket.to_string())
+        });
+    });
+    for (header, told) in [(Some("1.2"), "1.2"), (Some("1.2.3"), "none"), (Some(""), "none"), (None, "none")] {
+        let request = get("/");
+        let request = match header {
+            Some(value) => request.header("X-Socket-ID", value),
+            None => request,
+        };
+        assert_eq!(send_built(&client, request).text().unwrap(), told);
+    }
+}
+
+fn laws() {
+    let payload = |total: u64| Payload::new().with("total", &total);
+    assert!(holds_laws(&payload(1), &payload(1), &payload(2)));
+    let message = |event: &str| Message::new(event, vec![public("a")], payload(1)).unwrap();
+    assert!(holds_laws(&message("a"), &message("a"), &message("b")));
+    assert!(holds_laws(&Member::new(1), &Member::new(1), &Member::new(2)));
+    let socket = |text: &str| text.parse::<SocketId>().unwrap();
+    assert!(holds_laws(&socket("1.1"), &socket("1.1"), &socket("1.2")));
+    let causing = |text: &str| CausingSocket(Some(socket(text)));
+    assert!(holds_laws(&CausingSocket(None), &CausingSocket(None), &causing("1.2")));
+    let listener = |name: &str| live_on_channel::<OrderPaid>(public(name));
+    assert!(holds_laws(&listener("a"), &listener("a"), &listener("b")));
+    let repeated = |field: &str| PayloadFault::Repeated { field: field.to_string() };
+    assert!(holds_laws(&repeated("a"), &repeated("a"), &PayloadFault::NoObject));
+    assert!(holds_laws(&MessageFault::EventName, &MessageFault::EventName, &MessageFault::TooLong));
+    assert!(holds_laws(&ClientFault::NoFrame, &ClientFault::NoFrame, &ClientFault::NoProof));
+    // A type of one value, of which none is less.
+    let (one, other) = (SocketIdFault, SocketIdFault);
+    assert!(is_same(&one, &other) && hashes_alike(&one, &other) && !is_less(&one, &other));
+}

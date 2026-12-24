@@ -1,0 +1,189 @@
+//! `PusherApi` against a fake that answers as the documentation of the API says: the request with its signature, and what
+//! each kind of answer says of another try.
+
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use beasync::{block_on, Runtime};
+use rattlebell__hex as hex;
+use rattlebell__hmac::Hmac;
+use rattlebell__rattlevel_app::sockets;
+use rattlebell__rattlevel_broadcast::rattlebell__http_client_async::{
+    beasync_connector, Client, Fake, Reply, Sent, Settings,
+};
+use rattlebell__rattlevel_broadcast::{BroadcastError, Broadcaster, Message, Payload, PusherApi, Retry};
+use rattlebell__sha2::Sha256;
+
+use super::support::{app, private, public, KEY, SECRET};
+
+pub fn run() {
+    request();
+    digests();
+    left_out();
+    refused();
+    unanswered();
+    redirected();
+    servers();
+}
+
+sockets!(Listening, Stream);
+beasync_connector!(Connecting, Stream);
+
+const SERVER: &str = "https://api-eu.example.com";
+
+/// What the message gives where the fake is the server.
+fn send_over(fake: &Fake, message: &Message) -> Result<(), BroadcastError> {
+    let runtime = Runtime::new().unwrap();
+    let client = Client::fake(runtime.handle(), Settings::default(), fake).unwrap();
+    let broadcaster = Broadcaster::new(PusherApi::new(client, SERVER, &app()).unwrap());
+    block_on(broadcaster.deliver(message))
+}
+
+/// The one request for the message.
+fn sent_for(message: &Message) -> Sent {
+    let fake = Fake::new(|_| Reply::new(200).with_body("{}"));
+    send_over(&fake, message).unwrap();
+    let mut sent = fake.sent();
+    assert_eq!(sent.len(), 1);
+    sent.remove(0)
+}
+
+fn error_of(reply: Reply) -> BroadcastError {
+    send_over(&Fake::new(move |_| reply.clone()), &example()).unwrap_err()
+}
+
+/// The event in the example of the documentation.
+fn example() -> Message {
+    Message::new("foo", vec![public("project-3")], Payload::new().with("some", &"data")).unwrap()
+}
+
+/// The value of the parameter in the query of the request.
+fn parameter(sent: &Sent, name: &str) -> String {
+    let url = sent.url.to_string();
+    let query = url.split_once('?').unwrap().1;
+    let pairs = query.split('&').map(|pair| pair.split_once('=').unwrap());
+    pairs.into_iter().find(|(key, _)| *key == name).unwrap().1.to_string()
+}
+
+fn body_of(sent: &Sent) -> &str {
+    std::str::from_utf8(&sent.body).unwrap()
+}
+
+fn request() {
+    let sent = sent_for(&example());
+    assert_eq!(sent.method.as_str(), "POST");
+    assert_eq!(sent.headers.get_str("content-type"), Some("application/json"));
+    assert_eq!(sent.headers.get_str("user-agent"), Some("rattlevel_broadcast"));
+    assert_eq!(body_of(&sent), r#"{"name":"foo","channels":["project-3"],"data":"{\"some\":\"data\"}"}"#);
+    let time = parameter(&sent, "auth_timestamp");
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs();
+    assert!(now.abs_diff(time.parse().unwrap()) < 60);
+    // The digest is the one of the documentation, and the signature is made as it says.
+    let query = format!(
+        "auth_key={}&auth_timestamp={}&auth_version=1.0&body_md5=ec365a775a4cd0599faeb73354201b6f",
+        KEY, time
+    );
+    let signed = format!("POST\n/apps/3/events\n{}", query);
+    let signature = hex::encode(&Hmac::<Sha256>::mac(SECRET.as_bytes(), signed.as_bytes()));
+    let url = format!("{}/apps/3/events?{}&auth_signature={}", SERVER, query, signature);
+    assert_eq!(sent.url.to_string(), url);
+}
+
+/// Bodies whose length lies around the end of a block of MD5, and around that of two. The answers are those of another
+/// implementation.
+fn digests() {
+    let cases = [
+        (55, "d70f306e3a77611b37f8237cba726e92"),
+        (56, "7971aa972ba9e70d86ee8ac5fdd58ed5"),
+        (63, "b2cd34475869df91a244ee497d428d1b"),
+        (64, "7370f640d50eaa497e2b7f973ac660d5"),
+        (65, "8a15b93ecfd60e9311f3ed2bef57dab9"),
+        (119, "db6a27ed5e0e7d0d5386bf6f8438d0d0"),
+        (120, "3e2c132167c753d977dd54d749ae553f"),
+        (128, "2f251d957f7abf9c86f0380532955809"),
+    ];
+    for (length, digest) in cases {
+        // The frame around the text has 51 bytes.
+        let payload = Payload::new().with("a", &"x".repeat(length - 51));
+        let sent = sent_for(&Message::new("a", vec![public("a")], payload).unwrap());
+        assert_eq!((sent.body.len(), parameter(&sent, "body_md5").as_str()), (length, digest));
+    }
+}
+
+fn left_out() {
+    let channels = vec![private("orders.7"), public("status")];
+    let message = Message::new("order.paid", channels, Payload::new()).unwrap();
+    let sent = sent_for(&message.leaving_out(Some("1.2".parse().unwrap())));
+    let body = r#"{"name":"order.paid","channels":["private-orders.7","status"],"data":"{}","socket_id":"1.2"}"#;
+    assert_eq!(body_of(&sent), body);
+}
+
+fn refused() {
+    let cases = [
+        (400, Retry::Never),
+        (401, Retry::Never),
+        (403, Retry::Never),
+        (413, Retry::Never),
+        (429, Retry::Later),
+        (500, Retry::Later),
+        (503, Retry::Later),
+    ];
+    for (status, retry) in cases {
+        let error = error_of(Reply::new(status).with_body("marmalade"));
+        assert_eq!(error, BroadcastError::Refused { status, retry });
+        assert_eq!(error.retry(), retry);
+        assert!(!error.to_string().contains("marmalade"));
+    }
+    let paused = error_of(Reply::new(503).with_header("retry-after", "2"));
+    assert_eq!(paused.retry(), Retry::After(Duration::from_secs(2)));
+}
+
+fn unanswered() {
+    for reply in [Reply::lost(), Reply::new(200).with_header("content-length", "many")] {
+        let error = error_of(reply);
+        assert!(matches!(error, BroadcastError::Unanswered { .. }), "{}", error);
+        assert_eq!(error.retry(), Retry::Later);
+        assert_no_query(&error);
+    }
+}
+
+/// Another try would lead to the other place again. A 307 carries the message there and a 302 does not, so the error
+/// says that pages may have heard it.
+fn redirected() {
+    for (status, method, is_carried) in [(302, "GET", false), (307, "POST", true)] {
+        let fake = Fake::new(move |sent| match sent.url.host_str() {
+            Some("elsewhere.example") => Reply::new(200),
+            _ => Reply::new(status).with_header("location", "https://elsewhere.example/"),
+        });
+        let error = send_over(&fake, &example()).unwrap_err();
+        assert_eq!((error.clone(), error.retry()), (BroadcastError::Redirected, Retry::Never), "{}", status);
+        assert!(error.to_string().contains("some pages may have heard the message"));
+        assert_no_query(&error);
+        let sent = fake.sent();
+        assert_eq!((sent.len(), sent[1].method.as_str()), (2, method));
+        assert_eq!(body_of(&sent[1]) == body_of(&sent[0]), is_carried);
+    }
+    let endless = Fake::new(|_| Reply::new(307).with_header("location", SERVER));
+    assert_eq!(send_over(&endless, &example()), Err(BroadcastError::Redirected));
+}
+
+/// The query of the request is good for the same request again.
+fn assert_no_query(error: &BroadcastError) {
+    assert!(!format!("{:?}{}", error, error).contains("auth_"), "{}", error);
+}
+
+fn servers() {
+    let runtime = Runtime::new().unwrap();
+    let client = || Client::fake(runtime.handle(), Settings::default(), &Fake::new(|_| Reply::new(200))).unwrap();
+    for server in ["https://api.example.com", "http://localhost:6001"] {
+        assert!(PusherApi::new(client(), server, &app()).is_ok(), "{}", server);
+    }
+    for server in ["", "api.example.com", "https://api.example.com/path", "ftp://api.example.com"] {
+        assert!(PusherApi::new(client(), server, &app()).is_err(), "{}", server);
+    }
+    // Nobody listens at this one, so no page has heard the message.
+    let real = Client::new(runtime.handle(), Connecting, Settings::default()).unwrap();
+    let broadcaster = Broadcaster::new(PusherApi::new(real, "http://127.0.0.1:1", &app()).unwrap());
+    let error = block_on(broadcaster.deliver(&example())).unwrap_err();
+    assert!(matches!(error, BroadcastError::Unreached { .. }), "{}", error);
+    assert_eq!(error.retry(), Retry::Later);
+}

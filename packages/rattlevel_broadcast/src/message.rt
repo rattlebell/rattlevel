@@ -1,0 +1,128 @@
+#![dialect(Rust)]
+
+//! What goes out: an event by its name, with its channels and its payload, checked and ready to be sent.
+
+use std::lang::rust::native::{Eq, Hash, Ord, PartialEq, PartialOrd};
+
+use rattlebell__rattlevel_http::{add_once, impl_display, impl_fault};
+use rattlebell__serialize::{Deserialize, Error, Serialize, Source};
+
+use crate::channel::Channel;
+use crate::payload::{Payload, PayloadFault};
+use crate::protocol::is_event_name;
+use crate::socket_id::SocketId;
+
+/// The most channels of one message, which is also what the HTTP API of Pusher takes.
+const MAX_CHANNELS: usize = 100;
+
+/// The longest payload, 256 KiB: a quarter of what waits for a slow client.
+const PAYLOAD_MAX_BYTES: usize = 262_144;
+
+/// An event on its way to the pages, checked and ready to be sent.
+///
+/// `Broadcaster::compose` makes one of a `Broadcast`, and `Message::new` one of something that is no event. It
+/// serializes, so that a job of a queue or a row that a transaction writes can carry it, and is checked again when it is
+/// read back.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
+pub struct Message {
+    event: String,
+    channels: Vec<Channel>,
+    payload: Payload,
+    left_out: Option<SocketId>,
+}
+
+/// Why a message cannot be sent.
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum MessageFault {
+    /// The name of the event is empty, longer than 200 bytes, or has a control character, or it starts with `pusher:`,
+    /// `pusher_internal:`, or `client-`, which the protocol and the clients have for themselves.
+    EventName,
+    /// It names no channel, so nobody could hear it.
+    NoChannel,
+    /// It names more than 100 channels.
+    TooManyChannels,
+    /// The payload cannot be written.
+    Payload(PayloadFault),
+    /// The payload has more than 256 KiB as JSON.
+    TooLong,
+}
+
+impl_display!(MessageFault {
+    EventName => "the name of the event is empty, too long, or one that the protocol has for itself";
+    NoChannel => "the event names no channel";
+    TooManyChannels => "the event names more than 100 channels";
+    Payload(fault) => "{}", fault;
+    TooLong => "the payload has more than 256 KiB";
+});
+
+impl_fault!(MessageFault);
+
+impl Message {
+    /// The event with this name and payload for the channels, each of which hears it once.
+    ///
+    /// ```
+    /// let message = Message::new("deploy.done", vec![Channel::public("status")?], Payload::new().with("version", &7))?;
+    /// broadcaster.deliver(&message).await?;
+    /// ```
+    pub fn new(event: &str, channels: Vec<Channel>, payload: Payload) -> Result<Message, MessageFault> {
+        if !is_event_name(event) {
+            return Err(MessageFault::EventName);
+        }
+        let mut each: Vec<Channel> = Vec::new();
+        for channel in channels {
+            add_once(&mut each, channel);
+            if each.len() > MAX_CHANNELS {
+                return Err(MessageFault::TooManyChannels);
+            }
+        }
+        if each.is_empty() {
+            return Err(MessageFault::NoChannel);
+        }
+        if payload.to_json().map_err(MessageFault::Payload)?.len() > PAYLOAD_MAX_BYTES {
+            return Err(MessageFault::TooLong);
+        }
+        Ok(Message { event: event.to_string(), channels: each, payload, left_out: None })
+    }
+
+    /// The same message, which the page with this connection does not hear.
+    pub fn leaving_out(self, socket: Option<SocketId>) -> Message {
+        Message { left_out: socket, ..self }
+    }
+
+    /// The name of the event.
+    pub fn event(&self) -> &str {
+        &self.event
+    }
+
+    /// The channels, each once.
+    pub fn channels(&self) -> &[Channel] {
+        &self.channels
+    }
+
+    /// What it tells.
+    pub fn payload(&self) -> &Payload {
+        &self.payload
+    }
+
+    /// The connection of the page that does not hear it.
+    pub fn left_out(&self) -> Option<SocketId> {
+        self.left_out
+    }
+}
+
+/// The fields as they were written, which nobody has checked yet.
+#[derive(Deserialize)]
+struct Written {
+    event: String,
+    channels: Vec<Channel>,
+    payload: Payload,
+    left_out: Option<SocketId>,
+}
+
+impl Deserialize for Message {
+    fn deserialize<S: Source>(source: S) -> Result<Message, Error> {
+        let Written { event, channels, payload, left_out } = Written::deserialize(source)?;
+        let message = Message::new(&event, channels, payload).map_err(|fault| Error::custom(&fault.to_string()))?;
+        Ok(message.leaving_out(left_out))
+    }
+}

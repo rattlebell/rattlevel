@@ -83,7 +83,8 @@ stores on a server to the promises of those in memory, and have so many modules 
    **Differs:** `scripts/check-processes.mjs`, which `scripts/check.sh` runs on x86-64 Linux, starts programs as
    processes, sends them signals, answers them on a terminal, and judges their end, since `std` can do none of the
    first three. It starts the example `hello`, and the test program with an argument, which is then one application of
-   `tests/src/rattlevel_app/processes.rt`.
+   the `processes.rt` in the tests of a package. `scripts/drive-pusher.mjs` visits that of `rattlevel_broadcast` with
+   the published clients of its protocol, which `package.json` pins.
 8. **`proofs/Lib.antt` and nothing else of proofs.** Safe code that calls the kernel or awaits a future leaves goals, so
    each package carries this one file, a copy of `proofs/Lib.antt` at the root, which has the default tactic of Rattle
    try them. No function states a contract yet, as "State" in the README says, so no manifest has a `proof` key.
