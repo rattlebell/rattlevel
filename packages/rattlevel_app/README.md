@@ -174,7 +174,7 @@ async fn register(Service(background): Service<Background>, Json(guest): Json<Gu
 ```
 
 At most 1024 run at once. Past that, and after the stop, the work runs inside the call, which then ends with it, so a
-flood of requests slows itself down. Such work is cut together with its request where the client leaves, and the log
+flood of requests slows itself down. Such work is cut where its request is, as at the deadline of the stop, and the log
 says so. All of it lives in this process alone, so a crash or a second signal loses it too. What must not be lost
 belongs into a queue.
 
@@ -188,11 +188,14 @@ let counting = join(database.count_users(), database.count_orders());
 let (users, orders) = within(&handle, Duration::from_secs(2), counting).await?;
 ```
 
-They run in the task of the request, so they may borrow from it, and all of them are cancelled at the deadline and where
-the client leaves. What has to go on belongs into the `Background`.
+They run in the task of the request, so they may borrow from it, and all of them are cancelled at the deadline. A client
+that leaves cancels nothing here: a handler that has not answered yet goes on to its end, and holds its connection for
+as long, so what can take long gets a deadline. Only the function of a streamed body is dropped with its client. What
+has to go on after the answer belongs into the `Background`.
 
 `Lottery::new(1, 100)` wins one time in a hundred, for work that need not come each time, such as a cleanup, and `draw`
-says whether it does now. As a service it is `Lottery::always()` or `Lottery::never()` in a test.
+says whether it does now. A service is found by its type, so each job wraps its chance in a type of its own, such as
+`struct CleanupChance(Lottery)`, which holds `Lottery::always()` or `Lottery::never()` in a test.
 
 ## The cache
 
@@ -219,7 +222,8 @@ async fn list_guests(Service(cache): Service<Cache>, Service(guests): Service<Gu
 | `counters(name)`: `add`, `look`, `forget` | counts by a key, each addition in one step, up to an end that stays |
 
 - **One makes the value for all who ask at the same time**, and the others get the same value or the same error. Where
-  the one who makes it leaves with its client, the next one goes on.
+  the call of the maker is cut, as by a `within` around it, the next one makes the value. Without such a deadline all
+  of them wait for a `make` that hangs, also once its client has left.
 - **A stale value is given at once** while one new one is made in the `Background`. Where that fails, the stale one
   stays until its end. A `Duration` in the place of a `Life` is a value that is never stale.
 - **A change counts more than a value that is being made**: one that this process makes while a `put`, a `remove`, or a
@@ -527,7 +531,8 @@ started.stop().await?;
 ## Not here
 
 - No TLS and no HTTP/2: a proxy in front takes both, which `TrustedProxies` of `rattlevel_http` then names.
-- No deadline for a handler, no reload without a stop, and no more than one process.
+- No deadline for a handler but the one it sets itself by `within`, no reload without a stop, and no more than one
+  process.
 - No schedule by the time of the day, and no jobs that outlive the process: `every` counts from the start, and the
   `Background` ends with the process.
 - No listener in a queue, no event that goes to browsers, and none that waits for the end of a transaction: they come
