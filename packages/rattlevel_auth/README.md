@@ -112,7 +112,7 @@ prefix `__Host-`. A browser takes `http://localhost` for secure too; for another
 | ---------------------------- | ------------------------ | ------------------------------------------ |
 | Needs the service            | `Records`                | `AppKeys`                                  |
 | The cookie holds             | a random id              | the whole session, encrypted               |
-| Bound of the values          | 64 KiB of JSON           | 2560 bytes of JSON                         |
+| Bound of the values          | 64 KiB of JSON           | 2 KiB of JSON                              |
 | Two requests at once         | both count, as below     | the last response wins with all its values |
 | A stolen copy after an `end` | is worth nothing         | is good until its end                      |
 
@@ -185,7 +185,7 @@ impl Users for Customers {
 What finds or changes users names the service, such as `Guard<Customers>` and `Auth<Customers>`, and what is about one
 of them names its type, such as `SignedIn<Customer>` and `ApiTokens<Customer>`.
 
-`Credentials` are two columns of text beside a user: the hash of the password, where there is one, and the **stamp**, a
+`Credentials` are two columns of text beside a user: the `PasswordHash`, where there is one, and the **stamp**, a
 random text that `Credentials::begin` draws. Everything that rests on a user holds the stamp of the moment it was made
 in, and is worth nothing once the user has another one. So one write ends all of it at once, in every process and in a
 session that no store holds:
@@ -199,14 +199,26 @@ session that no store holds:
 A user whom `find` does not give any more is signed out too, so an application that blocks somebody leaves them out
 there.
 
+A request whose session rests on another stamp goes on as that of a guest, with none of the values. It leaves the record
+of the session and the cookie of the browser as they are, since another request of the same browser may be the one that
+changes the password, and is about to write both.
+
+`Auth::attempt` hands `find_by_name` the name as the client sent it, and counts the tries for a name without the case of
+its letters and the blanks around it. Where a lookup finds one user by names that differ in more than that, such as with
+and without the dots of a mail address, hand `attempt` the one form of them, or each spelling has tries of its own.
+
 ## The sign in
 
 ```rust
+async fn open_limiter(background: Background) -> Result<RateLimiter> {
+    Ok(RateLimiter::new(Cache::new(MemoryStore::new(), background)))
+}
+
 let services = Services::new()
     .value(Records::in_memory())
     .value(customers)
     .single(Passwords::start)
-    .single(SignInLimits::start);
+    .single(open_limiter);
 
 routes.middleware(Sessions::in_records()).middleware(Csrf::new()).middleware(<Guard<Customers>>::by_session());
 
@@ -230,22 +242,27 @@ async fn show_orders(SignedIn(customer): SignedIn<Customer>) -> Result<Html<Stri
 | `Identity`                   | whether it is a guest, whose request it is, by which way, and what it may |
 | `Auth<Customers>`            | the actions: sign in and out, `remember`, a new password, and `confirm`   |
 
+`Csrf` stands before a `Guard`, or the application does not start: the guard may sign in a remembered browser and change
+its cookie, which a forged form must not bring about.
+
 - **`attempt` tells nobody who has an account.** A name that nobody has takes the time of a wrong password and fails
   alike. A handler that shows its form again matches on `SignInFailure`; `?` makes it a 422 or a 429.
-- **Tries are bounded**: 5 a minute for a name from one address, 30 a minute from an address, and 100 an hour for a name
-  from everywhere. A right password does not count. Each process counts for itself. Whoever spends the 100 of somebody
-  else keeps them from a sign in by the password for as long as it goes on, but not from a browser that is signed in or
-  remembered, and `Auth::sign_in` after a reset asks no limit.
+- **Tries are bounded** by the `RateLimiter` of `rattlevel_app`: 5 a minute for a name from one address, 60 a minute
+  from an address, and 100 an hour for a name from everywhere. The right password forgets those for its name, and a try
+  that the server fails to judge counts. Whoever spends the 100 of somebody else keeps them from a sign in by the
+  password for as long as it goes on, but not from a browser that is signed in or remembered, and `Auth::sign_in` after
+  a reset asks no limit.
 - **Each sign in, sign out, and proof gives the session a new id.** The values of a guest stay with the user who signs
   in, and those of another user go.
-- **`remember`** lets a browser come back after its session has ended, until 30 days pass without a request. Its cookie
-  holds a token that changes at each use. A token that comes back more than a minute after its change was copied: the
-  user is signed out everywhere, and the log warns. That also happens to a browser which never got the answer with the
-  new token and comes back later than that. It has proven nothing yet, so `confirmed_or_to` asks it for the password.
+- **`remember`** lets a browser come back after its session has ended, for 30 days from the call and from each time that
+  it comes back. Its cookie holds a token that changes as it is used, at most once a minute. A token that comes back
+  more than a minute after its change was copied: the user is signed out everywhere, and the log warns. That also
+  happens to a browser which never got the answer with the new token and comes back later than that. A browser that
+  comes back has proven nothing yet, so `confirmed_or_to` asks it for the password.
 - What an action does shows in `SignedIn` and `Identity` from the next request on.
 
-Two kinds of users, such as customers and staff, are two types with `Account`, each with its `Users`, a `Guard`, and best
-with `Sessions` of its own, as above. A route has one guard.
+Two kinds of users, such as customers and staff, are two types with `Account`, each with its `Users`, a `Guard`, and
+best with `Sessions` of its own, as above. A route has one guard.
 
 A sign in by a passkey or by another site ends in `Auth::sign_in(&user)`, and a proof by one in `Auth::confirm`. A user
 who has no password has `Credentials` without a hash.
@@ -260,29 +277,33 @@ once, since the store has its hash. `list` and `revoke` are for the page where a
 ## Links in a mail
 
 `PasswordResets` makes the token for a new password, which is good for an hour and once. `OneTimeTokens` makes one for
-any other purpose. A purpose says what of the user the token rests on, so that a check of an address is worth nothing
-once the address is another one:
+any other purpose. A purpose says what of the user the token rests on, so that a link to a new address is worth nothing
+once the address is another one, and what it carries for whoever redeems it:
 
 ```rust
-struct AddressCheck;
+struct AddressChange;
 
-impl OneTimePurpose for AddressCheck {
+impl OneTimePurpose for AddressChange {
     type Users = Customers;
+    type Carried = String;
 
-    const NAME: &'static str = "address_check";
+    const NAME: &'static str = "address_change";
 
     fn state(customer: &Customer) -> String {
         customer.mail.clone()
     }
 }
 
-async fn check_address(Path(token): Path<String>, checks: OneTimeTokens<AddressCheck>) -> Result<Redirect> {
-    let Some(customer) = checks.redeem(&token).await? else {
+async fn change_address(Path(token): Path<String>, changes: OneTimeTokens<AddressChange>) -> Result<Redirect> {
+    let Some((customer, mail)) = changes.redeem(&token).await? else {
         return Err(Error::new(Status::NOT_FOUND, "The link is not good any more."));
     };
     …
 }
 ```
+
+A purpose that says all by its name and its user, such as the check of the address somebody has, carries `Nothing`. What
+a token carries stands in the store as it is, and of the state a hash alone.
 
 The mail itself is the part of the application. Answer a request for a new password alike whether somebody has the
 address or not, and bound how often it is asked.
@@ -332,7 +353,8 @@ browsers, the tokens of programs, and those in a mail. So an application needs o
 `Records::in_memory()` is for a program that runs as one process and may forget them: it holds at most 64 MiB, and where
 that is full, guests lose their session for a new one, and nobody who is signed in does.
 
-Any other place is a `RecordStore`, a trait with five async functions:
+Any other place is a `RecordStore`, a trait with the five functions `find`, `save`, `remove`, `list`, and
+`remove_ended`. Each gives a `StoreFuture` of `rattlevel_app`, as those of a `CacheStore` do. It keeps a `Record`:
 
 | Field     | What it is                                                                   |
 | --------- | ---------------------------------------------------------------------------- |
@@ -401,11 +423,11 @@ match passwords.verify(&password, &hash).await? {
 - A `ProtectedCookie` is good for whoever has it until its end, any number of times. What must end earlier belongs into
   a session.
 - The names of session values that begin with an underscore belong to the package.
-- `AppKey`, `AppKeys`, `Credentials`, `CsrfToken`, `Decrypted`, `MemoryRecords`, `NewApiToken`, `Passwords`,
-  `ProtectedCookie`, `Records`, `Session`, and `SignInLimits` hold secrets or shared state, so they have neither a
-  `Debug` nor a comparison. Nor have the arguments of a handler that hold these, such as `Auth`, and the middleware.
-  `Identity` and `SignInFailure` have a `Debug` alone, since the one is asked by its functions and the other holds an
-  `Error`. The `Debug` of a `Record` leaves out its owner and its data.
+- `AppKey`, `AppKeys`, `Credentials`, `CsrfToken`, `Decrypted`, `MemoryRecords`, `NewApiToken`, `PasswordHash`,
+  `Passwords`, `ProtectedCookie`, `Records`, and `Session` hold secrets or shared state, so they have neither a `Debug`
+  nor a comparison. Nor have the arguments of a handler that hold these, such as `Auth`, and the middleware.
+  `SignInFailure` has a `Debug` alone, since it holds an `Error`. The `Debug` of a `Record` leaves out its owner and its
+  data.
 
 ## Not here
 

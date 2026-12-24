@@ -175,8 +175,8 @@ leaves a crate undecided, and so fails, at forms that `bell build` takes. `rattl
   which its crate's theorem leaves out". `downcast_ref` is accepted, so read such a value by reference and clone what
   has to outlive it.
 - **A method that takes `self: Arc<Self>`, called on an `Arc` of a `dyn` trait**: the program "needs" functions of
-  `std`, `into_box` among them, "which is foreign or which its crate's theorem leaves out". Let the method take `&self`,
-  and implement the trait for a private struct that holds the `Arc` and clones it, as `struct Shared<S>(Arc<S>)`.
+  `std`, `into_box` among them, "which is foreign or which its crate's theorem leaves out". Let the method take `&self`
+  and give a future that borrows it, as the `StoreFuture` of `rattlevel_app`.
 - **`Any` of a type with type parameters**, such as `Vec<String>` or `Arc<Pool>`: "no proof can be generated yet for
   `Any` for a type that its `TypeId` doesn't determine in the logic". Wrap it in a struct of its own without parameters.
 - **A function with a bound of its own on an associated type**, such as `where L::Socket: Named` beside `L: Listener`:
@@ -209,7 +209,7 @@ leaves a crate undecided, and so fails, at forms that `bell build` takes. `rattl
 - **A closure for `'static` in a function that takes a reference or has type parameters**, such as a factory of services
   in a helper of the tests: "no proof can be generated yet for a closure or a future that outlives a borrow in its
   type", or "for a call that needs a bound between lifetimes which the function's trait doesn't have". Make the closure
-  in a function of its own that has neither.
+  in a function of its own that has neither, or write a free function in its place where it captures nothing.
 - **An `async` block or a closure that captures a slice of borrowed texts**, a `&[&str]` that the function around it
   takes: "no proof can be generated yet for a call that needs a bound between lifetimes which the function's trait
   doesn't have". Let it own a `Vec<String>`, and borrow the texts inside.
