@@ -260,6 +260,13 @@ const onTerminal = (path, word) => ({
   programArguments: ['--quiet', '--return', '--flush', '--command', `'${path}' ${word}`, '/dev/null'],
 });
 
+// The program with a file as its standard output that may not grow past the limit. Its last line shows the file.
+const fullOutputScript = `
+file=$(mktemp) && exec 3>>"$file" 4<"$file" && rm "$file" || exit
+trap '' XFSZ
+ulimit -S -f 4
+"$0" full-output >&3 && cat <&4`;
+
 const buildCases = (hello, tests) => [
   { name: 'hello ends at a signal', path: hello, judge: stopHello },
   { name: 'hello with a request under way', path: hello, judge: cutRequestOfHello },
@@ -296,6 +303,13 @@ const buildCases = (hello, tests) => [
     path: tests,
     programArguments: ['taken-port'],
     judge: endByItself(1, /^the start\nthe stop\n/u, /the server cannot listen on 127\.0\.0\.1:/u),
+  },
+  {
+    // The first line breaks off, and the one behind it ends it before it begins.
+    name: 'a log whose output is full for a while',
+    path: '/bin/sh',
+    programArguments: ['-c', fullOutputScript, tests],
+    judge: endByItself(0, /^a*\n\S+ INFO {2}app: behind it\n$/u),
   },
   {
     name: 'a command at a signal',
