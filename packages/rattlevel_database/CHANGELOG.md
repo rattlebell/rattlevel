@@ -13,4 +13,4 @@ What changed for a user of `rattlebell__rattlevel_database` in each release, the
 - let a driver ask its server whether a transaction is gone, and end a stream that was left (#54)
 - add the relationships of models, loaded ahead for many rows at once, and a child within its parent from a path (#63)
 - give the driver of a server its variables, the first word of a statement, and what follows a transaction (#66)
-- add the events of models, and factories that make rows of them
+- add the events of models, and factories that make rows of them (#71)
