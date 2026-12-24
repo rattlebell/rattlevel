@@ -1,0 +1,161 @@
+#![dialect(Rust)]
+
+//! The conditions that hold the scopes of another model, and so are known once a `Database` is.
+
+use std::ops::{BitAnd, BitOr, Not};
+use std::sync::Arc;
+
+use rattlebell__rattlevel_http::Result as HttpResult;
+use rattlebell__rattlevel_query::{Expr, Operand};
+
+use crate::carried::Carried;
+
+/// What gives a condition from the values that the `Database` of a call carries. It asks no database.
+pub(crate) trait Resolve: Send + Sync {
+    fn resolve(&self, carried: &Carried) -> HttpResult<Expr<bool>>;
+}
+
+/// A condition over the rows of another model, such as whether a post has comments: `exists` of a relationship.
+///
+/// `filter` of a query of a model takes it as any other condition, and `&`, `|`, and `!` join it with those:
+///
+/// ```
+/// let quiet = Post::query().filter(!Post::comments().exists() | Post::votes().lt(1));
+/// ```
+#[derive(Clone)]
+pub struct Condition {
+    resolve: Arc<dyn Resolve>,
+}
+
+impl Condition {
+    pub(crate) fn of(resolve: impl Resolve + 'static) -> Condition {
+        Condition { resolve: Arc::new(resolve) }
+    }
+
+    pub(crate) fn resolve(&self, carried: &Carried) -> HttpResult<Expr<bool>> {
+        self.resolve.resolve(carried)
+    }
+}
+
+/// What `filter` of a query of a model takes: a condition of `rattlevel_query`, or a `Condition`.
+pub trait IntoCondition {
+    /// The one or the other.
+    #[doc(hidden)]
+    fn into_condition(self) -> KnownOrNot;
+}
+
+/// A condition, by whether it is known before the `Database` is.
+#[doc(hidden)]
+pub enum KnownOrNot {
+    /// It holds no scope.
+    Known(Expr<bool>),
+    /// It has to be resolved.
+    Unknown(Condition),
+}
+
+impl KnownOrNot {
+    fn resolve(&self, carried: &Carried) -> HttpResult<Expr<bool>> {
+        match self {
+            KnownOrNot::Known(condition) => Ok(condition.clone()),
+            KnownOrNot::Unknown(condition) => condition.resolve(carried),
+        }
+    }
+}
+
+impl<C: Operand<bool>> IntoCondition for C {
+    fn into_condition(self) -> KnownOrNot {
+        KnownOrNot::Known(self.into_expr())
+    }
+}
+
+impl IntoCondition for Condition {
+    fn into_condition(self) -> KnownOrNot {
+        KnownOrNot::Unknown(self)
+    }
+}
+
+/// Two conditions, of which one or both have to hold.
+struct Joined {
+    left: KnownOrNot,
+    right: KnownOrNot,
+    holds_by: HoldsBy,
+}
+
+/// Which of two conditions have to hold.
+enum HoldsBy {
+    Both,
+    Either,
+}
+
+impl Joined {
+    fn both(left: impl IntoCondition, right: impl IntoCondition) -> Condition {
+        Joined::of(left, right, HoldsBy::Both)
+    }
+
+    fn either(left: impl IntoCondition, right: impl IntoCondition) -> Condition {
+        Joined::of(left, right, HoldsBy::Either)
+    }
+
+    fn of(left: impl IntoCondition, right: impl IntoCondition, holds_by: HoldsBy) -> Condition {
+        Condition::of(Joined { left: left.into_condition(), right: right.into_condition(), holds_by })
+    }
+}
+
+impl Resolve for Joined {
+    fn resolve(&self, carried: &Carried) -> HttpResult<Expr<bool>> {
+        let (left, right) = (self.left.resolve(carried)?, self.right.resolve(carried)?);
+        Ok(match self.holds_by {
+            HoldsBy::Both => left & right,
+            HoldsBy::Either => left | right,
+        })
+    }
+}
+
+/// A condition that must not hold.
+struct Negated(Condition);
+
+impl Resolve for Negated {
+    fn resolve(&self, carried: &Carried) -> HttpResult<Expr<bool>> {
+        Ok(!self.0.resolve(carried)?)
+    }
+}
+
+impl<C: IntoCondition> BitAnd<C> for Condition {
+    type Output = Condition;
+
+    fn bitand(self, other: C) -> Condition {
+        Joined::both(self, other)
+    }
+}
+
+impl<C: IntoCondition> BitOr<C> for Condition {
+    type Output = Condition;
+
+    fn bitor(self, other: C) -> Condition {
+        Joined::either(self, other)
+    }
+}
+
+impl BitAnd<Condition> for Expr<bool> {
+    type Output = Condition;
+
+    fn bitand(self, other: Condition) -> Condition {
+        Joined::both(self, other)
+    }
+}
+
+impl BitOr<Condition> for Expr<bool> {
+    type Output = Condition;
+
+    fn bitor(self, other: Condition) -> Condition {
+        Joined::either(self, other)
+    }
+}
+
+impl Not for Condition {
+    type Output = Condition;
+
+    fn not(self) -> Condition {
+        Condition::of(Negated(self))
+    }
+}

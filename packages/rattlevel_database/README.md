@@ -534,6 +534,149 @@ async fn database_of_tenant(
 let services = Services::new().value(databases).scoped(database_of_tenant);
 ```
 
+### Relationships
+
+What the rows of one model have to do with those of another is a function of the model:
+
+```rust
+impl Post {
+    pub fn author() -> BelongsTo<Post, User> {
+        belongs_to(Post::user_id())
+    }
+
+    pub fn comments() -> HasMany<Post, Comment> {
+        has_many(Comment::post_id())
+    }
+
+    pub fn tags() -> ManyToMany<Post, Tag, PostTag> {
+        many_to_many(PostTag::post_id(), PostTag::tag_id())
+    }
+}
+
+let posts = Post::query().with((Post::author(), Post::comments())).limit(20).all(&database).await?;
+for (post, (author, comments)) in &posts {
+    …
+}
+```
+
+**Nothing loads by itself.** A model has no field for what is related to it, so one that nobody loaded does not
+compile. `with` asks once for each relationship, however many rows there are, and gives each row beside what it loaded.
+A tuple takes up to eight of them.
+
+| Made by | A row gets | Its rows hold |
+| --- | --- | --- |
+| `has_many(Comment::post_id())` | `Vec<Comment>` | the related row the key of the parent |
+| `has_one(..)` | `Option<Comment>`, with an order the first of many | the same |
+| `belongs_to(Post::user_id())` | `Option<User>`; with `required()` a `User`, and an error where there is none | the row itself the key of the related one |
+| `many_to_many(PostTag::post_id(), PostTag::tag_id())` | `Vec<(Tag, PostTag)>` | the table between holds both keys |
+| `through::<Post>().has_many(Post::user_id(), Comment::post_id())`, or `has_one` | as above | the related row the key of a `Post`, and that one the key of the parent |
+| `belongs_to_kind(..)` | `Option` of an enum of models, see below | the row itself a kind and a key |
+
+A column whose type is not that of the key it stands for does not compile.
+
+- **Whatever narrows a relationship adds to it**: `filter`, `order_by`, `limit`, `without`, `with_deleted`, and `with`
+  for what is related to the related rows. `Post::comments().order_by(Comment::id().desc()).limit(3)` gives each post
+  its three last comments, and not three over all posts. Of two limits the smaller one holds.
+- The scopes of the related model hold, and those of a table between. So a deleted comment is left out, and so are the
+  comments of a deleted post on the way from a user.
+- `load(&database, posts, Post::comments())` does the same for rows that are there already.
+- **`Post::comments().of(&post)` is the query for one parent**, with every call that a query of a model has. That of a
+  `has_one` with an order is the query of the first row alone, for `update` and `delete` too, which PostgreSQL and
+  SQLite refuse with an order.
+- `Post::comments().create(&database, &post, Comment::text().set("Well said"))` writes a row with the key of the parent.
+  Only a relationship whose related rows hold that key has `create`. So `belongs_to` and `many_to_many` have none, and
+  neither has one by `through`, whose types are `HasManyThrough` and `HasOneThrough`.
+- Rows, numbers, and limits go to the parent whose key has the same bytes. `of` and `exists` leave the comparison of a
+  text to the server and the collation of its column, so that an index can serve.
+- A query in a loop stays possible, since `of(&post).all(&database)` is one. But it is there to be read.
+
+**Numbers in place of rows.** `count()` loads how many related rows there are, and `aggregate` a sum, a minimum, or
+another aggregate over them, which is `None` where there are none:
+
+```rust
+let comments = Post::comments();
+let numbers = (comments.clone().count(), comments.aggregate(Comment::votes().sum()));
+let posts = Post::query().with(numbers).all(&database).await?;
+```
+
+A number is over all related rows, also for `has_one`, which gives one of them. So one over a relationship with a
+`limit` is an error.
+
+**A condition over related rows.** `exists()` goes into `filter`, and `!`, `&`, and `|` join it with any other:
+
+```rust
+let liked = Post::query().filter(Post::comments().filter(Comment::votes().gt(3)).exists());
+let quiet = Post::query().filter(!Post::comments().exists() | Post::votes().lt(1));
+```
+
+**The links of many to many** are written by the relationship, each call in one transaction:
+
+```rust
+let synced = Post::tags().sync(&database, &post, [rattle, web]).await?;
+Post::tags().attach_with(&database, &post, [(news, PostTag::position().set(1))]).await?;
+```
+
+| Call | Leaves |
+| --- | --- |
+| `attach`, `attach_with` | these links beside those that were there |
+| `detach` | every link but these |
+| `toggle` | those of these that were missing, and not the others of them |
+| `sync`, `sync_with` | these links alone. With no key it takes all of them away |
+
+- **They write links and never a row of the related model.** All but `detach`, which counts, give a `Synced` with the
+  keys they attached, detached, and updated.
+- `attach_with` and `sync_with` write columns of the table between too, and change a link that is there only where a
+  value differs.
+- **A unique index over both columns belongs on the table.** Each call locks the row of its parent first, so calls from
+  one side wait for one another. Two from both sides, a post that gets a tag and the tag that gets the post, lock
+  different rows, and the index is what holds the pair: the later call finds the link of the other one. Without the
+  index the pair can stand twice. Within a transaction at repeatable read a later `attach` cannot see that link, and
+  gives the violation as its error, as `first_or_create` does.
+- **Within a transaction at repeatable read** `sync`, `detach`, and `toggle` lock the links on MySQL and MariaDB, and so
+  see the latest ones. `attach` locks those it finds, and so sees that one is gone. MariaDB from 11.6 on gives an error
+  in place of a link that changed since the first read, and ends the transaction. On PostgreSQL `attach` can take a link
+  that is gone for one that is there, the others miss a new one, and none says so: leave the transaction at
+  `IsolationLevel::ReadCommitted`, the default there.
+- On MySQL and MariaDB a foreign key locks the rows it names too, so two calls from both sides can end in a deadlock,
+  as can two that lock their links. `retry_transaction` calls anew after one.
+- **A key from a request is not looked up.** A foreign key refuses one that is no row, but knows no scope. So read the
+  keys by `Tag::find_many` first where a client may not see every tag.
+- A relationship that `filter` or `limit` narrowed writes no links, and says so by an error: whether a link that it does
+  not show is to go would be a guess.
+
+**A parent of several kinds.** The enum of the models and the one of their names are declared together:
+
+```rust
+kinds! {
+    /// What a comment can stand under.
+    #[derive(Debug)]
+    pub enum Subject by SubjectKind {
+        Post(Post) = "post",
+        Video(Video) = "video",
+    }
+}
+
+impl Comment {
+    pub fn subject() -> BelongsToKind<Comment, SubjectKind> {
+        belongs_to_kind(Comment::subject_type(), Comment::subject_id())
+    }
+}
+
+impl Video {
+    pub fn comments() -> HasMany<Video, Comment> {
+        has_many_as(Comment::subject_type(), Comment::subject_id())
+    }
+}
+```
+
+`subject_type` is a field of the type `SubjectKind`. **The names stand in the rows for good**, and renaming a struct
+changes none of them. A name that is not declared is an error of the row, and never the name of a type. All models of
+one enum have one type of key. No foreign key can hold such a column, so what deletes a video has to see to its
+comments.
+
+A type of your own with the trait `Related` loads something else beside the rows, such as what another service knows of
+them, and goes into `with` as a relationship does.
+
 ### Encrypted values
 
 An `Encrypted<T>` is a `T` that its column holds as an encrypted text. This package has no cryptography: the
@@ -596,11 +739,26 @@ impl PathModel for PostBySlug {
 async fn read_article(Found(post): Found<PostBySlug>) -> Json<PostView> { … }
 ```
 
-A route without the parameter and an application without a `Service<Database>` are faults of the start.
+`FoundIn` reads two of them, the second within the first, so that a comment of another post is a 404 as well:
+
+```rust
+impl ChildOf<Post> for Comment {
+    fn within(post: &Post) -> ModelQuery<Comment> {
+        Post::comments().of(post)
+    }
+}
+
+// routes.get("/posts/{post}/comments/{comment}", show_comment);
+async fn show_comment(FoundIn(post, comment): FoundIn<Post, Comment>) -> Json<CommentView> { … }
+```
+
+A route without the parameter, two models of a `FoundIn` with one parameter, and an application without a
+`Service<Database>` are faults of the start.
 
 ### Pages of models
 
-`paginate`, `simple_paginate`, `cursor_paginate`, and `chunks` stand on the query of a model too. `map` turns each model
+`paginate`, `simple_paginate`, `cursor_paginate`, and `chunks` stand on the query of a model too, and each gives the
+rows with what `with` loads. `chunks` gives a `ModelChunks`, which loads once for each portion. `map` turns each model
 into what the client gets, without which a `Listing` of models is no response:
 
 ```rust
@@ -610,7 +768,8 @@ async fn list_posts(Service(database): Service<Database>, list: ListRequest) -> 
 }
 ```
 
-The key stands last in the order, since two posts can have one time. All else is as "Lists of pages" says.
+The key stands last in the order, since two posts can have one time. With `with` before it, each item of the page is a
+row beside what was loaded for it. All else is as "Lists of pages" says.
 
 ## Rules for an input
 
@@ -840,11 +999,13 @@ wrong. Their docs say what each method owes. What they rest on:
 
 The traits were weighed against three servers. MySQL ends a transaction by itself, which `is_transaction_gone` tells:
 an error of its protocol does not say so, and its driver has to ask. It sends the whole answer of a stream without a
-stop, and gives the key of an insert in its answer. SQLite has no network and blocks its thread: each future may wait
-for a thread of its own, and `begin immediate` takes its one lock to write at the begin, where a second writer waits. It
-ends a transaction by itself too, at some errors such as a full disk, and says so when it is asked for its state. Its
-driver gives an error of the code `SQLITE_BUSY` the kind `LockUnavailable`, for `attach` and for a pragma too, since the
-lock of a migrator waits by it, and its `reset` detaches what was attached.
+stop, and gives the key of an insert in its answer. MariaDB ends a transaction too at repeatable read, from 11.6.2 on,
+where a statement locks or changes a row that is newer than what the transaction sees: the error 1020. Its driver gives
+that one the kind `SerializationFailure`, at which `retry_transaction` begins anew. SQLite has no network and blocks its
+thread: each future may wait for a thread of its own, and `begin immediate` takes its one lock to write at the begin,
+where a second writer waits. It ends a transaction by itself too, at some errors such as a full disk, and says so when
+it is asked for its state. Its driver gives an error of the code `SQLITE_BUSY` the kind `LockUnavailable`, for `attach`
+and for a pragma too, since the lock of a migrator waits by it, and its `reset` detaches what was attached.
 
 ## For the packages built on it
 
@@ -876,27 +1037,30 @@ lock of a migrator waits by it, and its `reset` detaches what was attached.
   caller. Where a model of it has a scope that asks for a value, its README names the value that an application gives
   `with`.
 
-`Database`, `Databases`, the settings, `Transaction`, `RowStream`, `Chunks`, `RawConnection`, and `FakeDriver` hold
-connections, tasks, or closures, so they are no values and have no comparison and no `Debug`. `Answer`, `Asked`, and
-`FakeCall` hold floats, so their comparison is only loose. A `Debug` of these three shows no value of a statement or a
-row. `Migrator`, `Migration`, `Steps`, `Seeder`, and `Seeders` hold connections or functions, so they are no values
-either, and neither is a `RowRule` of the module `rules`, which holds closures. The `Debug` of `ListRequest`, `Listing`,
-and `PageLink` shows no item and nothing that a client sent. `MigrationError`, `MigrationFault`, `StepFault`, and
-`SeedError` can hold an `Error` of `rattlevel_http`, which has no comparison, so they have none, and their `Debug`
-shows the text of their `Display`.
+`Database`, `Databases`, the settings, `Transaction`, `RowStream`, `Chunks`, `ModelChunks`, `RawConnection`, and
+`FakeDriver` hold connections, tasks, or closures, so they are no values and have no comparison and no `Debug`.
+`Answer`, `Asked`, and `FakeCall` hold floats, so their comparison is only loose. A `Debug` of these three shows no
+value of a statement or a row. `Migrator`, `Migration`, `Steps`, `Seeder`, and `Seeders` hold connections or functions,
+so they are no values either, and neither is a `RowRule` of the module `rules`, which holds closures. The `Debug` of
+`ListRequest`, `Listing`, and `PageLink` shows no item and nothing that a client sent. `MigrationError`,
+`MigrationFault`, `StepFault`, and `SeedError` can hold an `Error` of `rattlevel_http`, which has no comparison, so they
+have none, and their `Debug` shows the text of their `Display`.
 
 Of the models, `Encrypted` has no comparison, since two texts of one value differ, and its `Debug` shows nothing of it.
 `Carried` holds values of any type, so it has neither a comparison nor a `Debug`. A `ModelQuery` is a statement under
-construction, an `Edit` is a row under change, and a `Found` is an argument of a handler, so they are no values and have
-neither. `NotDeleted` only names a scope and has no value. Neither have the four types that a model written by hand
-names: a `ScopeEntry` holds a function, `Stamps` hold expressions, which have no comparison, a `KeyOrigin` can hold a
-`Value`, whose comparison is only loose, and the key of a row, and a `Moment` holds the random bytes of a key.
+construction, an `Edit` is a row under change, and a `Found` or a `FoundIn` is an argument of a handler, so they are no
+values and have neither. The same holds for what a relationship is made of: `Relation` and `BelongsToKind`, the marks
+`Many`, `One`, `Indirect`, `Owner`, `Required`, and `Linked`, `Through`, `NumberOf`, `Condition`, `KnownOrNot`, and the
+`Ahead` of a query that loads. An enum of `kinds!` has what the application derives for it. `NotDeleted` only names a
+scope, and `NoKind` and `NextKind` are the list of models that `kinds!` writes, so none of them has a value. Neither
+have the four types that a model written by hand names: a `ScopeEntry` holds a function, `Stamps` hold expressions,
+which have no comparison, a `KeyOrigin` can hold a `Value`, whose comparison is only loose, and the key of a row, and a
+`Moment` holds the random bytes of a key.
 
 ## Not here
 
 - No driver: each is a package of its own.
-- No relationships between models yet: a `join`, or a condition with the query of another model, `is_in_query`, does it
-  by hand.
+- No relationship that loads at its first use, and none over several columns.
 - No key of a model over several columns.
 - No commands of a console: a migrator and the seeders give values that such a command prints.
 - No HTML for the links of a list: `page_links` gives what a template shows.

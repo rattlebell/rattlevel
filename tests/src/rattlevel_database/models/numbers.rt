@@ -1,0 +1,446 @@
+//! What the related rows of a parent answer without being read: whether there is one, and numbers over them.
+
+use rattlebell__rattlevel_database::driver::{Answer, DriverError};
+use rattlebell__rattlevel_database::{
+    belongs_to, has_many, load, many_to_many, through, BelongsTo, Cardinality, Condition, Database, HasMany,
+    HasManyThrough, ManyToMany, Model, NumberOf, Relation,
+};
+use rattlebell__rattlevel_query::{Decimal, Dialect, PostgresParameter, ToValue, Value};
+
+use crate::database_tests::{changed, quote, DIALECTS};
+use crate::rattlevel_database::models::fixture::{
+    bound, comment, germany, post, post_id, rows, user, Comment, Country, Note, OfTenant, Post, PostTag, Tag, Tenant,
+    User,
+};
+use crate::rattlevel_database::models::loading::notes;
+use crate::rattlevel_database::models::scopes::last_condition;
+use crate::rattlevel_database::support::{detail_of, on_bench, Bench};
+
+pub fn run() {
+    whether_each_kind_has_a_row();
+    joined_with_other_conditions();
+    conditions_in_a_relationship();
+    a_model_related_to_itself();
+    changes_of_a_table_that_the_condition_reads();
+    scopes_in_a_condition();
+    orders_and_a_limit_that_go();
+    columns_of_another_table();
+    a_count_of_each_parent();
+    parents_without_a_row();
+    sums_of_each_dialect();
+    means_and_ends();
+    numbers_of_links();
+    several_numbers();
+    more_parents_than_a_statement_takes();
+    scopes_and_conditions_of_a_number();
+    keys_in_two_spellings();
+    a_limit_has_no_number();
+}
+
+/// What the query of the model asks once it has the condition.
+async fn condition_of<M: Model>(bench: &Bench, database: &Database, condition: Condition) -> String {
+    bench.fake.reply(rows::<M>(&[]));
+    M::query().filter(condition).all(database).await.unwrap();
+    last_condition(bench)
+}
+
+/// That the column of the parent is among the related ones. These are read as a table, since MySQL changes none that a
+/// condition of the change reads otherwise.
+fn among(near: &str, far: &str, rest: &str) -> String {
+    let (_, column) = far.split_once('.').unwrap();
+    format!(
+        "{} is not null and {} in (select `related`.{} from (select {} from {}) as `related`)",
+        near, near, column, far, rest
+    )
+}
+
+/// The same for a comment that is related to others.
+fn among_comments(near: &str, far: &str) -> String {
+    let far = format!("`comments`.`{}`", far);
+    among(near, &far, &format!("`comments` where {} is not null", far))
+}
+
+/// The condition for a post with comments.
+fn has_comments() -> String {
+    among("`posts`.`id`", "`comments`.`post_id`", "`comments` where `comments`.`post_id` is not null")
+}
+
+fn whether_each_kind_has_a_row() {
+    for dialect in DIALECTS {
+        on_bench(dialect, |bench| async move {
+            let database = bench.database();
+            let here = "`posts`.`deleted_at` is null";
+            let many = condition_of::<Post>(&bench, &database, Post::comments().exists()).await;
+            assert_eq!(many, quote(dialect, &format!("{} and {}", here, has_comments())));
+
+            let owner = condition_of::<Post>(&bench, &database, Post::author().exists()).await;
+            let due = among("`posts`.`user_id`", "`users`.`id`", "`users` where `users`.`id` is not null");
+            assert_eq!(owner, quote(dialect, &format!("{} and {}", here, due)));
+
+            // The order that makes it the newest one goes.
+            let one = condition_of::<User>(&bench, &database, User::newest_post().exists()).await;
+            let rest = format!("`posts` where {} and `posts`.`user_id` is not null", here);
+            assert_eq!(one, quote(dialect, &among("`users`.`id`", "`posts`.`user_id`", &rest)));
+
+            let linked = condition_of::<Post>(&bench, &database, Post::tags().exists()).await;
+            let rest = "`tags` inner join `post_tag` on `post_tag`.`tag_id` = `tags`.`id` \
+                where `post_tag`.`post_id` is not null";
+            let due = among("`posts`.`id`", "`post_tag`.`post_id`", rest);
+            assert_eq!(linked, quote(dialect, &format!("{} and {}", here, due)));
+
+            let by_way = condition_of::<User>(&bench, &database, User::comments_received().exists()).await;
+            let rest = format!(
+                "`comments` inner join `posts` on `posts`.`id` = `comments`.`post_id` \
+                where {} and `posts`.`user_id` is not null",
+                here
+            );
+            assert_eq!(by_way, quote(dialect, &among("`users`.`id`", "`posts`.`user_id`", &rest)));
+
+            // What it would load beside the rows is asked by nobody.
+            let loading = Post::comments().with(Comment::replies()).exists();
+            assert_eq!(condition_of::<Post>(&bench, &database, loading).await, many);
+        });
+    }
+}
+
+fn joined_with_other_conditions() {
+    on_bench(Dialect::MySql, |bench| async move {
+        let database = bench.database();
+        let exists = || Post::comments().exists();
+        let few = || Post::votes().lt(1);
+        let has = has_comments();
+        let due = [
+            (!exists(), format!("not ({})", has)),
+            (exists() & few(), format!("{} and `posts`.`votes` < ?", has)),
+            (few() & exists(), format!("`posts`.`votes` < ? and {}", has)),
+            (!exists() | few(), format!("(not ({}) or `posts`.`votes` < ?)", has)),
+            (few() | !exists(), format!("(`posts`.`votes` < ? or not ({}))", has)),
+        ];
+        for (condition, text) in due {
+            let asked = condition_of::<Post>(&bench, &database, condition).await;
+            assert_eq!(asked, format!("`posts`.`deleted_at` is null and {}", text));
+        }
+    });
+}
+
+fn conditions_in_a_relationship() {
+    on_bench(Dialect::Postgres, |bench| async move {
+        let answered = Post::comments().filter(Comment::votes().gt(3)).filter(Comment::replies().exists());
+        let asked = condition_of::<Post>(&bench, &bench.database(), answered.exists()).await;
+        let replies = among_comments("`comments`.`id`", "parent_id");
+        let rest =
+            format!("`comments` where `comments`.`votes` > ? and {} and `comments`.`post_id` is not null", replies);
+        let due = among("`posts`.`id`", "`comments`.`post_id`", &rest);
+        assert_eq!(asked, quote(Dialect::Postgres, &format!("`posts`.`deleted_at` is null and {}", due)));
+        assert_eq!(bound(&bench, 0), [PostgresParameter::Int8(3)]);
+    });
+}
+
+/// The inner query names no row of the outer one, so both have the one name of the table.
+fn a_model_related_to_itself() {
+    on_bench(Dialect::MySql, |bench| async move {
+        let database = bench.database();
+        let replies = condition_of::<Comment>(&bench, &database, !Comment::replies().exists()).await;
+        assert_eq!(replies, format!("not ({})", among_comments("`comments`.`id`", "parent_id")));
+        let parent = condition_of::<Comment>(&bench, &database, Comment::parent().exists()).await;
+        assert_eq!(parent, among_comments("`comments`.`parent_id`", "id"));
+    });
+}
+
+#[derive(Debug, Clone, Model)]
+#[database(table = "members")]
+struct Member {
+    #[database(key)]
+    id: i64,
+    manager_id: Option<i64>,
+}
+
+#[derive(Debug, Clone, Model)]
+#[database(table = "tasks")]
+struct Task {
+    #[database(key)]
+    id: i64,
+    member_id: i64,
+}
+
+/// The changed table stands between the two of a relationship, and in the condition of a relationship.
+fn changes_of_a_table_that_the_condition_reads() {
+    on_bench(Dialect::MySql, |bench| async move {
+        let database = bench.database();
+        bench.fake.reply(changed(1));
+        // The tasks of those whom a member manages.
+        let tasks = through::<Member>().has_many::<Member, Task>(Member::manager_id(), Task::member_id());
+        Member::query().filter(tasks.exists()).delete(&database).await.unwrap();
+        let rest = "`tasks` inner join `members` on `members`.`id` = `tasks`.`member_id` \
+            where `members`.`manager_id` is not null";
+        let due = among("`members`.`id`", "`members`.`manager_id`", rest);
+        assert_eq!(bench.fake.texts(), [format!("delete from `members` where {}", due)]);
+
+        bench.fake.reply(changed(1));
+        let post: BelongsTo<Comment, Post> = belongs_to(Comment::post_id());
+        let discussed = post.filter(Post::comments().filter(Comment::votes().gt(100)).exists());
+        let comments = Comment::query().filter(discussed.exists());
+        comments.update(&database, Comment::votes().set(0)).await.unwrap();
+        let liked = "`comments` where `comments`.`votes` > ? and `comments`.`post_id` is not null";
+        let has_liked = among("`posts`.`id`", "`comments`.`post_id`", liked);
+        let rest = format!("`posts` where `posts`.`deleted_at` is null and {} and `posts`.`id` is not null", has_liked);
+        assert_eq!(last_condition(&bench), among("`comments`.`post_id`", "`posts`.`id`", &rest));
+    });
+}
+
+fn scopes_in_a_condition() {
+    on_bench(Dialect::Postgres, |bench| async move {
+        let database = bench.database();
+        let missing = Country::query().filter(notes().exists()).all(&database).await;
+        assert!(detail_of(missing.err().unwrap()).contains("Tenant"));
+        assert!(bench.fake.asked().is_empty());
+
+        let of_tenant = database.with(Tenant { id: 7 });
+        let conditions = [
+            (&of_tenant, notes(), "`notes`.`tenant_id` = ? and `notes`.`deleted_at` is null and "),
+            (&database, notes().without::<OfTenant>(), "`notes`.`deleted_at` is null and "),
+            (&database, notes().without::<OfTenant>().with_deleted(), ""),
+        ];
+        for (database, relation, scopes) in conditions {
+            let asked = condition_of::<Country>(&bench, database, relation.exists()).await;
+            let rest = format!("`notes` where {}`notes`.`text` is not null", scopes);
+            assert_eq!(asked, quote(Dialect::Postgres, &among("`countries`.`code`", "`notes`.`text`", &rest)));
+        }
+    });
+}
+
+fn orders_and_a_limit_that_go() {
+    on_bench(Dialect::MySql, |bench| async move {
+        let best = Post::comments().order_by(Comment::votes().desc()).limit(3);
+        let asked = condition_of::<Post>(&bench, &bench.database(), best.exists()).await;
+        assert_eq!(asked, format!("`posts`.`deleted_at` is null and {}", has_comments()));
+    });
+}
+
+/// Each names a column of a wrong table, which the server would not notice within `exists` where it is one of the
+/// parent.
+fn columns_of_another_table() {
+    on_bench(Dialect::Postgres, |bench| async move {
+        let database = bench.database();
+        let near: BelongsTo<Post, Comment> = belongs_to(Comment::parent_id());
+        fails_everywhere(&database, post(1), near, "comments.parent_id").await;
+        let far: HasMany<Post, Comment> = has_many(Post::id());
+        fails_everywhere(&database, post(1), far, "posts.id").await;
+        let link: ManyToMany<Post, Tag, PostTag> = many_to_many(Post::id(), PostTag::tag_id());
+        assert!(Post::query().filter(link.exists()).all(&database).await.is_err());
+        let other: ManyToMany<Post, Tag, PostTag> = many_to_many(PostTag::post_id(), Tag::id());
+        assert!(Post::query().filter(other.exists()).all(&database).await.is_err());
+        let between: HasManyThrough<User, Comment> = through::<Post>().has_many(User::id(), Comment::post_id());
+        assert!(User::query().filter(between.exists()).all(&database).await.is_err());
+        let behind: HasManyThrough<User, Comment> = through::<Post>().has_many(Post::user_id(), Post::id());
+        assert!(User::query().filter(behind.exists()).all(&database).await.is_err());
+        assert!(bench.fake.asked().is_empty());
+    });
+}
+
+/// That the relationship is an error which names the column, as a condition, a number, and what it loads.
+async fn fails_everywhere<N: Cardinality<Comment>>(
+    database: &Database,
+    parent: Post,
+    relation: Relation<Post, Comment, N>,
+    column: &str,
+) {
+    let asked = Post::query().filter(relation.clone().exists()).all(database).await;
+    assert!(detail_of(asked.err().unwrap()).contains(column));
+    let counted = load(database, vec![parent.clone()], relation.clone().count()).await;
+    assert!(detail_of(counted.err().unwrap()).contains(column));
+    assert!(detail_of(load(database, vec![parent], relation).await.err().unwrap()).contains(column));
+}
+
+/// An answer with the number of each key.
+fn numbers<K: ToValue>(numbers: &[(K, Value)]) -> Result<Answer, DriverError> {
+    let rows = numbers.iter().map(|(key, number)| vec![key.to_value().unwrap(), number.clone()]).collect();
+    Ok(Answer::of_rows(&["key", "number"], rows).unwrap())
+}
+
+fn decimal(text: &str) -> Value {
+    Value::Decimal(Decimal::parse(text).unwrap())
+}
+
+fn a_count_of_each_parent() {
+    for dialect in DIALECTS {
+        on_bench(dialect, |bench| async move {
+            bench.fake.reply(rows(&[post(1), post(2), post(3)]));
+            bench.fake.reply(numbers(&[(post_id(3), Value::BigInt(1)), (post_id(1), Value::BigInt(4))]));
+            let posts = Post::query().with(Post::comments().count()).all(&bench.database()).await.unwrap();
+            assert_eq!(posts, [(post(1), 4), (post(2), 0), (post(3), 1)]);
+            let due = "select `comments`.`post_id`, count(*) from `comments` \
+                where `comments`.`post_id` in (?, ?, ?) group by `comments`.`post_id`";
+            assert_eq!(bench.fake.texts()[1..], [quote(dialect, due)]);
+        });
+    }
+}
+
+fn parents_without_a_row() {
+    on_bench(Dialect::Postgres, |bench| async move {
+        let database = bench.database();
+        // Nobody is asked for the number of a parent whose column is NULL.
+        let of_parent = Comment::parent();
+        let first = comment(1, 1);
+        let loaded = load(&database, vec![first.clone()], (of_parent.clone().count(),)).await.unwrap();
+        assert_eq!(loaded, [(first.clone(), (0,))]);
+        let most = of_parent.aggregate(Comment::votes().max());
+        assert_eq!(load(&database, vec![first.clone()], most).await.unwrap(), [(first.clone(), None)]);
+        assert!(load::<Comment, _>(&database, Vec::new(), Comment::replies().count()).await.unwrap().is_empty());
+        assert!(bench.fake.asked().is_empty());
+        // Beside one that has a parent.
+        let reply = Comment { parent_id: Some(1), ..comment(2, 1) };
+        bench.fake.reply(numbers(&[(1_i64, Value::BigInt(1))]));
+        let loaded = load(&database, vec![first.clone(), reply.clone()], Comment::parent().count()).await.unwrap();
+        assert_eq!(loaded, [(first, 0), (reply, 1)]);
+        assert_eq!(bound(&bench, 0), [PostgresParameter::Int8(1)]);
+    });
+}
+
+/// The sum of a column of 64 bits is a decimal, but on SQLite.
+fn sums_of_each_dialect() {
+    for dialect in DIALECTS {
+        on_bench(dialect, |bench| async move {
+            let database = bench.database();
+            let sum = |number: i64| match dialect {
+                Dialect::Sqlite => Value::BigInt(number),
+                _ => decimal(&number.to_string()),
+            };
+            let votes = Post::comments().aggregate(Comment::votes().sum());
+            bench.fake.reply(numbers(&[(post_id(1), sum(-12)), (post_id(3), Value::Null)]));
+            let loaded = load(&database, vec![post(1), post(2), post(3)], votes.clone()).await.unwrap();
+            assert_eq!(loaded, [(post(1), Some(-12_i64)), (post(2), None), (post(3), None)]);
+            let due = "select `comments`.`post_id`, sum(`comments`.`votes`) from `comments` \
+                where `comments`.`post_id` in (?, ?, ?) group by `comments`.`post_id`";
+            assert_eq!(bench.fake.texts(), [quote(dialect, due)]);
+            // A sum beyond the type of its column is an error, and no other number.
+            bench.fake.reply(numbers(&[(post_id(1), decimal("9223372036854775808"))]));
+            assert!(load(&database, vec![post(1)], votes).await.is_err());
+        });
+    }
+}
+
+fn means_and_ends() {
+    on_bench(Dialect::Postgres, |bench| async move {
+        let related = Post::comments;
+        bench.fake.reply(numbers(&[(post_id(1), decimal("2.5"))]));
+        bench.fake.reply(numbers(&[(post_id(1), Value::Text("a".to_string()))]));
+        let beside = (related().aggregate(Comment::votes().average()), related().aggregate(Comment::text().min()));
+        let loaded = load(&bench.database(), vec![post(1)], beside).await.unwrap();
+        assert_eq!(loaded, [(post(1), (Some(2.5), Some("a".to_string())))]);
+    });
+}
+
+/// The number is over the links, whose columns an aggregate may name, and over every row of a `has_one`.
+fn numbers_of_links() {
+    on_bench(Dialect::MySql, |bench| async move {
+        let database = bench.database();
+        let last = Post::tags().aggregate(PostTag::position().max());
+        bench.fake.reply(numbers(&[(post_id(1).to_string(), Value::BigInt(2))]));
+        bench.fake.reply(numbers(&[(post_id(1).to_string(), Value::Int(4))]));
+        let loaded = load(&database, vec![post(1)], (Post::tags().count(), last)).await.unwrap();
+        assert_eq!(loaded, [(post(1), (2, Some(4)))]);
+        let of_links = |number: &str| {
+            format!(
+                "select `post_tag`.`post_id`, {} from `tags` inner join `post_tag` \
+                on `post_tag`.`tag_id` = `tags`.`id` where `post_tag`.`post_id` in (?) group by `post_tag`.`post_id`",
+                number
+            )
+        };
+        assert_eq!(bench.fake.texts(), [of_links("count(*)"), of_links("max(`post_tag`.`position`)")]);
+
+        bench.fake.reply(numbers(&[(1_i64, Value::BigInt(3))]));
+        let loaded = load(&database, vec![user(1)], User::newest_post().count()).await.unwrap();
+        assert_eq!(loaded, [(user(1), 3)]);
+        let due = "select `posts`.`user_id`, count(*) from `posts` \
+            where `posts`.`deleted_at` is null and `posts`.`user_id` in (?) group by `posts`.`user_id`";
+        assert_eq!(bench.fake.texts()[2], due);
+    });
+}
+
+/// A number that a function of a model gives.
+fn count_of_comments() -> NumberOf<Post, Comment, u64> {
+    Post::comments().with(Comment::replies()).count()
+}
+
+fn several_numbers() {
+    on_bench(Dialect::Postgres, |bench| async move {
+        bench.fake.reply(rows(&[post(1), post(2)]));
+        bench.fake.reply(numbers(&[(post_id(2), Value::BigInt(2))]));
+        bench.fake.reply(numbers(&[(post_id(2), decimal("7"))]));
+        let query = Post::query().with((count_of_comments(), Post::comments().aggregate(Comment::votes().sum())));
+        let posts = query.clone().all(&bench.database()).await.unwrap();
+        assert_eq!(posts, [(post(1), (0, None)), (post(2), (2, Some(7)))]);
+        assert_eq!(bench.fake.texts().len(), 3);
+    });
+}
+
+/// SQLite takes 32 766 parameters, one of which the condition of the relationship has.
+fn more_parents_than_a_statement_takes() {
+    on_bench(Dialect::Sqlite, |bench| async move {
+        let popular = User::posts().filter(Post::votes().gt(3)).count();
+        bench.fake.reply(numbers(&[(40_000_i64, Value::BigInt(5))]));
+        bench.fake.reply(numbers(&[(9_i64, Value::BigInt(6))]));
+        let users: Vec<_> = (0..40_000).map(|id| user(id + 1)).collect();
+        let loaded = load(&bench.database(), users, popular).await.unwrap();
+        let texts = bench.fake.texts();
+        assert_eq!(texts.iter().map(|text| text.matches('?').count()).collect::<Vec<_>>(), [32_766, 7_236]);
+        let counts = loaded.iter().map(|(user, count)| (user.id, *count));
+        assert_eq!(counts.filter(|(_, count)| *count > 0).collect::<Vec<_>>(), [(9, 6), (40_000, 5)]);
+    });
+}
+
+fn scopes_and_conditions_of_a_number() {
+    on_bench(Dialect::Postgres, |bench| async move {
+        let database = bench.database();
+        assert!(load(&database, vec![germany()], notes().count()).await.is_err());
+        assert!(bench.fake.asked().is_empty());
+        let narrowed = notes().filter(Note::id().gt(5)).order_by(Note::id());
+        for _ in 0..2 {
+            bench.fake.reply(numbers(&[("DE", Value::BigInt(1))]));
+        }
+        let of_tenant = database.with(Tenant { id: 7 });
+        let loaded = load(&of_tenant, vec![germany()], narrowed.clone().count()).await.unwrap();
+        assert_eq!(loaded, [(germany(), 1)]);
+        load(&database, vec![germany()], narrowed.without::<OfTenant>().with_deleted().count()).await.unwrap();
+        let of = |scopes: &str| {
+            let text = format!(
+                "select `notes`.`text`, count(*) from `notes` where `notes`.`id` > ? and {}`notes`.`text` in (?) \
+                group by `notes`.`text`, convert_to(`notes`.`text`, 'UTF8')",
+                scopes
+            );
+            quote(Dialect::Postgres, &text)
+        };
+        let due = [of("`notes`.`tenant_id` = ? and `notes`.`deleted_at` is null and "), of("")];
+        assert_eq!(bench.fake.texts(), due);
+    });
+}
+
+/// The collation of MySQL takes the two keys for one, and the program does not.
+fn keys_in_two_spellings() {
+    on_bench(Dialect::MySql, |bench| async move {
+        let count = notes().without::<OfTenant>().with_deleted().count();
+        let small = Country { code: "de".to_string(), ..germany() };
+        bench.fake.reply(numbers(&[("de", Value::BigInt(1)), ("DE", Value::BigInt(2))]));
+        let loaded = load(&bench.database(), vec![germany(), small.clone()], count).await.unwrap();
+        assert_eq!(loaded, [(germany(), 2), (small, 1)]);
+        let due = "select `notes`.`text`, count(*) from `notes` where `notes`.`text` in (?, ?) \
+            group by `notes`.`text`, cast(convert(`notes`.`text` using utf8mb4) as binary)";
+        assert_eq!(bench.fake.texts(), [due]);
+    });
+}
+
+fn a_limit_has_no_number() {
+    on_bench(Dialect::Postgres, |bench| async move {
+        let database = bench.database();
+        let some = Post::comments().order_by(Comment::votes().desc()).limit(3);
+        let counted = load(&database, vec![post(1)], some.clone().count()).await;
+        let detail = detail_of(counted.err().unwrap());
+        assert_eq!(detail, "a relationship with a limit gives no number, since that is over all its rows");
+        let sum = some.aggregate(Comment::votes().sum());
+        assert!(load(&database, vec![post(1)], sum.clone()).await.is_err());
+        // Also where no parent asks for one.
+        assert!(load::<Post, _>(&database, Vec::new(), sum).await.is_err());
+        assert!(bench.fake.asked().is_empty());
+    });
+}

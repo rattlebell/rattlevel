@@ -1,0 +1,437 @@
+//! The relationships of models: how many questions they take, which rows a parent gets, and the query for one parent.
+
+use rattlebell__rattlevel_database::{
+    belongs_to, has_many, load, many_to_many, BelongsTo, Database, HasMany, ManyToMany, Model, Related,
+};
+use rattlebell__rattlevel_http::{BoxedIn, Result as HttpResult};
+use rattlebell__rattlevel_query::{Dialect, PostgresParameter, Value};
+
+use crate::database_tests::changed;
+use crate::rattlevel_database::models::fixture::{
+    bound, comment, germany, linked, note, post, post_id, related, rows, tag, user, Comment, Country, Note, OfTenant,
+    Post, PostTag, Tag, Tenant, User,
+};
+use crate::rattlevel_database::models::pages::in_order;
+use crate::rattlevel_database::models::writing::columns_of;
+use crate::rattlevel_database::support::{asked, detail_of, on_bench};
+
+pub fn run() {
+    many_of_each_parent();
+    parents_without_a_key();
+    the_owner_of_each();
+    one_of_each();
+    a_limit_for_each_parent();
+    the_smaller_of_two_limits();
+    keys_in_two_spellings();
+    rows_with_their_link();
+    columns_of_one_name();
+    by_way_of_a_table();
+    relationships_of_relationships();
+    more_parents_than_a_statement_takes();
+    two_spellings_in_two_statements();
+    scopes_of_the_related();
+    narrowed();
+    of_one_parent();
+    of_one_parent_the_first_of_many();
+    created_for_a_parent();
+    pages_of_what_is_loaded();
+    keys_as_another_kind_of_value();
+    columns_that_are_none();
+    a_relationship_of_the_application();
+}
+
+/// The start of the statement that reads the related rows of the model, with the column that holds the key.
+fn select<M: Model>(beside: &str) -> String {
+    let table = M::table();
+    ["select ", &columns_of::<M>(Dialect::Postgres), ", ", beside, " from \"", table.last(), "\""].concat()
+}
+
+fn many_of_each_parent() {
+    on_bench(Dialect::Postgres, |bench| async move {
+        bench.fake.reply(rows(&[post(1), post(2), post(3)]));
+        let of = |id, number| (comment(id, number), post_id(number));
+        bench.fake.reply(related(&[of(1, 3), of(2, 1), of(3, 3)]));
+        let posts = Post::query().with(Post::comments()).all(&bench.database()).await.unwrap();
+        let due = [
+            (post(1), vec![comment(2, 1)]),
+            (post(2), Vec::new()),
+            (post(3), vec![comment(1, 3), comment(3, 3)]),
+        ];
+        assert_eq!(posts, due);
+        let text = [&select::<Comment>("\"comments\".\"post_id\""), " where \"comments\".\"post_id\" in ($1, $2, $3)"];
+        assert_eq!(bench.fake.texts()[1..], [text.concat()]);
+    });
+}
+
+fn parents_without_a_key() {
+    on_bench(Dialect::Postgres, |bench| async move {
+        let database = bench.database();
+        bench.fake.reply(rows::<Post>(&[]));
+        assert!(Post::query().with(Post::comments()).all(&database).await.unwrap().is_empty());
+        // Neither of the two is a reply, so nobody has to be asked for their parents.
+        bench.fake.reply(rows(&[comment(1, 1), comment(2, 1)]));
+        let comments = Comment::query().with(Comment::parent()).all(&database).await.unwrap();
+        assert_eq!(comments, [(comment(1, 1), None), (comment(2, 1), None)]);
+        assert_eq!(bench.fake.texts().len(), 2);
+    });
+}
+
+fn the_owner_of_each() {
+    on_bench(Dialect::Postgres, |bench| async move {
+        let database = bench.database();
+        let of_ben = Post { user_id: 2, ..post(3) };
+        bench.fake.reply(related(&[(user(1), 1_i64)]));
+        let posts = vec![post(1), post(2), of_ben.clone()];
+        let loaded = load(&database, posts, Post::author()).await.unwrap();
+        assert_eq!(loaded, [(post(1), Some(user(1))), (post(2), Some(user(1))), (of_ben.clone(), None)]);
+        // Two posts of one user ask for that one once.
+        assert_eq!(bound(&bench, 0), [PostgresParameter::Int8(1), PostgresParameter::Int8(2)]);
+
+        bench.fake.reply(related(&[(user(1), 1_i64)]));
+        let required = load(&database, vec![post(1)], Post::author().required()).await.unwrap();
+        assert_eq!(required, [(post(1), user(1))]);
+        bench.fake.reply(related(&[(user(1), 1_i64)]));
+        let missing = load(&database, vec![post(1), of_ben], Post::author().required()).await;
+        assert_eq!(detail_of(missing.err().unwrap()), "a row has no row of `users`, which is required");
+    });
+}
+
+fn one_of_each() {
+    on_bench(Dialect::Postgres, |bench| async move {
+        let database = bench.database();
+        bench.fake.reply(related(&[(post(2), 1_i64)]));
+        let newest = load(&database, vec![user(1), user(2)], User::newest_post()).await.unwrap();
+        assert_eq!(newest, [(user(1), Some(post(2))), (user(2), None)]);
+        let text = &bench.fake.texts()[0];
+        let number = "row_number() over (partition by \"posts\".\"user_id\" order by \"posts\".\"created_at\" desc)";
+        assert!(text.contains(number) && text.ends_with(" where \"place\" <= $3 order by \"place\" asc"), "{}", text);
+    });
+}
+
+/// The limit holds for each parent, and each column goes by its place, since the numbered rows are a table by itself.
+fn a_limit_for_each_parent() {
+    on_bench(Dialect::Postgres, |bench| async move {
+        let best = Post::comments().order_by(Comment::votes().desc()).limit(2);
+        bench.fake.reply(related(&[(comment(5, 1), post_id(1)), (comment(3, 1), post_id(1))]));
+        let loaded = load(&bench.database(), vec![post(1)], best).await.unwrap();
+        assert_eq!(loaded, [(post(1), vec![comment(5, 1), comment(3, 1)])]);
+        let due = "select \"c0\", \"c1\", \"c2\", \"c3\", \"c4\", \"c5\" from (\
+            select \"comments\".\"id\" as \"c0\", \"comments\".\"post_id\" as \"c1\", \
+            \"comments\".\"parent_id\" as \"c2\", \"comments\".\"text\" as \"c3\", \"comments\".\"votes\" as \"c4\", \
+            \"comments\".\"post_id\" as \"c5\", row_number() over (partition by \"comments\".\"post_id\" \
+            order by \"comments\".\"votes\" desc) as \"place\" \
+            from \"comments\" where \"comments\".\"post_id\" in ($1)) as \"related\" \
+            where \"place\" <= $2 order by \"place\" asc";
+        assert_eq!(bench.fake.texts(), [due]);
+    });
+}
+
+fn the_smaller_of_two_limits() {
+    on_bench(Dialect::Postgres, |bench| async move {
+        for (index, (first, second)) in [(3, 10), (10, 3)].into_iter().enumerate() {
+            bench.fake.reply(related::<Comment, i64>(&[]));
+            let limited = Post::comments().limit(first).limit(second);
+            load(&bench.database(), vec![post(1)], limited).await.unwrap();
+            assert_eq!(bound(&bench, index).last(), Some(&PostgresParameter::Int8(3)));
+        }
+    });
+}
+
+/// The collation of MySQL takes the two keys for one, and the program does not.
+fn keys_in_two_spellings() {
+    on_bench(Dialect::MySql, |bench| async move {
+        let first = notes().without::<OfTenant>().order_by(Note::id()).limit(1);
+        let of = |id, text: &str| Note { id, text: text.to_string(), ..note() };
+        let small = Country { code: "de".to_string(), ..germany() };
+        bench.fake.reply(related(&[(of(1, "de"), "de"), (of(2, "DE"), "DE")]));
+        let loaded = load(&bench.database(), vec![germany(), small.clone()], first).await.unwrap();
+        assert_eq!(loaded, [(germany(), vec![of(2, "DE")]), (small, vec![of(1, "de")])]);
+        let number = "row_number() over (partition by `notes`.`text`, \
+            cast(convert(`notes`.`text` using utf8mb4) as binary) order by `notes`.`id` asc)";
+        assert!(bench.fake.texts()[0].contains(number), "{}", bench.fake.texts()[0]);
+    });
+}
+
+fn link(post: u8, tag_number: u8, position: i32) -> PostTag {
+    PostTag { post_id: post_id(post), tag_id: tag(tag_number).id, position }
+}
+
+fn rows_with_their_link() {
+    on_bench(Dialect::Postgres, |bench| async move {
+        let (first, second) = (link(1, 7, 1), link(2, 7, 4));
+        let answer = [(tag(7), first.clone(), post_id(1)), (tag(7), second.clone(), post_id(2))];
+        bench.fake.reply(linked(&answer));
+        let tags = Post::tags().order_by(PostTag::position());
+        let loaded = load(&bench.database(), vec![post(1), post(2)], tags).await.unwrap();
+        assert_eq!(loaded, [(post(1), vec![(tag(7), first)]), (post(2), vec![(tag(7), second)])]);
+        let beside = [&columns_of::<PostTag>(Dialect::Postgres), ", \"post_tag\".\"post_id\""].concat();
+        let rest = " inner join \"post_tag\" on \"post_tag\".\"tag_id\" = \"tags\".\"id\" \
+            where \"post_tag\".\"post_id\" in ($1, $2) order by \"post_tag\".\"position\" asc";
+        assert_eq!(bench.fake.texts(), [[&select::<Tag>(&beside), rest].concat()]);
+    });
+}
+
+/// A user who follows another one. Both tables have a column `id`.
+#[derive(Debug, Clone, PartialEq, Model)]
+#[database(table = "follows")]
+struct Follow {
+    #[database(key)]
+    id: i64,
+    follower_id: i64,
+    followed_id: i64,
+}
+
+fn columns_of_one_name() {
+    on_bench(Dialect::Postgres, |bench| async move {
+        let followers: ManyToMany<User, User, Follow> = many_to_many(Follow::followed_id(), Follow::follower_id());
+        let follow = Follow { id: 90, follower_id: 2, followed_id: 1 };
+        for limited in [false, true] {
+            bench.fake.reply(linked(&[(user(2), follow.clone(), 1_i64)]));
+            let followers = followers.clone();
+            let followers = if limited { followers.limit(5) } else { followers };
+            let loaded = load(&bench.database(), vec![user(1)], followers).await.unwrap();
+            assert_eq!(loaded, [(user(1), vec![(user(2), follow.clone())])]);
+        }
+    });
+}
+
+/// The key of a user is a number and that of a post a UUID, so the related row holds another key than the parent has.
+fn by_way_of_a_table() {
+    on_bench(Dialect::Postgres, |bench| async move {
+        bench.fake.reply(related(&[(comment(1, 1), 2_i64), (comment(2, 5), 2_i64)]));
+        let loaded = load(&bench.database(), vec![user(1), user(2)], User::comments_received()).await.unwrap();
+        assert_eq!(loaded, [(user(1), Vec::new()), (user(2), vec![comment(1, 1), comment(2, 5)])]);
+        // The comments on a deleted post are left out with it.
+        let rest = " inner join \"posts\" on \"posts\".\"id\" = \"comments\".\"post_id\" \
+            where \"posts\".\"deleted_at\" is null and \"posts\".\"user_id\" in ($1, $2)";
+        assert_eq!(bench.fake.texts(), [[&select::<Comment>("\"posts\".\"user_id\""), rest].concat()]);
+    });
+}
+
+fn relationships_of_relationships() {
+    on_bench(Dialect::Postgres, |bench| async move {
+        let reply = Comment { parent_id: Some(1), ..comment(4, 1) };
+        bench.fake.reply(rows(&[post(1), post(2)]));
+        bench.fake.reply(related(&[(user(1), 1_i64)]));
+        bench.fake.reply(related(&[(comment(1, 1), post_id(1)), (comment(2, 2), post_id(2))]));
+        bench.fake.reply(related(&[(reply.clone(), 1_i64)]));
+        let beside = (Post::author().required(), Post::comments().with(Comment::replies()));
+        let posts = Post::query().with(beside).all(&bench.database()).await.unwrap();
+        let first = (post(1), (user(1), vec![(comment(1, 1), vec![reply])]));
+        assert_eq!(posts, [first, (post(2), (user(1), vec![(comment(2, 2), Vec::new())]))]);
+        // One question for the posts, and one for each of the three relationships.
+        assert_eq!(bench.fake.texts().len(), 4);
+    });
+}
+
+/// SQLite takes 32 766 parameters. What stands beside the related rows is still asked for once.
+fn more_parents_than_a_statement_takes() {
+    on_bench(Dialect::Sqlite, |bench| async move {
+        let last = post(9);
+        bench.fake.reply(related(&[(Post { user_id: 40_000, ..last.clone() }, 40_000_i64)]));
+        bench.fake.reply(related(&[(Post { user_id: 9, ..last.clone() }, 9_i64)]));
+        bench.fake.reply(related(&[(comment(1, 9), post_id(9))]));
+        let users: Vec<_> = (0..40_000).map(|id| user(id + 1)).collect();
+        let relation = User::posts().with(Post::comments());
+        let loaded = load(&bench.database(), users, relation).await.unwrap();
+        assert_eq!(bench.fake.texts().len(), 3);
+        let with_posts: Vec<_> = loaded.iter().filter(|(_, posts)| !posts.is_empty()).collect();
+        assert_eq!(with_posts.iter().map(|(user, _)| user.id).collect::<Vec<_>>(), [9, 40_000]);
+        assert!(with_posts.iter().all(|(_, posts)| posts[0].1 == [comment(1, 9)]));
+    });
+}
+
+/// Each of the two statements names one spelling, and the server answers the rows of both to each.
+fn two_spellings_in_two_statements() {
+    on_bench(Dialect::Sqlite, |bench| async move {
+        let of = |id, text: &str| Note { id, text: text.to_string(), ..note() };
+        let small = Country { code: "de".to_string(), ..germany() };
+        for _ in 0..2 {
+            bench.fake.reply(related(&[(of(1, "DE"), "DE"), (of(2, "de"), "de")]));
+        }
+        let between = (0..40_000).map(|number| Country { code: format!("a{}", number), ..germany() });
+        let countries: Vec<_> = [germany()].into_iter().chain(between).chain([small.clone()]).collect();
+        let relation = notes().without::<OfTenant>();
+        let loaded = load(&bench.database(), countries, relation).await.unwrap();
+        assert_eq!(bench.fake.texts().len(), 2);
+        let with_notes: Vec<_> = loaded.into_iter().filter(|(_, notes)| !notes.is_empty()).collect();
+        assert_eq!(with_notes, [(germany(), vec![of(1, "DE")]), (small, vec![of(2, "de")])]);
+    });
+}
+
+/// The text of a note names a country here.
+pub fn notes() -> HasMany<Country, Note> {
+    has_many(Note::text())
+}
+
+fn scopes_of_the_related() {
+    on_bench(Dialect::Postgres, |bench| async move {
+        let database = bench.database();
+        let missing = load(&database, vec![germany()], notes()).await;
+        assert!(detail_of(missing.err().unwrap()).contains("Tenant"));
+        assert!(load::<Country, _>(&database, Vec::new(), notes()).await.is_err());
+        assert!(bench.fake.asked().is_empty());
+
+        for _ in 0..3 {
+            bench.fake.reply(related::<Note, String>(&[]));
+        }
+        let of_tenant = database.with(Tenant { id: 7 });
+        load(&of_tenant, vec![germany()], notes()).await.unwrap();
+        load(&database, vec![germany()], notes().without::<OfTenant>()).await.unwrap();
+        load(&of_tenant, vec![germany()], notes().with_deleted()).await.unwrap();
+        let texts = bench.fake.texts();
+        let ends = [
+            " where \"notes\".\"tenant_id\" = $1 and \"notes\".\"deleted_at\" is null and \"notes\".\"text\" in ($2)",
+            " where \"notes\".\"deleted_at\" is null and \"notes\".\"text\" in ($1)",
+            " where \"notes\".\"tenant_id\" = $1 and \"notes\".\"text\" in ($2)",
+        ];
+        assert!(texts.iter().zip(ends).all(|(text, end)| text.ends_with(end)), "{:?}", texts);
+    });
+}
+
+/// What is said later adds to what the relationship says.
+fn narrowed() {
+    on_bench(Dialect::Postgres, |bench| async move {
+        let liked = Post::comments().filter(Comment::votes().gt(3)).order_by(Comment::votes().desc());
+        let liked = liked.filter(Comment::text().contains("rattle")).order_by(Comment::id());
+        bench.fake.reply(related::<Comment, i64>(&[]));
+        load(&bench.database(), vec![post(1)], liked).await.unwrap();
+        let end = " where \"comments\".\"votes\" > $1 and \"comments\".\"text\" ilike $2 escape '!' \
+            and \"comments\".\"post_id\" in ($3) order by \"comments\".\"votes\" desc, \"comments\".\"id\" asc";
+        assert!(bench.fake.texts()[0].ends_with(end), "{}", bench.fake.texts()[0]);
+    });
+}
+
+fn of_one_parent() {
+    on_bench(Dialect::Postgres, |bench| async move {
+        let database = bench.database();
+        bench.fake.reply(rows(&[comment(1, 1)]));
+        let liked = Post::comments().of(&post(1)).filter(Comment::votes().gt(3));
+        assert_eq!(liked.all(&database).await.unwrap(), [comment(1, 1)]);
+        let text = &bench.fake.texts()[0];
+        assert!(text.ends_with(" where \"comments\".\"post_id\" = $1 and \"comments\".\"votes\" > $2"), "{}", text);
+        // A related row alone, though a table stands between.
+        bench.fake.reply(rows(&[tag(7)]));
+        assert_eq!(Post::tags().of(&post(1)).all(&database).await.unwrap(), [tag(7)]);
+        assert!(bench.fake.texts()[1].ends_with(" where \"post_tag\".\"post_id\" = $1"));
+        // One without a parent has none, in place of every row whose column is NULL.
+        bench.fake.reply(rows::<Comment>(&[]));
+        assert_eq!(Comment::parent().of(&comment(1, 1)).first(&database).await.unwrap(), None);
+        assert!(!bench.fake.texts()[2].contains("is null"), "{}", bench.fake.texts()[2]);
+        // What it loads comes along.
+        bench.fake.reply(rows(&[comment(1, 1)]));
+        bench.fake.reply(related::<Comment, i64>(&[]));
+        let with_replies = Post::comments().with(Comment::replies()).of(&post(1));
+        assert_eq!(with_replies.all(&database).await.unwrap(), [(comment(1, 1), Vec::new())]);
+    });
+}
+
+/// The first of many is one row for whoever reads it, and for whoever writes it.
+fn of_one_parent_the_first_of_many() {
+    on_bench(Dialect::Postgres, |bench| async move {
+        bench.fake.reply(rows(&[post(2)]));
+        let newest = User::newest_post().of(&user(1)).all(&bench.database()).await.unwrap();
+        assert_eq!(newest, [post(2)]);
+        let text = &bench.fake.texts()[0];
+        assert!(text.ends_with(" order by \"posts\".\"created_at\" desc limit $2"), "{}", text);
+        assert_eq!(bound(&bench, 0), [PostgresParameter::Int8(1), PostgresParameter::Int8(1)]);
+        // A limit that is said later makes no more of the one.
+        bench.fake.reply(rows(&[post(2)]));
+        User::newest_post().limit(5).of(&user(1)).all(&bench.database()).await.unwrap();
+        assert_eq!(bound(&bench, 1), bound(&bench, 0));
+    });
+    on_bench(Dialect::MySql, |bench| async move {
+        let database = bench.database();
+        let newest = User::newest_post().of(&user(1));
+        for _ in 0..2 {
+            bench.fake.reply(changed(1));
+        }
+        newest.delete(&database).await.unwrap();
+        newest.update(&database, Post::votes().set(1)).await.unwrap();
+        let end = " where `posts`.`user_id` = ? and `posts`.`deleted_at` is null \
+            order by `posts`.`created_at` desc limit ?";
+        assert!(bench.fake.texts().iter().all(|text| text.ends_with(end)), "{:?}", bench.fake.texts());
+    });
+}
+
+fn created_for_a_parent() {
+    on_bench(Dialect::Postgres, |bench| async move {
+        let database = bench.database();
+        bench.fake.reply(rows(&[comment(1, 1)]));
+        let created = Post::comments().create(&database, &post(1), Comment::text().set("Comment 1")).await.unwrap();
+        assert_eq!(created, comment(1, 1));
+        let insert = "insert into \"comments\" (\"text\", \"post_id\") values ($1, $2) returning ";
+        assert!(bench.fake.texts()[0].starts_with(insert));
+        assert!(bound(&bench, 0)[1] == PostgresParameter::Uuid(post_id(1)));
+
+        let twice = Post::comments().create(&database, &post(1), Comment::post_id().set(post_id(2))).await;
+        assert!(detail_of(twice.err().unwrap()).contains("is assigned twice"));
+        assert_eq!(bench.fake.texts().len(), 1);
+    });
+}
+
+fn pages_of_what_is_loaded() {
+    on_bench(Dialect::Postgres, |bench| async move {
+        let list = asked("/users").await;
+        bench.fake.reply(rows(&[user(1), user(2), user(3)]));
+        bench.fake.reply(related(&[(post(1), 1_i64)]));
+        let users = in_order().with(User::posts());
+        let page = users.simple_paginate(&bench.database(), 2, &list).await.unwrap();
+        assert_eq!(page.next_url(), Some("/users?page=2"));
+        assert_eq!(page.page().items(), [(user(1), vec![post(1)]), (user(2), Vec::new())]);
+        // The user of the next page is asked for nothing.
+        assert_eq!(bound(&bench, 1), [PostgresParameter::Int8(1), PostgresParameter::Int8(2)]);
+    });
+}
+
+/// A server answers a column by its own type, such as `int`, whatever the program bound.
+fn keys_as_another_kind_of_value() {
+    on_bench(Dialect::MySql, |bench| async move {
+        bench.fake.reply(related(&[(post(1), Value::Int(1)), (post(2), Value::UnsignedBigInt(2))]));
+        let loaded = load(&bench.database(), vec![user(1), user(2)], User::posts()).await.unwrap();
+        assert_eq!(loaded, [(user(1), vec![post(1)]), (user(2), vec![post(2)])]);
+    });
+}
+
+fn columns_that_are_none() {
+    on_bench(Dialect::Postgres, |bench| async move {
+        let database = bench.database();
+        // The column stands in the table of the comments, and a post has none of the name.
+        let wrong: BelongsTo<Post, Comment> = belongs_to(Comment::parent_id());
+        for relation in [wrong.clone(), wrong.filter(Comment::votes().gt(1))] {
+            let error = load(&database, vec![post(1)], relation.clone()).await.err().unwrap();
+            assert!(detail_of(error).contains("comments.parent_id"));
+            assert!(relation.of(&post(1)).all(&database).await.is_err());
+        }
+        assert!(bench.fake.asked().is_empty());
+    });
+}
+
+/// How long the title of each is, and nothing for the last one where `forgets_one`.
+#[derive(Clone)]
+struct TitleLength {
+    forgets_one: bool,
+}
+
+impl Related<Post> for TitleLength {
+    type Loaded = usize;
+
+    #[unconfined]
+    fn load_for<'a>(&'a self, _database: &'a Database, parents: &'a [Post]) -> BoxedIn<'a, HttpResult<Vec<usize>>> {
+        let count = if self.forgets_one { parents.len() - 1 } else { parents.len() };
+        Box::pin(async move { Ok(parents.iter().take(count).map(|post| post.title.len()).collect()) })
+    }
+}
+
+fn a_relationship_of_the_application() {
+    on_bench(Dialect::Postgres, |bench| async move {
+        let database = bench.database();
+        let posts = || vec![post(1), post(10)];
+        let loaded = load(&database, posts(), TitleLength { forgets_one: false }).await.unwrap();
+        assert_eq!(loaded, [(post(1), 6), (post(10), 7)]);
+        let forgetful = TitleLength { forgets_one: true };
+        let missing = load(&database, posts(), forgetful.clone()).await.err().unwrap();
+        assert_eq!(detail_of(missing), "a relationship gave fewer items than it was given rows");
+        assert!(load(&database, posts(), (forgetful,)).await.is_err());
+    });
+}

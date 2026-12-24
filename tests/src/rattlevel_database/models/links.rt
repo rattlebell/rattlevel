@@ -1,0 +1,671 @@
+//! The links of many to many: what each call writes for the links that are there and the keys it gets.
+
+use std::lang::rust::native::PartialEq;
+
+use rattlebell__datetime::DateTime;
+use rattlebell__rattlevel_database::driver::{Answer, DriverError};
+use rattlebell__rattlevel_database::{many_to_many, Carried, Database, FailureKind, ManyToMany, Model, Scope, Synced};
+use rattlebell__rattlevel_http::{Result as HttpResult, Status};
+use rattlebell__rattlevel_query::{set, Assignment, Dialect, Expr, PostgresParameter, ToValue, Ulid, Value};
+
+use crate::database_tests::{changed, quote, DIALECTS};
+use crate::lawful::holds_laws;
+use crate::rattlevel_database::models::fixture::{
+    bound, post, post_id, rows, tag, time_of_now, user, OfTenant, Post, PostTag, Tag, Tenant, User,
+};
+use crate::rattlevel_database::models::writing::columns_of;
+use crate::rattlevel_database::support::{cell, detail_of, failed, on_bench, statements, Bench};
+
+pub fn run() {
+    links_that_are_missing();
+    links_with_columns();
+    links_that_go();
+    links_that_turn();
+    these_links_and_no_other();
+    no_keys();
+    keys_that_are_repeated();
+    several_links_of_one_pair();
+    a_parent_that_is_gone();
+    a_failure_in_the_middle();
+    linked_from_the_other_side();
+    linked_from_the_other_side_within_a_transaction();
+    the_latest_links_within_a_transaction();
+    attached_by_the_latest_links();
+    attached_by_one_read();
+    violations_of_another_index();
+    narrowed_relationships();
+    columns_that_name_a_key();
+    links_with_marks_and_a_scope();
+    more_keys_than_a_statement_takes();
+    keys_as_another_kind_of_value();
+    laws();
+}
+
+#[derive(Debug, Clone, PartialEq, Model)]
+#[database(table = "teams")]
+struct Team {
+    #[database(key)]
+    id: i64,
+    name: String,
+}
+
+/// A link with every mark: a key of the program, the times, a tenant, and the time of its deletion.
+#[derive(Debug, Clone, PartialEq, Model)]
+#[database(table = "memberships", scopes(OfTenant))]
+struct Membership {
+    #[database(key)]
+    id: Ulid,
+    user_id: i64,
+    team_id: i64,
+    tenant_id: i64,
+    role: String,
+    #[database(created)]
+    created_at: DateTime,
+    #[database(updated)]
+    updated_at: DateTime,
+    #[database(deleted)]
+    deleted_at: Option<DateTime>,
+}
+
+impl Scope<Membership> for OfTenant {
+    fn condition(carried: &Carried) -> HttpResult<Expr<bool>> {
+        Ok(Membership::tenant_id().eq(carried.get::<Tenant>()?.id))
+    }
+}
+
+fn teams() -> ManyToMany<User, Team, Membership> {
+    many_to_many(Membership::user_id(), Membership::team_id())
+}
+
+fn id(number: u8) -> Ulid {
+    tag(number).id
+}
+
+fn link(number: u8, position: i32) -> PostTag {
+    PostTag { post_id: post_id(1), tag_id: id(number), position }
+}
+
+fn at_position(position: i32) -> Assignment {
+    PostTag::position().set(position)
+}
+
+/// The answer to the lock of the parent.
+fn locked() -> Result<Answer, DriverError> {
+    cell("id", post_id(1).to_value().unwrap())
+}
+
+/// The replies up to the writes: the parent is there, and so are the links.
+fn reply_links(bench: &Bench, links: &[PostTag]) {
+    bench.fake.reply(locked());
+    bench.fake.reply(rows(links));
+}
+
+fn begin(dialect: Dialect) -> &'static str {
+    match dialect {
+        Dialect::Postgres => "begin",
+        Dialect::Sqlite => "begin immediate",
+        _ => "start transaction",
+    }
+}
+
+/// The two reads in front of the writes, with the condition behind the key of the parent. The parent alone is locked.
+fn reads(dialect: Dialect, condition: &str) -> [String; 3] {
+    let lock = match dialect {
+        Dialect::Postgres => " for no key update",
+        Dialect::Sqlite => "",
+        _ => " for update",
+    };
+    let parent = "select `posts`.`id` from `posts` where `posts`.`id` = ? limit ?";
+    let links = [" from `post_tag` where `post_tag`.`post_id` = ?", condition].concat();
+    [
+        begin(dialect).to_string(),
+        quote(dialect, &[parent, lock].concat()),
+        ["select ", &columns_of::<PostTag>(dialect), &quote(dialect, &links)].concat(),
+    ]
+}
+
+/// The texts of the reads, the writes, and the commit.
+fn due(dialect: Dialect, condition: &str, writes: &[&str]) -> Vec<String> {
+    let mut texts = reads(dialect, condition).to_vec();
+    texts.extend(writes.iter().map(|write| quote(dialect, write)));
+    // PostgreSQL is asked first whether the transaction can still commit.
+    let commit: &[&str] = if dialect == Dialect::Postgres { &["select 1", "commit"] } else { &["commit"] };
+    texts.extend(commit.iter().map(|text| text.to_string()));
+    texts
+}
+
+/// The keys that were attached, detached, and updated.
+fn assert_synced<K: PartialEq + std::fmt::Debug>(synced: &Synced<K>, attached: &[K], detached: &[K], updated: &[K]) {
+    assert_eq!((synced.attached(), synced.detached(), synced.updated()), (attached, detached, updated));
+}
+
+const ONE_KEY: &str = " and `post_tag`.`tag_id` in (?)";
+const TWO_KEYS: &str = " and `post_tag`.`tag_id` in (?, ?)";
+
+/// The insert of one link without a further column.
+const INSERT: &str = "insert into `post_tag` (`post_id`, `tag_id`) values (?, ?)";
+
+/// The delete of the links to one key.
+const DELETE: &str = "delete from `post_tag` where `post_tag`.`post_id` = ? and `post_tag`.`tag_id` in (?)";
+
+/// The update of the links to one key.
+const UPDATE: &str =
+    "update `post_tag` set `position` = ? where `post_tag`.`post_id` = ? and `post_tag`.`tag_id` in (?)";
+
+fn links_that_are_missing() {
+    for dialect in DIALECTS {
+        on_bench(dialect, |bench| async move {
+            reply_links(&bench, &[link(7, 1)]);
+            bench.fake.reply(changed(1));
+            let synced = Post::tags().attach(&bench.database(), &post(1), [id(7), id(8)]).await.unwrap();
+            assert_synced(&synced, &[id(8)], &[], &[]);
+            assert_eq!(bench.fake.texts(), due(dialect, TWO_KEYS, &[INSERT]));
+        });
+        // Nothing is written where every link is there.
+        on_bench(dialect, |bench| async move {
+            reply_links(&bench, &[link(7, 1), link(8, 2)]);
+            let synced = Post::tags().attach(&bench.database(), &post(1), [id(7), id(8)]).await.unwrap();
+            assert_synced(&synced, &[], &[], &[]);
+            assert_eq!(bench.fake.texts(), due(dialect, TWO_KEYS, &[]));
+        });
+    }
+}
+
+fn links_with_columns() {
+    let keys = " and `post_tag`.`tag_id` in (?, ?, ?)";
+    let insert = "insert into `post_tag` (`post_id`, `tag_id`, `position`) values (?, ?, ?)";
+    for dialect in DIALECTS {
+        on_bench(dialect, |bench| async move {
+            reply_links(&bench, &[link(7, 1), link(8, 2)]);
+            bench.fake.reply(changed(1));
+            bench.fake.reply(changed(1));
+            // The first one has the value already.
+            let links = [(id(7), at_position(1)), (id(8), at_position(5)), (id(9), at_position(6))];
+            let synced = Post::tags().attach_with(&bench.database(), &post(1), links).await.unwrap();
+            assert_synced(&synced, &[id(9)], &[], &[id(8)]);
+            assert_eq!(bench.fake.texts(), due(dialect, keys, &[UPDATE, insert]));
+        });
+    }
+    on_bench(Dialect::Postgres, |bench| async move {
+        reply_links(&bench, &[]);
+        bench.fake.reply(changed(1));
+        let links = [(id(7), set! { position: 1 })];
+        Post::tags().attach_with(&bench.database(), &post(1), links).await.unwrap();
+        assert_eq!(bound(&bench, 3)[2], PostgresParameter::Int4(1));
+    });
+}
+
+fn links_that_go() {
+    for dialect in DIALECTS {
+        on_bench(dialect, |bench| async move {
+            reply_links(&bench, &[link(8, 2)]);
+            bench.fake.reply(changed(1));
+            let count = Post::tags().detach(&bench.database(), &post(1), [id(7), id(8)]).await.unwrap();
+            assert_eq!(count, 1);
+            assert_eq!(bench.fake.texts(), due(dialect, TWO_KEYS, &[DELETE]));
+        });
+    }
+}
+
+fn links_that_turn() {
+    on_bench(Dialect::Postgres, |bench| async move {
+        reply_links(&bench, &[link(7, 1)]);
+        bench.fake.reply(changed(1));
+        bench.fake.reply(changed(1));
+        let synced = Post::tags().toggle(&bench.database(), &post(1), [id(7), id(8)]).await.unwrap();
+        assert_synced(&synced, &[id(8)], &[id(7)], &[]);
+        assert_eq!(bench.fake.texts(), due(Dialect::Postgres, TWO_KEYS, &[DELETE, INSERT]));
+    });
+}
+
+fn these_links_and_no_other() {
+    for dialect in DIALECTS {
+        on_bench(dialect, |bench| async move {
+            reply_links(&bench, &[link(6, 1), link(7, 2)]);
+            bench.fake.reply(changed(1));
+            bench.fake.reply(changed(1));
+            let synced = Post::tags().sync(&bench.database(), &post(1), [id(8), id(7)]).await.unwrap();
+            assert_synced(&synced, &[id(8)], &[id(6)], &[]);
+            // It reads every link, whatever the keys are.
+            assert_eq!(bench.fake.texts(), due(dialect, "", &[DELETE, INSERT]));
+        });
+    }
+    on_bench(Dialect::Postgres, |bench| async move {
+        reply_links(&bench, &[link(6, 1), link(7, 2)]);
+        bench.fake.reply(changed(1));
+        bench.fake.reply(changed(1));
+        let links = [(id(7), at_position(1))];
+        let synced = Post::tags().sync_with(&bench.database(), &post(1), links).await.unwrap();
+        assert_synced(&synced, &[], &[id(6)], &[id(7)]);
+        // The link that goes makes room for the position that the other one takes.
+        assert_eq!(bench.fake.texts(), due(Dialect::Postgres, "", &[DELETE, UPDATE]));
+    });
+}
+
+fn no_keys() {
+    on_bench(Dialect::Postgres, |bench| async move {
+        let database = bench.database();
+        let none = Vec::<Ulid>::new;
+        assert_synced(&Post::tags().attach(&database, &post(1), none()).await.unwrap(), &[], &[], &[]);
+        assert_synced(&Post::tags().toggle(&database, &post(1), none()).await.unwrap(), &[], &[], &[]);
+        assert_eq!(Post::tags().detach(&database, &post(1), none()).await.unwrap(), 0);
+        assert!(bench.fake.asked().is_empty());
+
+        reply_links(&bench, &[link(6, 1), link(7, 2)]);
+        bench.fake.reply(changed(2));
+        let synced = Post::tags().sync(&database, &post(1), none()).await.unwrap();
+        assert_synced(&synced, &[], &[id(6), id(7)], &[]);
+        let delete = "delete from `post_tag` where `post_tag`.`post_id` = ? and `post_tag`.`tag_id` in (?, ?)";
+        assert_eq!(bench.fake.texts(), due(Dialect::Postgres, "", &[delete]));
+    });
+}
+
+fn keys_that_are_repeated() {
+    on_bench(Dialect::Postgres, |bench| async move {
+        let database = bench.database();
+        reply_links(&bench, &[]);
+        bench.fake.reply(changed(2));
+        let links = [(id(8), at_position(1)), (id(7), at_position(2)), (id(8), at_position(3))];
+        let synced = Post::tags().attach_with(&database, &post(1), links).await.unwrap();
+        assert_synced(&synced, &[id(8), id(7)], &[], &[]);
+        let written = bound(&bench, 3);
+        assert_eq!((&written[2], &written[5]), (&PostgresParameter::Int4(3), &PostgresParameter::Int4(2)));
+        assert_eq!(written.len(), 6);
+
+        // A key that is named twice turns once.
+        reply_links(&bench, &[link(7, 1)]);
+        bench.fake.reply(changed(1));
+        let synced = Post::tags().toggle(&database, &post(1), [id(7), id(7)]).await.unwrap();
+        assert_synced(&synced, &[], &[id(7)], &[]);
+    });
+}
+
+/// A table without a unique index may hold them from elsewhere.
+fn several_links_of_one_pair() {
+    on_bench(Dialect::Postgres, |bench| async move {
+        let database = bench.database();
+        reply_links(&bench, &[link(7, 1), link(7, 2)]);
+        bench.fake.reply(changed(2));
+        assert_eq!(Post::tags().detach(&database, &post(1), [id(7)]).await.unwrap(), 2);
+        // One of the two differs.
+        reply_links(&bench, &[link(7, 1), link(7, 2)]);
+        bench.fake.reply(changed(2));
+        let links = [(id(7), at_position(1))];
+        let synced = Post::tags().sync_with(&database, &post(1), links).await.unwrap();
+        assert_synced(&synced, &[], &[], &[id(7)]);
+    });
+}
+
+fn a_parent_that_is_gone() {
+    for dialect in DIALECTS {
+        on_bench(dialect, |bench| async move {
+            bench.fake.reply(rows::<PostTag>(&[]));
+            let error = Post::tags().sync(&bench.database(), &post(1), [id(7)]).await.err().unwrap();
+            assert_eq!(error.status(), Status::NOT_FOUND);
+            let [begin, parent, _] = reads(dialect, "");
+            assert_eq!(bench.fake.texts(), [begin, parent, "rollback".to_string()]);
+        });
+    }
+}
+
+fn a_failure_in_the_middle() {
+    for dialect in DIALECTS {
+        on_bench(dialect, |bench| async move {
+            reply_links(&bench, &[link(6, 1)]);
+            bench.fake.reply(changed(1));
+            bench.fake.reply(failed(FailureKind::ForeignKeyViolation));
+            assert!(Post::tags().sync(&bench.database(), &post(1), [id(7)]).await.is_err());
+            // It is not run again.
+            let mut texts = reads(dialect, "").to_vec();
+            texts.extend([DELETE, INSERT, "rollback"].map(|text| quote(dialect, text)));
+            assert_eq!(bench.fake.texts(), texts);
+        });
+    }
+}
+
+/// The texts of a run whose insert the unique index refuses.
+fn refused(dialect: Dialect) -> Vec<String> {
+    let mut texts = reads(dialect, TWO_KEYS).to_vec();
+    texts.extend([INSERT, "rollback"].map(|text| quote(dialect, text)));
+    texts
+}
+
+/// The replies of a run that finds the first of two links, and whose insert of the second one is refused.
+fn reply_refused(bench: &Bench) {
+    reply_links(bench, &[link(7, 1)]);
+    bench.fake.reply(failed(FailureKind::UniqueViolation));
+}
+
+/// A call from the other side links the pair behind the read, so the index refuses it, and the second run finds it.
+fn linked_from_the_other_side() {
+    for dialect in DIALECTS {
+        on_bench(dialect, |bench| async move {
+            reply_refused(&bench);
+            reply_links(&bench, &[link(7, 1), link(8, 0)]);
+            let synced = Post::tags().attach(&bench.database(), &post(1), [id(7), id(8)]).await.unwrap();
+            assert_synced(&synced, &[], &[], &[]);
+            assert_eq!(bench.fake.texts(), [refused(dialect), due(dialect, TWO_KEYS, &[])].concat());
+        });
+    }
+}
+
+/// The first run goes back to its savepoint, so the transaction of the caller goes on. On MySQL each run reads the
+/// links that it found once more with a lock.
+fn linked_from_the_other_side_within_a_transaction() {
+    for dialect in [Dialect::Postgres, Dialect::MySql] {
+        on_bench(dialect, |bench| async move {
+            let reads_twice = dialect == Dialect::MySql;
+            let transaction = bench.database().begin().await.unwrap();
+            for links in [&[link(7, 1)][..], &[link(7, 1), link(8, 0)]] {
+                reply_links(&bench, links);
+                if reads_twice {
+                    bench.fake.reply(rows(links));
+                }
+                if links.len() == 1 {
+                    bench.fake.reply(failed(FailureKind::UniqueViolation));
+                }
+            }
+            let synced = Post::tags().attach(&transaction, &post(1), [id(7), id(8)]).await.unwrap();
+            assert_synced(&synced, &[], &[], &[]);
+            transaction.commit().await.unwrap();
+
+            let [begin, parent, links] = reads(dialect, TWO_KEYS);
+            let latest = |condition: &str| {
+                let [_, _, plain] = reads(dialect, condition);
+                reads_twice.then(|| [plain.as_str(), " for update"].concat())
+            };
+            let (savepoint, release) = ("savepoint rattlevel_2", "release savepoint rattlevel_2");
+            let mut texts = vec![begin, savepoint.to_string(), parent.clone(), links.clone()];
+            texts.extend(latest(ONE_KEY));
+            texts.push(quote(dialect, INSERT));
+            texts.extend(["rollback to savepoint rattlevel_2", release, savepoint].map(str::to_string));
+            texts.extend([parent, links]);
+            texts.extend(latest(TWO_KEYS));
+            texts.push(release.to_string());
+            let commit: &[&str] = if dialect == Dialect::Postgres { &["select 1", "commit"] } else { &["commit"] };
+            texts.extend(commit.iter().map(|text| text.to_string()));
+            assert_eq!(bench.fake.texts(), texts);
+        });
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Call {
+    Attach,
+    AttachWith,
+    Detach,
+    Toggle,
+    Sync,
+    SyncWith,
+}
+
+const CALLS: [Call; 6] = [Call::Attach, Call::AttachWith, Call::Detach, Call::Toggle, Call::Sync, Call::SyncWith];
+
+/// Makes the call with the key 7, where the parent has no link, and gives the read of the links.
+async fn read_of(bench: &Bench, database: &Database, call: Call) -> String {
+    let before = bench.fake.texts().len();
+    reply_links(bench, &[]);
+    if call != Call::Detach {
+        bench.fake.reply(changed(1));
+    }
+    let (tags, post) = (Post::tags(), post(1));
+    match call {
+        Call::Attach => drop(tags.attach(database, &post, [id(7)]).await.unwrap()),
+        Call::AttachWith => drop(tags.attach_with(database, &post, [(id(7), at_position(1))]).await.unwrap()),
+        Call::Detach => assert_eq!(tags.detach(database, &post, [id(7)]).await.unwrap(), 0),
+        Call::Toggle => drop(tags.toggle(database, &post, [id(7)]).await.unwrap()),
+        Call::Sync => drop(tags.sync(database, &post, [id(7)]).await.unwrap()),
+        Call::SyncWith => drop(tags.sync_with(database, &post, [(id(7), at_position(1))]).await.unwrap()),
+    }
+    // The begin or the savepoint and the lock of the parent come first.
+    bench.fake.texts()[before + 2].clone()
+}
+
+/// A plain read within a transaction of the caller may show an old snapshot on MySQL and MariaDB, and one with a lock
+/// shows the latest links. The first read of `attach` goes without it, since the unique index tells it of a link that
+/// it did not see.
+fn the_latest_links_within_a_transaction() {
+    for dialect in DIALECTS {
+        on_bench(dialect, |bench| async move {
+            for call in CALLS {
+                let is_sync = matches!(call, Call::Sync | Call::SyncWith);
+                let [_, _, plain] = reads(dialect, if is_sync { "" } else { ONE_KEY });
+                assert_eq!(read_of(&bench, &bench.database(), call).await, plain, "{:?} on its own", call);
+
+                let is_locked = matches!(dialect, Dialect::MySql | Dialect::MariaDb)
+                    && !matches!(call, Call::Attach | Call::AttachWith);
+                let due = if is_locked { [plain.as_str(), " for update"].concat() } else { plain };
+                let transaction = bench.database().begin().await.unwrap();
+                assert_eq!(read_of(&bench, &transaction, call).await, due, "{:?} in a transaction", call);
+                transaction.commit().await.unwrap();
+            }
+        });
+    }
+}
+
+/// The texts of an `attach` of one key within a transaction of the caller on MySQL or MariaDB, whose plain read found
+/// the link, up to the commit of the caller.
+fn due_after_two_reads(dialect: Dialect, write: &str) -> Vec<String> {
+    let [begin, parent, plain] = reads(dialect, ONE_KEY);
+    let latest = [plain.as_str(), " for update"].concat();
+    let mut texts = vec![begin, "savepoint rattlevel_2".to_string(), parent, plain, latest];
+    texts.extend([write, "release savepoint rattlevel_2", "commit"].map(str::to_string));
+    texts
+}
+
+/// Another one took the link away, or changed it, since the snapshot that the plain read shows.
+fn attached_by_the_latest_links() {
+    for dialect in [Dialect::MySql, Dialect::MariaDb] {
+        on_bench(dialect, |bench| async move {
+            let transaction = bench.database().begin().await.unwrap();
+            reply_links(&bench, &[link(7, 1)]);
+            bench.fake.reply(rows::<PostTag>(&[]));
+            bench.fake.reply(changed(1));
+            let synced = Post::tags().attach(&transaction, &post(1), [id(7)]).await.unwrap();
+            assert_synced(&synced, &[id(7)], &[], &[]);
+            transaction.commit().await.unwrap();
+            assert_eq!(bench.fake.texts(), due_after_two_reads(dialect, INSERT));
+        });
+        on_bench(dialect, |bench| async move {
+            let transaction = bench.database().begin().await.unwrap();
+            // The snapshot has the value already, and the latest link has another one.
+            reply_links(&bench, &[link(7, 5)]);
+            bench.fake.reply(rows(&[link(7, 1)]));
+            bench.fake.reply(changed(1));
+            let links = [(id(7), at_position(5))];
+            let synced = Post::tags().attach_with(&transaction, &post(1), links).await.unwrap();
+            assert_synced(&synced, &[], &[], &[id(7)]);
+            transaction.commit().await.unwrap();
+            assert_eq!(bench.fake.texts(), due_after_two_reads(dialect, UPDATE));
+        });
+    }
+}
+
+/// A lock where no link is would hold the gap, and outside of a transaction of the caller the first read is the latest.
+fn attached_by_one_read() {
+    for dialect in [Dialect::MySql, Dialect::MariaDb] {
+        on_bench(dialect, |bench| async move {
+            let transaction = bench.database().begin().await.unwrap();
+            reply_links(&bench, &[]);
+            bench.fake.reply(changed(1));
+            let synced = Post::tags().attach(&transaction, &post(1), [id(7)]).await.unwrap();
+            assert_synced(&synced, &[id(7)], &[], &[]);
+            let [begin, parent, plain] = reads(dialect, ONE_KEY);
+            let mut texts = vec![begin, "savepoint rattlevel_2".to_string(), parent, plain];
+            texts.extend([INSERT, "release savepoint rattlevel_2"].map(str::to_string));
+            assert_eq!(bench.fake.texts(), texts);
+            transaction.commit().await.unwrap();
+        });
+        on_bench(dialect, |bench| async move {
+            reply_links(&bench, &[link(7, 1)]);
+            let synced = Post::tags().attach(&bench.database(), &post(1), [id(7)]).await.unwrap();
+            assert_synced(&synced, &[], &[], &[]);
+            assert_eq!(bench.fake.texts(), due(dialect, ONE_KEY, &[]));
+        });
+    }
+}
+
+/// The second run is refused too, and the caller hears what the server said.
+fn violations_of_another_index() {
+    for dialect in DIALECTS {
+        on_bench(dialect, |bench| async move {
+            reply_refused(&bench);
+            reply_refused(&bench);
+            let error = Post::tags().attach(&bench.database(), &post(1), [id(7), id(8)]).await.err().unwrap();
+            assert!(detail_of(error).starts_with("a unique key has this value already"));
+            assert_eq!(bench.fake.texts(), [refused(dialect), refused(dialect)].concat());
+        });
+    }
+}
+
+fn narrowed_relationships() {
+    on_bench(Dialect::Postgres, |bench| async move {
+        let (database, post) = (bench.database(), post(1));
+        for tags in [
+            Post::tags().filter(PostTag::position().gt(3)),
+            Post::tags().limit(3),
+            Post::tags().filter(Tag::name().eq("a")).order_by(Tag::name()),
+        ] {
+            let errors = [
+                tags.attach(&database, &post, [id(7)]).await.err(),
+                tags.attach_with(&database, &post, [(id(7), at_position(1))]).await.err(),
+                tags.detach(&database, &post, [id(7)]).await.err(),
+                tags.toggle(&database, &post, [id(7)]).await.err(),
+                tags.sync(&database, &post, Vec::new()).await.err(),
+                tags.sync_with(&database, &post, [(id(7), at_position(1))]).await.err(),
+            ];
+            for error in errors {
+                let due = "a relationship with a condition or a limit writes no links";
+                assert_eq!(detail_of(error.unwrap()), due);
+            }
+        }
+        // What is loaded beside the tags does not hide that they are narrowed.
+        let tags = Post::tags().limit(3).with(Tag::posts());
+        assert!(tags.sync(&database, &post, [id(7)]).await.is_err());
+        assert!(bench.fake.asked().is_empty());
+
+        // An order leaves no link out.
+        reply_links(&bench, &[link(7, 1)]);
+        Post::tags().order_by(PostTag::position()).sync(&database, &post, [id(7)]).await.unwrap();
+        assert_eq!(bench.fake.texts(), due(Dialect::Postgres, "", &[]));
+    });
+}
+
+fn columns_that_name_a_key() {
+    on_bench(Dialect::Postgres, |bench| async move {
+        let database = bench.database();
+        for column in [PostTag::tag_id().set(id(8)), PostTag::post_id().set(post_id(2))] {
+            let error = Post::tags().sync_with(&database, &post(1), [(id(7), column)]).await.err().unwrap();
+            assert_eq!(detail_of(error), "the columns of a link name a key, which the call itself writes");
+        }
+        assert!(bench.fake.asked().is_empty());
+    });
+}
+
+fn membership(team_id: i64) -> Membership {
+    let (time, role) = (post(1).created_at, "member".to_string());
+    let (created_at, updated_at) = (time, time);
+    Membership { id: id(1), user_id: 1, team_id, tenant_id: 7, role, created_at, updated_at, deleted_at: None }
+}
+
+fn reply_memberships(bench: &Bench, memberships: &[Membership]) {
+    bench.fake.reply(cell("id", Value::BigInt(1)));
+    bench.fake.reply(rows(memberships));
+}
+
+fn links_with_marks_and_a_scope() {
+    on_bench(Dialect::Postgres, |bench| async move {
+        let database = bench.database();
+        assert!(detail_of(teams().sync(&database, &user(1), [2]).await.err().unwrap()).contains("Tenant"));
+        assert!(bench.fake.asked().is_empty());
+    });
+    on_bench(Dialect::Postgres, |bench| async move {
+        let database = bench.database().with(Tenant { id: 7 });
+        reply_memberships(&bench, &[membership(2), membership(3)]);
+        for _ in 0..3 {
+            bench.fake.reply(changed(1));
+        }
+        let of = |role: &str| [Membership::role().set(role), Membership::tenant_id().set(7)];
+        let links = [(3, of("owner")), (4, of("member")), (5, of("member"))];
+        let synced = teams().sync_with(&database, &user(1), links).await.unwrap();
+        assert_synced(&synced, &[4, 5], &[2], &[3]);
+
+        let texts = bench.fake.texts();
+        let scopes = "\"memberships\".\"tenant_id\" = $";
+        assert!(texts[2].contains(scopes) && texts[2].contains("\"memberships\".\"deleted_at\" is null"));
+        // The link that goes stays in its table with the time.
+        assert!(texts[3].starts_with("update \"memberships\" set \"deleted_at\" = $1, \"updated_at\" = $2 where "));
+        assert!(texts[3].contains(scopes), "{}", texts[3]);
+        assert_eq!(time_of_now(&bound(&bench, 3)[0]), time_of_now(&bound(&bench, 3)[1]));
+        let update = "update \"memberships\" set \"role\" = $1, \"tenant_id\" = $2, \"updated_at\" = $3 where ";
+        assert!(texts[4].starts_with(update), "{}", texts[4]);
+        time_of_now(&bound(&bench, 4)[2]);
+        let insert = "insert into \"memberships\" (\"user_id\", \"team_id\", \"role\", \"tenant_id\", \"id\", \
+                      \"created_at\", \"updated_at\") values ($1, $2, $3, $4, $5, $6, $7), (";
+        assert!(texts[5].starts_with(insert), "{}", texts[5]);
+        let written = bound(&bench, 5);
+        assert_ne!(written[4], written[11]);
+        assert_eq!(time_of_now(&written[5]), time_of_now(&written[13]));
+    });
+}
+
+/// SQLite takes 32 766 parameters: the reads and the inserts are split, and so is the delete, beside whose keys the
+/// times of the deletion stand.
+fn more_keys_than_a_statement_takes() {
+    on_bench(Dialect::Sqlite, |bench| async move {
+        let database = bench.database().with(Tenant { id: 7 });
+        let most = Dialect::Sqlite.max_parameters();
+        let memberships: Vec<Membership> = (0..most as i64).map(membership).collect();
+        reply_memberships(&bench, &memberships);
+        // Two times, the user, and the tenant.
+        bench.fake.reply(changed(most as u64 - 4));
+        bench.fake.reply(changed(4));
+        let synced = teams().sync(&database, &user(1), Vec::new()).await.unwrap();
+        assert_eq!(synced.detached().len(), most);
+        let counts: Vec<usize> = statements(&bench.fake).iter().map(|asked| asked.parameters().len()).collect();
+        assert_eq!(counts[3..5], [most, 8]);
+    });
+    on_bench(Dialect::Sqlite, |bench| async move {
+        let most = Dialect::Sqlite.max_parameters();
+        reply_memberships(&bench, &[]);
+        bench.fake.reply(rows(&[membership(1)]));
+        bench.fake.reply(changed(1));
+        let database = bench.database().with(Tenant { id: 7 });
+        assert_eq!(teams().detach(&database, &user(1), 0..most as i64).await.unwrap(), 1);
+        let counts: Vec<usize> = statements(&bench.fake).iter().map(|asked| asked.parameters().len()).collect();
+        // The user and the tenant stand beside the keys.
+        assert_eq!(counts[2..4], [most, 4]);
+    });
+}
+
+/// MySQL may answer a wider or a narrower integer than the program binds.
+fn keys_as_another_kind_of_value() {
+    on_bench(Dialect::MySql, |bench| async move {
+        let database = bench.database().with(Tenant { id: 7 });
+        bench.fake.reply(cell("id", Value::Int(1)));
+        let names = ["id", "user_id", "team_id", "tenant_id", "role", "created_at", "updated_at", "deleted_at"];
+        let time = post(1).created_at.to_value().unwrap();
+        let row = |team: Value| {
+            let (key, role) = (id(1).to_value().unwrap(), Value::Text("member".to_string()));
+            vec![key, Value::Int(1), team, Value::Int(7), role, time.clone(), time.clone(), Value::Null]
+        };
+        let links = vec![row(Value::UnsignedBigInt(2)), row(Value::Int(3))];
+        bench.fake.reply(Ok(Answer::of_rows(&names, links).unwrap()));
+        let synced = teams().sync(&database, &user(1), [2, 3]).await.unwrap();
+        assert_synced(&synced, &[], &[], &[]);
+    });
+}
+
+/// Only a call makes a `Synced`, so three of them do here.
+fn laws() {
+    on_bench(Dialect::Postgres, |bench| async move {
+        let database = bench.database();
+        let mut synced = Vec::new();
+        for number in [7, 7, 8] {
+            reply_links(&bench, &[]);
+            bench.fake.reply(changed(1));
+            synced.push(Post::tags().attach(&database, &post(1), [id(number)]).await.unwrap());
+        }
+        assert!(holds_laws(&synced[0], &synced[1], &synced[2]));
+    });
+}
