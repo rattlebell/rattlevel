@@ -2,12 +2,34 @@
 
 //! Values that are encrypted in their column.
 
+use std::fmt;
 use std::marker::PhantomData;
 
-use rattlebell__rattlevel_http::Result as HttpResult;
+use rattlebell__rattlevel_http::{Error, Result as HttpResult};
+use rattlebell__rattlevel_query::{BuildError, Expr, FromValue, ToValue, Value, ValueError};
+use rattlebell__serialize::{json, Deserialize, Serialize};
 
 /// What encrypts the values of a column. This package has no cryptography, so the application implements it over its
-/// keys.
+/// keys, such as the `AppKeys` of `rattlevel_auth`:
+///
+/// ```
+/// pub struct ColumnCipher {
+///     keys: AppKeys,
+/// }
+///
+/// impl Cipher for ColumnCipher {
+///     fn encrypt(&self, purpose: &str, text: &str) -> Result<String> {
+///         self.keys.encrypt(purpose, text.as_bytes())
+///     }
+///
+///     fn decrypt(&self, purpose: &str, text: &str) -> Result<String> {
+///         let bytes = self.keys.decrypt(purpose, text)?.into_value();
+///         String::from_utf8(bytes).map_err(|_| Error::internal("an encrypted value is no text"))
+///     }
+/// }
+/// ```
+///
+/// Its errors reach the log as they are, so none of them may name the text.
 pub trait Cipher: Send + Sync {
     /// The text encrypted for the `purpose`, for which alone `decrypt` opens it again.
     #[unconfined]
@@ -18,7 +40,93 @@ pub trait Cipher: Send + Sync {
 }
 
 /// A `T` that its column holds as encrypted JSON.
+///
+/// ```
+/// #[derive(Debug, Clone, Model)]
+/// #[database(table = "users")]
+/// pub struct User {
+///     #[database(key)]
+///     pub id: i64,
+///     pub phone: Option<Encrypted<String>>,
+/// }
+///
+/// let phone = Encrypted::seal(&cipher, User::phone(), &"+49 30 1234".to_string())?;
+/// let number: Option<String> = user.phone.map(|phone| phone.open(&cipher, User::phone())).transpose()?;
+/// ```
+///
+/// The name of the column with its table is the purpose of the encryption. So a value that somebody copied into another
+/// column does not open there, and neither does one whose table or column got another name since: encrypt the values
+/// anew when you rename one. A value that was copied into another row of the same column does open.
+///
+/// The database sees the encrypted text alone, which is another one each time. So the column can be neither searched
+/// nor compared nor ordered in a useful way, and no unique index holds for it. The text is longer than the value, by
+/// how much says the cipher, so let the column be a `text` and no `string` of a bounded length.
+///
+/// It has no comparison, since two texts of one value differ, and its `Debug` shows nothing.
 pub struct Encrypted<T> {
     ciphertext: String,
     content: PhantomData<fn() -> T>,
+}
+
+impl<T> Encrypted<T> {
+    fn of(ciphertext: String) -> Encrypted<T> {
+        Encrypted { ciphertext, content: PhantomData }
+    }
+}
+
+impl<T: Serialize> Encrypted<T> {
+    /// Encrypts the value for the column, such as `User::phone()`.
+    #[unconfined]
+    pub fn seal(cipher: &dyn Cipher, column: Expr<Encrypted<T>>, value: &T) -> HttpResult<Encrypted<T>> {
+        let purpose = purpose_of(&column)?;
+        let text = json::to_string(value).map_err(|_| Error::internal("a value to encrypt has no form in JSON"))?;
+        cipher.encrypt(&purpose, &text).map(Encrypted::of)
+    }
+}
+
+impl<T: Deserialize> Encrypted<T> {
+    /// The value, by the column that `seal` was given.
+    pub fn open(&self, cipher: &dyn Cipher, column: Expr<Encrypted<T>>) -> HttpResult<T> {
+        let text = cipher.decrypt(&purpose_of(&column)?, &self.ciphertext)?;
+        // The fault of the JSON can hold a part of the value.
+        json::from_str(&text).map_err(|_| Error::internal("a decrypted value does not fit the type of its column"))
+    }
+}
+
+/// The name of the column with its table, such as `users.phone`.
+fn purpose_of<T>(column: &Expr<T>) -> HttpResult<String> {
+    let name = column.as_column().ok().filter(|name| name.table().is_some());
+    Ok(name.ok_or_else(|| Error::internal(NO_TABLE))?.parts().join("."))
+}
+
+const NO_TABLE: &str = "an encrypted value needs a column with its table, as `users.phone` is";
+
+impl<T> Clone for Encrypted<T> {
+    fn clone(&self) -> Encrypted<T> {
+        Encrypted::of(self.ciphertext.clone())
+    }
+}
+
+/// `Encrypted(..)` alone, since the text is no concern of a log.
+impl<T> fmt::Debug for Encrypted<T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "Encrypted(..)")
+    }
+}
+
+impl<T> ToValue for Encrypted<T> {
+    fn to_value(&self) -> Result<Value, BuildError> {
+        Ok(Value::Text(self.ciphertext.clone()))
+    }
+}
+
+impl<T> FromValue for Encrypted<T> {
+    type Base = Encrypted<T>;
+
+    fn from_value(value: &Value) -> Result<Encrypted<T>, ValueError> {
+        match value {
+            Value::Text(text) => Ok(Encrypted::of(text.clone())),
+            _ => Err(value.wrong_kind("an encrypted text")),
+        }
+    }
 }
