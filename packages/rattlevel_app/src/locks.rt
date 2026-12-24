@@ -2,14 +2,17 @@
 
 //! Locks by which one of many does something, also across processes.
 
+use std::future::Future;
 use std::sync::Arc;
 use std::time::Duration;
 
 use beasync::time::sleep;
 use beasync::Handle;
-use rattlebell__rattlevel_http::Result;
+use rattlebell__rattlevel_http::{BoxedIn, Result};
 
+use crate::backoff::Backoff;
 use crate::clock::Stopwatch;
+use crate::hold::{hold_while, Hold};
 use crate::store::key::{KeyPath, Kind, StoreKey};
 use crate::store::{LockOwner, LockStore, TimeToLive};
 
@@ -27,17 +30,16 @@ const MAX_PAUSE_MILLIS: u64 = 250;
 /// }
 ///
 /// async fn send_report(Service(locks): Service<Locks>, Service(reports): Service<Reports>) -> Result<&'static str> {
-///     let Some(lock) = locks.take("report", Duration::from_secs(60)).await? else {
-///         return Ok("Another one sends it.");
-///     };
-///     reports.send().await?;
-///     lock.release().await?;
-///     Ok("Sent.")
+///     match locks.run("report", Duration::from_secs(60), reports.send()).await? {
+///         Some(sent) => sent.map(|_| "Sent."),
+///         None => Ok("Another one sends it."),
+///     }
 /// }
 /// ```
 ///
 /// A lock has a name, an owner, and an end. The end frees it where its owner is gone, so work that may last longer
-/// extends it in time: whoever is past the end may no longer be alone. A name can hold what a client sent.
+/// extends it in time, as `run` does: whoever is past the end may no longer be alone. A name can hold what a client
+/// sent.
 ///
 /// A clone gives the same locks.
 #[derive(Clone)]
@@ -69,8 +71,9 @@ impl Locks {
     /// no order.
     #[unconfined]
     pub async fn wait(&self, name: &str, life: Duration, patience: Duration) -> Result<Option<Lock>> {
-        let waited = Stopwatch::start();
-        let mut pause_millis = FIRST_PAUSE_MILLIS;
+        let (waited, mut tries) = (Stopwatch::start(), 0u32);
+        let backoff =
+            Backoff::doubling(Duration::from_millis(FIRST_PAUSE_MILLIS), Duration::from_millis(MAX_PAUSE_MILLIS));
         loop {
             if let Some(lock) = self.take(name, life).await? {
                 return Ok(Some(lock));
@@ -79,9 +82,25 @@ impl Locks {
             if rest.is_zero() {
                 return Ok(None);
             }
-            sleep(&self.handle, rest.min(Duration::from_millis(pause_millis))).await;
-            pause_millis = pause_millis.saturating_mul(2).min(MAX_PAUSE_MILLIS);
+            tries = tries.saturating_add(1);
+            sleep(&self.handle, rest.min(backoff.pause_after(tries))).await;
         }
+    }
+
+    /// Runs the work under the lock and frees it then, or gives none where somebody has it, and the work never begins.
+    ///
+    /// The lock is taken for `life` and extended as long as the work runs, so `life` says how soon another one may
+    /// begin once this process is gone, and not how long the work may take. An `Err` tells that the store failed before
+    /// the work began, or that the lock was lost while it ran: the work is dropped where it stands then.
+    #[unconfined]
+    pub async fn run<W: Future>(&self, name: &str, life: Duration, work: W) -> Result<Option<W::Output>> {
+        let Some(mut lock) = self.take(name, life).await? else {
+            return Ok(None);
+        };
+        let output = hold_while(&self.handle, &mut lock, life, work).await?;
+        // The work is done, and a store that does not answer frees the lock at its end.
+        let _ = lock.release().await;
+        Ok(Some(output))
     }
 
     /// Frees the lock for its owner, whose text another process got, such as the one that ends what this one began.
@@ -139,5 +158,17 @@ impl Lock {
     #[unconfined]
     pub async fn release(self) -> Result<bool> {
         self.store.unlock(&self.key, &self.owner).await
+    }
+}
+
+impl Hold for Lock {
+    #[unconfined]
+    fn left(&self) -> Duration {
+        Lock::left(self)
+    }
+
+    #[unconfined]
+    fn extend(&mut self, life: Duration) -> BoxedIn<'_, Result<bool>> {
+        Box::pin(Lock::extend(self, life))
     }
 }
