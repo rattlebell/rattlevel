@@ -2,7 +2,7 @@
 
 //! A store that runs each job at once.
 //!
-//! No job ever waits here. A `MemoryQueue` below holds the keys of the unique ones, and is there for that alone.
+//! No job ever waits here. A shelf holds the keys of the unique ones, and no job.
 
 use std::future::ready;
 
@@ -13,11 +13,12 @@ use rattlebell__rattlevel_http::{Error, Result};
 
 use crate::handlers::Jobs;
 use crate::id::{ClaimToken, JobId};
-use crate::memory::MemoryQueue;
 use crate::outcome::Outcome;
 use crate::runner::Runner;
+use crate::shelf::SharedShelf;
 use crate::store::{Claim, ClaimOrder, ClaimedJob, End, FailedJob, NewJob, Pushed, QueueStore};
 use crate::tries::Counts;
+use crate::unique::UniqueKey;
 use crate::verdict::bound;
 
 /// Runs each job within its dispatch, for an application without a worker, such as one in development:
@@ -34,7 +35,7 @@ use crate::verdict::bound;
 /// listed as failed. In a transaction of `Queue::with` the jobs run after the commit, and the log alone tells an error.
 ///
 /// A unique key keeps others out as in every store. A dispatch that is dropped takes its jobs with it, the one that
-/// runs and those behind it.
+/// runs and those behind it. No job is kept, so one that is dispatched again with its id runs again.
 ///
 /// **A job that dispatches itself without an end never ends here.** Each dispatch waits for the one within it, and
 /// since they lie within each other, such a job uses up the stack in the end, and with it the process. With a worker it
@@ -44,23 +45,26 @@ use crate::verdict::bound;
 #[derive(Clone)]
 pub struct AtOnceQueue {
     runner: Runner,
-    keys: MemoryQueue,
+    /// It holds keys alone.
+    shelf: SharedShelf,
 }
 
 impl AtOnceQueue {
     /// The store with the jobs and what their handlers take.
     #[unconfined]
     pub fn new(jobs: Jobs, caller: Caller, handle: Handle, log: Log) -> AtOnceQueue {
-        AtOnceQueue { runner: Runner::new(jobs, caller, handle, log), keys: MemoryQueue::new() }
+        AtOnceQueue { runner: Runner::new(jobs, caller, handle, log), shelf: SharedShelf::new() }
     }
 
-    /// Takes the key of the job, or gives none where another one has it.
+    /// Takes the key of the job, where it has one, or gives none where another job holds it.
     #[unconfined]
-    async fn take_key(&self, job: &NewJob, now: DateTime) -> Result<Option<HeldKey>> {
-        // The store below remembers what it took, so it sees no payload, and no job without a key.
-        let bare = NewJob { payload: String::new(), ..job.clone() };
-        let is_free = job.unique.is_none() || self.keys.push(&[bare], now).await? == [Pushed::Written];
-        Ok(is_free.then(|| HeldKey { keys: self.keys.clone(), id: job.id, now }))
+    fn take_key(&self, job: &NewJob, now: DateTime) -> Result<Option<HeldKey>> {
+        let holder = match job.unique {
+            Some(unique) => self.shelf.with(|shelf| shelf.take_key(unique, job.id, now))?,
+            None => None,
+        };
+        let is_free = holder.is_none_or(|holder| holder == job.id);
+        Ok(is_free.then(|| HeldKey { shelf: self.shelf.clone(), unique: job.unique, id: job.id }))
     }
 
     /// Runs the jobs whose key was free, one after the other, and gives the first error.
@@ -106,17 +110,19 @@ impl AtOnceQueue {
     }
 }
 
-/// The key of a job, held until the job is over, also where that is since its dispatch was dropped.
+/// The key of a job, if it has one, held until the job is over, also where that is since its dispatch was dropped.
 struct HeldKey {
-    keys: MemoryQueue,
+    shelf: SharedShelf,
+    unique: Option<UniqueKey>,
     id: JobId,
-    now: DateTime,
 }
 
 impl Drop for HeldKey {
     #[unconfined]
     fn drop(&mut self) {
-        self.keys.let_go(self.id, self.now);
+        if let Some(unique) = self.unique {
+            let _ = self.shelf.with(|shelf| shelf.free_key(unique, self.id));
+        }
     }
 }
 
@@ -127,7 +133,7 @@ impl QueueStore for AtOnceQueue {
             // Every key before the first run, so that the first job of a push keeps out the others.
             let mut held = Vec::new();
             for job in jobs {
-                held.push(self.take_key(job, now).await?);
+                held.push(self.take_key(job, now)?);
             }
             let pushed = held.iter().map(|key| if key.is_some() { Pushed::Written } else { Pushed::KeyHeld }).collect();
             self.run_all(jobs, held).await?;

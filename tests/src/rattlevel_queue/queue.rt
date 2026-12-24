@@ -19,6 +19,8 @@ pub fn run() {
     connections();
     failed_jobs();
     failed_jobs_page_by_page();
+    every_failed_job_again();
+    every_failed_job_forgotten();
 }
 
 connection_names! {
@@ -118,7 +120,7 @@ fn connections() {
         assert_eq!(reports.dispatched::<Greet>(), [Greet { guest: 2 }]);
 
         let error = Bench::new().queue.on(Reports).err().unwrap();
-        assert_eq!(error.log_text(), "no queue has a connection \"reports\"");
+        assert_eq!(error.log_text(), "the connection \"reports\" is not declared, only default");
     });
 }
 
@@ -126,11 +128,49 @@ fn connections() {
 async fn fail_jobs(bench: &Bench, count: u64) -> Vec<JobId> {
     let jobs = (0..count).map(|guest| Dispatch::of(Greet { guest }).unique(guest)).collect();
     let ids = bench.queue.dispatch_all(jobs).await.unwrap().into_iter().map(queued_id).collect();
-    for job in bench.claim("default").await {
-        let end = End::Failed { counts: Counts { attempts: 3, errors: 3 }, error: String::from("the guest is away") };
-        assert!(bench.store.finish(job.claim, &end, bench.clock.now()).await.unwrap());
+    let end = End::Failed { counts: Counts { attempts: 3, errors: 3 }, error: String::from("the guest is away") };
+    loop {
+        // A claim gives a hundred at most.
+        let claimed = bench.claim("default").await;
+        if claimed.is_empty() {
+            return ids;
+        }
+        for job in claimed {
+            assert!(bench.store.finish(job.claim, &end, bench.clock.now()).await.unwrap());
+        }
     }
-    ids
+}
+
+/// More of them than the store is asked for at once, of which one stays, since another job holds its key.
+fn every_failed_job_again() {
+    with_runtime(|_| async {
+        let bench = Bench::new();
+        assert_eq!(bench.queue.retry_all().await.unwrap(), 0);
+        let ids = fail_jobs(&bench, 250).await;
+        bench.queue.dispatch(Dispatch::of(Greet { guest: 7 }).unique(7)).await.unwrap();
+        assert_eq!(bench.queue.retry_all().await.unwrap(), 249);
+        let left = bench.queue.failed(None, 10).await.unwrap();
+        assert_eq!(left.iter().map(|job| job.id).collect::<Vec<_>>(), [ids[7]]);
+    });
+}
+
+fn every_failed_job_forgotten() {
+    with_runtime(|_| async {
+        let bench = Bench::new();
+        fail_jobs(&bench, 150).await;
+        bench.clock.move_by(Duration::from_secs(60));
+        let noon = bench.clock.now();
+        fail_jobs(&bench, 120).await;
+        // One that failed at the time did not fail before it.
+        assert_eq!(bench.queue.forget_all(Some(noon)).await.unwrap(), 150);
+        let left = bench.queue.failed(None, 1_000).await.unwrap();
+        assert!(left.len() == 120 && left.iter().all(|job| job.failed_at == noon));
+        bench.queue.dispatch(Greet { guest: 1 }).await.unwrap();
+        assert_eq!(bench.queue.forget_all(None).await.unwrap(), 120);
+        assert!(bench.queue.failed(None, 1).await.unwrap().is_empty());
+        // What waits is not forgotten.
+        assert_eq!(bench.claim("default").await.len(), 1);
+    });
 }
 
 fn failed_jobs() {
