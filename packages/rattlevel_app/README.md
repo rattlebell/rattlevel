@@ -621,8 +621,9 @@ started.stop().await?;
   process.
 - No schedule by the time of the day, and no jobs that outlive the process: `every` counts from the start, and the
   `Background` ends with the process.
-- No listener in a queue, no event that goes to browsers, and none that waits for the end of a transaction: they come
-  with the packages of the queue, the broadcast, and the database.
+- No event that goes to browsers, which `rattlevel_broadcast` sends by a listener.
+- No listener in a queue, and none that waits for the end of a transaction: they come with the packages of the queue and
+  the database.
 - No store of a cache or of locks over a database or Redis, which other packages bring, and no value without an end.
 - No question for a secret, since nothing here turns the echo of a terminal off, no colours, and no progress. An option
   has no letter of its own, but for the `-h` of the help.
