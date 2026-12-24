@@ -126,6 +126,10 @@ These have no counterpart in `rattlebell/io`, whose packages stand alone. Here o
    type, and an extractor, a type with the trait `Extract`, takes it out for the handler. The response has such
    extensions too, for what goes the other way. A public struct has private fields and a function for each, so a new
    field breaks no caller.
+
+   The records between a package and the stores that others write for it are the exception, such as `NewJob` and
+   `ClaimedJob` of `rattlevel_queue`: they have public fields and no function. A store has to keep every field, and one
+   that passed over a new one would lose it without a word. So there a new field has to break the build.
 4. **Every fault the start can see is told at the start, and all at once**, so that nobody mends one to find the next.
    The type for all of them is `Faults` of `rattlevel_http`, over the fault type of the package. A fault type that a
    public function gives as its `Err` goes through the macro `impl_fault!` beside it, which makes it a
