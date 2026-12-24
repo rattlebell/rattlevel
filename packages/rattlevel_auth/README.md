@@ -384,10 +384,11 @@ Any other place is a `RecordStore`, a trait with the five functions `find`, `sav
 | `owner`   | whose it is, such as `users:7`, at most 255 bytes, or nobody's               |
 | `version` | 1 for a new one, and one more with each write, a number of 64 bits           |
 | `ends_at` | the end, a `UnixMillis`: the milliseconds since 1970, a number of 64 bits    |
-| `data`    | a text of JSON, at most a little more than 64 KiB                            |
+| `data`    | a text of JSON, at most 256 KiB                                              |
 
 In a table the `id` is the primary key, `list` asks for an index over the owner and the kind, and `remove_ended` for one
-over `ends_at`.
+over `ends_at`. More data than that is an `Err` and is not written, such as a token with a name that somebody sent
+without an end, so a store can say how much it reads at once.
 
 `save` writes a version only in the place of the one before it, in one step of the database such as
 `UPDATE … WHERE id = … AND version = …`, and says by a `bool` whether it did. All that is promised above rests on this.
