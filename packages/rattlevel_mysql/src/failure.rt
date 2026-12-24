@@ -1,0 +1,167 @@
+#![dialect(Rust)]
+
+//! What an error of the client means to a program over any database. The texts of the server stay out, since it repeats
+//! values in them, but for the name of a constraint.
+
+mod constraint;
+
+use rattlebell__mysql_async::{ConnectError, Error, ProtocolError, ServerError, SetupError};
+use rattlebell__rattlevel_database::driver::{DriverError, FailureKind};
+
+use crate::failure::constraint::find_constraint;
+use crate::server::ServerKind;
+
+/// The error for a statement above `max_allowed_packet`. The server ends the connection for it, and has not read it.
+const PACKET_TOO_LARGE: u16 = 1153;
+
+/// The error of a call on a connection.
+pub(crate) fn read_error(kind: ServerKind, error: Error) -> DriverError {
+    match error {
+        Error::Server(error) | Error::EndedByServer(error) if error.code == PACKET_TOO_LARGE => {
+            with_code(FailureKind::Other, &error)
+                .with_detail("the statement with its values is larger than max_allowed_packet of the server")
+        }
+        Error::Server(error) => read_server_error(kind, &error),
+        Error::EndedByServer(error) => with_code(FailureKind::ConnectionLost, &error),
+        Error::Protocol(ProtocolError::PacketTooLarge { .. }) | Error::ResultTooLarge { .. } => {
+            DriverError::new(FailureKind::AnswerTooLarge)
+        }
+        Error::Protocol(ProtocolError::LocalInfile) => DriverError::new(FailureKind::ConnectionLost)
+            .with_detail("the statement asked for a file of this machine, which the client never sends"),
+        Error::Protocol(
+            ProtocolError::Malformed { .. }
+            | ProtocolError::OutOfOrder { .. }
+            | ProtocolError::UnexpectedPacket
+            | ProtocolError::UnsupportedVersion { .. }
+            | ProtocolError::MissingCapabilities
+            | ProtocolError::PlainBytesBeforeTls,
+        )
+        | Error::Socket(_)
+        | Error::Closed => DriverError::new(FailureKind::ConnectionLost),
+        Error::SessionChanged => DriverError::new(FailureKind::ConnectionLost)
+            .with_detail("a statement changed the database, the role, or the account, which no reset takes back"),
+        Error::TimedOut => DriverError::new(FailureKind::TimedOut),
+        Error::ParameterCount { .. } => {
+            DriverError::new(FailureKind::Other).with_detail("the statement takes another number of values")
+        }
+        Error::CommandTooLarge { .. } => DriverError::new(FailureKind::Other)
+            .with_detail("the statement with its values is larger than what the client sends"),
+        Error::TransactionLost => DriverError::new(FailureKind::TransactionFailed),
+        Error::LockRefused => {
+            DriverError::new(FailureKind::Other).with_detail("the server gave neither the lock nor an error")
+        }
+    }
+}
+
+/// The error of a value in an answer that cannot be read.
+pub(crate) fn unreadable() -> DriverError {
+    DriverError::new(FailureKind::Other).with_detail("the server sent a value that its type does not hold")
+}
+
+/// Why there is no connection.
+pub(crate) fn read_connect_error(kind: ServerKind, error: ConnectError) -> DriverError {
+    let detail = match error {
+        ConnectError::Refused(error) => {
+            return with_code(FailureKind::Unreachable, &error).with_detail("the server refused the login");
+        }
+        ConnectError::Failed(Error::Server(error) | Error::EndedByServer(error)) => {
+            return with_code(FailureKind::Unreachable, &error)
+                .with_detail("the server refused the first statements of a session");
+        }
+        ConnectError::Failed(error) => describe_broken_login(&error),
+        ConnectError::Unreachable(_) => "nothing answers at the host and the port",
+        ConnectError::TimedOut => "no answer came in time",
+        ConnectError::TlsUnavailable => {
+            "the server offers no TLS, which a server on another machine needs: inside a network that encrypts by \
+             itself, set DATABASE_TLS=disable with DATABASE_SERVER_KEY"
+        }
+        ConnectError::Tls(_) => describe_failed_tls(kind),
+        ConnectError::PasswordNeedsTls => {
+            "the server asks for the password, which goes without TLS only under its key: set DATABASE_SERVER_KEY \
+             beside DATABASE_TLS=disable to a copy of its public_key.pem"
+        }
+        ConnectError::ServerKey(_) => "the password cannot be encrypted under the key of the server",
+        ConnectError::UnsupportedAuthentication { .. } => {
+            "the account logs in by another method than caching_sha2_password and mysql_native_password"
+        }
+        ConnectError::Random(_) => "the system gave no random bytes",
+    };
+    DriverError::new(FailureKind::Unreachable).with_detail(detail)
+}
+
+/// Why the settings of a server lead to no connection.
+pub(crate) fn read_setup_error(error: SetupError) -> DriverError {
+    let detail = match error {
+        SetupError::Roots(_) => "the certificates to check that of the server against cannot be read",
+        SetupError::Config(_) => "the certificates to check that of the server against make no TLS",
+        SetupError::Host(_) => "the host is no name that a certificate can be for",
+        SetupError::KeyFile(_) => "the file with the key of the server cannot be read",
+        SetupError::ServerKey(_) => "the key of the server is no RSA key in PEM form that the client takes",
+        SetupError::NulByte => "the user, the password, or the database holds a zero byte",
+    };
+    DriverError::new(FailureKind::Unreachable).with_detail(detail)
+}
+
+/// MySQL and the client have no key exchange in common so far, so there the certificate is seldom at fault.
+fn describe_failed_tls(kind: ServerKind) -> &'static str {
+    match kind {
+        ServerKind::MySql => {
+            "TLS failed, since MySQL takes no key exchange of this client yet, or by its certificate: inside a \
+             network that encrypts by itself, set DATABASE_TLS=disable with DATABASE_SERVER_KEY"
+        }
+        ServerKind::MariaDb => {
+            "TLS failed, such as by a certificate that does not hold: name its root in DATABASE_TLS_ROOTS, or inside \
+             a network that encrypts by itself, set DATABASE_TLS=disable with DATABASE_SERVER_KEY"
+        }
+    }
+}
+
+/// What ended a login that the server did not refuse.
+fn describe_broken_login(error: &Error) -> &'static str {
+    match error {
+        Error::Protocol(_) => "what answers at the host and the port is no MySQL and no MariaDB that the client knows",
+        Error::TimedOut => "no answer came in time",
+        Error::Socket(_) | Error::Closed | Error::Server(_) | Error::EndedByServer(_) => {
+            "the connection ended during the login"
+        }
+        Error::ParameterCount { .. }
+        | Error::CommandTooLarge { .. }
+        | Error::ResultTooLarge { .. }
+        | Error::TransactionLost
+        | Error::LockRefused
+        | Error::SessionChanged => "the session could not be brought into its known state",
+    }
+}
+
+/// All that the server says of an error but its words.
+fn read_server_error(kind: ServerKind, error: &ServerError) -> DriverError {
+    let found = with_code(kind_of(kind, error.code), error);
+    match find_constraint(kind, error.code, &error.message) {
+        Some(constraint) => found.with_constraint(&constraint),
+        None => found,
+    }
+}
+
+fn with_code(kind: FailureKind, error: &ServerError) -> DriverError {
+    DriverError::new(kind).with_code(&error.code.to_string())
+}
+
+/// The kind of an error by its number. The later numbers mean something else on each of the two servers: 4031 is a
+/// missing trigger on MariaDB.
+fn kind_of(kind: ServerKind, code: u16) -> FailureKind {
+    match (kind, code) {
+        (_, 1062 | 1586) => FailureKind::UniqueViolation,
+        (_, 1451 | 1452 | 1216 | 1217) => FailureKind::ForeignKeyViolation,
+        (ServerKind::MySql, 3819) | (ServerKind::MariaDb, 4025) => FailureKind::CheckViolation,
+        (_, 1048 | 1364) => FailureKind::NotNullViolation,
+        (_, 1213) => FailureKind::Deadlock,
+        // A row changed behind the snapshot of the transaction, which MariaDB tells from 11.6 on.
+        (ServerKind::MariaDb, 1020) => FailureKind::SerializationFailure,
+        // The last is a circle of locks by `get_lock`, of which the server refuses one and leaves the transaction open.
+        (_, 1205 | 3058) | (ServerKind::MySql, 3572) => FailureKind::LockUnavailable,
+        (_, 1317) | (ServerKind::MariaDb, 1969) | (ServerKind::MySql, 3024) => FailureKind::Cancelled,
+        // The server shuts down, closes an idle connection, or was told to kill this one.
+        (_, 1053) | (ServerKind::MySql, 4031) | (ServerKind::MariaDb, 1927) => FailureKind::ConnectionLost,
+        _ => FailureKind::Other,
+    }
+}
