@@ -286,6 +286,9 @@ folder, by `..` or by a link, is the same 404 as a missing one, and so is a hidd
   request, so it holds what is shared behind an `Arc`.
 - `request.host()` is what the client wrote, unless `TrustedHosts` stands before. `client_ip`, `scheme`, `host`, and
   `port` are those of the connection until `TrustedProxies` or another middleware sets others.
+- A middleware of your own that tells clients apart by their address goes by `Network::of_client(request.client_ip())`:
+  a client of IPv6 changes the last 64 bits of its address as it likes. It is a good guess and no identity: several
+  clients share one address of IPv4 behind a NAT, and one client of IPv6 can have many such networks.
 - A body that streams and fails has no response any more, since its status is sent. The server cuts the connection.
 - The functions that write routes down are `#[unconfined]`, so a library that offers routes marks its own functions so.
   A program needs no mark.
