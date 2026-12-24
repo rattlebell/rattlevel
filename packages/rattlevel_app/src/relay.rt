@@ -1,0 +1,160 @@
+#![dialect(Rust)]
+
+//! The way from one process of an application to the others.
+
+use std::collections::VecDeque;
+use std::sync::{Arc, Mutex, Weak};
+
+use beasync::sync::Semaphore;
+use rattlebell__rattlevel_http::{BoxedIn, Error, Result};
+
+/// Carries texts to every process of an application, the own one among them, such as an event for the pages whose
+/// connections another process holds. One between processes, such as over Redis, is a package of its own.
+///
+/// A text arrives at most once in each process, and those of one publisher in their order. A process listens from its
+/// first `receive` on: what comes between two calls is kept for the next one, and what is published while a process
+/// does not listen, or has lost its connection, never reaches it. So a relay carries what may be missed.
+///
+/// A relay changes no text, and no `Err` holds one, since its detail goes to the log. Several applications that share a
+/// server are kept apart by the relay itself, as by a `CacheStore`.
+pub trait Relay: Send + Sync + 'static {
+    /// Hands the text to every process that listens.
+    ///
+    /// An `Err` says that nobody is known to have got it. A relay whose server did not answer cannot tell, so a text
+    /// that is published again may arrive twice.
+    #[unconfined]
+    fn publish<'a>(&'a self, text: &'a str) -> BoxedIn<'a, Result<()>>;
+
+    /// Waits for the next text. A process has one caller at a time, which calls again after each text, and also after
+    /// an `Err`, with a pause: the relay then connects anew. A call that is dropped before its end may lose a text.
+    #[unconfined]
+    fn receive(&self) -> BoxedIn<'_, Result<String>>;
+}
+
+/// What an end holds at most, 16 MiB.
+const MAX_WAITING_BYTES: usize = 16_777_216;
+
+/// What each text counts for beside its bytes, so that a flood of empty ones is bounded too.
+const TEXT_COST: usize = 64;
+
+/// A relay within the memory of a single process: what it publishes, it receives.
+///
+/// `other_end` gives what stands for another process, for a test of what two of them do together. A clone is the same
+/// end.
+///
+/// An end holds at most 16 MiB of texts that nobody received yet, each with 64 bytes for itself. A text that finds no
+/// place in one of them reaches none, and is an `Err`: so nothing is lost in silence, and no publisher waits.
+#[derive(Clone)]
+pub struct MemoryRelay {
+    own: Arc<End>,
+    ends: Arc<Mutex<Vec<Weak<End>>>>,
+}
+
+impl MemoryRelay {
+    /// A relay with one end.
+    #[unconfined]
+    pub fn new() -> MemoryRelay {
+        let own = Arc::new(End::new());
+        let ends = Arc::new(Mutex::new(vec![Arc::downgrade(&own)]));
+        MemoryRelay { own, ends }
+    }
+
+    /// One more end of the same relay, which gets from now on what any of them publishes, until it is dropped.
+    #[unconfined]
+    pub fn other_end(&self) -> MemoryRelay {
+        let own = Arc::new(End::new());
+        // In a broken list it hears nothing, and `publish` says so.
+        if let Ok(mut ends) = self.ends.lock() {
+            ends.push(Arc::downgrade(&own));
+        }
+        MemoryRelay { own, ends: self.ends.clone() }
+    }
+
+    /// Puts the text into every end, or into none. The one lock over all of it gives every end the same order.
+    #[unconfined]
+    fn spread(&self, text: &str) -> Result<()> {
+        let mut ends = self.ends.lock().map_err(|_| broken())?;
+        ends.retain(|end| end.strong_count() > 0);
+        let ends: Vec<Arc<End>> = ends.iter().filter_map(Weak::upgrade).collect();
+        for end in &ends {
+            if !end.has_place_for(text)? {
+                return Err(Error::internal("a relay in memory is full, since nobody receives from it"));
+            }
+        }
+        for end in &ends {
+            end.put(text)?;
+        }
+        Ok(())
+    }
+}
+
+impl Default for MemoryRelay {
+    #[unconfined]
+    fn default() -> MemoryRelay {
+        MemoryRelay::new()
+    }
+}
+
+impl Relay for MemoryRelay {
+    #[unconfined]
+    fn publish<'a>(&'a self, text: &'a str) -> BoxedIn<'a, Result<()>> {
+        Box::pin(async move { self.spread(text) })
+    }
+
+    #[unconfined]
+    fn receive(&self) -> BoxedIn<'_, Result<String>> {
+        Box::pin(async move { self.own.take().await })
+    }
+}
+
+/// What waits for one end.
+struct End {
+    waiting: Mutex<Waiting>,
+    /// A permit for each text that waits.
+    arrived: Semaphore,
+}
+
+struct Waiting {
+    texts: VecDeque<String>,
+    /// What the texts count for together.
+    cost: usize,
+}
+
+impl End {
+    #[unconfined]
+    fn new() -> End {
+        End { waiting: Mutex::new(Waiting { texts: VecDeque::new(), cost: 0 }), arrived: Semaphore::new(0) }
+    }
+
+    #[unconfined]
+    fn has_place_for(&self, text: &str) -> Result<bool> {
+        let waiting = self.waiting.lock().map_err(|_| broken())?;
+        Ok(waiting.cost.saturating_add(cost_of(text)) <= MAX_WAITING_BYTES)
+    }
+
+    #[unconfined]
+    fn put(&self, text: &str) -> Result<()> {
+        let mut waiting = self.waiting.lock().map_err(|_| broken())?;
+        waiting.cost = waiting.cost.saturating_add(cost_of(text));
+        waiting.texts.push_back(text.to_string());
+        self.arrived.add_permits(1);
+        Ok(())
+    }
+
+    #[unconfined]
+    async fn take(&self) -> Result<String> {
+        self.arrived.acquire().await?.forget();
+        let mut waiting = self.waiting.lock().map_err(|_| broken())?;
+        let text = waiting.texts.pop_front().ok_or_else(broken)?;
+        waiting.cost = waiting.cost.saturating_sub(cost_of(&text));
+        Ok(text)
+    }
+}
+
+fn cost_of(text: &str) -> usize {
+    text.len().saturating_add(TEXT_COST)
+}
+
+fn broken() -> Error {
+    Error::internal("a relay in memory is broken")
+}
