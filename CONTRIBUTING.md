@@ -212,6 +212,10 @@ leaves a crate undecided, and so fails, at forms that `bell build` takes. `rattl
   its `Users`.
 - **`Service::check` of a service whose `Clone` does IO**, since it holds a `Handle`, called in the `check` of an
   extractor: "the function around this uses" that `clone`, "which may do any IO". Mark the `check` `#[unconfined]`.
+- **A function with many large proofs**: "no proof can be generated yet for a function whose proof exceeds antt's step
+  or memory limit". Split it. What takes most is a type in the arguments of a handler that is generic over a trait with
+  several `async` functions, since each route proves those bounds anew. So let such a type name what it gives, as
+  `SignedIn<Customer>` of `rattlevel_auth` does, and not the service that finds it.
 
 Where the verified build takes a part in no form, leave the part out and say so in the README of the package. No rule is
 loosened for it.
