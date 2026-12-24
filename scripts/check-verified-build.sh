@@ -1,9 +1,14 @@
 #!/usr/bin/env bash
-# The verified build of every package, of the test program, and of each example: bell check in the image rattlebell.com
-# checks a published version in, with the bell and the Bazel of that image and the toolchain each program pins. The
-# checkout is mounted read-only: the build runs on a copy inside the container, with each rattlebell.lock as it stands.
-# The arguments go to each bell check. Once the installs are through, the exit status is the one of the first bell check
-# that fails, which https://rattlebell.com/docs/checking explains under "Exit status", or 0.
+# The verified build of every package, of the tests of each package, and of each example: bell check in the image
+# rattlebell.com checks a published version in, with the bell and the Bazel of that image and the toolchain each
+# program pins. The checkout is mounted read-only: the build runs on a copy inside the container, with each
+# rattlebell.lock as it stands. The arguments go to each bell check. Once the installs are through, the exit status is
+# the one of the first bell check that fails, which https://rattlebell.com/docs/checking explains under "Exit status",
+# or 0.
+#
+# The test program is checked a package at a time, each time with another main, since the proofs of all its tests at
+# once take more than the 16 GB of memory a runner of CI has. So its own main, which picks a task by its arguments, is
+# the one part this build leaves out.
 set -eu
 # Without an example, the loop below has the test program alone.
 shopt -s nullglob
@@ -37,6 +42,24 @@ for program in tests examples/*/; do
       cd "project/$PROGRAM"
       bell toolchain install --proof-kit --frozen-lockfile
       bell install --frozen-lockfile
-      bell check "$@"
+      if [ "$PROGRAM" != tests ]; then
+        exec bell check "$@"
+      fi
+      # The modules the tests of several packages share: each one but main that has not the name of a package.
+      shared=""
+      for file in src/*.rt; do
+        module=$(basename "$file" .rt)
+        [ "$module" = main ] || [ -d "../packages/$module" ] || shared="$shared $module"
+      done
+      for folder in ../packages/*/; do
+        package=$(basename "$folder")
+        echo "The tests of $package:"
+        {
+          echo "#![dialect(Rust)]"
+          printf "mod %s;\n" $shared "$package"
+          printf "fn main() {\n    %s::run();\n}\n" "$package"
+        } > src/main.rt
+        bell check "$@"
+      done
     ' sh "$@"
 done
