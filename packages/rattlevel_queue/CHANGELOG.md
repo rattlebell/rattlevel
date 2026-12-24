@@ -11,4 +11,4 @@ What changed for a user of `rattlebell__rattlevel_queue` in each release, the ne
 - wait no shorter than the pause of the job where a service names a shorter one, and show no payload in a `Debug` (#65)
 - let jobs follow each other as a chain, count them together as a batch, and put middleware around their handlers (#67)
 - end jobs side by side without a deadlock on MariaDB 10.11, and prune batches again where a deadlock ended that (#73)
-- run workflows, whose finished steps are kept, and which wait, get signals, and are undone (#68)
+- run workflows, whose finished steps are kept, and which wait, get signals, and are undone (#70)
