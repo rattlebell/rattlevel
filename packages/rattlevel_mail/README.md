@@ -111,7 +111,7 @@ names one at the send. `Mailer::compose` checks the message and makes an `Email`
 - **An `Address` is parsed and never taken as a text**, so what a form brought holds no second recipient and no header.
   It is a field of a `Json<T>` or a `Form<T>` like any other. It is ASCII: a domain beyond it goes in as its `xn--`
   form.
-- An `Attachment` comes from bytes by `new`, from the disk by `read`, or from an upload of `rattlevel_http` by
+- An `Attachment` comes from bytes by `new`, from the disk by `read`, or from an `Upload` of `rattlevel_http` by
   `from_upload`. Its content type follows from the ending of its name, unless `with_type` says another. `inline` shows
   it as an image within the HTML. The bodies and the attachments of a mail have at most 25 MiB together.
 - `message` runs where the mail is sent and cannot wait. So a file is read before, and is a field of the type.
