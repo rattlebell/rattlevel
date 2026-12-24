@@ -185,6 +185,8 @@ async fn show_form(errors: FieldErrors, flash: Flash) -> Result<Html<String>> {
 - **What several requests leave for one page adds up.** A value takes the place of the one of its name, and the last
   form that of the one before.
 - **It is over after five minutes**, and with the session. What is flashed after an `end` belongs to the next session.
+- **It takes at most half of the session**, so that a form nobody comes back to leaves room for the values of the
+  application. Flash data without room are dropped, and the log warns.
 
 `Sessions` stands around whatever makes another answer of a redirect, such as `HandleInertia` of `rattlevel_view`. The
 old input stands in the session for so long, so wrap a field that nobody may read there in `Secret`, as
