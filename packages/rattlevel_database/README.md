@@ -992,11 +992,13 @@ wrong. Their docs say what each method owes. What they rest on:
   it out by a function of its own, such as for `copy` of PostgreSQL. `finish().await` gives it back.
 
 The traits were weighed against three servers. MySQL ends a transaction by itself, which `is_transaction_gone` tells,
-and gives the key of an insert in its answer. SQLite has no network and blocks its thread: each future may wait for a
-thread of its own, and `begin immediate` takes its one lock to write at the begin, where a second writer waits. It ends
-a transaction by itself too, at some errors such as a full disk, and says so when it is asked for its state. Its driver
-gives an error of the code `SQLITE_BUSY` the kind `LockUnavailable`, for `attach` and for a pragma too, since the lock
-of a migrator waits by it, and its `reset` detaches what was attached.
+and gives the key of an insert in its answer. MariaDB does so too at repeatable read, from 11.6.2 on, where a statement
+locks or changes a row that is newer than what the transaction sees: the error 1020. Its driver gives that one the kind
+`SerializationFailure`, at which `retry_transaction` begins anew. SQLite has no network and blocks its thread: each
+future may wait for a thread of its own, and `begin immediate` takes its one lock to write at the begin, where a second
+writer waits. It ends a transaction by itself too, at some errors such as a full disk, and says so when it is asked for
+its state. Its driver gives an error of the code `SQLITE_BUSY` the kind `LockUnavailable`, for `attach` and for a
+pragma too, since the lock of a migrator waits by it, and its `reset` detaches what was attached.
 
 ## For the packages built on it
 
