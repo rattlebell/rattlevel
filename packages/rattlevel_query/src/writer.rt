@@ -87,15 +87,34 @@ impl Statement {
 }
 
 /// The statement under construction. A value enters it through `push_value` or `push_constant` alone and a name
-/// through `push_name`, `push_column`, `push_part`, or `push_alias`. `push` is for what is SQL already: that of this
-/// package, the raw SQL of the application, which it answers for, and the definitions SQLite keeps.
+/// through `push_name`, `push_column`, `push_star_of`, `push_part`, or `push_alias`. `push` is for what is SQL already:
+/// that of this package, the raw SQL of the application, which it answers for, and the definitions SQLite keeps.
 pub(crate) struct Writer {
     /// The table whose parts the statement defines.
     defined: Option<Name>,
-    /// The changed table while the list behind `returning` is written that knows its columns by their own names alone.
-    returned: Option<Name>,
+    /// The changed table while the list behind `returning` is written for SQLite, which knows it by no schema there.
+    returned: Option<Returned>,
     /// The statement as far as it is written.
     statement: Statement,
+}
+
+/// The changed table, seen from a place in the list behind `returning`.
+#[derive(Clone)]
+struct Returned {
+    table: Name,
+    /// What the name of the table with its schema means in the query around the place, or None in the list itself.
+    in_query: Option<ChangedName>,
+}
+
+/// What the name of the changed table with its schema means in a query behind `returning`.
+#[derive(Clone, Copy)]
+pub(crate) enum ChangedName {
+    /// The changed row, which SQLite knows there by the table without the schema.
+    ChangedRow,
+    /// Perhaps a table that the query reads, so it stands as it is. Where it is none, SQLite answers an error.
+    ReadTable,
+    /// The changed row, which another source hides that is called as the table: SQLite would answer a row of that one.
+    Hidden,
 }
 
 impl Writer {
@@ -120,37 +139,73 @@ impl Writer {
         self.push_list(name.parts(), ".", |part, writer| writer.push_part(part))
     }
 
-    /// Adds the name of a column: in a definition and in `push_returned` without its table, which has to be the defined
-    /// or the changed one.
+    /// Adds the name of a column: in a definition and in the list of `push_returned` without its table, which has to be
+    /// the defined or the changed one. In a query of that list it keeps its table, but not the schema of the changed
+    /// one.
     pub(crate) fn push_column(&mut self, name: &Name) -> Result<(), BuildError> {
-        match self.defined.as_ref().or(self.returned.as_ref()) {
-            None => self.push_name(name),
-            Some(table) if table.parts().ends_with(name.owner()) => self.push_part(name.last()),
-            Some(_) => Err(BuildError::ColumnOfAnotherTable { column: name.parts().join(".") }),
+        let foreign = || BuildError::ColumnOfAnotherTable { column: name.parts().join(".") };
+        match (&self.defined, &self.returned) {
+            (Some(table), _) | (None, Some(Returned { table, in_query: None })) => {
+                if table.parts().ends_with(name.owner()) { self.push_part(name.last()) } else { Err(foreign()) }
+            }
+            (None, Some(Returned { table, in_query: Some(meaning) }))
+                if table.parts().len() > 1 && table.parts() == name.owner() =>
+            {
+                match meaning {
+                    ChangedName::ChangedRow => {
+                        let row = Name::of_parts(&[String::from(table.last())]);
+                        self.push_name(&row.with_column(name.last()))
+                    }
+                    ChangedName::ReadTable => self.push_name(name),
+                    ChangedName::Hidden => Err(foreign()),
+                }
+            }
+            (None, _) => self.push_name(name),
         }
     }
 
-    /// Adds what `write` writes of the rows a change of `table` answers, each column without the table. A value stays
-    /// a parameter there.
+    /// Adds every column of `table`: in the list of `push_returned` without the table, which has to be the changed one.
+    pub(crate) fn push_star_of(&mut self, table: &Name) -> Result<(), BuildError> {
+        match &self.returned {
+            Some(Returned { table: changed, in_query: None }) if !changed.parts().ends_with(table.parts()) => {
+                return Err(BuildError::ColumnOfAnotherTable { column: format!("{}.*", table.parts().join(".")) });
+            }
+            Some(Returned { in_query: None, .. }) => {}
+            _ => {
+                self.push_name(table)?;
+                self.push(".");
+            }
+        }
+        self.push("*");
+        Ok(())
+    }
+
+    /// Adds what `write` writes of the rows a change of `table` answers, as SQLite takes it: each column without the
+    /// table. A value stays a parameter there.
     pub(crate) fn push_returned<F>(&mut self, table: &Name, write: F) -> Result<(), BuildError>
     where
         F: FnOnce(&mut Writer) -> Result<(), BuildError>,
     {
-        self.returned = Some(table.clone());
+        self.returned = Some(Returned { table: table.clone(), in_query: None });
         let written = write(self);
         self.returned = None;
         written
     }
 
-    /// Adds the query that `write` writes, in parentheses. Its columns keep their tables also in `push_returned`, since
-    /// it has tables of its own.
-    pub(crate) fn push_query<F>(&mut self, write: F) -> Result<(), BuildError>
+    /// Adds the query that `write` writes. In `push_returned`, `read` answers what the name of the changed table means
+    /// in it, from that table and what the name means around the query.
+    pub(crate) fn push_query<R, F>(&mut self, read: R, write: F) -> Result<(), BuildError>
     where
+        R: FnOnce(&Name, ChangedName) -> ChangedName,
         F: FnOnce(&mut Writer) -> Result<(), BuildError>,
     {
-        let returned = self.returned.take();
-        let written = self.push_enclosed("(", ")", write);
-        self.returned = returned;
+        let around = self.returned.clone();
+        if let Some(returned) = &mut self.returned {
+            let meaning = read(&returned.table, returned.in_query.unwrap_or(ChangedName::ChangedRow));
+            returned.in_query = Some(meaning);
+        }
+        let written = write(self);
+        self.returned = around;
         written
     }
 
