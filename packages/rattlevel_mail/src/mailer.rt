@@ -1,0 +1,144 @@
+#![dialect(Rust)]
+
+//! What an application sends its mails with.
+
+use std::any::type_name;
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+use rattlebell__datetime::DateTime;
+use rattlebell__rattlevel_app::Background;
+use rattlebell__rattlevel_http::{read_clock, Error, Result};
+use rattlebell__secure_random::hex_token;
+
+use crate::address::Address;
+use crate::email::Email;
+use crate::error::SendError;
+use crate::mailable::Mailable;
+use crate::mailer_fault::MailerFault;
+use crate::templates::MailTemplates;
+use crate::transport::{Receipt, Transport};
+
+/// The strength of a drawn id, by which no two mails have the same.
+const ID_BITS: u16 = 128;
+
+/// What an application sends its mails with: one transport, with the sender and the templates of its mails. `Mailers`
+/// builds it. A clone is the same one, so it is a service:
+///
+/// ```
+/// async fn ship(Service(mailer): Service<Mailer>, …) -> Result<Redirect> {
+///     mailer.send(&OrderShipped { order }).await?;
+///     …
+/// }
+/// ```
+///
+/// Its error goes to whoever sends, and to the log where `send_in_background` sent the mail.
+#[derive(Clone)]
+pub struct Mailer {
+    name: String,
+    transport: Arc<dyn Transport>,
+    setup: Arc<Setup>,
+}
+
+/// What all mailers of an application share.
+pub(crate) struct Setup {
+    /// Each mailer by its name, the failovers with them.
+    pub(crate) transports: BTreeMap<String, Arc<dyn Transport>>,
+    /// The sender of a message that names none.
+    pub(crate) sender: Option<Address>,
+    pub(crate) templates: MailTemplates,
+}
+
+impl Mailer {
+    /// The mailer of the name.
+    pub(crate) fn of(setup: Arc<Setup>, name: &str) -> Result<Mailer, MailerFault> {
+        let name = name.to_string();
+        match setup.transports.get(&name).cloned() {
+            Some(transport) => Ok(Mailer { name, transport, setup }),
+            None => Err(MailerFault::Unknown { name }),
+        }
+    }
+
+    /// Another mailer of the same `Mailers`, with the same sender and templates.
+    ///
+    /// It is for the setup, where an unknown name ends the start: what it gives becomes a service of its own, and no
+    /// handler names a mailer by a text.
+    ///
+    /// ```
+    /// #[derive(Clone)]
+    /// struct NewsMailer(Mailer);
+    ///
+    /// let news = NewsMailer(mailer.via("ses")?);
+    /// ```
+    pub fn via(&self, name: &str) -> Result<Mailer, MailerFault> {
+        Mailer::of(self.setup.clone(), name)
+    }
+
+    /// The name of the mailer.
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    /// The templates that each `Mailable` gets.
+    pub fn templates(&self) -> &MailTemplates {
+        &self.setup.templates
+    }
+
+    /// The mail, checked and ready to be sent, by this mailer or by another process. All that does not hold comes at
+    /// once, in the detail of the error, and nothing of what the mail says stands there.
+    ///
+    /// Each call makes another mail with an id of its own, unless the message names one. So a second try of a mail is a
+    /// second `deliver` of what this gave once.
+    #[unconfined]
+    pub fn compose<M: Mailable>(&self, mailable: &M) -> Result<Email> {
+        let mut message = mailable.message(&self.setup.templates)?;
+        if message.from.is_none() {
+            message.from = self.setup.sender.clone();
+        }
+        if message.id.is_none() {
+            message.id = Some(hex_token(ID_BITS)?);
+        }
+        let clock = read_clock().ok_or_else(|| Error::internal("the clock of the machine gives no time for a mail"))?;
+        Email::compose(message, DateTime::from_system_time(clock)?, type_name::<M>().to_string())
+            .map_err(|faults| Error::internal(&format!("the mail {} does not hold: {}", type_name::<M>(), faults)))
+    }
+
+    /// Sends a mail that was composed. It can be tried again with the same one, which `SendError::retry` judges.
+    #[unconfined]
+    pub async fn deliver(&self, email: &Email) -> Result<Receipt, SendError> {
+        self.transport.send(email).await
+    }
+
+    /// Composes the mail and sends it.
+    ///
+    /// Where the transport fails, the detail of the error names the mailer, the type of the mail, and the `SendError`,
+    /// which also stands in the extensions of the error: `error.extensions().get::<SendError>()`. To try again,
+    /// `compose` once and `deliver` as often as it takes, since a second `send` is another mail.
+    #[unconfined]
+    pub async fn send<M: Mailable>(&self, mailable: &M) -> Result<Receipt> {
+        self.send_composed(&self.compose(mailable)?).await
+    }
+
+    /// Composes the mail here and sends it in the `Background` of the application, so that a response need not wait for
+    /// the provider. The stop of the application waits for the mail.
+    ///
+    /// An `Err` is a mail that does not hold. An error of the transport is a line in the log, with the detail that
+    /// `send` gives. Nothing tries such a mail again, and a crash loses it, so one that has to arrive belongs into a
+    /// queue.
+    #[unconfined]
+    pub async fn send_in_background<M: Mailable>(&self, background: &Background, mailable: &M) -> Result<()> {
+        let email = self.compose(mailable)?;
+        let (mailer, name) = (self.clone(), email.mailable().to_string());
+        background.run(&name, async move { mailer.send_composed(&email).await.map(|_| ()) }).await;
+        Ok(())
+    }
+
+    /// Sends the mail, with the error as an application gives it on.
+    #[unconfined]
+    async fn send_composed(&self, email: &Email) -> Result<Receipt> {
+        self.deliver(email).await.map_err(|error| {
+            let detail = format!("the mailer `{}` did not send the mail {}: {}", self.name, email.mailable(), error);
+            Error::internal(&detail).with_extension(error)
+        })
+    }
+}

@@ -1,0 +1,147 @@
+#![dialect(Rust)]
+
+//! The mailers of an application by their names, defined in one place.
+
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+use rattlebell__rattlevel_app::Log;
+use rattlebell__rattlevel_http::{check_names, Faults};
+
+use crate::address::Address;
+use crate::failover::Failover;
+use crate::mailer::{Mailer, Setup};
+use crate::mailer_fault::MailerFault;
+use crate::templates::{Brand, MailTemplates};
+use crate::transport::Transport;
+
+/// The mailers of an application by their names, defined in one place:
+///
+/// ```
+/// let mailer = Mailers::new("failover")
+///     .with("resend", Resend::new(client.clone(), key))
+///     .with("smtp", Smtp::new(settings))
+///     .with_failover("failover", &["resend", "smtp"])
+///     .from(Address::parse("Shop <shop@example.com>")?)
+///     .templates(templates)
+///     .build(&log)?;
+/// ```
+///
+/// The order of the calls does not count. Nothing fails before `build`, which tells every fault at once. `MailConfig`
+/// gives one with the mailers of the environment, to which an application adds its own.
+pub struct Mailers {
+    default: String,
+    definitions: Vec<(String, Definition)>,
+    sender: Option<Address>,
+    templates: Option<MailTemplates>,
+}
+
+enum Definition {
+    Single(Arc<dyn Transport>),
+    /// The names of the mailers in their order.
+    Failover(Vec<String>),
+}
+
+impl Mailers {
+    /// No mailers yet. `build` gives the one with the name `default`.
+    pub fn new(default: &str) -> Mailers {
+        Mailers { default: default.to_string(), definitions: Vec::new(), sender: None, templates: None }
+    }
+
+    /// One more mailer, which sends by the transport.
+    pub fn with(self, name: &str, transport: impl Transport) -> Mailers {
+        self.define(name, Definition::Single(Arc::new(transport)))
+    }
+
+    /// One more mailer, which asks the mailers `names` in their order until one takes the mail. None of them is a
+    /// failover itself.
+    ///
+    /// It goes on after every error, also where a provider gave no answer and may have taken the mail: a mail that
+    /// comes twice does less harm than one that does not come. Each mailer it passes over is a warning in the log.
+    pub fn with_failover(self, name: &str, names: &[&str]) -> Mailers {
+        self.define(name, Definition::Failover(names.iter().map(|name| name.to_string()).collect()))
+    }
+
+    /// The sender of each message that names none, in place of an earlier one.
+    pub fn from(self, sender: Address) -> Mailers {
+        Mailers { sender: Some(sender), ..self }
+    }
+
+    /// The templates that each `Mailable` gets, in place of earlier ones. Without them it gets the built-in ones, whose
+    /// brand is the name of the sender.
+    pub fn templates(self, templates: MailTemplates) -> Mailers {
+        Mailers { templates: Some(templates), ..self }
+    }
+
+    /// The default mailer, which leads to the others by `Mailer::via`, or every fault at once. A failover writes its
+    /// warnings to the log.
+    #[unconfined]
+    pub fn build(self, log: &Log) -> Result<Mailer, Faults<MailerFault>> {
+        Faults::check(self.find_faults())?;
+        let mut transports = BTreeMap::new();
+        for (name, definition) in &self.definitions {
+            if let Definition::Single(transport) = definition {
+                transports.insert(name.clone(), transport.clone());
+            }
+        }
+        for (name, definition) in &self.definitions {
+            if let Definition::Failover(names) = definition {
+                let find = |name: &String| Some((name.clone(), transports.get(name)?.clone()));
+                let mailers = names.iter().filter_map(find).collect();
+                let failover: Arc<dyn Transport> = Arc::new(Failover::new(mailers, log));
+                transports.insert(name.clone(), failover);
+            }
+        }
+        let templates = match self.templates {
+            Some(templates) => templates,
+            None => MailTemplates::new(plain_brand(self.sender.as_ref()), &[])
+                .map_err(|_| MailerFault::InvalidTemplates)?,
+        };
+        let setup = Setup { transports, sender: self.sender, templates };
+        Ok(Mailer::of(Arc::new(setup), &self.default)?)
+    }
+
+    fn define(mut self, name: &str, definition: Definition) -> Mailers {
+        self.definitions.push((name.to_string(), definition));
+        self
+    }
+
+    /// Every fault: that of the default first, then those of the names, then those of each failover.
+    fn find_faults(&self) -> Vec<MailerFault> {
+        let mut faults = Vec::new();
+        if self.find(&self.default).is_none() {
+            faults.push(MailerFault::Unknown { name: self.default.clone() });
+        }
+        let names: Vec<&str> = self.definitions.iter().map(|(name, _)| name.as_str()).collect();
+        faults.extend(check_names("mailer", None, &names).into_iter().map(MailerFault::Name));
+        for (name, definition) in &self.definitions {
+            if let Definition::Failover(names) = definition {
+                self.collect_failover_faults(name, names, &mut faults);
+            }
+        }
+        faults
+    }
+
+    fn collect_failover_faults(&self, failover: &str, names: &[String], faults: &mut Vec<MailerFault>) {
+        if names.is_empty() {
+            faults.push(MailerFault::EmptyFailover { name: failover.to_string() });
+        }
+        for name in names {
+            let (failover, name) = (failover.to_string(), name.clone());
+            match self.find(&name) {
+                None => faults.push(MailerFault::UnknownInFailover { failover, name }),
+                Some(Definition::Failover(_)) => faults.push(MailerFault::NestedFailover { failover, name }),
+                Some(Definition::Single(_)) => {}
+            }
+        }
+    }
+
+    fn find(&self, name: &str) -> Option<&Definition> {
+        self.definitions.iter().find(|(defined, _)| defined == name).map(|(_, definition)| definition)
+    }
+}
+
+/// The brand of an application that names none: the name of its sender, else the domain it sends from.
+pub(crate) fn plain_brand(sender: Option<&Address>) -> Brand {
+    Brand::new(sender.map_or("Mail", |sender| sender.name().unwrap_or(sender.domain())))
+}

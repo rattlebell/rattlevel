@@ -1,0 +1,197 @@
+//! `Mailer`: what it composes, what it sends, and what its errors say. And the mails that the tests of the mailers
+//! share.
+
+use std::time::{Duration, SystemTime};
+
+use beasync::block_on;
+use rattlebell__rattlevel_http::{Error, Result, Status};
+use rattlebell__rattlevel_mail::{
+    Brand, DateTime, Email, MailTemplates, Mailable, Mailer, Mailers, Message, Outbox, Retry, SendError,
+};
+
+use super::error::unreached;
+use super::support::address;
+use crate::support::{with_background, Output};
+
+pub fn run() {
+    ids();
+    senders();
+    time();
+    faults();
+    errors_of_message();
+    sends();
+    refusals();
+    in_background();
+    via();
+}
+
+/// A mail that says what a test gives it.
+pub struct Note {
+    pub message: Message,
+}
+
+impl Mailable for Note {
+    fn message(&self, _templates: &MailTemplates) -> Result<Message> {
+        Ok(self.message.clone())
+    }
+}
+
+/// A note to Ada with this subject and a text.
+pub fn note(subject: &str) -> Note {
+    Note { message: Message::new(subject).to(address("Ada <ada@example.com>")).text("Hello Ada") }
+}
+
+/// A mail that cannot be written.
+struct Unwritten;
+
+impl Mailable for Unwritten {
+    fn message(&self, _templates: &MailTemplates) -> Result<Message> {
+        Err(Error::new(Status::NOT_FOUND, "The order is gone."))
+    }
+}
+
+/// The builder with one mailer, `test`, which sends to the outbox.
+fn mailers(outbox: &Outbox) -> Mailers {
+    Mailers::new("test").with("test", outbox.clone()).from(address("Shop <shop@example.com>"))
+}
+
+/// The mailer that sends to the outbox.
+pub fn mailer(outbox: &Outbox) -> Mailer {
+    mailers(outbox).build(&Output::new().logger().log()).unwrap()
+}
+
+fn compose(message: Message) -> Result<Email> {
+    mailer(&Outbox::new()).compose(&Note { message })
+}
+
+fn ids() {
+    let mailer = mailer(&Outbox::new());
+    let first = mailer.compose(&note("a")).unwrap();
+    let second = mailer.compose(&note("a")).unwrap();
+    assert!(first.id() != second.id());
+    for email in [&first, &second] {
+        let is_hex = email.id().bytes().all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'));
+        assert!(is_hex && email.id().len() == 32, "{}", email.id());
+        assert!(email.is_of::<Note>() && !email.is_of::<Unwritten>());
+    }
+    assert_eq!(compose(note("a").message.id("order-7")).unwrap().id(), "order-7");
+}
+
+fn senders() {
+    assert_eq!(compose(note("a").message).unwrap().from(), &address("Shop <shop@example.com>"));
+    let named = note("a").message.from(address("bea@example.com"));
+    assert_eq!(compose(named).unwrap().from(), &address("bea@example.com"));
+
+    let log = Output::new().logger().log();
+    let without = Mailers::new("test").with("test", Outbox::new()).build(&log).unwrap();
+    let error = without.compose(&note("a")).err().unwrap();
+    let detail = error.detail().unwrap();
+    assert!(detail.ends_with("Note does not hold: the mail has no sender"), "{}", detail);
+}
+
+fn time() {
+    let now = || DateTime::from_system_time(SystemTime::now()).unwrap();
+    // The time of a mail has no part of a second.
+    let before = DateTime::from_system_time(SystemTime::now() - Duration::from_secs(1)).unwrap();
+    let date = compose(note("a").message).unwrap().date();
+    assert!(before <= date && date <= now());
+}
+
+fn faults() {
+    let error = compose(Message::new("marmalade\n").tag("marmalade ", "a")).err().unwrap();
+    let detail = error.detail().unwrap();
+    let expected = [
+        "Note does not hold: the mail has neither HTML nor text",
+        "the subject has a control character or more than 998 bytes",
+        "the mail has no recipient",
+        "name and value of tag 1 are not made of 1 to 256 letters, digits, `_`, and `-`",
+    ];
+    assert!(detail.starts_with("the mail ") && detail.ends_with(&expected.join("\n")), "{}", detail);
+    assert!(!detail.contains("marmalade"));
+    assert_eq!((error.status(), error.message()), (Status::INTERNAL_SERVER_ERROR, "Internal Server Error"));
+}
+
+/// What a `Mailable` gives as its error comes through as it is, and nothing is sent.
+fn errors_of_message() {
+    let outbox = Outbox::new();
+    let error = block_on(mailer(&outbox).send(&Unwritten)).err().unwrap();
+    assert_eq!((error.status(), error.message()), (Status::NOT_FOUND, "The order is gone."));
+    assert!(error.extensions().get::<SendError>().is_none());
+    assert!(outbox.sent().is_empty());
+}
+
+fn sends() {
+    let outbox = Outbox::new();
+    let mailer = mailer(&outbox);
+    let receipt = block_on(mailer.send(&Note { message: note("a").message.id("order-7") })).unwrap();
+    assert_eq!(receipt.id(), Some("order-7"));
+
+    // A clone delivers what another one composed, and a second try is the same mail.
+    let email = mailer.compose(&note("b")).unwrap();
+    let clone = mailer.clone();
+    block_on(clone.deliver(&email)).unwrap();
+    block_on(clone.deliver(&email)).unwrap();
+    assert_eq!(outbox.sent().with_subject("b").emails(), [email.clone(), email]);
+    assert_eq!(outbox.sent().count(), 3);
+}
+
+fn refusals() {
+    let outbox = Outbox::new();
+    let mailer = mailer(&outbox);
+    let retry = Retry::After(Duration::from_secs(60));
+    let refusal = SendError::Refused { status: 429, code: Some("slow_down".to_string()), retry };
+    outbox.refuse(refusal.clone());
+    let error = block_on(mailer.send(&note("marmalade"))).err().unwrap();
+    let detail = error.detail().unwrap();
+    assert!(detail.starts_with("the mailer `test` did not send the mail "), "{}", detail);
+    assert!(detail.ends_with("Note: the provider refused the mail with status 429, slow_down"), "{}", detail);
+    let shown = format!("{:?}", error);
+    assert!(!shown.contains("marmalade") && !shown.contains("example.com") && !shown.contains("Hello"), "{}", shown);
+    assert_eq!(error.message(), "Internal Server Error");
+
+    let kept = error.extensions().get::<SendError>().unwrap();
+    assert_eq!((kept, kept.retry()), (&refusal, retry));
+    let email = mailer.compose(&note("a")).unwrap();
+    assert_eq!(block_on(mailer.deliver(&email)), Err(refusal));
+}
+
+/// The request gets what does not hold, and the log what the provider refuses. The stop has waited for each mail.
+fn in_background() {
+    let (outbox, output) = (Outbox::new(), Output::new());
+    let mailer = mailer(&outbox);
+    with_background(&output, |_, background| async move {
+        mailer.send_in_background(&background, &note("a")).await.unwrap();
+        let error = mailer.send_in_background(&background, &Unwritten).await.err().unwrap();
+        assert_eq!(error.status(), Status::NOT_FOUND);
+    });
+    assert_eq!(outbox.sent().of::<Note>().with_subject("a").count(), 1);
+    assert_eq!(output.lines(), [""; 0]);
+
+    let mailer = self::mailer(&outbox);
+    outbox.refuse(unreached());
+    with_background(&output, |_, background| async move {
+        mailer.send_in_background(&background, &note("marmalade")).await.unwrap();
+    });
+    let lines = output.lines();
+    assert_eq!(lines.len(), 1);
+    assert!(lines[0].starts_with("ERROR background: work in the background failed {work="), "{}", lines[0]);
+    assert!(lines[0].contains("the mailer `test` did not send the mail "), "{}", lines[0]);
+    assert!(!lines[0].contains("marmalade") && !lines[0].contains("example.com"), "{}", lines[0]);
+}
+
+fn via() {
+    let (outbox, news) = (Outbox::new(), Outbox::new());
+    let templates = MailTemplates::new(Brand::new("Shop"), &[("mark", "a")]).unwrap();
+    let builder = mailers(&outbox).with("news", news.clone()).templates(templates);
+    let mailer = builder.build(&Output::new().logger().log()).unwrap();
+    let other = mailer.via("news").unwrap();
+    assert_eq!((mailer.name(), other.name()), ("test", "news"));
+    assert_eq!(other.via("test").unwrap().name(), "test");
+
+    block_on(other.send(&note("a"))).unwrap();
+    assert_eq!((outbox.sent().count(), news.sent().count()), (0, 1));
+    assert_eq!(news.sent().emails()[0].from(), &address("Shop <shop@example.com>"));
+
+    let fault = mailer.via("sesame").err().unwrap();
+    assert_eq!(fault.to_string(), "nothing defines the mailer `sesame`");
+}

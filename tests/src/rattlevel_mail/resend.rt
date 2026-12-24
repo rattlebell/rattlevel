@@ -1,0 +1,223 @@
+//! `Resend` against a fake that answers as its documentation says: the request, each kind of answer, and what an error
+//! says of another try. What both providers share, the reading of an answer, is held here too.
+
+use std::time::Duration;
+
+use rattlebell__rattlevel_app::Secret;
+use rattlebell__rattlevel_mail::rattlebell__http_client_async::{Client, Reply};
+use rattlebell__rattlevel_mail::{Attachment, Email, Resend, ResendTemplate, ResendTopic, Retry, SendError};
+use rattlebell__serialize::json;
+
+use super::support::{
+    answered, body_of, email, error_of, json_of, moved, send_over, stored, taken_by, unsent_error, FOREIGN_BODY,
+};
+use crate::lawful::holds_laws;
+
+pub fn run() {
+    request();
+    whole_payload();
+    templates();
+    unsupported();
+    taken();
+    refused();
+    pauses();
+    unanswered();
+    hidden();
+    options();
+}
+
+const KEY: &str = "re_secret_1";
+
+/// The answer to a mail that Resend took.
+const TAKEN: &str = r#"{"id":"49a3999c-0ce1-4ea6-ab68-afcd6dc2e794"}"#;
+
+fn resend(client: Client) -> Resend {
+    Resend::new(client, Secret::new(KEY.to_string()))
+}
+
+/// The body of the one request that the mail makes.
+fn payload_of(mail: &Email) -> String {
+    let (_, sent) = taken_by(resend, TAKEN, mail);
+    body_of(&sent).to_string()
+}
+
+/// An error in the form that Resend documents.
+fn fault(status: u16, name: &str) -> Reply {
+    let body = format!(r#"{{"statusCode":{},"name":"{}","message":"No mail to ada@example.com."}}"#, status, name);
+    Reply::new(status).with_header("content-type", "application/json").with_body(body)
+}
+
+fn request() {
+    let (receipt, sent) = taken_by(resend, TAKEN, &email(&[]));
+    assert_eq!(receipt.id(), Some("49a3999c-0ce1-4ea6-ab68-afcd6dc2e794"));
+    assert_eq!((sent.method.as_str(), sent.url.to_string().as_str()), ("POST", "https://api.resend.com/emails"));
+    assert_eq!(sent.headers.get_str("authorization"), Some("Bearer re_secret_1"));
+    assert_eq!(sent.headers.get_str("content-type"), Some("application/json"));
+    assert_eq!(sent.headers.get_str("idempotency-key"), Some("sample-1"));
+    assert_eq!(sent.headers.get_str("user-agent"), Some("rattlevel_mail"));
+    let body = r#"{"from":"Shop <shop@example.com>","to":["Ada <ada@example.com>"],"subject":"Hello","text":"Hello Ada"}"#;
+    assert_eq!(body_of(&sent), body);
+}
+
+fn whole_payload() {
+    // The literal is the known answer of a stored option.
+    let topic = r#"{"name":"resend.topic","json":"{\"id\":\"t1\"}","brings_body":false}"#;
+    assert_eq!(stored(&ResendTopic::new("t1")), topic);
+    let files = vec![
+        Attachment::new("a.txt", b"a").with_type("text/plain"),
+        Attachment::new("logo.png", [0, 255]).inline("logo"),
+    ];
+    let sent = payload_of(&email(&[
+        ("from", r#""\"Shop, Berlin\" <shop@example.com>""#),
+        ("subject", "\"Gr\u{fc}\u{df}e \\\"an\\\" alle\""),
+        ("reply_to", r#"["help@example.com"]"#),
+        ("cc", r#"["bea@example.com"]"#),
+        ("bcc", r#"["Cy <cy@example.com>"]"#),
+        ("html", r#""<img src=\"cid:logo\">""#),
+        ("text", "\"\""),
+        ("attachments", &json_of(&files)),
+        ("headers", r#"[["X-Order","7"],["List-Unsubscribe","<https://example.com/u>"]]"#),
+        ("tags", r#"[["kind","order"]]"#),
+        ("options", &format!("[{}]", topic)),
+    ]));
+    let expected = [
+        r#"{"from":"\"Shop, Berlin\" <shop@example.com>","to":["Ada <ada@example.com>"],"cc":["bea@example.com"],"#,
+        r#""bcc":["Cy <cy@example.com>"],"reply_to":["help@example.com"],"#,
+        "\"subject\":\"Gr\u{fc}\u{df}e \\\"an\\\" alle\",",
+        r#""html":"<img src=\"cid:logo\">","text":"","#,
+        r#""headers":{"X-Order":"7","List-Unsubscribe":"<https://example.com/u>"},"#,
+        r#""attachments":[{"filename":"a.txt","content_type":"text/plain","content":"YQ=="},"#,
+        r#"{"filename":"logo.png","content_type":"image/png","content_id":"logo","content":"AP8="}],"#,
+        r#""tags":[{"name":"kind","value":"order"}],"topic_id":"t1"}"#,
+    ];
+    assert_eq!(sent, expected.concat());
+}
+
+/// A template takes the place of both bodies, and an empty subject leaves the one of the template.
+fn templates() {
+    let template = ResendTemplate::new("order-shipped").with_text("NAME", "Ada \"A\"").with_number("COUNT", -3);
+    let options = format!("[{}]", stored(&template));
+    let expected = r#"{"from":"Shop <shop@example.com>","to":["Ada <ada@example.com>"],"template":{"id":"order-shipped","variables":{"COUNT":-3,"NAME":"Ada \"A\""}}}"#;
+    assert_eq!(payload_of(&email(&[("options", &options), ("text", "null"), ("subject", "\"\"")])), expected);
+    let with_subject = payload_of(&email(&[("options", &options), ("text", "null")]));
+    assert!(with_subject.contains(r#""subject":"Hello","template""#), "{}", with_subject);
+}
+
+/// None of these reaches the provider.
+fn unsupported() {
+    let broken = r#"[{"name":"resend.topic","json":"[]","brings_body":false}]"#;
+    let cases = [
+        (vec![("to", "[]"), ("bcc", r#"["cy@example.com"]"#)], "Resend sends no mail without a recipient in `to`"),
+        (FOREIGN_BODY.to_vec(), "Resend reads no option other.template"),
+        (vec![("options", broken)], "the option resend.topic cannot be read"),
+    ];
+    for (changes, reason) in cases {
+        let error = unsent_error(resend, &email(&changes));
+        assert_eq!(error, SendError::Unsupported { reason: reason.to_string() });
+    }
+    // A key that no header can hold is no secret to tell, and no reason to try again.
+    let broken_key = |client: Client| Resend::new(client, Secret::new("re_secret\n".to_string()));
+    let error = unsent_error(broken_key, &email(&[]));
+    assert!(error.retry() == Retry::Never && !error.to_string().contains("secret"), "{}", error);
+}
+
+/// The status alone says that the mail was taken. An id that is no word is not given on.
+fn taken() {
+    let cases = [
+        (r#"{"id":"a-1_b.c"}"#.to_string(), Some("a-1_b.c")),
+        (r#"{"id":"ada@example.com"}"#.to_string(), None),
+        (format!(r#"{{"id":"{}"}}"#, "a".repeat(129)), None),
+        (r#"{"id":7}"#.to_string(), None),
+        ("<html>".to_string(), None),
+        (String::new(), None),
+        (format!(r#"{{"id":"a","more":"{}"}}"#, "a".repeat(70_000)), None),
+    ];
+    for (body, id) in cases {
+        let receipt = answered(resend, Reply::new(200).with_body(body.clone())).unwrap();
+        assert_eq!(receipt.id(), id, "{:.60}", body);
+    }
+    // The body breaks off, and the mail was taken all the same.
+    let broken = Reply::new(200).with_header("content-length", "100").with_body(r#"{"id":"a"}"#);
+    assert_eq!(answered(resend, broken).unwrap().id(), None);
+}
+
+fn refused() {
+    let cases = [
+        (400, "validation_error", Retry::Never),
+        (400, "invalid_idempotency_key", Retry::Never),
+        (401, "missing_api_key", Retry::Never),
+        (401, "restricted_api_key", Retry::Never),
+        (403, "validation_error", Retry::Never),
+        (409, "invalid_idempotent_request", Retry::Never),
+        (409, "concurrent_idempotent_requests", Retry::Later),
+        (422, "missing_required_field", Retry::Never),
+        (429, "rate_limit_exceeded", Retry::Later),
+        (429, "daily_quota_exceeded", Retry::Later),
+        (429, "monthly_quota_exceeded", Retry::Never),
+        (500, "application_error", Retry::Later),
+        (503, "service_unavailable", Retry::Later),
+    ];
+    for (status, name, retry) in cases {
+        let error = error_of(resend, fault(status, name));
+        assert_eq!(error, SendError::Refused { status, code: Some(name.to_string()), retry });
+    }
+    // Without a code that can be read, the status decides.
+    let nameless = |status: u16, body: &str| error_of(resend, Reply::new(status).with_body(body));
+    for body in ["", "<html>", r#"{"name":null}"#, r#"{"name":"to ada@example.com"}"#, r#"{"name":""}"#] {
+        assert_eq!(nameless(502, body), SendError::Refused { status: 502, code: None, retry: Retry::Later });
+        assert_eq!(nameless(404, body), SendError::Refused { status: 404, code: None, retry: Retry::Never });
+    }
+}
+
+/// The header `retry-after` counts where a retry makes sense, and up to a day.
+fn pauses() {
+    let retry = |status: u16, value: &str| {
+        error_of(resend, fault(status, "x").with_header("retry-after", value)).retry()
+    };
+    assert_eq!(retry(429, "2"), Retry::After(Duration::from_secs(2)));
+    assert_eq!(retry(503, "0"), Retry::After(Duration::ZERO));
+    let day = Retry::After(Duration::from_secs(86_400));
+    for value in ["86400", "86401", "99999999999999999999999999"] {
+        assert_eq!(retry(429, value), day);
+    }
+    for value in ["", "-1", "1.5", "+3", "soon", "Wed, 21 Oct 2026 07:28:00 GMT"] {
+        assert_eq!(retry(429, value), Retry::Later, "{:?}", value);
+    }
+    assert_eq!(retry(422, "2"), Retry::Never);
+}
+
+fn unanswered() {
+    let lost = error_of(resend, Reply::lost());
+    assert!(matches!(lost, SendError::Unanswered { .. }), "{}", lost);
+    let foreign = error_of(resend, Reply::new(200).with_header("content-length", "many"));
+    assert!(matches!(foreign, SendError::Unanswered { .. }), "{}", foreign);
+    // A redirect leads the request of a mail nowhere, and the page behind it took none, whatever it answers.
+    let away = error_of(resend, Reply::new(307).with_header("location", "http://example.com/"));
+    assert!(matches!(away, SendError::Unanswered { .. }), "{}", away);
+    for status in [301, 302, 303, 307, 308] {
+        let outcome = send_over(&moved(status, Reply::new(200)), resend, &email(&[]));
+        assert!(matches!(outcome, Err(SendError::Unanswered { .. })), "{}: {:?}", status, outcome);
+    }
+}
+
+/// No error holds the message of the provider, which names an address here, nor the key.
+fn hidden() {
+    for reply in [fault(403, "validation_error"), fault(429, "ada@example.com"), Reply::lost()] {
+        let error = error_of(resend, reply);
+        for text in [error.to_string(), format!("{:?}", error)] {
+            assert!(!text.contains("ada") && !text.contains("secret"), "{}", text);
+        }
+    }
+}
+
+fn options() {
+    let template = |id: &str| ResendTemplate::new(id).with_text("A", "secret").with_number("B", 2);
+    assert!(holds_laws(&template("a"), &template("a"), &template("b")));
+    assert_eq!(format!("{:?}", template("a")), "ResendTemplate { id: \"a\", .. }");
+    let text = json_of(&template("a"));
+    assert_eq!(json::from_str::<ResendTemplate>(&text).unwrap(), template("a"));
+    for wrong in ["1.5", "true", "null", "9223372036854775808"] {
+        assert!(json::from_str::<ResendTemplate>(&text.replace('2', wrong)).is_err(), "{}", wrong);
+    }
+    assert!(holds_laws(&ResendTopic::new("a"), &ResendTopic::new("a"), &ResendTopic::new("b")));
+}

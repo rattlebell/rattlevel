@@ -30,7 +30,7 @@ What an application can do without is a package of its own, which it adds:
 | ----------------------------------------------------------- | ------------------------------- |
 | `rattlevel_postgres`, `rattlevel_mysql`, `rattlevel_sqlite` | the driver of one database each |
 | `rattlevel_redis`                                           | Redis                           |
-| `rattlevel_mail`                                            | mail                            |
+| [`rattlevel_mail`](packages/rattlevel_mail/README.md)       | mail                            |
 | `rattlevel_view`                                            | views, Vite, Inertia            |
 | `rattlevel_broadcast`                                       | broadcasts                      |
 
