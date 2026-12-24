@@ -237,12 +237,12 @@ async fn show_errors(mut request: Request, next: Next) -> Result<Response> {
   key: a login page that follows a logout says so. Both need `https`.
 - `InertiaAppBuilder::server_rendering` has the component of a first visit rendered by the process that Inertia ships,
   such as `node dist/ssr/ssr.js`, at a URL of `http`. A process that is away, fails, or is later than the deadline
-  leaves a warning in the log and a page that the browser renders. The program declares the connections to it, as it does
-  its own sockets:
+  leaves a warning in the log and a page that the browser renders. The program declares what connects to it, over the
+  stream of its own sockets:
 
 ```rust
-beasync_sockets!(ClientStream);
-beasync_connector!(Connecting, ClientStream);
+sockets!(Listening, Stream);
+beasync_connector!(Connecting, Stream);
 
 let inertia = InertiaApp::builder(&views, AppRoot)
     .server_rendering(Connecting, "http://127.0.0.1:13714", Duration::from_millis(500))
