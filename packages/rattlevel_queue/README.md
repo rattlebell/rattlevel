@@ -1,9 +1,9 @@
 # @rattlebell/rattlevel_queue
 
-Work in the background for the web framework rattlevel: jobs that outlive the request that asked for them, the worker
-that runs them, and a schedule of what is to happen at set times. A job is a value that a store keeps until a worker
-hands it to a function of the application. The store is a trait: one over the database comes with the package, and so do
-one in memory for tests and one that runs each job at once.
+Work in the background for the web framework rattlevel: jobs that outlive the request that asked for them, alone, one
+after the other, or counted together, the worker that runs them, and a schedule of what is to happen at set times. A job
+is a value that a store keeps until a worker hands it to a function of the application. The store is a trait: one over
+the database comes with the package, and so do one in memory for tests and one that runs each job at once.
 
 Built without proofs so far: its functions are partial, so a `#[total]` caller cannot call them yet. Under 0.x a minor
 version may break the API.
@@ -172,6 +172,38 @@ database.transaction(|database| async move {
 **An event becomes a job** by `Listeners::new().on(queued(|event: &OrderPaid| SendInvoice { order: event.order }))`. The
 listener dispatches at once, also within a transaction it does not know of, so fire such an event by `after_commit`.
 
+## Chains and batches
+
+```rust
+// One after the other:
+let photo = Dispatch::of(FetchPhoto { id }).then(ResizePhoto { id }).then(TellOwner { id });
+queue.dispatch(photo.when_failed(TellSupport { id })).await?;
+
+// Side by side:
+let pages = (1..=20).map(|page| ImportPage { page });
+let batch = pages.fold(Batch::new("import guests"), Batch::add);
+let id = queue.dispatch_batch(batch.then(TellImported {}).when_failed(TellSupport {}).at_end(CleanUp {})).await?;
+let state = queue.batch(id).await?; // Some(BatchState { total: 20, open: 13, failed: 0, .. })
+```
+
+- **A chain** starts each job once the one before it is done. Where one fails for good, `when_failed` starts, and the
+  ones behind it do not. They still do once somebody runs the failed one again and it gets done.
+- **A batch** runs its jobs in no order, and counts them. `then` starts once all of them are done, `when_failed` with
+  the first one that fails, and `at_end` once none is open any more, whatever became of them. Each starts once, and
+  belongs to no batch.
+- **The first failure cancels a batch**, unless it has `allow_failures()`. With that, `then` waits until each failed job
+  was run again and is done.
+- **`queue.cancel_batch(id)`** lets no job of the batch begin any more, and those that wait leave the store. One that
+  runs goes on, so a long one looks at `queue.batch(id)` now and then.
+- **A job adds others to its batch** by `Attempt::batch()` and `queue.add_to_batch(id, jobs)`. The batch has not ended as
+  long as that job runs, but it may be cancelled, which is an `Err`. Where the job runs twice, it adds them twice,
+  unless each has a `unique_for` key.
+- **What follows starts in the same step as the end before it**, so none is lost and none starts twice. It gets nothing
+  of what came before: a job that has a result writes it where the next one finds it.
+- What follows a job, or a batch, has to fit into `max_payload` together. It cannot be unique, and nothing can follow
+  it.
+- **An ended batch stays** until `queue.prune_batches(before)` or `queue:prune-batches` deletes it.
+
 ## Queues and connections
 
 - **A queue is a name**, declared by `queue_names!`, so that a misspelled one does not compile. The `DefaultQueue` is
@@ -283,6 +315,7 @@ console are thin over these:
 | `queue:failed --limit 50` | shows the failed jobs with their errors |
 | `queue:retry ID…` or `--all` | runs them again |
 | `queue:forget ID…`, `--all`, or `--before 2026-12-23` | deletes them |
+| `queue:prune-batches --before 2026-12-23` | deletes the batches that ended before |
 
 Each takes `--connection`. No failed job goes by itself, so forget the old ones now and then: their payloads stand in
 the store as long as they do.
@@ -362,8 +395,8 @@ clock.move_by(Duration::from_secs(3600));
 assert_eq!(worker.run_until_empty().await?.done(), 1);
 ```
 
-- `MemoryQueue` keeps every rule of a store, and tells what was dispatched, by its type. After `refuse(error)` each
-  dispatch gives that error.
+- `MemoryQueue` keeps every rule of a store, and tells what was dispatched, by its type, also what followed another job
+  once it started. After `refuse(error)` each dispatch gives that error.
 - `Worker::run_until_empty` runs what is due, and what becomes due by that, and gives a `Worked` with the counts. Jobs
   that wait for a time are due once the `TestClock` was moved, on which the pauses between attempts go too. Deadlines and
   leases go by the clock of the machine.
@@ -429,9 +462,9 @@ neither a comparison nor a `Debug`. The `Debug` of `NewJob` and `ClaimedJob` sho
 
 ## The tables
 
-`jobs` holds a row for each job that waits, runs, or has failed, and `job_keys` one for each unique key, as the SHA-256
-of the job and its key. A job that is done is gone. Times are in UTC, so a developer can read when a job is due. It
-works on every dialect of `rattlevel_query`:
+`jobs` holds a row for each job that waits, runs, or has failed, with those that follow it, `job_keys` one for each
+unique key, as the SHA-256 of the job and its key, and `job_batches` one for each batch. A job that is done is gone.
+Times are in UTC, so a developer can read when a job is due. It works on every dialect of `rattlevel_query`:
 
 - On PostgreSQL, MySQL, and MariaDB a claim passes over the rows that another worker takes at that moment, by
   `skip locked`.
@@ -444,7 +477,8 @@ works on every dialect of `rattlevel_query`:
 ## Not here
 
 - No store over Redis: it comes with `rattlevel_redis`.
-- No chain, no batch, no middleware, and no workflows yet: they come next into this package.
+- No workflows yet: they come next into this package.
+- No chain within a chain, and no batch within a batch or a chain.
 - No list of the jobs that are done, no metrics, no command that shows how much waits, and no events of the queue.
 - No jitter in the pauses, and no job that puts off what was dispatched before it.
 - No order: a queue begins the jobs that are due first first, and runs several at a time.
