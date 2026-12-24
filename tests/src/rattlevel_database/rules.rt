@@ -7,7 +7,7 @@ use rattlebell__rattlevel_database::{ConnectionSettings, Database, DatabaseSetti
 use rattlebell__rattlevel_http::{
     input, Anyone, Client, InputErrors, InputFault, Method, Reply, Request, Result as HttpResult, Valid,
 };
-use rattlebell__rattlevel_query::{col, set, table, Dialect, Value};
+use rattlebell__rattlevel_query::{col, set, table, Dialect, Expr, Value};
 
 use crate::rattlevel_database::support::{changed, failed, on_bench, on_bench_with, Bench};
 use crate::support::{application, refuse, Output};
@@ -21,6 +21,9 @@ pub fn run() {
     rows_left_out_by_the_path();
     conditions();
     values_no_database_holds();
+    conditions_no_row_meets();
+    keys_no_database_holds();
+    lists_with_many_parameters();
     failures();
     the_writer_answers();
     a_lost_race();
@@ -198,6 +201,107 @@ fn values_no_database_holds() {
         bench.fake.reply(answers(&[false, true]));
         let reply = post(&client, "/", r#"{"aliases":["a","b\u0000","c"]}"#).await;
         assert_eq!(told(&reply), [format!("aliases[2]: {}", TAKEN)]);
+    });
+}
+
+rattlebell__rattlevel_query::table! {
+    struct Accounts("accounts") { id: u64, email: String, handle: String, team: i64 }
+}
+
+input! {
+    struct EditAccount by Anyone {
+        email: String = [] then [holds(unique(Accounts::email()).except_in_path(Accounts::id(), "id"))],
+    }
+}
+
+input! {
+    struct NewAccount by Anyone {
+        handle: Option<String>,
+        leader: Option<String>,
+        email: Option<String> = [] then [
+            holds(unique(Accounts::email()).except(Accounts::handle(), handle.value())),
+        ],
+        friend: Option<String> = [] then [
+            holds(exists(Accounts::email()).filter(has_handle(leader.value()))),
+        ],
+        rival: Option<String> = [] then [
+            holds(unique(Accounts::email()).filter(has_handle(leader.value()))),
+        ],
+    }
+}
+
+fn has_handle(handle: Option<&String>) -> Expr<bool> {
+    Accounts::handle().eq(handle.map_or("", String::as_str))
+}
+
+/// A key that the database cannot hold is that of no row, so it leaves out none, as one of the path that is no key.
+fn keys_no_database_holds() {
+    on_bench(Dialect::Sqlite, |bench| async move {
+        let client = bench
+            .client(|routes| {
+                routes.post("/accounts/{id}", |_: Valid<EditAccount>| async {});
+            })
+            .await;
+        // SQLite holds no integer beyond an `i64`.
+        for (id, due) in [("18446744073709551615", 1), ("7", 2)] {
+            bench.fake.reply(answers(&[true]));
+            let reply = post(&client, &format!("/accounts/{}", id), r#"{"email":"a"}"#).await;
+            assert_eq!(told(&reply), [format!("email: {}", TAKEN)]);
+            assert_eq!(bench.fake.texts().last().unwrap().matches('?').count(), due);
+        }
+    });
+    on_bench(Dialect::Postgres, |bench| async move {
+        let client = account_client(&bench).await;
+        bench.fake.reply(answers(&[true]));
+        let reply = post(&client, "/", r#"{"handle":"a\u0000","email":"a"}"#).await;
+        assert_eq!(told(&reply), [format!("email: {}", TAKEN)]);
+        assert!(bench.fake.texts()[0].contains("where \"accounts\".\"email\" = $1"), "{}", bench.fake.texts()[0]);
+    });
+}
+
+/// No row meets a condition with a value that the database cannot hold, and nobody has to ask for that.
+fn conditions_no_row_meets() {
+    on_bench(Dialect::Postgres, |bench| async move {
+        let client = account_client(&bench).await;
+        let reply = post(&client, "/", r#"{"leader":"a\u0000","friend":"a","rival":"a"}"#).await;
+        assert_eq!(told(&reply), [format!("friend: {}", UNKNOWN)]);
+        assert!(bench.fake.asked().is_empty());
+    });
+}
+
+async fn account_client(bench: &Bench) -> Client {
+    bench
+        .client(|routes| {
+            routes.post("/", |_: Valid<NewAccount>| async {});
+        })
+        .await
+}
+
+input! {
+    struct Invite by Anyone {
+        accounts: Vec<u64> = [] then [
+            holds(exists(Accounts::id()).filter(Accounts::team().is_in(0i64..100))),
+        ],
+    }
+}
+
+/// Each question has the parameters of the condition too, of which SQLite takes 32,766 in a statement.
+fn lists_with_many_parameters() {
+    on_bench(Dialect::Sqlite, |bench| async move {
+        let client = bench
+            .client(|routes| {
+                routes.post("/", |_: Valid<Invite>| async {});
+            })
+            .await;
+        let mut second = vec![true; 26];
+        second[25] = false;
+        bench.fake.reply(answers(&vec![true; 324]));
+        bench.fake.reply(answers(&second));
+        let items: Vec<String> = (0..350).map(|item| item.to_string()).collect();
+        let reply = post(&client, "/", &format!("{{\"accounts\":[{}]}}", items.join(","))).await;
+        assert_eq!(told(&reply), [format!("accounts[349]: {}", UNKNOWN)]);
+        let runs = bench.fake.asked().iter().filter(|asked| matches!(asked.call(), FakeCall::Run(_))).count();
+        assert_eq!((runs, bench.fake.texts().len()), (1, 2));
     });
 }
 
