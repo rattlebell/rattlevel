@@ -200,7 +200,9 @@ leaves a crate undecided, and so fails, at forms that `bell build` takes. `rattl
   take what these two give, as `check_service` of `rattlevel_app` does.
 - **A pointer to a generic function**, such as `read::<T>` kept in a struct, and a closure over the bounds of `T` in an
   `Arc`: "no proof can be generated yet for a pointer to a function that needs `T` or its bounds to last", or "for
-  passing on a bound that may be kept for longer than its type is known to live". Bound the type by `T: 'static`.
+  passing on a bound that may be kept for longer than its type is known to live". Bound the type by `T: 'static`. The
+  bound does not reach the future of an `async fn` of a trait, as in a pointer to a function that hands `T::wait` on:
+  let the trait give a `Boxed` of `rattlevel_http` there.
 - **A function that makes a trait object of what does IO** and has no mark itself, be it a type with an
   `#[unconfined]` method or a closure that calls one, such as a `Box<dyn FnOnce(&mut Request)>` that asks a database:
   "the function around this uses" it, "which may do any IO". Making the object counts as its IO, though nothing is
