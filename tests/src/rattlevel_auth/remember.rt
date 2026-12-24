@@ -1,0 +1,232 @@
+//! `Auth::remember`: the browser that comes back, two requests of it at once, and the cookie that somebody stole.
+
+use std::time::Duration;
+
+use super::shop::{enter, enter_to_stay, pages, Shop, ADA, BOB};
+use super::support::{changes_of, is_success, on_site, Browser};
+
+const SESSION: &str = "__Host-session";
+
+const REMEMBER: &str = "__Host-remember_customers";
+
+const DAY_SECS: u64 = 24 * 60 * 60;
+
+pub fn run() {
+    comes_back();
+    signs_out();
+    two_at_once();
+    uses_of_a_thief();
+    a_thief_comes_first();
+    ends();
+    dead_series();
+    malformed();
+    beside_another_user();
+    conflicts();
+}
+
+/// Whom the browser shows once its session is over.
+async fn come_back(browser: &Browser) -> String {
+    browser.drop_cookie(SESSION);
+    browser.read("/me").await
+}
+
+fn comes_back() {
+    let shop = Shop::new();
+    on_site(shop.application(pages), |site| async move {
+        let browser = site.browser();
+        let fields = [("mail", ADA), ("password", super::shop::PASSWORD), ("stay", "1")];
+        let reply = browser.post("/sign-in", &fields).await;
+        let change = changes_of(&reply).into_iter().find(|change| change.starts_with(REMEMBER)).unwrap();
+        assert!(change.ends_with("; Max-Age=2592000; Path=/; Secure; HttpOnly; SameSite=Lax"), "{}", change);
+
+        browser.read("/note/mine").await;
+        let mut cookies = vec![browser.cookie(REMEMBER).unwrap()];
+        // Nothing changes as long as the session stands.
+        assert_eq!(browser.read("/me").await, ADA);
+        assert_eq!(browser.cookie(REMEMBER).unwrap(), cookies[0]);
+        for _ in 0..3 {
+            assert_eq!(come_back(&browser).await, ADA);
+            assert_eq!(browser.read("/identity").await, "customers:7 Some(Session) false");
+            cookies.push(browser.cookie(REMEMBER).unwrap());
+        }
+        // It is a new session, and each use gave another token of the one series.
+        assert_eq!(browser.read("/note").await, "-");
+        let (series, mut tokens): (Vec<&str>, Vec<&str>) =
+            cookies.iter().map(|cookie| cookie.split_once('.').unwrap()).unzip();
+        tokens.sort();
+        tokens.dedup();
+        assert!(tokens.len() == 4 && series.iter().all(|it| *it == series[0]));
+        // The store holds neither.
+        assert_eq!(shop.spy.count_of("remember").await, 1);
+        let last = shop.spy.last();
+        assert!(!last.data().contains(tokens[0]) && !last.data().contains(series[0]));
+    });
+}
+
+fn signs_out() {
+    let shop = Shop::new();
+    on_site(shop.application(pages), |site| async move {
+        let browser = site.browser();
+        enter_to_stay(&browser, ADA).await;
+        let copy = browser.copy();
+        assert!(is_success(&browser.post("/sign-out", &[]).await));
+        assert!(browser.cookie(REMEMBER).is_none());
+        assert_eq!((come_back(&copy).await, shop.spy.count_of("remember").await), ("guest".to_string(), 0));
+    });
+}
+
+fn two_at_once() {
+    let shop = Shop::new();
+    on_site(shop.application(pages), |site| async move {
+        let browser = site.browser();
+        enter_to_stay(&browser, ADA).await;
+        let other = browser.copy();
+        assert_eq!((come_back(&browser).await, come_back(&other).await), (ADA.to_string(), ADA.to_string()));
+        // Whichever answer the browser reads last, it holds the token that is good.
+        assert_eq!(browser.cookie(REMEMBER), other.cookie(REMEMBER));
+        shop.spy.let_pass(Duration::from_secs(61)).await;
+        assert_eq!(come_back(&browser).await, ADA);
+        assert!(shop.warnings().is_empty(), "{}", shop.output.text());
+    });
+}
+
+/// Both holders of a cookie are guests, whoever used it first, and the log says so once.
+async fn show_theft(shop: &Shop, first: &Browser, second: &Browser) {
+    let (ada, stamp) = (ADA.to_string(), shop.customers.get(ADA).credentials.stamp().clone());
+    assert_eq!(come_back(first).await, ada);
+    shop.spy.let_pass(Duration::from_secs(61)).await;
+    assert_eq!((first.read("/me").await, come_back(second).await), (ada, "guest".to_string()));
+    assert_eq!((first.read("/me").await, come_back(first).await), ("guest".to_string(), "guest".to_string()));
+    assert_eq!(come_back(second).await, "guest");
+    assert!(shop.customers.get(ADA).credentials.stamp() != &stamp);
+    assert_eq!(shop.spy.count_of("remember").await, 0);
+    let warnings = shop.warnings();
+    assert_eq!(warnings.len(), 1, "{:?}", warnings);
+    assert!(warnings[0].contains("a remember token came back after its change"), "{}", warnings[0]);
+    assert!(warnings[0].contains("users=customers") && !warnings[0].contains(ADA), "{}", warnings[0]);
+}
+
+fn uses_of_a_thief() {
+    let shop = Shop::new();
+    on_site(shop.application(pages), |site| async move {
+        let (browser, bob) = (site.browser(), site.browser());
+        enter_to_stay(&browser, ADA).await;
+        enter(&bob, BOB).await;
+        let thief = site.browser();
+        thief.set_cookie(REMEMBER, &browser.cookie(REMEMBER).unwrap());
+        show_theft(&shop, &browser, &thief).await;
+        // Nobody else is signed out, and Ada signs in again.
+        assert_eq!(bob.read("/me").await, BOB);
+        enter_to_stay(&browser, ADA).await;
+        assert_eq!(come_back(&browser).await, ADA);
+    });
+}
+
+fn a_thief_comes_first() {
+    let shop = Shop::new();
+    on_site(shop.application(pages), |site| async move {
+        let browser = site.browser();
+        enter_to_stay(&browser, ADA).await;
+        let thief = site.browser();
+        thief.set_cookie(REMEMBER, &browser.cookie(REMEMBER).unwrap());
+        show_theft(&shop, &thief, &browser).await;
+    });
+}
+
+fn ends() {
+    let shop = Shop::new();
+    on_site(shop.application(pages), |site| async move {
+        let browser = site.browser();
+        enter_to_stay(&browser, ADA).await;
+        for _ in 0..2 {
+            // Each use begins the thirty days anew.
+            shop.spy.let_pass(Duration::from_secs(29 * DAY_SECS)).await;
+            assert_eq!(come_back(&browser).await, ADA);
+        }
+        shop.spy.let_pass(Duration::from_secs(30 * DAY_SECS)).await;
+        assert_eq!(come_back(&browser).await, "guest");
+        assert!(shop.warnings().is_empty(), "{}", shop.output.text());
+    });
+}
+
+fn dead_series() {
+    let shop = Shop::new();
+    on_site(shop.application(pages), |site| async move {
+        let (here, there) = (site.browser(), site.browser());
+        enter_to_stay(&here, ADA).await;
+        enter(&there, ADA).await;
+        assert!(is_success(&there.post("/sign-out-others", &[]).await));
+        assert_eq!((come_back(&here).await, shop.spy.count_of("remember").await), ("guest".to_string(), 0));
+
+        enter_to_stay(&here, BOB).await;
+        shop.customers.remove(BOB);
+        assert_eq!((come_back(&here).await, shop.spy.count_of("remember").await), ("guest".to_string(), 0));
+        assert!(shop.warnings().is_empty(), "{}", shop.output.text());
+    });
+}
+
+fn malformed() {
+    let shop = Shop::new();
+    on_site(shop.application(pages), |site| async move {
+        let browser = site.browser();
+        enter_to_stay(&browser, ADA).await;
+        let good = browser.cookie(REMEMBER).unwrap();
+        let (series, token) = good.split_once('.').unwrap();
+        let other = "A".repeat(43);
+        let texts = [
+            String::new(),
+            ".".to_string(),
+            series.to_string(),
+            format!("{}.", series),
+            format!("{}.{}.", series, token),
+            format!("{}.{}", other, token),
+            "\u{e9}.x".to_string(),
+            "a.".repeat(2_000),
+        ];
+        for text in &texts {
+            let visitor = site.browser();
+            visitor.set_cookie(REMEMBER, text);
+            let reply = visitor.get("/me").await;
+            assert_eq!((reply.text().unwrap(), changes_of(&reply).len()), ("guest", 0), "{}", text);
+        }
+        assert!(shop.warnings().is_empty(), "{}", shop.output.text());
+        // Whoever knows the series alone is taken for a thief, since nobody else has it.
+        let thief = site.browser();
+        thief.set_cookie(REMEMBER, &format!("{}.{}", series, other));
+        assert_eq!((thief.read("/me").await, shop.warnings().len()), ("guest".to_string(), 1));
+        assert_eq!(come_back(&browser).await, "guest");
+    });
+}
+
+fn beside_another_user() {
+    let shop = Shop::new();
+    on_site(shop.application(pages), |site| async move {
+        let (ada, bob) = (site.browser(), site.browser());
+        enter_to_stay(&ada, ADA).await;
+        enter(&bob, BOB).await;
+        // Whoever is signed in stays who it is.
+        bob.set_cookie(REMEMBER, &ada.cookie(REMEMBER).unwrap());
+        assert_eq!(bob.read("/me").await, BOB);
+        // As soon as Bob is nobody any more, the browser is the one that Ada is remembered by, under a new session.
+        let before = bob.cookie(SESSION);
+        shop.customers.remove(BOB);
+        assert_eq!((bob.read("/me").await, bob.read("/me").await), (ADA.to_string(), ADA.to_string()));
+        assert!(bob.cookie(SESSION) != before);
+        assert_eq!(shop.spy.count_of("session").await, 2);
+    });
+}
+
+fn conflicts() {
+    let shop = Shop::new();
+    on_site(shop.application(pages), |site| async move {
+        let browser = site.browser();
+        enter_to_stay(&browser, ADA).await;
+        shop.spy.conflict(3);
+        assert_eq!(come_back(&browser).await, ADA);
+        browser.drop_cookie(SESSION);
+        shop.spy.conflict(1_000);
+        assert_eq!(browser.get("/me").await.status().code(), 503);
+        shop.spy.conflict(0);
+        assert_eq!(come_back(&browser).await, ADA);
+    });
+}

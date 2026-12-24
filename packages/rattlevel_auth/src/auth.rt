@@ -1,0 +1,234 @@
+#![dialect(Rust)]
+
+//! What a handler does with the sign in of a browser: begin it, confirm it, and end it.
+
+use rattlebell__rattlevel_app::{Log, Service};
+use rattlebell__rattlevel_http::{Cookies, Error, Extract, Network, Redirect, Request, Result, RouteFacts, Status};
+
+use crate::clock::{now, UnixMillis};
+use crate::failure::SignInFailure;
+use crate::identity::Identity;
+use crate::limits::SignInLimits;
+use crate::passwords::{PasswordCheck, Passwords};
+use crate::records::{Owner, Records};
+use crate::remember::Remembering;
+use crate::session::Session;
+use crate::signed_session::{begin_session, confirm_session, find_session_user, take_intended, SessionUser};
+use crate::users::{check_users, owner_of, replace_hash, replace_stamp, Account, Stamp, Users};
+
+/// The sign in and the sign out of the users `U`, for the handlers behind `Sessions`.
+///
+/// ```
+/// async fn sign_in(auth: Auth<Customers>, Form(form): Form<SignInForm>) -> Result<Redirect> {
+///     auth.attempt(&form.mail, &form.password).await?;
+///     if form.stay {
+///         auth.remember().await?;
+///     }
+///     auth.intended_or("/orders")
+/// }
+///
+/// async fn sign_out(auth: Auth<Customers>) -> Result<Redirect> {
+///     auth.sign_out().await?;
+///     Ok(Redirect::to("/")?)
+/// }
+/// ```
+///
+/// It is an extractor, and needs the services `U`, `Records`, `Passwords`, and `SignInLimits`. Each sign in, sign out,
+/// and confirmation gives the session a new id. What it does shows in `SignedIn` and `Identity` from the next request
+/// on.
+pub struct Auth<U: Users> {
+    users: U,
+    passwords: Passwords,
+    limits: SignInLimits,
+    session: Session,
+    remembering: Remembering,
+    /// Those of the request.
+    cookies: Cookies,
+    client: Network,
+    log: Log,
+}
+
+impl<U: Users> Auth<U> {
+    /// Signs in the user of the name and the password, and gives it.
+    ///
+    /// A name that nobody has takes the time of a wrong password and fails alike. The tries are bounded, see
+    /// `SignInLimits`. Where the hash of the password has older parameters, it is made anew.
+    #[unconfined]
+    pub async fn attempt(&self, name: &str, password: &str) -> Result<U::User, SignInFailure> {
+        let counted = self.limits.count(&[U::NAME, " ", name].concat(), self.client, now()?)?;
+        let user = self.users.find_by_name(name).await?;
+        let Some(user) = self.check_password(user, password).await? else {
+            return Err(SignInFailure::Refused);
+        };
+        self.limits.forgive(counted);
+        self.sign_in(&user).await?;
+        Ok(user)
+    }
+
+    /// Signs in the user, however the application knows who it is: after a registration, or by a passkey, or by
+    /// another site. The values of the guest stay, and those of another user go.
+    #[unconfined]
+    pub async fn sign_in(&self, user: &U::User) -> Result<()> {
+        let now = now()?;
+        begin_session(&self.session, owner_of::<U>(user)?, user.credentials().stamp().clone(), Some(now))?;
+        self.forget_browser(now).await
+    }
+
+    /// Lets this browser stay signed in after its session has ended, until 30 days pass without a request.
+    ///
+    /// Its cookie changes at each use. Where one comes back that was changed more than a minute ago, two hold it, so
+    /// the user is signed out everywhere, and the log warns.
+    #[unconfined]
+    pub async fn remember(&self) -> Result<()> {
+        let SessionUser { user, stamp, .. } = self.require_user().await?;
+        self.remember_as(owner_of::<U>(&user)?, stamp, now()?).await
+    }
+
+    /// Signs this browser out. The whole session ends.
+    #[unconfined]
+    pub async fn sign_out(&self) -> Result<()> {
+        self.session.end()?;
+        self.forget_browser(now()?).await
+    }
+
+    /// Signs the user out in every other browser. This one stays, and is remembered where it was.
+    #[unconfined]
+    pub async fn sign_out_others(&self) -> Result<()> {
+        self.restamp(None).await
+    }
+
+    /// Gives the user another password, which signs out every other browser and ends each token for a new password. It
+    /// does not ask for the old one: let the route ask by `Authorize::confirmed_or_to`.
+    #[unconfined]
+    pub async fn change_password(&self, password: &str) -> Result<()> {
+        // First, so that a password that is refused changes nothing.
+        let password_hash = self.passwords.hash(password).await?;
+        self.restamp(Some(password_hash)).await
+    }
+
+    /// Lets the user who is signed in prove by the password who they are, before something that matters. The tries are
+    /// bounded as those of a sign in are.
+    #[unconfined]
+    pub async fn confirm_password(&self, password: &str) -> Result<(), SignInFailure> {
+        let SessionUser { user, stamp, .. } = self.require_user().await?;
+        let counted = self.limits.count(owner_of::<U>(&user)?.as_str(), self.client, now()?)?;
+        if self.check_password(Some(user), password).await?.is_none() {
+            return Err(SignInFailure::Refused);
+        }
+        self.limits.forgive(counted);
+        Ok(confirm_session(&self.session, stamp, now()?)?)
+    }
+
+    /// Says that the user who is signed in has just proven in another way who they are, such as by a passkey.
+    #[unconfined]
+    pub async fn confirm(&self) -> Result<()> {
+        let SessionUser { stamp, .. } = self.require_user().await?;
+        confirm_session(&self.session, stamp, now()?)
+    }
+
+    /// The way to the page that a guest asked for before `Authorize::signed_in_or_to` sent them away, once, or to
+    /// `path` where there is none.
+    #[unconfined]
+    pub fn intended_or(&self, path: &str) -> Result<Redirect> {
+        match take_intended(&self.session)? {
+            Some(redirect) => Ok(redirect),
+            None => Ok(Redirect::to(path)?),
+        }
+    }
+
+    /// The user where the password is the right one. Without a user, or without a hash, it takes the same time.
+    #[unconfined]
+    async fn check_password(&self, user: Option<U::User>, password: &str) -> Result<Option<U::User>> {
+        let password_hash = user.as_ref().and_then(|user| Some(user.credentials().password_hash()?.to_string()));
+        let (Some(user), Some(password_hash)) = (user, password_hash) else {
+            self.passwords.verify_unknown(password).await?;
+            return Ok(None);
+        };
+        match self.passwords.verify(password, &password_hash).await? {
+            PasswordCheck::Wrong => return Ok(None),
+            PasswordCheck::Right => {}
+            PasswordCheck::Outdated => {
+                // The password is the right one, so a failure here refuses nobody.
+                if let Err(error) = self.hash_anew(&user, password).await {
+                    let reason = error.detail().unwrap_or(error.message());
+                    self.log.with("error", reason).warn("a hash of a password with older parameters stays as it is");
+                }
+            }
+        }
+        Ok(Some(user))
+    }
+
+    #[unconfined]
+    async fn hash_anew(&self, user: &U::User, password: &str) -> Result<()> {
+        let password_hash = self.passwords.hash(password).await?;
+        replace_hash(&self.users, user, password_hash).await
+    }
+
+    /// The user of this session.
+    #[unconfined]
+    async fn require_user(&self) -> Result<SessionUser<U>> {
+        find_session_user(&self.users, &self.session).await?.ok_or_else(|| Identity::guest(false).refuse_guest())
+    }
+
+    /// Gives the user a new stamp, by which every other browser is signed out, and lets this one go on under it.
+    #[unconfined]
+    async fn restamp(&self, password_hash: Option<String>) -> Result<()> {
+        let SessionUser { user, stamp, proven_at } = self.require_user().await?;
+        let (owner, now) = (owner_of::<U>(&user)?, now()?);
+        let remembered = self.remembering.find(&self.cookies, now).await?;
+        let is_remembered = remembered.is_some_and(|remembered| remembered.owner() == Some(&owner));
+        let Some(stamp) = replace_stamp(&self.users, &user.id(), &stamp, password_hash).await? else {
+            return Err(Error::new(Status::CONFLICT, "The account changed at the same time. Sign in again."));
+        };
+        begin_session(&self.session, owner.clone(), stamp.clone(), proven_at)?;
+        if is_remembered {
+            self.remember_as(owner, stamp, now).await?;
+        }
+        Ok(())
+    }
+
+    #[unconfined]
+    async fn remember_as(&self, owner: Owner, stamp: Stamp, now: UnixMillis) -> Result<()> {
+        self.forget_browser(now).await?;
+        let cookie = self.remembering.begin(owner, stamp, now).await?;
+        Ok(self.session.set_cookie(cookie)?)
+    }
+
+    /// Ends what this browser is remembered by. The cookie goes first, so that it goes also where the store fails.
+    #[unconfined]
+    async fn forget_browser(&self, now: UnixMillis) -> Result<()> {
+        let Some(removal) = self.remembering.removal(&self.cookies)? else {
+            return Ok(());
+        };
+        self.session.set_cookie(removal)?;
+        match self.remembering.find(&self.cookies, now).await? {
+            Some(remembered) => remembered.remove(now).await,
+            None => Ok(()),
+        }
+    }
+}
+
+impl<U: Users> Extract for Auth<U> {
+    #[unconfined]
+    fn check(facts: &mut RouteFacts<'_>) -> Result<(), String> {
+        Session::check(facts)?;
+        check_users::<U>(facts)?;
+        <Service<Records>>::check(facts)?;
+        <Service<Passwords>>::check(facts)?;
+        <Service<SignInLimits>>::check(facts)
+    }
+
+    #[unconfined]
+    async fn extract(request: &mut Request) -> Result<Auth<U>> {
+        let session = Session::extract(request).await?;
+        let Service(users) = <Service<U>>::extract(request).await?;
+        let Service(records) = <Service<Records>>::extract(request).await?;
+        let Service(passwords) = <Service<Passwords>>::extract(request).await?;
+        let Service(limits) = <Service<SignInLimits>>::extract(request).await?;
+        let remembering = Remembering::of::<U>(records, session.cookie_policy()?)?;
+        let cookies = Cookies::extract(request).await?;
+        let log = Log::extract(request).await?;
+        let client = Network::of_client(request.client_ip());
+        Ok(Auth { users, passwords, limits, session, remembering, cookies, client, log })
+    }
+}

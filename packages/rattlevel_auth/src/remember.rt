@@ -1,0 +1,176 @@
+#![dialect(Rust)]
+
+//! The cookie by which a browser stays signed in after its session has ended.
+//!
+//! It holds the secret of a series, which stays, and a token, which changes at each use. Two holders of one cookie
+//! cannot both use it: the second one comes with a token that was changed already, which shows the theft.
+
+use std::time::Duration;
+
+use rattlebell__cookie::SetCookie;
+use rattlebell__rattlevel_http::{Cookies, Result};
+use rattlebell__serialize::{Deserialize, Serialize};
+
+use crate::busy::{busy, MAX_TRIES};
+use crate::clock::UnixMillis;
+use crate::cookies::CookiePolicy;
+use crate::records::ledger::{Held, Ledger};
+use crate::records::{Owner, Records};
+use crate::secret::SecretBytes;
+use crate::users::{Stamp, Users};
+
+/// The kind of the records of the series.
+const KIND: &str = "remember";
+
+/// How long a browser is remembered after its last use of the cookie.
+const LIFETIME_SECONDS: u64 = 30 * 24 * 60 * 60;
+
+/// How long the token from before a change is good, for the other requests that a browser sent at the same time.
+const GRACE_SECONDS: u64 = 60;
+
+/// The remembered browsers of one kind of users.
+pub(crate) struct Remembering {
+    ledger: Ledger<Series>,
+    /// The name of the cookie, without the prefix that its policy sets before it.
+    cookie: String,
+    policy: CookiePolicy,
+}
+
+/// What a record holds of a series, beside its secret and its owner.
+#[derive(Clone, Serialize, Deserialize)]
+struct Series {
+    /// The digest of the token that is good now.
+    token: String,
+    /// The one under which that token follows the one before it, so that only whoever has the latter finds it again.
+    salt: SecretBytes,
+    changed_at: UnixMillis,
+    /// The one of the user when the series began.
+    stamp: Stamp,
+}
+
+/// The series that the cookie of a request names.
+pub(crate) struct Remembered {
+    held: Held<Series>,
+    secret: SecretBytes,
+    token: SecretBytes,
+}
+
+/// What came of the use of a cookie.
+pub(crate) enum Turn {
+    /// It was good, and this one takes its place.
+    Next(SetCookie),
+    /// Its token was changed before, by somebody else.
+    Stolen,
+    /// The series ended in the meantime.
+    Gone,
+}
+
+/// What a token is to its series.
+enum Judged {
+    Current,
+    /// It was the one until a moment ago, and this one follows it.
+    JustChanged(SecretBytes),
+    Stolen,
+}
+
+impl Remembering {
+    /// Those of the users `U`, whose cookies go by the policy.
+    pub(crate) fn of<U: Users>(records: Records, policy: CookiePolicy) -> Result<Remembering> {
+        let cookie = ["remember_", U::NAME].concat();
+        Ok(Remembering { ledger: Ledger::new(records, KIND.parse()?), cookie, policy })
+    }
+
+    /// Begins a series for the owner, and gives its cookie.
+    #[unconfined]
+    pub(crate) async fn begin(&self, owner: Owner, stamp: Stamp, now: UnixMillis) -> Result<SetCookie> {
+        let (secret, token) = (SecretBytes::draw()?, SecretBytes::draw()?);
+        let series = Series { token: token.digest(), salt: SecretBytes::draw()?, changed_at: now, stamp };
+        self.ledger.insert(&secret, Some(owner), series, end_after(now)).await?;
+        self.write(&secret, &token)
+    }
+
+    /// The series that the request names, where it still stands.
+    #[unconfined]
+    pub(crate) async fn find(&self, cookies: &Cookies, now: UnixMillis) -> Result<Option<Remembered>> {
+        let text = cookies.get(&self.policy.full_name(&self.cookie));
+        let secrets = text.and_then(|text| {
+            let (secret, token) = text.split_once('.')?;
+            Some((SecretBytes::parse(secret)?, SecretBytes::parse(token)?))
+        });
+        let Some((secret, token)) = secrets else {
+            return Ok(None);
+        };
+        let held = self.ledger.find(&secret, now).await?;
+        Ok(held.map(|held| Remembered { held, secret, token }))
+    }
+
+    /// Changes the token of the series, for the browser that came with it.
+    #[unconfined]
+    pub(crate) async fn take_turn(&self, remembered: Remembered, now: UnixMillis) -> Result<Turn> {
+        let Remembered { mut held, secret, token } = remembered;
+        for _ in 0..MAX_TRIES {
+            match judge(held.data(), &token, now) {
+                Judged::JustChanged(next) => return Ok(Turn::Next(self.write(&secret, &next)?)),
+                Judged::Stolen => return Ok(Turn::Stolen),
+                Judged::Current => {}
+            }
+            let salt = SecretBytes::draw()?;
+            let next = token.follow(&salt);
+            let series = Series { token: next.digest(), salt, changed_at: now, stamp: held.data().stamp.clone() };
+            if held.replace(series, end_after(now)).await? {
+                return Ok(Turn::Next(self.write(&secret, &next)?));
+            }
+            match held.find_again(now).await? {
+                Some(newer) => held = newer,
+                None => return Ok(Turn::Gone),
+            }
+        }
+        Err(busy("other requests changed a remember token each time this one tried"))
+    }
+
+    /// The change that takes the cookie away, where the request brought one.
+    pub(crate) fn removal(&self, cookies: &Cookies) -> Result<Option<SetCookie>> {
+        if cookies.get(&self.policy.full_name(&self.cookie)).is_none() {
+            return Ok(None);
+        }
+        Ok(Some(self.policy.remove(&self.cookie)?))
+    }
+
+    fn write(&self, secret: &SecretBytes, token: &SecretBytes) -> Result<SetCookie> {
+        let text = [secret.to_text(), token.to_text()].join(".");
+        Ok(self.policy.set(&self.cookie, &text, LIFETIME_SECONDS)?)
+    }
+}
+
+impl Remembered {
+    /// Who is remembered.
+    pub(crate) fn owner(&self) -> Option<&Owner> {
+        self.held.owner()
+    }
+
+    /// The stamp that the user has as long as the series is good.
+    pub(crate) fn stamp(&self) -> &Stamp {
+        &self.held.data().stamp
+    }
+
+    /// Ends the series.
+    #[unconfined]
+    pub(crate) async fn remove(self, now: UnixMillis) -> Result<()> {
+        self.held.remove_newest(now).await
+    }
+}
+
+fn judge(series: &Series, token: &SecretBytes, now: UnixMillis) -> Judged {
+    if token.digest() == series.token {
+        return Judged::Current;
+    }
+    let next = token.follow(&series.salt);
+    if next.digest() == series.token && now < series.changed_at.after(Duration::from_secs(GRACE_SECONDS)) {
+        return Judged::JustChanged(next);
+    }
+    Judged::Stolen
+}
+
+fn end_after(now: UnixMillis) -> UnixMillis {
+    now.after(Duration::from_secs(LIFETIME_SECONDS))
+}

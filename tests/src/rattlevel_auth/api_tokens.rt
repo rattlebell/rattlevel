@@ -1,0 +1,190 @@
+//! `ApiTokens`: what a program may do with one, whose it is, and how it ends.
+
+use std::time::Duration;
+
+use rattlebell__rattlevel_app::Services;
+use rattlebell__rattlevel_auth::{Abilities, ApiToken, ApiTokens, Authorize, Guard, Sessions, SignedIn};
+use rattlebell__rattlevel_http::{Method, Path, Reply, Request, Result, Routes};
+
+use super::shop::{enter, show_orders, sign_in_pages, Customer, Customers, Shop, ADA, BOB, PASSWORD};
+use super::support::{is_success, on_site, Browser};
+use crate::lawful::holds_laws;
+use crate::support::{application, refuse, Output};
+
+const HOUR: Duration = Duration::from_secs(3_600);
+
+pub fn run() {
+    opens_the_api();
+    abilities();
+    lists_and_ends();
+    belongs_to_one();
+    survives_a_new_password();
+    keeps_no_secret();
+    faults_at_the_start();
+    laws();
+}
+
+/// Makes a token that may do what the path says, for whoever is signed in.
+async fn make_token(
+    SignedIn(customer): SignedIn<Customers>,
+    tokens: ApiTokens<Customers>,
+    Path(ability): Path<String>,
+) -> Result<String> {
+    Ok(tokens.create(&customer, "bookkeeping", Abilities::of(&[&ability]), HOUR).await?.text().to_string())
+}
+
+fn token_pages(routes: &mut Routes) {
+    routes.group(|routes| {
+        routes.middleware(Sessions::in_records()).middleware(<Guard<Customers>>::by_session());
+        sign_in_pages(routes);
+        routes.post("/tokens/{ability}", make_token);
+    });
+    routes.group(|routes| {
+        routes.middleware(<Guard<Customers>>::by_token()).middleware(Authorize::able_to("orders:read"));
+        routes.get("/api/orders", show_orders);
+    });
+}
+
+/// The reply of the API to the token.
+async fn ask(browser: &Browser, token: &str) -> Reply {
+    let authorization = format!("Bearer {}", token);
+    browser.send(Request::builder(Method::Get, "/api/orders").header("authorization", authorization)).await
+}
+
+/// The tokens of the shop, and the customer.
+fn tokens_of(shop: &Shop, mail: &str) -> (ApiTokens<Customers>, Customer) {
+    (ApiTokens::new(shop.records()).unwrap(), shop.customers.get(mail))
+}
+
+fn opens_the_api() {
+    let shop = Shop::new();
+    on_site(shop.application(token_pages), |site| async move {
+        let (browser, program) = (site.browser(), site.browser());
+        assert_eq!(browser.post("/tokens/orders:read", &[]).await.status().code(), 401);
+        enter(&browser, ADA).await;
+        let reply = browser.post("/tokens/orders:read", &[]).await;
+        let token = reply.text().unwrap();
+        assert_eq!(token.len(), 43);
+        assert_eq!(ask(&program, token).await.text().unwrap(), "orders of ada@example.com");
+        // It is no session, and brings none.
+        assert!(program.cookie("__Host-session").is_none());
+        assert_eq!(program.get("/api/orders").await.status().code(), 401);
+    });
+}
+
+fn abilities() {
+    let shop = Shop::new();
+    on_site(shop.application(token_pages), |site| async move {
+        let program = site.browser();
+        let (tokens, ada) = tokens_of(&shop, ADA);
+        let all = tokens.create(&ada, "all", Abilities::all(), HOUR).await.unwrap();
+        assert!(is_success(&ask(&program, all.text()).await));
+        for abilities in [Abilities::of(&[]), Abilities::of(&["orders:write", "orders"])] {
+            let token = tokens.create(&ada, "less", abilities, HOUR).await.unwrap();
+            let reply = ask(&program, token.text()).await;
+            assert_eq!(reply.status().code(), 403);
+            assert_eq!(reply.headers().text("www-authenticate"), Some("Bearer error=\"insufficient_scope\""));
+        }
+    });
+}
+
+fn lists_and_ends() {
+    let shop = Shop::new();
+    on_site(shop.application(token_pages), |site| async move {
+        let program = site.browser();
+        let (tokens, ada) = tokens_of(&shop, ADA);
+        assert!(tokens.list(&ada).await.unwrap().is_empty());
+        let mut made = Vec::new();
+        for (name, lifetime) in [("first", HOUR), ("second", HOUR * 2), ("third", HOUR * 3)] {
+            made.push(tokens.create(&ada, name, Abilities::of(&["orders:read"]), lifetime).await.unwrap());
+            // So that the next one is a moment younger, whatever its id is.
+            shop.spy.let_pass(Duration::from_millis(10)).await;
+        }
+        let list = tokens.list(&ada).await.unwrap();
+        let names: Vec<&str> = list.iter().map(|token| token.name()).collect();
+        assert_eq!(names, ["first", "second", "third"]);
+        assert_eq!(list[1].id(), made[1].token().id());
+        assert!(list[1].abilities().holds("orders:read") && !list[1].abilities().holds("orders:write"));
+        assert_eq!(list[1].ends_at().as_u64() - list[1].made_at().as_u64(), 7_200_000);
+
+        // One goes by its time, one by its id, and the last one with all of them.
+        shop.spy.let_pass(HOUR).await;
+        assert_eq!(tokens.list(&ada).await.unwrap().len(), 2);
+        assert_eq!(ask(&program, made[0].text()).await.status().code(), 401);
+        assert!(!tokens.revoke(&ada, made[0].token().id()).await.unwrap());
+        assert!(tokens.revoke(&ada, made[1].token().id()).await.unwrap());
+        assert!(!tokens.revoke(&ada, made[1].token().id()).await.unwrap());
+        assert_eq!(ask(&program, made[1].text()).await.status().code(), 401);
+        assert!(is_success(&ask(&program, made[2].text()).await));
+        tokens.revoke_all(&ada).await.unwrap();
+        assert_eq!(ask(&program, made[2].text()).await.status().code(), 401);
+        assert!(tokens.list(&ada).await.unwrap().is_empty());
+    });
+}
+
+fn belongs_to_one() {
+    let shop = Shop::new();
+    on_site(shop.application(token_pages), |site| async move {
+        let program = site.browser();
+        let ((tokens, ada), (_, bob)) = (tokens_of(&shop, ADA), tokens_of(&shop, BOB));
+        let made = tokens.create(&ada, "hers", Abilities::all(), HOUR).await.unwrap();
+        assert!(tokens.list(&bob).await.unwrap().is_empty());
+        assert!(!tokens.revoke(&bob, made.token().id()).await.unwrap());
+        tokens.revoke_all(&bob).await.unwrap();
+        assert_eq!(ask(&program, made.text()).await.text().unwrap(), "orders of ada@example.com");
+    });
+}
+
+fn survives_a_new_password() {
+    let shop = Shop::new();
+    on_site(shop.application(token_pages), |site| async move {
+        let (browser, program) = (site.browser(), site.browser());
+        let (tokens, ada) = tokens_of(&shop, ADA);
+        let made = tokens.create(&ada, "bookkeeping", Abilities::all(), HOUR).await.unwrap();
+        enter(&browser, ADA).await;
+        assert!(is_success(&browser.post("/password", &[("password", PASSWORD)]).await));
+        assert!(is_success(&browser.post("/sign-out", &[]).await));
+        assert!(is_success(&ask(&program, made.text()).await));
+    });
+}
+
+fn keeps_no_secret() {
+    let shop = Shop::new();
+    on_site(shop.application(token_pages), |site| async move {
+        let (tokens, ada) = tokens_of(&shop, ADA);
+        let made = tokens.create(&ada, "bookkeeping", Abilities::all(), HOUR).await.unwrap();
+        let record = shop.spy.last();
+        assert!(!record.data().contains(made.text()) && !record.id().to_string().contains(made.text()));
+        // The id in the list opens nothing.
+        let id = made.token().id().to_string();
+        assert_eq!(ask(&site.browser(), &id).await.status().code(), 401);
+    });
+}
+
+async fn use_tokens(_tokens: ApiTokens<Customers>) {}
+
+fn faults_at_the_start() {
+    let define = |routes: &mut Routes| {
+        routes.get("/", use_tokens);
+    };
+    let fault = refuse(application(&Output::new(), define).services(Services::new())).to_string();
+    assert!(fault.contains("Records"), "{}", fault);
+    let define = |routes: &mut Routes| {
+        routes.middleware(Authorize::able_to("orders:read"));
+        routes.get("/", || async {});
+    };
+    let fault = refuse(application(&Output::new(), define)).to_string();
+    assert!(fault.contains("no `Guard` before it says who sends the request"), "{}", fault);
+}
+
+fn laws() {
+    let shop = Shop::new();
+    on_site(shop.application(token_pages), |_site| async move {
+        let (tokens, ada) = tokens_of(&shop, ADA);
+        tokens.create(&ada, "first", Abilities::all(), HOUR).await.unwrap();
+        shop.spy.let_pass(Duration::from_secs(1)).await;
+        tokens.create(&ada, "second", Abilities::all(), HOUR).await.unwrap();
+        let (list, again): (Vec<ApiToken>, _) = (tokens.list(&ada).await.unwrap(), tokens.list(&ada).await.unwrap());
+        assert!(holds_laws(&list[0], &again[0], &list[1]));
+    });
+}
