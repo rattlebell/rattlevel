@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 
-import { assertRemovedWhenEnded, withServerCheck } from './test-servers.mjs';
+import { testServers, withServerCheck } from './test-servers.mjs';
 
 // Tells which server it was given, and fails on the one that FAILING_CONTAINER names.
 const runProgram = `#!/usr/bin/env bash
@@ -43,20 +43,6 @@ describe('check-redis.sh', () =>
     });
   });
 
-  it('takes the containers it is given, and leaves them', async () =>
-  {
-    const check = buildCheck({ CI: 'true', CONTAINERS: 'valkey.valkey-7.2 redis-8' });
-
-    await withServerCheck(check, async ({ waitForExit, readCommands }) =>
-    {
-      const { status, stderr } = await waitForExit();
-
-      assert.deepEqual({ status, stderr }, { status: 0, stderr: '' });
-      assert.deepEqual(readCommands('program'), ['program valkey.valkey-7.2', 'program redis-8']);
-      assert.deepEqual(readCommands('run', 'rm'), []);
-    });
-  });
-
   it('names the server whose tests fail, and still tests the others', async () =>
   {
     await withServerCheck(buildCheck({ FAILING_CONTAINER: 'redis-6.2' }), async ({ waitForExit }) =>
@@ -69,35 +55,12 @@ describe('check-redis.sh', () =>
     });
   });
 
-  const refusedCases = [
-    { name: 'in CI without a container', environment: { CI: 'true', CONTAINERS: '' }, text: /CONTAINERS is empty/u },
-    {
-      name: 'on a container of a database',
-      environment: { CONTAINERS: 'mysql-9' },
-      text: /mysql:9: no server of rattlevel_redis/u,
-    },
-  ];
-
-  for (const testCase of refusedCases)
-  {
-    it(`fails ${testCase.name}`, async () =>
-    {
-      await withServerCheck(buildCheck(testCase.environment), async ({ waitForExit }) =>
-      {
-        const { status, stderr } = await waitForExit();
-
-        assert.match(stderr, testCase.text);
-        assert.notEqual(status, 0);
-      });
-    });
-  }
-
-  it('removes its containers when it is ended before a server answers', async () =>
-  {
-    await assertRemovedWhenEnded(
-      buildCheck({ IS_SERVER_SILENT: 'true' }),
-      ['inspect redis-6.2'],
-      ['rm redis-6.2', 'rm valkey.valkey-9'],
-    );
+  testServers(buildCheck, {
+    givenContainers: 'valkey.valkey-7.2 redis-8',
+    passedOutput: /^valkey\/valkey:7\.2: every test passed\nredis:8: every test passed\n/u,
+    foreignContainer: 'mysql-9',
+    foreignRefusal: /mysql:9: no server of rattlevel_redis/u,
+    commandsBeforeEnd: ['inspect redis-6.2'],
+    removed: ['rm redis-6.2', 'rm valkey.valkey-9'],
   });
 });

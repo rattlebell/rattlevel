@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 
-import { assertRemovedWhenEnded, withServerCheck } from './test-servers.mjs';
+import { assertRemovedWhenEnded, testServers, withServerCheck } from './test-servers.mjs';
 
 // A sqlite3 that reads the .sqliterc of whoever runs it, unless it is told another file.
 const sqlite = `#!/usr/bin/env bash
@@ -53,64 +53,21 @@ describe('check-databases.sh', () =>
     });
   });
 
-  it('takes the containers it is given, and leaves them', async () =>
+  it('removes its containers when it is ended while a container starts', async () =>
   {
-    const check = buildCheck({ CI: 'true', CONTAINERS: 'mariadb-11.8' });
-
-    await withServerCheck(check, async ({ waitForExit, readCommands }) =>
-    {
-      const { status, stdout, stderr } = await waitForExit();
-
-      assert.deepEqual({ status, stderr }, { status: 0, stderr: '' });
-      assert.match(stdout, /^mariadb:11\.8 after set /mu);
-      assert.deepEqual(readCommands('run', 'rm'), []);
-    });
+    await assertRemovedWhenEnded(
+      buildCheck({ START_SECONDS: '0.5' }),
+      ['run postgis/postgis:18-3.6'],
+      ['rm postgis.postgis-18-3.6'],
+    );
   });
 
-  const refusedCases = [
-    { name: 'in CI without a container', environment: { CI: 'true', CONTAINERS: '' }, text: /CONTAINERS is empty/u },
-    {
-      name: 'on a container of another database',
-      environment: { CONTAINERS: 'redis-8' },
-      text: /redis:8: no database of rattlevel_query/u,
-    },
-  ];
-
-  for (const testCase of refusedCases)
-  {
-    it(`fails ${testCase.name}`, async () =>
-    {
-      await withServerCheck(buildCheck(testCase.environment), async ({ waitForExit }) =>
-      {
-        const { status, stderr } = await waitForExit();
-
-        assert.match(stderr, testCase.text);
-        assert.notEqual(status, 0);
-      });
-    });
-  }
-
-  // Each case ends the script once docker ran these commands, and names the containers that have to go.
-  const endedCases = [
-    {
-      name: 'while a container starts',
-      environment: { START_SECONDS: '0.5' },
-      commands: ['run postgis/postgis:18-3.6'],
-      removed: ['rm postgis.postgis-18-3.6'],
-    },
-    {
-      name: 'before the servers answer',
-      environment: { IS_SERVER_SILENT: 'true' },
-      commands: ['inspect postgis.postgis-18-3.6', 'inspect mysql-9'],
-      removed: ['rm mysql-9', 'rm postgis.postgis-18-3.6'],
-    },
-  ];
-
-  for (const testCase of endedCases)
-  {
-    it(`removes its containers when it is ended ${testCase.name}`, async () =>
-    {
-      await assertRemovedWhenEnded(buildCheck(testCase.environment), testCase.commands, testCase.removed);
-    });
-  }
+  testServers(buildCheck, {
+    givenContainers: 'mariadb-11.8',
+    passedOutput: /^mariadb:11\.8 after set /mu,
+    foreignContainer: 'redis-8',
+    foreignRefusal: /redis:8: no database of rattlevel_query/u,
+    commandsBeforeEnd: ['inspect postgis.postgis-18-3.6', 'inspect mysql-9'],
+    removed: ['rm mysql-9', 'rm postgis.postgis-18-3.6'],
+  });
 });
