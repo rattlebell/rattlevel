@@ -66,6 +66,9 @@ assert_eq!(raw.build(Dialect::Postgres).unwrap().text(), "votes * $1 > 10 and se
     `group_by`, `having`, `order_by`, `limit`, `offset`, `lock(RowLock)`, `with`, `with_recursive`, `union`,
     `union_all`, `intersect`, `except`, `when(is_wanted, change)`, and
     `build(dialect) -> Result<Statement, BuildError>`;
+  - the locks `RowLock::for_update()`, `for_no_key_update()`, and `for_share()`, each with `skip_locked()` or
+    `no_wait()`. Beside the second one another transaction can still write a row that names a locked one by a foreign
+    key. MySQL and MariaDB have no such lock, and take `for update`;
   - `is_distinct()`, `take_orders()`, and `take_limit()`, which tell and take out what stands in the query, for who
     wraps it;
   - `count()`, `aggregate(..)`, and `exists()`, the queries of these answers. Where one has to read the query as a table,
@@ -87,7 +90,8 @@ assert_eq!(raw.build(Dialect::Postgres).unwrap().text(), "votes * $1 > 10 and se
     `is_not_in`, `is_in_query`, `is_not_in_query`, `exists(query)`. Conditions join with `&`, `|`, and `!`, or as
     lists with `all` and `any`.
   - `like(Pattern)`, `contains`, `starts_with`, `ends_with`, `lower`, `upper`, `trim`, `length`, `concat`,
-    `coalesce`, `abs`, and `+`, `-`, `*`, `/`, `%`.
+    `coalesce`, `abs`, and `+`, `-`, `*`, `/`, `%`. `bytes` gives the bytes of a text in UTF-8, which no collation
+    compares.
   - `date`, `year`, `month`, `day`, `weekday` of a date, `time`, `hour`, `minute`, `second` of a time, and all of
     them of an instant.
   - `json()`, then `at(key or index)` as often as needed, and `as_text`, `as_integer`, `as_number`, `as_bool`,
@@ -215,6 +219,7 @@ repository runs every statement of the tests on the oldest and the newest of the
 | `generated_virtual`, and `change` into a generated column | PostgreSQL |
 | `comment` of a column, `geometry`, and the indexes `full_text` and `spatial` | SQLite |
 | an index over an expression | MariaDB |
+| `bytes` of a text in an index or a generated column | PostgreSQL |
 | `ReferenceAction::SetDefault` | MySQL, MariaDB, which would take it and not carry it out |
 
 What the databases do differently and this package does not hide:

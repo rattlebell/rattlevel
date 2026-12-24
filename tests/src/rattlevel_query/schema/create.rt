@@ -38,6 +38,10 @@ pub fn cases() -> Vec<Case> {
         actions(),
         columns_of_one_key(),
         index_over_an_expression(),
+        index_over_bytes(),
+        raw_index_over_bytes(),
+        generated_bytes(),
+        check_over_bytes(),
         shapes(),
     ]
 }
@@ -681,6 +685,103 @@ fn index_over_an_expression() -> Case {
         .lacking(Feature::ExpressionIndex, &[Dialect::MariaDb])
         .then(|dialect| indexes("sums", dialect))
         .rows("sums_unique|a|1|true|false|btree\nsums_unique|NULL|2|true|false|btree")
+}
+
+/// The bytes of a text are those of UTF-8 on every database, and PostgreSQL refuses them in an index.
+fn index_over_bytes() -> Case {
+    let change = create("names").add(string("name", 40)).add(unique(col("name").bytes()).named("names_unique"));
+    Case::change("a unique index over the bytes of a text", change)
+        .sqlite(
+            "create table `names` (`name` varchar(40) not null); \
+             create unique index `names_unique` on `names` ((cast(`name` as blob)))",
+        )
+        .mysql(
+            "create table `names` (`name` varchar(40) not null, \
+             unique index `names_unique` ((cast(convert(`name` using utf8mb4) as binary))))",
+        )
+        .lacking(Feature::ExpressionIndex, &[Dialect::MariaDb])
+        .lacking(Feature::BytesInIndexOrGenerated, &[Dialect::Postgres])
+        .then(|dialect| indexes("names", dialect))
+        .rows("names_unique|NULL|1|true|false|btree")
+}
+
+/// Raw SQL stands in an index as it is, so an expression of this package in it meets the same refusal of PostgreSQL.
+/// MariaDB takes raw SQL without a look, so the case leaves it out.
+fn raw_index_over_bytes() -> Case {
+    let change = create("names")
+        .add(string("name", 40))
+        .add(index(sql!("(" {col("name").bytes()} ") desc")).named("names_newest"));
+    Case::change("a plain index over the bytes of a text in raw SQL", change)
+        .only(&[Dialect::MySql, Dialect::Postgres, Dialect::Sqlite])
+        .lacking(Feature::BytesInIndexOrGenerated, &[Dialect::Postgres])
+        .mysql(
+            "create table `names` (`name` varchar(40) not null, \
+             index `names_newest` ((cast(convert(`name` using utf8mb4) as binary)) desc))",
+        )
+        .sqlite(
+            "create table `names` (`name` varchar(40) not null); \
+             create index `names_newest` on `names` ((cast(`name` as blob)) desc)",
+        )
+        .then(|dialect| indexes("names", dialect))
+        .rows("names_newest|NULL|1|false|false|btree")
+}
+
+/// PostgreSQL refuses the bytes in a generated column too.
+fn generated_bytes() -> Case {
+    let change = create("names").add(string("name", 40)).add(binary("raw").generated_stored(col("name").bytes()));
+    Case::change("a stored column of the bytes of a text", change)
+        .lacking(Feature::BytesInIndexOrGenerated, &[Dialect::Postgres])
+        .mysql(
+            "create table `names` (`name` varchar(40) not null, \
+             `raw` longblob generated always as (cast(convert(`name` using utf8mb4) as binary)) stored)",
+        )
+        .sqlite(
+            "create table `names` (`name` varchar(40) not null, \
+             `raw` blob generated always as (cast(`name` as blob)) stored)",
+        )
+        .then(|dialect| table("names").insert([set! { name: "é" }, set! { name: "e" }]).build(dialect))
+        .then(|dialect| table("names").select("name").filter(col("raw").eq("é".as_bytes())).build(dialect))
+        .rows("é")
+}
+
+/// Every database takes the bytes in a check. Without them MySQL and MariaDB would take `DE` for `de`.
+fn check_over_bytes() -> Case {
+    let code = || Expr::<String>::column("code");
+    let change = create("countries")
+        .add(string("code", 2))
+        .add(check("codes_lower", code().bytes().eq(code().lower().bytes())));
+    Case::change("a check over the bytes of a text", change)
+        .postgres(
+            "create table \"countries\" (\"code\" varchar(2) not null, constraint \"codes_lower\" \
+             check (convert_to(\"code\", 'UTF8') = convert_to(lower(\"code\"), 'UTF8')))",
+        )
+        .mysql(
+            "create table `countries` (`code` varchar(2) not null, constraint `codes_lower` \
+             check (cast(convert(`code` using utf8mb4) as binary) = \
+             cast(convert(lower(`code`) using utf8mb4) as binary)))",
+        )
+        .sqlite(
+            "create table `countries` (`code` varchar(2) not null, constraint `codes_lower` \
+             check (cast(`code` as blob) = cast(lower(`code`) as blob)))",
+        )
+        .then(|dialect| table("countries").insert([set! { code: "de" }]).build(dialect))
+        // Each database leaves the refused row out in its own way, since an error would end the case.
+        .then(|dialect| match dialect {
+            Dialect::Postgres => sql!(
+                "do $$ begin insert into countries values ('DE'); exception when check_violation then null; end $$"
+            )
+            .build(dialect),
+            Dialect::MySql => sql!("insert ignore into countries values ('DE')").build(dialect),
+            // Version 10.11 ends an `insert ignore` of a single row with the error of the check, which is 4025.
+            Dialect::MariaDb => sql!(
+                "begin not atomic declare continue handler for 4025 begin end; \
+                 insert into countries values ('DE'); end"
+            )
+            .build(dialect),
+            Dialect::Sqlite => sql!("insert or ignore into countries values ('DE')").build(dialect),
+        })
+        .then(|dialect| table("countries").build(dialect))
+        .rows("de")
 }
 
 /// Shapes and texts have an index of their own.
