@@ -1,0 +1,135 @@
+#![dialect(Rust)]
+
+//! The policy that tells a browser what a page may load, and the word by which it knows the scripts of the page.
+
+use std::lang::rust::native::{Eq, Hash, Ord, PartialEq, PartialOrd};
+
+use rattlebell__rattlevel_app::draw_token;
+use rattlebell__rattlevel_http::{
+    impl_display, impl_fault, Error, Extract, Headers, IntoResponse, Middleware, Next, Request, Response, Result,
+    RouteFacts,
+};
+
+/// Where the nonce stands in a policy.
+const NONCE_PLACE: &str = "{nonce}";
+
+/// Why a handler cannot take the `Nonce`.
+const NO_POLICY: &str = "no `ContentSecurityPolicy` runs around the route, which gives a request its nonce";
+
+/// Sends a `content-security-policy` with a nonce of its own for each request, so that a script that somebody smuggled
+/// into a page does not run: the browser runs those alone that name the nonce.
+///
+/// ```
+/// let policy = ContentSecurityPolicy::new("script-src 'nonce-{nonce}' 'strict-dynamic'; object-src 'none'")?;
+/// let router = Router::new().global(policy);
+/// ```
+///
+/// Around such a route the elements of `Vite` have the nonce, a template has it as `{{ nonce }}`, and a handler takes
+/// the `Nonce` as an argument. A policy that the response has itself stays as it is.
+///
+/// A nonce needs random bytes of the kernel. Where the kernel gives none, each request is an internal error.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct ContentSecurityPolicy {
+    policy: String,
+    is_reporting: bool,
+}
+
+/// Why a text is no policy with a nonce.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum PolicyFault {
+    /// It has no place for the nonce. A policy without one is a header of `SecurityHeaders`.
+    NoPlace,
+    /// It holds a character that no header takes, such as a line break.
+    ForeignCharacter,
+}
+
+impl_display!(PolicyFault {
+    NoPlace => "the policy of content does not say where its `{}` stands", NONCE_PLACE;
+    ForeignCharacter => "the policy of content holds a character no header takes";
+});
+
+impl_fault!(PolicyFault);
+
+impl ContentSecurityPolicy {
+    /// The policy, where `{nonce}` stands for the nonce of the request.
+    pub fn new(policy: &str) -> Result<ContentSecurityPolicy, PolicyFault> {
+        if !policy.contains(NONCE_PLACE) {
+            return Err(PolicyFault::NoPlace);
+        }
+        let policy = ContentSecurityPolicy { policy: policy.to_string(), is_reporting: false };
+        if Headers::new().set(policy.header(), &policy.policy).is_err() {
+            return Err(PolicyFault::ForeignCharacter);
+        }
+        Ok(policy)
+    }
+
+    /// The same for a browser that only reports what the policy would refuse, and refuses nothing. It can stand beside
+    /// one that refuses.
+    pub fn reporting_only(self) -> ContentSecurityPolicy {
+        ContentSecurityPolicy { is_reporting: true, ..self }
+    }
+
+    fn header(&self) -> &'static str {
+        if self.is_reporting { "content-security-policy-report-only" } else { "content-security-policy" }
+    }
+}
+
+impl Middleware for ContentSecurityPolicy {
+    fn check(&self, facts: &mut RouteFacts<'_>) -> Vec<String> {
+        facts.give::<Nonce>();
+        Vec::new()
+    }
+
+    #[unconfined]
+    async fn handle(&self, mut request: Request, next: Next) -> Response {
+        let nonce = match nonce_of(&mut request) {
+            Ok(nonce) => nonce,
+            Err(error) => return error.into_response(),
+        };
+        let mut response = next.run(request).await;
+        if response.headers().get(self.header()).is_none() {
+            let value = self.policy.replace(NONCE_PLACE, nonce.as_str());
+            if let Err(fault) = response.headers_mut().set(self.header(), &value) {
+                return Error::from(fault).into_response();
+            }
+        }
+        response
+    }
+}
+
+/// The nonce of the request, a new one where another policy gave it none.
+#[unconfined]
+fn nonce_of(request: &mut Request) -> Result<Nonce> {
+    if let Some(nonce) = request.extensions().get::<Nonce>() {
+        return Ok(nonce.clone());
+    }
+    let nonce = Nonce { text: draw_token("the nonce of a request")? };
+    request.extensions_mut().insert(nonce.clone());
+    Ok(nonce)
+}
+
+/// The nonce that `ContentSecurityPolicy` gave the request, which each script of the page has to name.
+///
+/// As an argument of a handler it is a fault of the start where the router has no such middleware around the route. One
+/// around the whole dispatcher, by `Dispatcher::wrapped_in`, the router does not see.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Nonce {
+    text: String,
+}
+
+impl Nonce {
+    /// The text of the nonce: ASCII letters, digits, `-`, and `_`.
+    pub fn as_str(&self) -> &str {
+        &self.text
+    }
+}
+
+impl Extract for Nonce {
+    fn check(facts: &mut RouteFacts<'_>) -> Result<(), String> {
+        facts.need_given::<Nonce>(NO_POLICY)
+    }
+
+    async fn extract(request: &mut Request) -> Result<Nonce> {
+        request.need_given::<Nonce>(NO_POLICY)
+    }
+}

@@ -189,7 +189,8 @@ leaves a crate undecided, and so fails, at forms that `bell build` takes. `rattl
 - **A program that spawns the future of a large generic `async fn`**, such as `Application::serve`: "no proof can be
   generated yet for sending this future". Await or `join` it, and say so in its doc.
 - **A function without `#[unconfined]` that drops a value whose `Drop` does IO**, also one it takes by value and passes
-  on: `bell build` does not notice it. Mark each function such a value ends in.
+  on: `bell build` does not notice it. Mark each function such a value ends in, or hold the value behind a `Box<dyn Fn>`
+  that a function with the mark makes, as `rattlevel_view` holds its `Client` of `http_client_async`.
 - **A function without `#[unconfined]` that names such a value as the type of a call**, such as `check::<RateLimiter>()`:
   it counts as a drop too, though nothing is dropped. `TypeId::of` and `type_name` do not, so let the called function
   take what these two give, as `check_service` of `rattlevel_app` does.
@@ -235,6 +236,8 @@ leaves a crate undecided, and so fails, at forms that `bell build` takes. `rattl
   or memory limit". Split it. What takes most is a type in the arguments of a handler that is generic over a trait with
   several `async` functions, since each route proves those bounds anew. So let such a type name what it gives, as
   `SignedIn<Customer>` of `rattlevel_auth` does, and not the service that finds it.
+- **`include_str!` of a file that is no `.rt`**, such as a template beside the module: it "needs a UTF-8 file inside the
+  folder of the crate's root", also where it stands there. Write the text into the module, or read the file at the start.
 
 Where the verified build takes a part in no form, leave the part out and say so in the README of the package. No rule is
 loosened for it.
@@ -275,7 +278,8 @@ rest. Beside them, the verified build has to accept the package: see "The verifi
 - The section of that version in `CHANGELOG.md`, which comes with the pull request that adds the package, once its number
   is known, so that the package stands on `main` ready for its release tag.
 - An example is a private program in `examples/<name>/`, with its own manifest and lock and the toolchain of
-  `tests/rattlebell.json`. `scripts/check.sh` builds it, and the verified build checks it.
+  `tests/rattlebell.json`. `scripts/check.sh` builds it, and the verified build checks it. A frontend in it is built in
+  no check: its built files stay out of the repository, and the module comment of `main.rt` says how to build it.
 
   **Differs:** with the argument `test` it checks itself, and `scripts/check.sh` runs it so. An example here is a whole
   application, and how to test one is a part of what it shows.

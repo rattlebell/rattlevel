@@ -1,0 +1,130 @@
+//! `Views`: what a page writes, where its values come from, and what a page answers that cannot be written.
+
+use std::fs;
+
+use rattlebell__rattlevel_app::{Service, Services};
+use rattlebell__rattlevel_http::{Next, Reply, Request, Response, Result, Router, Routes};
+use rattlebell__rattlevel_view::{SharedData, TrustedHtml, View, Views};
+
+use super::support::{home, leave_input, show_home, view_replies, Home, TestViews};
+use crate::folder::Folder;
+use crate::support::{answering, application, get, replies_of, Output};
+
+pub fn run() {
+    out_of_a_folder();
+    escaped_by_its_place();
+    trusted_html();
+    layers_of_values();
+    errors_and_flash();
+    outside_a_request();
+    broken_pages();
+    taken_names();
+}
+
+/// The replies of an application with the views to a `GET` of `/`, and what it logged.
+fn show<F: FnOnce(&mut Routes)>(views: Views, define: F) -> (Reply, String) {
+    let output = Output::new();
+    let application = application(&output, define).services(Services::new().value(views));
+    let reply = replies_of(application, vec![get("/")]).remove(0);
+    (reply, output.text())
+}
+
+fn out_of_a_folder() {
+    let folder = Folder::new("views");
+    fs::create_dir_all(folder.path.join("parts")).unwrap();
+    let write = |file: &str, text: &str| fs::write(folder.path.join(file), text).unwrap();
+    write("layout.html", "<title>{{ title }}</title>{% block main %}{% endblock %}");
+    write("parts/card.html", "<b>{{ title }}</b>{% slot %}{% endslot %}");
+    write(
+        "home.html",
+        "{% extends \"layout\" %}{% block main %}{% for item in items %}\
+         {% component \"parts/card\" title=item %}<i>{{ title }}</i>{% endcomponent %}{% endfor %}{% endblock %}",
+    );
+    // Neither is a template.
+    write(".home.html.swp", "{{");
+    write("notes.txt", "{{");
+    let views = Views::builder().folder(&folder.path).texts(&[("app", "")]).names::<TestViews>().read().unwrap();
+    let page = views.view(Home).with("title", &"Shop").with("items", &vec!["Tea", "Milk"]);
+    assert_eq!(page.render().unwrap(), "<title>Shop</title><b>Tea</b><i>Shop</i><b>Milk</b><i>Shop</i>");
+}
+
+fn escaped_by_its_place() {
+    let views = home(
+        "<p title=\"{{ text }}\">{{ text }}</p><a href=\"{{ link }}\">x</a>\
+         <script type=\"application/json\">{{ list }}</script>",
+    );
+    let page = views.view(Home).with("text", &"<b>\"&").with("link", &"javascript:alert(1)").with("list", &vec!["</script>"]);
+    assert_eq!(
+        page.render().unwrap(),
+        "<p title=\"&lt;b&gt;&quot;&amp;\">&lt;b&gt;&quot;&amp;</p><a href=\"about:invalid#unsafe-url\">x</a>\
+         <script type=\"application/json\">[\"\\u003c/script\\u003e\"]</script>"
+    );
+}
+
+fn trusted_html() {
+    let html = TrustedHtml::from_trusted("<b>&amp;</b>");
+    assert_eq!(home("{{ a }}").view(Home).with_html("a", html).render().unwrap(), "<b>&amp;</b>");
+}
+
+async fn share_values(mut request: Request, next: Next) -> Response {
+    let shared = SharedData::of(&mut request);
+    shared.value("b", &"middleware");
+    shared.value("c", &"middleware");
+    SharedData::of(&mut request).value("d", &1);
+    next.run(request).await
+}
+
+fn layers_of_values() {
+    let texts = [("home", "{{ a }} {{ b }} {{ c }} {{ d }}")];
+    let views = Views::builder().texts(&texts).share("a", &"app").share("b", &"app").share("c", &"app").read().unwrap();
+    async fn show_values(views: Views) -> View {
+        views.view(Home).with("c", &"early").with("c", &"page")
+    }
+    let router = Router::new().global(share_values).routes(answering("/", show_values));
+    let replies = view_replies(router, views, vec![get("/")]);
+    assert_eq!(replies[0].text().unwrap(), "app middleware page 1");
+    assert_eq!(replies[0].header("content-type"), Some("text/html; charset=utf-8"));
+}
+
+fn errors_and_flash() {
+    let text = "{{ errors.email ?? \"fine\" }} {{ errors.phone ?? \"fine\" }} {{ flash.status ?? \"quiet\" }}";
+    let (reply, _) = show(home(text), |routes| {
+        routes.get("/", show_home).middleware(leave_input);
+    });
+    assert_eq!(reply.text().unwrap(), "It is taken. fine Saved.");
+    let (reply, _) = show(home(text), answering("/", show_home));
+    assert_eq!(reply.text().unwrap(), "fine fine quiet");
+}
+
+/// A mail that a request writes is no page of it, so nothing of the request is in it.
+fn outside_a_request() {
+    async fn show_mail(views: Service<Views>) -> Result<String> {
+        views.0.view(Home).render()
+    }
+    let (reply, _) = show(home("{{ a ?? \"none\" }} {{ flash.status ?? \"quiet\" }} {{ nonce }}."), |routes| {
+        routes.get("/", show_mail).middleware(leave_input);
+    });
+    assert_eq!(reply.text().unwrap(), "none quiet .");
+}
+
+fn broken_pages() {
+    async fn show_secret(views: Views) -> View {
+        views.view(Home).with("secret", &"the secret")
+    }
+    let (reply, log) = show(home("{{ secret }}\n{{ missing }}"), answering("/", show_secret));
+    assert_eq!(reply.status().code(), 500);
+    assert!(!reply.text().unwrap().contains("missing"));
+    assert!(log.contains("nothing is named") && log.contains("at line 2") && !log.contains("the secret"), "{}", log);
+    let error = Views::builder().read().unwrap().view(Home).render().err().unwrap();
+    assert_eq!(error.detail(), Some("the view `home` has no template"));
+}
+
+fn taken_names() {
+    let views = home("");
+    let detail = |view: View| view.render().err().unwrap().detail().unwrap().to_string();
+    for name in ["head", "vite", "nonce", "errors", "flash", "inertia"] {
+        let taken = format!("the name `{}` is one the package gives a value itself", name);
+        assert_eq!(detail(views.view(Home).with(name, &1)), taken);
+    }
+    assert!(detail(views.view(Home).with("a", &f64::NAN)).starts_with("the value `a` has no form in JSON: "));
+}

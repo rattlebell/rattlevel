@@ -194,9 +194,10 @@ async fn show_form(errors: FieldErrors, flash: Flash) -> Result<Html<String>> {
   application, and less where these take more than the other half. Where there is no room for all of it, what came
   first goes. Flash data that have no room by themselves are dropped, and the log warns.
 
-`Sessions` stands around whatever makes another answer of a redirect, such as `HandleInertia` of `rattlevel_view`, and
-still learns its target from the `Redirect` in the extensions of the response. A middleware that lets the browser load a
-page anew by an answer of its own puts a `Redirect` to that page there, or what waited for the page is gone.
+`Sessions` can stand around a middleware that makes another answer of a redirect, such as `HandleInertia` of
+`rattlevel_view`, or behind it. Where it stands around one, it learns the target from the `Redirect` in the extensions
+of the response. A middleware that lets the browser load a page anew by an answer of its own puts a `Redirect` to that
+page there, or what waited for the page is gone.
 
 The old input stands in the session for so long, so wrap a field that nobody may read there in `Secret`, as
 `rattlevel_http` says.

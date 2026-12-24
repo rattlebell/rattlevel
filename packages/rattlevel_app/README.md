@@ -138,8 +138,9 @@ log.with_error(&error).warn("no mail went out");
   `RequestId` where the router gives one, and what a handler or a middleware added to the `Context` by `add`. Every
   line of the `Log` of a request carries the same trace and the same values.
 - **That line holds no path, no query, no header, and no address of the client**, since each can hold a personal value.
-  Of an error it holds the detail of a 5xx alone. So the text of an error that an application turns into a 500 by `?`
-  goes to the log: keep personal values out of the `Display` of an error type.
+  Of an error it holds the detail of a 5xx alone, and `with_error` writes of any other its status, on every line. So
+  the text of an error that an application turns into a 500 by `?` goes to the log: keep personal values out of the
+  `Display` of an error type.
 - A request that brings a `traceparent` goes on with that trace, and `context.span().traceparent()` hands it to the
   next service, with `context.span().state()` as `tracestate` where it is not empty.
 - `Application::on_span` gives each span to a function, for an exporter: that of each request, and those a service

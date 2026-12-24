@@ -1,0 +1,186 @@
+#![dialect(Rust)]
+
+//! The values a page gets by name, and the way of a value into a template.
+
+use std::collections::BTreeMap;
+use std::lang::rust::native::{Eq, Hash, Ord, PartialEq, PartialOrd};
+use std::mem;
+
+use rattlebell__json::{Object, Value as JsonValue};
+use rattlebell__rattlevel_http::{impl_display, impl_fault, to_json_value, Faults, FieldErrors, Result};
+use rattlebell__serialize::Serialize;
+use rattlebell__template::{Record, Value};
+
+use crate::prop::Prop;
+
+/// Why a value cannot be given to a page.
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum PageValueFault {
+    /// The package itself gives something under this name.
+    Taken(String),
+    /// The value has no form in JSON, such as a number that is not finite.
+    NoJson {
+        /// The name of the value.
+        name: String,
+        /// What is wrong with it.
+        reason: String,
+    },
+}
+
+impl_display!(PageValueFault {
+    Taken(name) => "the name `{}` is one the package gives a value itself", name;
+    NoJson { name, reason } => "the value `{}` has no form in JSON: {}", name, reason;
+});
+
+impl_fault!(PageValueFault);
+
+/// Declares each name under which the package gives something itself once, so that whoever writes it and whoever refuses
+/// it to an application cannot differ.
+macro_rules! own_names {
+    ($($(#[$doc:meta])* $names:ident { $($name:ident => $text:literal,)+ })+) => {
+        $($(#[$doc])*
+        #[derive(Clone, Copy)]
+        pub(crate) enum $names {
+            $($name,)+
+        }
+
+        impl $names {
+            pub fn text(self) -> &'static str {
+                match self {
+                    $($names::$name => $text,)+
+                }
+            }
+
+            fn has(name: &str) -> bool {
+                matches!(name, $($text)|+)
+            }
+        })+
+    };
+}
+
+own_names! {
+    /// What each template gets from the package.
+    OwnValue {
+        Head => "head",
+        Vite => "vite",
+        Nonce => "nonce",
+        Errors => "errors",
+        Flash => "flash",
+        Inertia => "inertia",
+    }
+    /// What the component of each page of Inertia gets from the package.
+    OwnProp {
+        Errors => "errors",
+        Head => "head",
+    }
+}
+
+/// A value that an application gives by name, whose type says who reads it.
+pub(crate) trait NamedValue {
+    /// Whether the package gives the name to that reader itself.
+    fn is_taken(name: &str) -> bool;
+}
+
+/// For a template.
+impl NamedValue for Value {
+    fn is_taken(name: &str) -> bool {
+        OwnValue::has(name)
+    }
+}
+
+/// For the component of a page of Inertia.
+impl NamedValue for Prop {
+    fn is_taken(name: &str) -> bool {
+        OwnProp::has(name)
+    }
+}
+
+/// For a component too, as what each page makes a prop of.
+impl NamedValue for JsonValue {
+    fn is_taken(name: &str) -> bool {
+        Prop::is_taken(name)
+    }
+}
+
+/// What an application gives by name, one value for each, and everything that is wrong with it.
+#[derive(Clone)]
+pub(crate) struct Named<T> {
+    values: Vec<(String, T)>,
+    faults: Vec<PageValueFault>,
+}
+
+impl<T: NamedValue> Named<T> {
+    pub fn new() -> Named<T> {
+        Named { values: Vec::new(), faults: Vec::new() }
+    }
+
+    /// Adds the value in place of an earlier one of the name. The `Err` is why it has no form in JSON.
+    pub fn put(&mut self, name: &str, value: Result<T, String>) {
+        if T::is_taken(name) {
+            self.faults.push(PageValueFault::Taken(name.to_string()));
+            return;
+        }
+        match value {
+            Ok(value) => {
+                self.values.retain(|earlier| earlier.0 != name);
+                self.values.push((name.to_string(), value));
+            }
+            Err(reason) => self.faults.push(PageValueFault::NoJson { name: name.to_string(), reason }),
+        }
+    }
+
+    /// Everything, of which what `copy` gives of the values stays here, and nothing that is wrong.
+    pub fn take_leaving(&mut self, copy: impl Fn(&T) -> Option<T>) -> Named<T> {
+        let left = self.values.iter().filter_map(|(name, value)| Some((name.clone(), copy(value)?))).collect();
+        mem::replace(self, Named { values: left, faults: Vec::new() })
+    }
+
+    /// The values, in the order they came, or everything that is wrong.
+    pub fn finish(self) -> Result<Vec<(String, T)>, Faults<PageValueFault>> {
+        Faults::check(self.faults)?;
+        Ok(self.values)
+    }
+
+    /// The values that nothing is wrong with, for a start that adds what is wrong to its other faults, each as `wrap`
+    /// tells it.
+    pub fn finish_into<F>(self, faults: &mut Vec<F>, wrap: impl Fn(PageValueFault) -> F) -> Vec<(String, T)> {
+        faults.extend(self.faults.into_iter().map(wrap));
+        self.values
+    }
+}
+
+/// The values of both, where one of `upper` hides the one of its name in `lower`.
+pub(crate) fn lay_over<T>(upper: Vec<(String, T)>, mut lower: Vec<(String, T)>) -> Vec<(String, T)> {
+    lower.retain(|value| !upper.iter().any(|above| above.0 == value.0));
+    lower.extend(upper);
+    lower
+}
+
+/// The value of an application as a template takes it, or why it has no form in JSON.
+pub(crate) fn serialize_for_template<T: Serialize>(value: &T) -> Result<Value, String> {
+    to_json_value(value).map(|value| to_template(&value))
+}
+
+/// The value as a template takes it.
+pub(crate) fn to_template(value: &JsonValue) -> Value {
+    match value {
+        JsonValue::Null => Value::Null,
+        JsonValue::Bool(is_set) => Value::Bool(*is_set),
+        JsonValue::Number(number) => Value::Number(*number),
+        JsonValue::String(text) => Value::Text(text.clone()),
+        JsonValue::Array(items) => Value::List(items.iter().map(to_template).collect()),
+        JsonValue::Object(object) => Value::Record(to_record(object)),
+    }
+}
+
+/// The members of the object as a template takes them.
+pub(crate) fn to_record(object: &Object) -> Record {
+    object.iter().map(|(name, member)| (name.to_string(), to_template(member))).collect()
+}
+
+/// The first text of each field, which is what a form shows beside it. A client decides how many fields are wrong, so
+/// it goes through the text, since `Object::insert` looks at every member before it adds one.
+pub(crate) fn first_texts(errors: &FieldErrors) -> Result<JsonValue> {
+    let first = errors.iter().filter_map(|(field, all)| Some((field.to_string(), all.first()?.clone())));
+    Ok(to_json_value(&first.collect::<BTreeMap<String, String>>())?)
+}

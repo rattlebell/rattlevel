@@ -1,0 +1,143 @@
+#![dialect(Rust)]
+
+//! The page object: what the client of Inertia needs to show a page.
+
+use rattlebell__json::{Object, Value};
+use rattlebell__rattlevel_http::{Error, Result};
+
+use crate::inertia::plan::{Label, OnceLabel, SentProp, MATCH_FIELD};
+use crate::inertia::selection::Selection;
+use crate::prop::Join;
+use crate::values::OwnProp;
+
+/// What a page says beside its props.
+pub(crate) struct PageFacts<'a> {
+    pub component: &'a str,
+    /// The path and the query of the request.
+    pub url: &'a str,
+    pub version: &'a str,
+    pub is_encrypting_history: bool,
+    pub is_clearing_history: bool,
+    /// The names of the props that the application and the middleware give.
+    pub shared: Vec<String>,
+    /// The names of the deferred props of each group.
+    pub deferred: Vec<(String, Vec<String>)>,
+    /// The first text of each field that was wrong.
+    pub errors: Value,
+    /// The name below which the client looks for the errors.
+    pub error_bag: Option<&'a str>,
+    pub flash: Option<Value>,
+    /// The elements of the head, each as HTML.
+    pub head: &'a [String],
+    /// What a partial reload asks for, or `None` on a full visit.
+    pub selection: Option<&'a Selection>,
+}
+
+/// A prop that failed, and that the page does without.
+pub(crate) struct Rescued {
+    pub name: String,
+    pub error: Error,
+}
+
+/// The page object out of the props that are sent, with their values in the same order, and those it does without. The
+/// first prop that failed and is not rescued is the `Err`. `held` are the props that the client keeps.
+pub(crate) fn write_page(
+    sent: Vec<SentProp>,
+    values: Vec<Result<Value>>,
+    held: Vec<OnceLabel>,
+    facts: PageFacts<'_>,
+) -> Result<(Value, Vec<Rescued>)> {
+    let mut props = Object::new();
+    props.insert(OwnProp::Errors.text().to_string(), in_bag(facts.errors, facts.error_bag));
+    let mut rescued = Vec::new();
+    let mut labels = Vec::new();
+    let mut once = held;
+    for (prop, value) in sent.into_iter().zip(values) {
+        match value {
+            Ok(value) => {
+                let value = match facts.selection {
+                    Some(selection) if prop.is_narrowed => selection.narrow(&prop.name, value),
+                    _ => value,
+                };
+                props.insert(prop.name, value);
+                labels.extend(prop.labels);
+                once.extend(prop.once);
+            }
+            Err(error) if prop.is_rescued => rescued.push(Rescued { name: prop.name, error }),
+            Err(error) => return Err(error),
+        }
+    }
+    // Over a partial reload the client keeps a prop that is not sent, so there an empty head is sent too.
+    let head = match facts.selection {
+        Some(selection) => selection.selects(OwnProp::Head.text()).then(|| array(facts.head)),
+        None => list(facts.head),
+    };
+    if let Some(head) = head {
+        props.insert(OwnProp::Head.text().to_string(), head);
+    }
+    let missing: Vec<String> = rescued.iter().map(|rescued| rescued.name.clone()).collect();
+    let deferred = facts.deferred.into_iter().filter_map(|(group, names)| Some((group, list(&names)?)));
+    // As the protocol has it, a field that says nothing is left out.
+    let fields = [
+        ("component", Some(Value::from(facts.component))),
+        ("props", Some(Value::Object(props))),
+        ("url", Some(Value::from(facts.url))),
+        ("version", Some(Value::from(facts.version))),
+        ("encryptHistory", facts.is_encrypting_history.then_some(Value::Bool(true))),
+        ("clearHistory", facts.is_clearing_history.then_some(Value::Bool(true))),
+        ("sharedProps", list(&facts.shared)),
+        paths_of(Join::Append.field(), &labels),
+        paths_of(Join::Prepend.field(), &labels),
+        paths_of(Join::Deep.field(), &labels),
+        paths_of(MATCH_FIELD, &labels),
+        ("deferredProps", object(deferred)),
+        ("rescuedProps", list(&missing)),
+        ("onceProps", object(once.into_iter().map(write_once))),
+        ("flash", facts.flash),
+    ];
+    let page = object(fields.into_iter().filter_map(|(name, value)| Some((name.to_string(), value?))));
+    Ok((page.unwrap_or(Value::Null), rescued))
+}
+
+/// The errors as the client looks for them, which names a bag where a page has several forms.
+fn in_bag(errors: Value, bag: Option<&str>) -> Value {
+    match bag {
+        Some(bag) if errors.as_object().is_some_and(|errors| !errors.is_empty()) => {
+            let mut bags = Object::new();
+            bags.insert(bag.to_string(), errors);
+            Value::Object(bags)
+        }
+        _ => errors,
+    }
+}
+
+/// The field with its paths out of the labels of every prop.
+fn paths_of(field: &'static str, labels: &[Label]) -> (&'static str, Option<Value>) {
+    let of_field = labels.iter().filter(|label| label.field == field);
+    let paths: Vec<&str> = of_field.map(|label| label.path.as_str()).collect();
+    (field, list(&paths))
+}
+
+fn write_once(label: OnceLabel) -> (String, Value) {
+    let mut entry = Object::new();
+    entry.insert("prop".to_string(), Value::String(label.prop));
+    entry.insert("expiresAt".to_string(), label.expires_at.map_or(Value::Null, Value::from));
+    (label.key, Value::Object(entry))
+}
+
+/// The texts as an array, or `None` where there are none.
+fn list<T: AsRef<str>>(texts: &[T]) -> Option<Value> {
+    if texts.is_empty() { None } else { Some(array(texts)) }
+}
+
+fn array<T: AsRef<str>>(texts: &[T]) -> Value {
+    Value::Array(texts.iter().map(|text| Value::from(text.as_ref())).collect())
+}
+
+fn object(members: impl Iterator<Item = (String, Value)>) -> Option<Value> {
+    let mut object = Object::new();
+    for (name, value) in members {
+        object.insert(name, value);
+    }
+    if object.is_empty() { None } else { Some(Value::Object(object)) }
+}
