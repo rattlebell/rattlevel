@@ -170,8 +170,8 @@ leaves a crate undecided, and so fails, at forms that `bell build` takes. `rattl
 - **A function without `#[unconfined]` that drops a value whose `Drop` does IO**, also one it takes by value and passes
   on: `bell build` does not notice it. Mark each function such a value ends in.
 - **A function without `#[unconfined]` that names such a value as the type of a call**, such as `check::<RateLimiter>()`
-  where `check` has the bound `T: Any`: it counts as a drop too, though nothing is dropped. Take what the call needs of
-  the type in the constructor, which has the mark, and keep that.
+  where `check` has the bound `T: Any`: it counts as a drop too, though nothing is dropped. Take a pointer to the
+  function in the constructor, which has the mark, and call that.
 - **A pointer to a generic function**, such as `read::<T>` kept in a struct: "no proof can be generated yet for a
   pointer to a function that needs `T` or its bounds to last". Bound the type by `T: 'static`.
 - **A closure for `'static` in a function that takes a reference or has type parameters**, such as a factory of services
