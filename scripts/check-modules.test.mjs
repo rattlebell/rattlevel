@@ -1,11 +1,9 @@
 import assert from 'node:assert/strict';
-import { spawnSync } from 'node:child_process';
-import { join } from 'node:path';
 import { describe, it } from 'node:test';
 
-import { withTestRepository, writeTestFiles } from './release/test-repository.mjs';
+import { runTestScript, withTestRepository, writeTestFiles } from './release/test-repository.mjs';
 
-const checkModulesPath = join(import.meta.dirname, 'check-modules.mjs');
+const checkModules = [process.execPath, 'scripts/check-modules.mjs'];
 
 // The path of a file of the package hex, as the check names it.
 const inSource = (path) => `packages/hex/src/${path}`;
@@ -22,16 +20,11 @@ const itJudges = (name, files, faultLines) =>
 
       await writeTestFiles(repositoryFolder, Object.fromEntries(sourceFiles));
 
-      const run = spawnSync(process.execPath, [checkModulesPath, repositoryFolder], { encoding: 'utf8' });
-
-      assert.deepEqual(
-        { status: run.status, stdout: run.stdout, stderr: run.stderr },
-        {
-          status: faultLines.length > 0 ? 1 : 0,
-          stdout: '',
-          stderr: faultLines.map((line) => `${line}\n`).join(''),
-        },
-      );
+      assert.deepEqual(await runTestScript(repositoryFolder, [...checkModules, repositoryFolder]), {
+        status: faultLines.length > 0 ? 1 : 0,
+        stdout: '',
+        stderr: faultLines.map((line) => `${line}\n`).join(''),
+      });
     });
   });
 };
@@ -47,12 +40,17 @@ const throughListerFault = (path, named) =>
 
 describe('check-modules.mjs', () =>
 {
-  it('refuses a call without the root of the checkout', () =>
+  it('refuses a call without the root of the checkout', async () =>
   {
-    const run = spawnSync(process.execPath, [checkModulesPath], { encoding: 'utf8' });
+    await withTestRepository(async (repositoryFolder) =>
+    {
+      await writeTestFiles(repositoryFolder, {});
 
-    assert.deepEqual({ status: run.status, stdout: run.stdout }, { status: 1, stdout: '' });
-    assert.match(run.stderr, /check-modules\.mjs: usage: node scripts\/check-modules\.mjs <root>/u);
+      const { status, stdout, stderr } = await runTestScript(repositoryFolder, checkModules);
+
+      assert.deepEqual({ status, stdout }, { status: 1, stdout: '' });
+      assert.match(stderr, /check-modules\.mjs: usage: node scripts\/check-modules\.mjs <root>/u);
+    });
   });
 
   itJudges(

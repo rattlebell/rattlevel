@@ -1,5 +1,4 @@
 import assert from 'node:assert/strict';
-import { spawnSync } from 'node:child_process';
 import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { describe, it } from 'node:test';
@@ -10,6 +9,7 @@ import {
   gitEnvironment,
   mergeTestPullRequest,
   runGit,
+  runTestScript,
   withTestRepository,
 } from './test-repository.mjs';
 
@@ -25,16 +25,8 @@ const writeChangelogInClone = async (repositoryFolder, cloneOptions, title) =>
   mergeTestPullRequest(repositoryFolder, { number: 9, title: title });
   runGit(repositoryFolder, ['clone', '--quiet', ...cloneOptions, pathToFileURL(repositoryFolder).href, cloneFolder]);
 
-  const run = spawnSync(process.execPath, ['scripts/write-changelog.mjs', 'hex'], {
-    cwd: cloneFolder,
-    encoding: 'utf8',
-    env: gitEnvironment,
-  });
-
   return {
-    status: run.status,
-    stdout: run.stdout,
-    stderr: run.stderr,
+    ...(await runTestScript(cloneFolder, [process.execPath, 'scripts/write-changelog.mjs', 'hex'], gitEnvironment)),
     changelog: await readFile(join(cloneFolder, 'packages', 'hex', 'CHANGELOG.md'), 'utf8'),
   };
 };

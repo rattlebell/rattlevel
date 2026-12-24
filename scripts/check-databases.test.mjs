@@ -1,19 +1,15 @@
 import assert from 'node:assert/strict';
-import { spawn } from 'node:child_process';
-import { once } from 'node:events';
-import { existsSync, readFileSync } from 'node:fs';
-import { join } from 'node:path';
 import { describe, it } from 'node:test';
 import { setTimeout as sleep } from 'node:timers/promises';
 
-import { withTestRepository, writeTestFiles } from './release/test-repository.mjs';
+import { startTestScript, withTestRepository, writeTestFiles } from './release/test-repository.mjs';
 
-// A docker whose containers are named by their image, and whose clients answer each line that is no statement. It adds
-// each command to the file DOCKER_LOG, and what the clients read beside a case.
+// A docker whose containers are named by their image, and whose clients answer each line that is no statement. It logs
+// what the clients read beside a case too.
 const docker = `#!/usr/bin/env bash
 set -eu
 command=$1
-echo "$command \${*: -1}" >>"$DOCKER_LOG"
+echo "$command \${*: -1}" >>"$COMMAND_LOG"
 case $command in
   run)
     sleep "\${START_SECONDS:-0}"
@@ -25,7 +21,7 @@ case $command in
     [ -z "\${IS_SERVER_SILENT:-}" ] || exit 1
     input=$(cat)
     case $input in
-      *"create database"*) printf '%s\\n' "$input" >>"$DOCKER_LOG" ;;
+      *"create database"*) printf '%s\\n' "$input" >>"$COMMAND_LOG" ;;
     esac
     printf '%s\\n' "$input" | grep -v ';$' || true
     ;;
@@ -61,8 +57,6 @@ const workflow = `
 // test.
 const withDatabases = (environment, testRun) => withTestRepository(async (repositoryFolder) =>
 {
-  const logPath = join(repositoryFolder, 'docker.log');
-
   await writeTestFiles(repositoryFolder, {
     '.github/workflows/ci.yml': workflow,
     '.sqliterc': 'a header\n',
@@ -71,37 +65,7 @@ const withDatabases = (environment, testRun) => withTestRepository(async (reposi
     'scripts/run-program.sh': runProgram,
   });
 
-  const run = spawn(join(repositoryFolder, 'scripts', 'check-databases.sh'), {
-    env: {
-      PATH: `${join(repositoryFolder, 'bin')}:${process.env.PATH}`,
-      HOME: repositoryFolder,
-      DOCKER_LOG: logPath,
-      ...environment,
-    },
-  });
-  const output = { stdout: '', stderr: '' };
-
-  run.stdout.on('data', (text) => (output.stdout += text));
-  run.stderr.on('data', (text) => (output.stderr += text));
-
-  const closed = once(run, 'close');
-
-  return testRun({
-    endRun: () => run.kill('SIGTERM'),
-    waitForExit: async () =>
-    {
-      const [status] = await closed;
-
-      return { ...output, hasPassed: status === 0 };
-    },
-    // The commands of docker that start with one of the names, in their order.
-    readCommands: (...names) =>
-    {
-      const lines = existsSync(logPath) ? readFileSync(logPath, 'utf8').split('\n') : [];
-
-      return lines.filter((line) => names.some((name) => line.startsWith(`${name} `)));
-    },
-  });
+  return testRun(startTestScript(repositoryFolder, ['scripts/check-databases.sh'], environment));
 });
 
 describe('check-databases.sh', () =>
@@ -110,11 +74,11 @@ describe('check-databases.sh', () =>
   {
     await withDatabases({}, async ({ waitForExit, readCommands }) =>
     {
-      const { stdout, stderr, hasPassed } = await waitForExit();
+      const { status, stdout, stderr } = await waitForExit();
       const passed = stdout.split('\n').filter((line) => line.endsWith(': 1 cases passed'));
       const countPassed = (label) => passed.filter((line) => line.startsWith(label)).length;
 
-      assert.deepEqual({ stderr, hasPassed }, { stderr: '', hasPassed: true });
+      assert.deepEqual({ status, stderr }, { status: 0, stderr: '' });
       assert.equal(countPassed('sqlite 3.45.1'), 1);
       assert.equal(countPassed('postgis/postgis:18-3.6 after set '), 2);
       assert.equal(countPassed('mysql:9 after set '), 3);
@@ -129,9 +93,9 @@ describe('check-databases.sh', () =>
   {
     await withDatabases({ CI: 'true', CONTAINERS: 'mariadb-11.8' }, async ({ waitForExit, readCommands }) =>
     {
-      const { stdout, stderr, hasPassed } = await waitForExit();
+      const { status, stdout, stderr } = await waitForExit();
 
-      assert.deepEqual({ stderr, hasPassed }, { stderr: '', hasPassed: true });
+      assert.deepEqual({ status, stderr }, { status: 0, stderr: '' });
       assert.match(stdout, /^mariadb:11\.8 after set /mu);
       assert.deepEqual(readCommands('run', 'rm'), []);
     });
@@ -152,10 +116,10 @@ describe('check-databases.sh', () =>
     {
       await withDatabases(testCase.environment, async ({ waitForExit }) =>
       {
-        const { stderr, hasPassed } = await waitForExit();
+        const { status, stderr } = await waitForExit();
 
         assert.match(stderr, testCase.text);
-        assert.ok(!hasPassed);
+        assert.notEqual(status, 0);
       });
     });
   }
@@ -189,10 +153,10 @@ describe('check-databases.sh', () =>
 
         endRun();
 
-        const { hasPassed } = await waitForExit();
+        const { status } = await waitForExit();
         const removed = readCommands('rm');
 
-        assert.ok(!hasPassed);
+        assert.notEqual(status, 0);
         assert.ok(testCase.removed.every((command) => removed.includes(command)), removed.join(', '));
       });
     });

@@ -134,10 +134,11 @@ The verified build is the third check:
 scripts/check-verified-build.sh
 ```
 
-The header of the script says what it runs. It needs Docker on an x86-64 machine with AVX2 and about 15 GB of free disk,
-and fetches the toolchain and its proof kit, about 450 MB, for each program;
+Followed by the folder of a package or an example, such as `packages/rattlevel_http`, it checks that one alone. The
+header of the script says what it runs. It needs Docker on an x86-64 machine with AVX2 and about 15 GB of free disk, and
+fetches the toolchain and its proof kit, about 450 MB, for each program;
 [Checking](https://rattlebell.com/docs/checking) says what the build costs the machine. On another machine, the run of
-CI on your pull request gives the verdict.
+CI on your pull request gives the verdict, with a job for each package and each example.
 
 ## Releasing a package
 
