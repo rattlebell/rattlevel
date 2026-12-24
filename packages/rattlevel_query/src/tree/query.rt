@@ -9,7 +9,7 @@ use crate::tree::order::Order;
 use crate::tree::raw::{write_raw, RawPart};
 use crate::tree::{depth_over, expressions, Level, Node, Part, Tree, MAX_DEPTH};
 use crate::value::Value;
-use crate::writer::{ChangedName, Writer};
+use crate::writer::{Known, Writer};
 
 /// The name of a union as a table, where one is due and `Query::known_as` has none.
 const COMPOUND_NAME: &str = "combined";
@@ -168,16 +168,10 @@ impl SubQuery {
 }
 
 impl Query {
-    /// The name under which the columns of the query are known, which it gets where it is read as a table: the alias of
-    /// its source, else the name of its table without the schema, else that of the first query of a union. Raw SQL and
-    /// a query without a source have none.
-    pub(crate) fn known_as(&self) -> Option<&str> {
-        match (&self.source.alias, &self.source.origin) {
-            (Some(alias), _) => Some(alias),
-            (None, Origin::Table(name)) => Some(name.last()),
-            (None, Origin::Compound { first, .. }) => first.query.known_as(),
-            (None, Origin::None | Origin::Raw(_) | Origin::Query { .. }) => None,
-        }
+    /// The name under which the columns of the query are known, with the schema: that of its source. Where the query is
+    /// read as a table, that table gets the last part.
+    pub(crate) fn known_as(&self) -> Option<Name> {
+        self.source.known_as()
     }
 
     /// Whether the query is a union and nothing more than its order and its limit.
@@ -312,19 +306,18 @@ impl Query {
         parts
     }
 
-    /// What the name of the changed table `table` with its schema means in this query behind `returning`, where it
-    /// means `around` outside of it.
-    fn changed_name(&self, table: &Name, around: ChangedName) -> ChangedName {
+    /// What the query reads, as its columns can name it.
+    fn known_sources(&self) -> Vec<Known> {
         // The queries of a union have sources of their own, and it has none.
         if self.is_plain_compound() {
-            return around;
+            return Vec::new();
         }
-        let meanings = std::iter::once(&self.source).chain(self.joins.iter().map(|join| &join.source));
-        meanings.fold(around, |meaning, source| source.changed_name(table, meaning))
+        let sources = std::iter::once(&self.source).chain(self.joins.iter().map(|join| &join.source));
+        sources.filter_map(Source::known).collect()
     }
 
     pub(crate) fn write(&self, writer: &mut Writer) -> Result<(), BuildError> {
-        writer.push_query(|table, around| self.changed_name(table, around), |writer| self.write_clauses(writer))
+        writer.push_query(self.known_sources(), |writer| self.write_clauses(writer))
     }
 
     fn write_clauses(&self, writer: &mut Writer) -> Result<(), BuildError> {
@@ -417,30 +410,41 @@ impl Source {
         match (&self.alias, &self.origin) {
             (Some(alias), _) => matches!(table, [part] if part == alias),
             (None, Origin::Table(name)) => name.parts().ends_with(table),
-            (None, Origin::Compound { first, .. }) => matches!(table, [part] if part == compound_name(first)),
+            (None, Origin::Compound { first, .. }) => matches!(table, [part] if part == compound_name(first).last()),
             (None, _) => false,
         }
     }
 
-    /// What the name of the changed table `table` with its schema means beside this source, where it means `around`
-    /// without it. SQLite tells upper from lower case in no name.
-    fn changed_name(&self, table: &Name, around: ChangedName) -> ChangedName {
-        let is_called = |name: &str| name.eq_ignore_ascii_case(table.last());
-        match (&self.alias, &self.origin, around) {
-            (Some(alias), _, _) if is_called(alias) => ChangedName::Hidden,
-            (Some(_), _, _) => around,
-            (None, Origin::Compound { first, .. }, _) if is_called(compound_name(first)) => ChangedName::Hidden,
-            (None, Origin::Table(name), _) if name.may_be(table) => ChangedName::ReadTable,
-            // Raw SQL may read whatever table, and one of another schema is not the changed one. Neither shows what
-            // stands around the query.
-            (None, Origin::Table(name), ChangedName::ChangedRow) if is_called(name.last()) => ChangedName::ReadTable,
-            (None, Origin::Raw(_), ChangedName::ChangedRow) => ChangedName::ReadTable,
-            _ => around,
+    /// The alias, else the name of the table, else that of the first query of a union. Raw SQL and no source have none.
+    /// An alias that is the last part of the name of the query under it, as `Query::aggregate` gives one, stands for
+    /// that whole name.
+    fn known_as(&self) -> Option<Name> {
+        match (&self.alias, &self.origin) {
+            (Some(alias), Origin::Query { query, .. }) => {
+                let of_query = query.query.known_as().filter(|name| name.last() == alias);
+                of_query.or_else(|| Some(Name::of_parts(&[alias.clone()])))
+            }
+            (Some(alias), _) => Some(Name::of_parts(&[alias.clone()])),
+            (None, Origin::Table(name)) => Some(name.clone()),
+            (None, Origin::Compound { first, .. }) => first.query.known_as(),
+            (None, Origin::None | Origin::Raw(_) | Origin::Query { .. }) => None,
+        }
+    }
+
+    /// How columns can name this source, or None without one.
+    fn known(&self) -> Option<Known> {
+        match (&self.alias, &self.origin) {
+            (None, Origin::Table(name)) => Some(Known::AsNamed(name.clone())),
+            // SQLite knows a table under an alias by its schema too, so one that is its own name changes nothing.
+            (Some(alias), Origin::Table(name)) if alias == name.last() => Some(Known::AsNamed(name.clone())),
+            (None, Origin::Raw(_)) => Some(Known::Unknown),
+            (None, Origin::Compound { first, .. }) => Some(Known::ByLastPart(compound_name(first))),
+            _ => self.known_as().map(Known::ByLastPart),
         }
     }
 
     pub(crate) fn write(&self, writer: &mut Writer) -> Result<(), BuildError> {
-        let mut alias = self.alias.as_deref();
+        let mut alias = self.alias.clone();
         match &self.origin {
             Origin::None => {}
             Origin::Table(name) => writer.push_name(name)?,
@@ -449,15 +453,18 @@ impl Source {
                 if *is_lateral {
                     writer.require(Feature::LateralJoin)?;
                     writer.push("lateral ");
+                    query.write_in_parentheses(writer)?;
+                } else {
+                    writer.push_apart(|writer| query.write_in_parentheses(writer))?;
                 }
-                query.write_in_parentheses(writer)?;
             }
             Origin::Compound { first, rest } => {
-                writer.push_enclosed("(", ")", |writer| write_compound(first, rest, writer))?;
-                alias = alias.or(Some(compound_name(first)));
+                let write = |writer: &mut Writer| write_compound(first, rest, writer);
+                writer.push_apart(|writer| writer.push_enclosed("(", ")", write))?;
+                alias = alias.or_else(|| Some(String::from(compound_name(first).last())));
             }
         }
-        alias.map_or(Ok(()), |alias| writer.push_alias(alias))
+        alias.map_or(Ok(()), |alias| writer.push_alias(&alias))
     }
 }
 
@@ -499,9 +506,9 @@ impl RowLock {
     }
 }
 
-/// The name of a union as a table, where the application gave none.
-fn compound_name(first: &SubQuery) -> &str {
-    first.query.known_as().unwrap_or(COMPOUND_NAME)
+/// The name of a union as a table, where the application gave none: the last part, behind the schema of its rows.
+fn compound_name(first: &SubQuery) -> Name {
+    first.query.known_as().unwrap_or_else(|| Name::of_parts(&[String::from(COMPOUND_NAME)]))
 }
 
 /// The queries of a union without parentheses around it, as the body of a recursive query needs it.
@@ -538,7 +545,7 @@ pub(crate) fn write_common_tables(tables: &[CommonTable], writer: &mut Writer) -
     writer.push_list(tables, ", ", |table, writer| {
         writer.push_part(&table.name)?;
         writer.push(" as ");
-        table.query.write_in_parentheses(writer)
+        writer.push_apart(|writer| table.query.write_in_parentheses(writer))
     })?;
     writer.push(" ");
     Ok(())
