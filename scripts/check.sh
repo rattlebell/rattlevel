@@ -54,6 +54,9 @@ for dir in "$root"/packages/*/; do
   ! grep -Fw "$name" "$root/tests/src/main.rt" |
     grep -Fw -f <(ls "$root/packages" | grep -Fvx "$name") ||
     fail "packages/$name: the line above of tests/src/main.rt names another package too, so give each a line of its own"
+  # It leaves out the tests of the package too where it checks those of another.
+  ! grep -rnw "crate::$name" "$root/tests/src" --include="*.rt" --exclude-dir="$name" --exclude="$name.rt" ||
+    fail "packages/$name: the lines above use a module of its tests, so move what they share to tests/src/support.rt"
 done
 
 step="hold each package to the dependencies CONTRIBUTING.md allows"
