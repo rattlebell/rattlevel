@@ -1,9 +1,15 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 
-import { runTestScript, withTestRepository, writeTestFiles } from './release/test-repository.mjs';
+import { withTestScript } from './release/test-repository.mjs';
 
-const checkModules = [process.execPath, 'scripts/check-modules.mjs'];
+const checkModules = (files, scriptArguments) =>
+  withTestScript(
+    files,
+    [process.execPath, 'scripts/check-modules.mjs', ...scriptArguments],
+    {},
+    ({ waitForExit }) => waitForExit(),
+  );
 
 // The path of a file of the package hex, as the check names it.
 const inSource = (path) => `packages/hex/src/${path}`;
@@ -14,17 +20,12 @@ const itJudges = (name, files, faultLines) =>
 {
   it(name, async () =>
   {
-    await withTestRepository(async (repositoryFolder) =>
-    {
-      const sourceFiles = Object.entries(files).map(([path, text]) => [inSource(path), text]);
+    const sourceFiles = Object.entries(files).map(([path, text]) => [inSource(path), text]);
 
-      await writeTestFiles(repositoryFolder, Object.fromEntries(sourceFiles));
-
-      assert.deepEqual(await runTestScript(repositoryFolder, [...checkModules, repositoryFolder]), {
-        status: faultLines.length > 0 ? 1 : 0,
-        stdout: '',
-        stderr: faultLines.map((line) => `${line}\n`).join(''),
-      });
+    assert.deepEqual(await checkModules(Object.fromEntries(sourceFiles), ['.']), {
+      status: faultLines.length > 0 ? 1 : 0,
+      stdout: '',
+      stderr: faultLines.map((line) => `${line}\n`).join(''),
     });
   });
 };
@@ -42,15 +43,10 @@ describe('check-modules.mjs', () =>
 {
   it('refuses a call without the root of the checkout', async () =>
   {
-    await withTestRepository(async (repositoryFolder) =>
-    {
-      await writeTestFiles(repositoryFolder, {});
+    const { status, stdout, stderr } = await checkModules({}, []);
 
-      const { status, stdout, stderr } = await runTestScript(repositoryFolder, checkModules);
-
-      assert.deepEqual({ status, stdout }, { status: 1, stdout: '' });
-      assert.match(stderr, /check-modules\.mjs: usage: node scripts\/check-modules\.mjs <root>/u);
-    });
+    assert.deepEqual({ status, stdout }, { status: 1, stdout: '' });
+    assert.match(stderr, /check-modules\.mjs: usage: node scripts\/check-modules\.mjs <root>/u);
   });
 
   itJudges(

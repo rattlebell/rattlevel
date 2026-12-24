@@ -1,11 +1,12 @@
 import assert from 'node:assert/strict';
-import { join } from 'node:path';
 import { describe, it } from 'node:test';
 
-import { startTestScript, withTestRepository, writeTestFiles } from './release/test-repository.mjs';
+import { withTestScript } from './release/test-repository.mjs';
 
-// A docker that runs the script of a container on the machine, with a home of its own and with each volume at the place
-// it comes from. INTERRUPTED_PROGRAM names a program at which Ctrl-C reaches the script that asked for the container.
+// A docker that runs the script of a container on the machine, with a home of its own and with the checkout at the
+// place it comes from. It takes the folder of the cache only by an absolute path, since a relative one names a volume
+// of the real docker, and keeps it below the folder of COMMAND_LOG. INTERRUPTED_PROGRAM names a program at which Ctrl-C
+// reaches the script that asked for the container.
 const docker = `#!/usr/bin/env bash
 set -eu
 shift
@@ -17,7 +18,7 @@ while [[ $1 == --* ]]; do
     --volume)
       case $2 in
         *:/checkout:ro) checkout=\${2%%:*} ;;
-        *:/bazel-disk-cache) cache=\${2%%:*}; mkdir -p "$cache" ;;
+        /*:/bazel-disk-cache) cache=$(dirname "$COMMAND_LOG")\${2%%:*}; mkdir -p "$cache" ;;
       esac
       ;;
   esac
@@ -41,15 +42,17 @@ sh -euc "$script" "$@"
 `;
 
 // A bell whose install fails in a program without a lock, and whose check logs its arguments, the modules of the
-// program, and the settings of Bazel, and ends with the status that a comment of the program names.
+// program, and the settings of Bazel, and ends with the status that a comment of the program names. A program may have
+// no src/main.rt, since its manifest may name another root.
 const bell = `#!/usr/bin/env bash
 set -eu
 case $1 in
   install) [ -e rattlebell.lock ] ;;
   check)
-    modules=$(sed -n 's/^mod \\(.*\\);.*/\\1/p' src/main.rt)
+    program=$(cat src/main.rt 2>/dev/null || true)
+    modules=$(printf '%s\\n' "$program" | sed -n 's/^mod \\(.*\\);.*/\\1/p')
     echo "$*:" $modules $(cat "$HOME/.bazelrc" 2>/dev/null) >>"$COMMAND_LOG"
-    exit "$(sed -n 's/.*exits with //p' src/main.rt | grep . || echo 0)"
+    exit "$(printf '%s\\n' "$program" | sed -n 's/.*exits with //p' | grep . || echo 0)"
     ;;
 esac
 `;
@@ -67,20 +70,17 @@ const checkoutFiles = {
 };
 
 // Runs the script in a repository with these files, and returns what it answers, with each check of bell and each
-// change of an owner that it asked for. The variables of the environment come from the folder of the repository.
-const checkVerifiedBuild = (scriptArguments, files, buildEnvironment = () => ({})) =>
-  withTestRepository(async (repositoryFolder) =>
-  {
-    await writeTestFiles(repositoryFolder, { 'bin/docker': docker, 'bin/bell': bell, ...files });
-
-    const { waitForExit, readCommands } = startTestScript(
-      repositoryFolder,
-      ['scripts/check-verified-build.sh', ...scriptArguments],
-      buildEnvironment(repositoryFolder),
-    );
-
-    return { ...(await waitForExit()), commands: readCommands('check', 'check:', 'chown') };
-  });
+// change of an owner that it asked for.
+const checkVerifiedBuild = (scriptArguments, files, environment = {}) =>
+  withTestScript(
+    { 'bin/docker': docker, 'bin/bell': bell, ...files },
+    ['scripts/check-verified-build.sh', ...scriptArguments],
+    environment,
+    async ({ waitForExit, readCommands }) => ({
+      ...(await waitForExit()),
+      commands: readCommands('check', 'check:', 'chown'),
+    }),
+  );
 
 describe('check-verified-build.sh', () =>
 {
@@ -138,19 +138,34 @@ describe('check-verified-build.sh', () =>
     assert.deepEqual(commands, ['check --timeout 1800: hex_text support', 'check --timeout 1800: first']);
   });
 
-  it('gives the folder of the cache to the user of the image, and names it to Bazel', async () =>
+  it('checks an example without src/main.rt, whose manifest may name another root', async () =>
   {
-    const { status, stderr, commands } = await checkVerifiedBuild(
-      ['packages/hex'],
-      checkoutFiles,
-      (repositoryFolder) => ({ BAZEL_DISK_CACHE: join(repositoryFolder, 'cache') }),
-    );
+    const { 'examples/first/src/main.rt': _, ...files } = checkoutFiles;
+    const { status, stderr, commands } = await checkVerifiedBuild(['examples/first', '--timeout', '1800'], files);
 
     assert.deepEqual({ status, stderr }, { status: 0, stderr: '' });
-    assert.equal(commands.length, 2);
-    assert.equal(commands[0], 'chown -R checker /bazel-disk-cache');
-    assert.match(commands[1], /^check: hex support common --disk_cache=\/.*\/cache$/u);
+    assert.deepEqual(commands, ['check --timeout 1800:']);
   });
+
+  const cacheCases = [
+    { name: 'an absolute path', cacheFolder: '/cache' },
+    { name: 'a path relative to the folder of the caller', cacheFolder: 'cache' },
+  ];
+
+  for (const { name, cacheFolder } of cacheCases)
+  {
+    it(`gives the folder of the cache to the user of the image, and names it to Bazel, for ${name}`, async () =>
+    {
+      const { status, stderr, commands } = await checkVerifiedBuild(['packages/hex'], checkoutFiles, {
+        BAZEL_DISK_CACHE: cacheFolder,
+      });
+
+      assert.deepEqual({ status, stderr }, { status: 0, stderr: '' });
+      assert.equal(commands.length, 2);
+      assert.equal(commands[0], 'chown -R checker /bazel-disk-cache');
+      assert.match(commands[1], /^check: hex support common --disk_cache=\/.*\/cache$/u);
+    });
+  }
 
   it('goes on after each part that fails, names it, and exits with the status of the first', async () =>
   {
@@ -179,13 +194,15 @@ describe('check-verified-build.sh', () =>
 
   it('starts no other program after Ctrl-C', async () =>
   {
-    const { status, commands } = await checkVerifiedBuild([], checkoutFiles, () => ({
+    const { status, commands } = await checkVerifiedBuild([], checkoutFiles, {
       INTERRUPTED_PROGRAM: 'examples/first',
-    }));
+    });
 
     assert.equal(status, 130);
     assert.deepEqual(commands, ['check: hex support', 'check: hex_text support']);
   });
+
+  const jobsUsage = /usage: scripts\/check-verified-build\.sh jobs <limit>$/mu;
 
   const refusedCases = [
     {
@@ -205,6 +222,24 @@ describe('check-verified-build.sh', () =>
       scriptArguments: ['jobs', '8'],
       files: {},
       text: /the checkout holds no package and no example$/mu,
+    },
+    {
+      name: 'to deal the parts out to 0 jobs',
+      scriptArguments: ['jobs', '0'],
+      files: checkoutFiles,
+      text: jobsUsage,
+    },
+    {
+      name: 'a limit of jobs that is no number',
+      scriptArguments: ['jobs', 'eight'],
+      files: checkoutFiles,
+      text: jobsUsage,
+    },
+    {
+      name: 'to list the jobs without a limit',
+      scriptArguments: ['jobs'],
+      files: checkoutFiles,
+      text: jobsUsage,
     },
   ];
 

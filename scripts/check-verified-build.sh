@@ -30,6 +30,10 @@ set -eu
 # newer tag of the image, and read "The verified build" in CONTRIBUTING.md again with the bell that tag brings.
 checker_image="ghcr.io/rattlebell/checker@sha256:9f3c6e2e066d06b8dfd6108c7b5e5af178d397ad81385ded93b2f3f54484b47c"
 
+# Docker takes a relative path for the name of a volume, so the folder of the cache goes there with that of the caller.
+cache_folder=${BAZEL_DISK_CACHE:-}
+[[ -z $cache_folder || $cache_folder == /* ]] || cache_folder=$PWD/$cache_folder
+
 cd -- "$root"
 
 shopt -s nullglob
@@ -38,7 +42,7 @@ parts=(packages/*/ examples/*/)
 parts=("${parts[@]%/}")
 
 if [ "${1:-}" = jobs ]; then
-  [ "$#" -eq 2 ] || fail "usage: scripts/check-verified-build.sh jobs <limit>"
+  [[ $# -eq 2 && $2 =~ ^[1-9][0-9]*$ ]] || fail "usage: scripts/check-verified-build.sh jobs <limit>"
   printf '%s\n' "${parts[@]}" | awk -v limit="$2" '
     { job = (NR - 1) % limit; jobs[job] = NR > limit ? jobs[job] " " $0 : $0 }
     END { for (job = 0; job in jobs; job++) print jobs[job] }
@@ -56,8 +60,8 @@ done
 [ "${#asked[@]}" -eq 0 ] || parts=("${asked[@]}")
 
 cache_mount=()
-if [ -n "${BAZEL_DISK_CACHE:-}" ]; then
-  cache_mount=(--volume "$BAZEL_DISK_CACHE:/bazel-disk-cache")
+if [ -n "$cache_folder" ]; then
+  cache_mount=(--volume "$cache_folder:/bazel-disk-cache")
   docker run --rm --platform linux/amd64 --user root "${cache_mount[@]}" --entrypoint chown "$checker_image" \
     -R checker /bazel-disk-cache
 fi
@@ -86,7 +90,7 @@ check_program() {
       cd "project/$PROGRAM"
       bell toolchain install --proof-kit --frozen-lockfile
       bell install --frozen-lockfile
-      cp src/main.rt "$HOME/main.rt"
+      [ "$PROGRAM" != tests ] || cp src/main.rt "$HOME/main.rt"
       status=0
       for part in $PARTS; do
         echo "$part:"

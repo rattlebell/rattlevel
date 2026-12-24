@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 
-import { runTestScript, withTestRepository, writeTestFiles } from './release/test-repository.mjs';
+import { withTestScript } from './release/test-repository.mjs';
 
 // A bell that refuses a manifest or a lock whose path leads to no package, an install that may change the lock, and
 // each program with the errors it holds behind `//! `.
@@ -32,22 +32,26 @@ const hasPackages = [dependencies, packages].every((entries) =>
 process.exit(process.argv.includes('--frozen-lockfile') && hasPackages ? 0 : 1);
 `;
 
-const checkProgram = (program) => withTestRepository(async (repositoryFolder) =>
+const checkProgram = async (program) =>
 {
   const packages = { rattlebell__hex: { path: '../packages/hex' } };
-
-  await writeTestFiles(repositoryFolder, {
+  const files = {
     'node_modules/.bin/bell': bell,
     'packages/hex/rattlebell.json': '{}',
     'tests/rattlebell.json': JSON.stringify({ dependencies: packages }),
     'tests/rattlebell.lock': JSON.stringify({ packages: packages }),
     'tests/refused/hex/program.rt': program,
-  });
+  };
 
-  const { status, stderr } = await runTestScript(repositoryFolder, [process.execPath, 'scripts/check-refused.mjs']);
+  const { status, stderr } = await withTestScript(
+    files,
+    [process.execPath, 'scripts/check-refused.mjs'],
+    {},
+    ({ waitForExit }) => waitForExit(),
+  );
 
   return { status, stderr };
-});
+};
 
 describe('check-refused.mjs', () =>
 {
