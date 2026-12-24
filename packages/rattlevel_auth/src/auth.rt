@@ -2,23 +2,24 @@
 
 //! What a handler does with the sign in of a browser: begin it, confirm it, and end it.
 
-use std::net::IpAddr;
-
 use rattlebell__rattlevel_app::{Log, RateLimiter, Service};
-use rattlebell__rattlevel_http::{Cookies, Error, Extract, Redirect, Request, Result, RouteFacts, Status};
+use rattlebell__rattlevel_http::{
+    Arguments, Cookies, Error, Extract, Redirect, Request, Result, RouteFacts, Status,
+};
 
 use crate::clock::now;
 use crate::failure::SignInFailure;
 use crate::identity::refuse_guest;
-use crate::limits::Try;
+use crate::keys::AppKeys;
+use crate::limits::{Counted, Tries};
 use crate::passwords::{PasswordCheck, PasswordHash, Passwords};
-use crate::reasons::tell_all;
+use crate::reasons::check_parts;
 use crate::records::Records;
 use crate::remember::Remembering;
 use crate::session::draft::SignIn;
 use crate::session::Session;
 use crate::signed_session::{find_session_user, take_intended, SessionUser};
-use crate::users::{check_users, owner_of, replace_hash, replace_stamp, Account, Users};
+use crate::users::{check_name, owner_of, replace_hash, replace_stamp, Account, Users};
 
 /// The sign in and the sign out of the users `U`, for the handlers behind `Sessions`.
 ///
@@ -37,16 +38,15 @@ use crate::users::{check_users, owner_of, replace_hash, replace_stamp, Account, 
 /// }
 /// ```
 ///
-/// It is an extractor, and needs the services `U`, `Records`, `Passwords`, and `RateLimiter`. Each sign in, sign out,
-/// and confirmation gives the session a new id. What it does shows in `SignedIn` and `Identity` from the next request
-/// on.
+/// It is an extractor, and needs the services `U`, `Records`, `Passwords`, `RateLimiter`, and `AppKeys`. Each sign in,
+/// sign out, and confirmation gives the session a new id. What it does shows in `SignedIn` and `Identity` from the next
+/// request on.
 pub struct Auth<U: Users> {
     users: U,
     passwords: Passwords,
-    limiter: RateLimiter,
+    tries: Tries,
     session: Session,
     remembering: Remembering,
-    client: IpAddr,
     log: Log,
 }
 
@@ -58,11 +58,12 @@ impl<U: Users> Auth<U> {
     ///
     /// The tries are bounded: 5 a minute for a name from one client, 60 a minute from a client, and 100 an hour for a
     /// name from everywhere. Names count as one where they differ in the case of their letters or in blanks around
-    /// them. The right password forgets the tries for its name, and one that the server cannot judge counts too.
+    /// them. Every try counts, also one that the server fails to judge, and the right password ends the first of the
+    /// three, that for its name from this client.
     #[unconfined]
     pub async fn attempt(&self, name: &str, password: &str) -> Result<U::User, SignInFailure> {
         let account = ["name", <U::User>::NAME, &name.trim().to_lowercase()].join(" ");
-        let counted = Try::count(&self.limiter, &account, self.client).await?;
+        let counted = self.tries.count(&account).await?;
         let found = self.users.find_by_name(name).await?;
         let user = self.judge(counted, found, password).await?;
         self.sign_in(&user).await?;
@@ -125,7 +126,7 @@ impl<U: Users> Auth<U> {
     pub async fn confirm_password(&self, password: &str) -> Result<(), SignInFailure> {
         let SessionUser { user, sign_in } = self.require_user().await?;
         let account = ["owner", sign_in.owner.as_str()].join(" ");
-        let counted = Try::count(&self.limiter, &account, self.client).await?;
+        let counted = self.tries.count(&account).await?;
         self.judge(counted, Some(user), password).await?;
         Ok(self.renew_proof(sign_in)?)
     }
@@ -148,7 +149,12 @@ impl<U: Users> Auth<U> {
 
     /// The user where the password is the right one. Without a user, or without a hash, it takes the same time.
     #[unconfined]
-    async fn judge(&self, counted: Try, user: Option<U::User>, password: &str) -> Result<U::User, SignInFailure> {
+    async fn judge(
+        &self,
+        counted: Counted,
+        user: Option<U::User>,
+        password: &str,
+    ) -> Result<U::User, SignInFailure> {
         let password_hash = user.as_ref().and_then(|user| user.credentials().password_hash().cloned());
         let (Some(user), Some(password_hash)) = (user, password_hash) else {
             self.passwords.verify_unknown(password).await?;
@@ -165,7 +171,7 @@ impl<U: Users> Auth<U> {
                 }
             }
         }
-        counted.succeed(&self.limiter).await?;
+        self.tries.succeed(counted).await?;
         Ok(user)
     }
 
@@ -204,29 +210,38 @@ impl<U: Users> Auth<U> {
     }
 }
 
+/// What it is made of.
+type Parts<U> = (
+    Session,
+    Service<U>,
+    Service<Records>,
+    Service<Passwords>,
+    Service<RateLimiter>,
+    Service<AppKeys>,
+    Cookies,
+    Log,
+);
+
 impl<U: Users> Extract for Auth<U> {
     #[unconfined]
     fn check(facts: &mut RouteFacts<'_>) -> Result<(), String> {
-        tell_all([
-            Session::check(facts),
-            check_users::<U>(facts),
-            <Service<Records>>::check(facts),
-            <Service<Passwords>>::check(facts),
-            <Service<RateLimiter>>::check(facts),
-        ])
+        check_parts::<Parts<U>>(facts, [check_name::<U::User>()])
     }
 
     #[unconfined]
     async fn extract(request: &mut Request) -> Result<Auth<U>> {
-        let session = Session::extract(request).await?;
-        let Service(users) = <Service<U>>::extract(request).await?;
-        let Service(records) = <Service<Records>>::extract(request).await?;
-        let Service(passwords) = <Service<Passwords>>::extract(request).await?;
-        let Service(limiter) = <Service<RateLimiter>>::extract(request).await?;
-        let cookies = Cookies::extract(request).await?;
+        let (
+            session,
+            Service(users),
+            Service(records),
+            Service(passwords),
+            Service(limiter),
+            Service(keys),
+            cookies,
+            log,
+        ) = <Parts<U>>::take(request).await?;
         let remembering = Remembering::of::<U::User>(records, &session, &cookies)?;
-        let log = Log::extract(request).await?;
-        let client = request.client_ip();
-        Ok(Auth { users, passwords, limiter, session, remembering, client, log })
+        let tries = Tries::new(limiter, keys, request.client_ip());
+        Ok(Auth { users, passwords, tries, session, remembering, log })
     }
 }

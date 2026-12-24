@@ -136,10 +136,17 @@ request learns that another one wrote first. Its changes then run again on what 
   the old one.
 - Of two `put`s of one value the later response wins, and the log warns with the name of the value.
 - A session that ended or got a new id in the meantime takes no change any more, and the log warns.
+- An `end` ends the session, also where another request gives it a new id at the same time.
 - After eight tries the request gets a 503.
 
 A session that gets a new id is written under it before the record of the old one goes. So where the store fails in
 between, the visitor still has the old one.
+
+A browser may have sent more requests with the old id before it learns the new one. For a minute the server knows such
+a request, and treats it as that of a guest: it sees no value of the session, since the new id is there to shake off
+whoever knew the old one, its changes are lost with a warning in the log, and it sets no cookie, so the browser keeps
+the new one. It can do two things. An `end` ends the session under its new id. A sign in begins a session of its own,
+which takes the values along where the user is the same, as after a double click on the button.
 
 ### Two kinds of visitors
 
@@ -186,9 +193,10 @@ What finds or changes users names the service, such as `Guard<Customers>` and `A
 of them names its type, such as `SignedIn<Customer>` and `ApiTokens<Customer>`.
 
 `Credentials` are two columns of text beside a user: the `PasswordHash`, where there is one, and the **stamp**, a
-random text that `Credentials::begin` draws. Everything that rests on a user holds the stamp of the moment it was made
-in, and is worth nothing once the user has another one. So one write ends all of it at once, in every process and in a
-session that no store holds:
+random text that `Credentials::begin` draws. `Passwords::hash` makes the hash, and `PasswordHash::from_stored` reads
+that of the column. Everything that rests on a user holds the stamp of the moment it was made in, and is worth nothing
+once the user has another one. So one write ends all of it at once, in every process and in a session that no store
+holds:
 
 - `Auth::change_password`, `Auth::sign_out_others`, `PasswordResets::reset`, and the theft of a cookie that `remember`
   set give a new stamp. That ends every other session, every remembered browser, and every token for a new password.
@@ -216,6 +224,7 @@ async fn open_limiter(background: Background) -> Result<RateLimiter> {
 
 let services = Services::new()
     .value(Records::in_memory())
+    .value(config.keys.clone())
     .value(customers)
     .single(Passwords::start)
     .single(open_limiter);
@@ -242,16 +251,18 @@ async fn show_orders(SignedIn(customer): SignedIn<Customer>) -> Result<Html<Stri
 | `Identity`                   | whether it is a guest, whose request it is, by which way, and what it may |
 | `Auth<Customers>`            | the actions: sign in and out, `remember`, a new password, and `confirm`   |
 
-`Csrf` stands before a `Guard`, or the application does not start: the guard may sign in a remembered browser and change
-its cookie, which a forged form must not bring about.
+Where a route has both, `Csrf` stands before the `Guard`, or the application does not start: the guard may sign in a
+remembered browser and change its cookie, which a forged form must not bring about. A route with a guard by the session
+and no `Csrf` does start, so put it there yourself: nothing else asks where a form comes from.
 
 - **`attempt` tells nobody who has an account.** A name that nobody has takes the time of a wrong password and fails
   alike. A handler that shows its form again matches on `SignInFailure`; `?` makes it a 422 or a 429.
 - **Tries are bounded** by the `RateLimiter` of `rattlevel_app`: 5 a minute for a name from one address, 60 a minute
-  from an address, and 100 an hour for a name from everywhere. The right password forgets those for its name, and a try
-  that the server fails to judge counts. Whoever spends the 100 of somebody else keeps them from a sign in by the
-  password for as long as it goes on, but not from a browser that is signed in or remembered, and `Auth::sign_in` after
-  a reset asks no limit.
+  from an address, and 100 an hour for a name from everywhere. Every try counts, a right one and one that the server
+  fails to judge among them, and the right password ends the first of the three alone. Whoever spends the 100 of
+  somebody else keeps them from a sign in by the password for as long as it goes on, but not from a browser that is
+  signed in or remembered, and `Auth::sign_in` after a reset asks no limit. The store of the limiter has a name only as
+  `AppKeys` seals it, since it may be a mail address.
 - **Each sign in, sign out, and proof gives the session a new id.** The values of a guest stay with the user who signs
   in, and those of another user go.
 - **`remember`** lets a browser come back after its session has ended, for 30 days from the call and from each time that
