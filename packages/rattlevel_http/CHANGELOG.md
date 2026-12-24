@@ -16,3 +16,4 @@ What changed for a user of `rattlebell__rattlevel_http` in each release, the new
 - add the errors of fields and the flash data of a request (#37)
 - let a handler take its connection over, and name trusted pages by one list (#40)
 - give what a log tells of an error (#38)
+- take what a middleware gave by one function, and make flash data of a JSON object (#35)
