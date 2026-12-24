@@ -16,6 +16,7 @@ use crate::error::SendError;
 use crate::message::{Content, Message};
 use crate::option::{StoredOption, TransportOption};
 use crate::plain_text::plain_text;
+use crate::text_rule::{is_line, is_word};
 
 /// The most entries of each list of a mail but its recipients, which is the limit of SES for its tags.
 const MAX_ENTRIES: usize = 50;
@@ -32,6 +33,9 @@ const HEADER_NAME_MAX_BYTES: usize = 64;
 const TAG_MAX_BYTES: usize = 256;
 
 const ID_MAX_BYTES: usize = 64;
+
+/// The marks of an id, of a tag, and of the name of a header, which every provider takes everywhere.
+const WORD_MARKS: &[u8] = b"_-";
 
 /// The headers that the package or a server on the way writes, beside those that start with a name of
 /// `TAKEN_HEADER_STARTS`.
@@ -80,7 +84,7 @@ pub enum EmailBody {
     Written {
         /// The body for a client that shows HTML.
         html: Option<Html<String>>,
-        /// The body for every other one, made from the HTML where the application gave none. It is blank where the
+        /// The body for every other one, made from the HTML where the application gave none. It is empty where the
         /// application sends the HTML alone.
         text: String,
     },
@@ -91,15 +95,6 @@ pub enum EmailBody {
     },
 }
 
-/// What the start of a send gives a `Message`, read once, so that every try sends the same.
-pub(crate) struct Stamp<'a> {
-    pub(crate) id: String,
-    pub(crate) date: DateTime,
-    /// The sender of a message that names none.
-    pub(crate) sender: Option<&'a Address>,
-    pub(crate) mailable: String,
-}
-
 impl Email {
     /// The most bytes that the bodies and the attachments of a mail have together, 25 MiB. Base64 makes a third more of
     /// them, which stays below the 40 MB that both providers take.
@@ -108,17 +103,17 @@ impl Email {
     /// The most recipients of a mail, those of copies with them. Both providers take no more.
     pub const MAX_RECIPIENTS: usize = 50;
 
-    /// Checks the message, and tells every fault at once.
-    pub(crate) fn compose(message: Message, stamp: Stamp<'_>) -> Result<Email, Faults<MessageFault>> {
+    /// Checks the message, which has its id and its sender by now, and tells every fault at once.
+    pub(crate) fn compose(message: Message, date: DateTime, mailable: String) -> Result<Email, Faults<MessageFault>> {
         let Message { from, id, html, text, content } = message;
-        let id = id.unwrap_or(stamp.id);
-        let from = from.or_else(|| stamp.sender.cloned()).ok_or(MessageFault::NoSender);
+        let id = id.unwrap_or_default();
+        let from = from.ok_or(MessageFault::NoSender);
         let body = EmailBody::of(html, text, &content.options);
 
         let mut faults = Vec::new();
         faults.extend(from.as_ref().err());
         faults.extend(body.as_ref().err());
-        if !is_word(&id, ID_MAX_BYTES) {
+        if !is_word(&id, ID_MAX_BYTES, WORD_MARKS) {
             faults.push(MessageFault::InvalidId);
         }
         let is_written = !matches!(body, Ok(EmailBody::ByTransport { .. }));
@@ -128,8 +123,8 @@ impl Email {
         }
         Faults::check(faults)?;
         // A header says no more than the second, and the time of a mail is the same wherever it was.
-        let date = DateTime::from_unix(stamp.date.unix_seconds(), 0).unwrap_or(stamp.date);
-        Ok(Email { id, date, from: from?, mailable: stamp.mailable, body: body?, content })
+        let date = DateTime::from_unix(date.unix_seconds(), 0).unwrap_or(date);
+        Ok(Email { id, date, from: from?, mailable, body: body?, content })
     }
 
     /// What tells this mail from every other: the key by which a provider knows that it already has it, and the part of
@@ -230,15 +225,21 @@ impl EmailBody {
             return Ok(EmailBody::ByTransport { option: option.name.clone() });
         }
         let html = html.filter(|Html(html)| !is_blank(html));
-        let text = match (&html, text) {
-            (_, Some(text)) => text,
-            (Some(Html(html)), None) => plain_text(html),
-            (None, None) => String::new(),
-        };
-        if html.is_none() && is_blank(&text) {
+        let text = text.or_else(|| html.as_ref().map(|Html(html)| plain_text(html)));
+        // A blank text is an empty one, so that no transport sends blanks where another one leaves the text out.
+        let text = text.filter(|text| !is_blank(text)).unwrap_or_default();
+        if html.is_none() && text.is_empty() {
             return Err(MessageFault::NoBody);
         }
         Ok(EmailBody::Written { html, text })
+    }
+
+    /// The HTML and the text that the application wrote, or the name of the option that the provider makes a body of.
+    pub(crate) fn written(&self) -> Result<(Option<&str>, &str), &str> {
+        match self {
+            EmailBody::Written { html, text } => Ok((html.as_ref().map(|Html(html)| html.as_str()), text.as_str())),
+            EmailBody::ByTransport { option } => Err(option.as_str()),
+        }
     }
 }
 
@@ -275,7 +276,7 @@ fn collect_faults(content: &Content, is_written: bool, faults: &mut Vec<MessageF
         return;
     }
     for (position, (name, value)) in numbered(&content.headers) {
-        if !is_header_name(name) {
+        if !is_word(name, HEADER_NAME_MAX_BYTES, WORD_MARKS) {
             faults.push(MessageFault::InvalidHeaderName { position });
         } else if is_taken(name) {
             faults.push(MessageFault::TakenHeader { position });
@@ -283,10 +284,16 @@ fn collect_faults(content: &Content, is_written: bool, faults: &mut Vec<MessageF
         if !is_line(value, HEADER_VALUE_MAX_BYTES) {
             faults.push(MessageFault::InvalidHeaderValue { position });
         }
+        if has_earlier(&content.headers, position, |(earlier, _)| earlier.eq_ignore_ascii_case(name)) {
+            faults.push(MessageFault::RepeatedName { what: "header", position });
+        }
     }
     for (position, (name, value)) in numbered(&content.tags) {
-        if !is_word(name, TAG_MAX_BYTES) || !is_word(value, TAG_MAX_BYTES) {
+        if !is_word(name, TAG_MAX_BYTES, WORD_MARKS) || !is_word(value, TAG_MAX_BYTES, WORD_MARKS) {
             faults.push(MessageFault::InvalidTag { position });
+        }
+        if has_earlier(&content.tags, position, |(earlier, _)| earlier == name) {
+            faults.push(MessageFault::RepeatedName { what: "tag", position });
         }
     }
     let attachments = &content.attachments;
@@ -295,7 +302,7 @@ fn collect_faults(content: &Content, is_written: bool, faults: &mut Vec<MessageF
             faults.push(MessageFault::InvalidMediaType { position });
         }
         let content_id = attachment.content_id();
-        let is_repeated = attachments.iter().take(position - 1).any(|earlier| earlier.content_id() == content_id);
+        let is_repeated = has_earlier(attachments, position, |earlier| earlier.content_id() == content_id);
         if !attachment.has_valid_content_id() || content_id.is_some() && is_repeated {
             faults.push(MessageFault::InvalidContentId { position });
         }
@@ -303,6 +310,9 @@ fn collect_faults(content: &Content, is_written: bool, faults: &mut Vec<MessageF
     for (position, option) in numbered(&content.options) {
         if option.json.is_none() {
             faults.push(MessageFault::InvalidOption { position });
+        }
+        if has_earlier(&content.options, position, |earlier| earlier.name == option.name) {
+            faults.push(MessageFault::RepeatedName { what: "option", position });
         }
     }
 }
@@ -312,27 +322,14 @@ fn numbered<T>(entries: &[T]) -> impl Iterator<Item = (usize, &T)> {
     (1..).zip(entries)
 }
 
+/// Whether `is_same` holds for an entry before the one at the place.
+fn has_earlier<T>(entries: &[T], position: usize, is_same: impl Fn(&T) -> bool) -> bool {
+    entries.iter().take(position.saturating_sub(1)).any(is_same)
+}
+
 fn count_bytes(body: &EmailBody, content: &Content) -> usize {
-    let written = match body {
-        EmailBody::Written { html, text } => html.as_ref().map_or(0, |Html(html)| html.len()).saturating_add(text.len()),
-        EmailBody::ByTransport { .. } => 0,
-    };
+    let written = body.written().map_or(0, |(html, text)| html.map_or(0, str::len).saturating_add(text.len()));
     content.attachments.iter().fold(written, |count, attachment| count.saturating_add(attachment.bytes().len()))
-}
-
-/// Whether the text goes into one header: short enough, and without a line break or any other control character.
-fn is_line(text: &str, max_bytes: usize) -> bool {
-    text.len() <= max_bytes && !text.chars().any(|character| character.is_control())
-}
-
-/// Whether the text is made of letters, digits, `_`, and `-` alone, which every provider takes everywhere.
-fn is_word(text: &str, max_bytes: usize) -> bool {
-    let is_bounded = !text.is_empty() && text.len() <= max_bytes;
-    is_bounded && text.bytes().all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
-}
-
-fn is_header_name(name: &str) -> bool {
-    is_word(name, HEADER_NAME_MAX_BYTES)
 }
 
 fn is_taken(name: &str) -> bool {
@@ -359,75 +356,47 @@ impl fmt::Debug for EmailBody {
 
 impl Serialize for Email {
     fn serialize<K: Sink>(&self, sink: &mut K) -> Result<(), Error> {
-        let (html, text) = match &self.body {
-            EmailBody::Written { html, text } => (html.as_ref().map(|Html(html)| html.as_str()), Some(text.as_str())),
-            EmailBody::ByTransport { .. } => (None, None),
+        let (html, text) = self.body.written().map_or((None, None), |(html, text)| (html, Some(text)));
+        let stored = StoredEmail {
+            id: self.id.as_str(),
+            date: self.date.to_string(),
+            mailable: self.mailable.as_str(),
+            from: &self.from,
+            html,
+            text,
+            content: &self.content,
         };
-        sink.begin_map()?;
-        write_member(sink, "id", &self.id)?;
-        write_member(sink, "date", &self.date.to_string())?;
-        write_member(sink, "mailable", &self.mailable)?;
-        write_member(sink, "from", &self.from)?;
-        write_member(sink, "subject", &self.content.subject)?;
-        write_member(sink, "reply_to", &self.content.reply_to)?;
-        write_member(sink, "to", &self.content.to)?;
-        write_member(sink, "cc", &self.content.cc)?;
-        write_member(sink, "bcc", &self.content.bcc)?;
-        write_member(sink, "html", &html)?;
-        write_member(sink, "text", &text)?;
-        write_member(sink, "attachments", &self.content.attachments)?;
-        write_member(sink, "headers", &self.content.headers)?;
-        write_member(sink, "tags", &self.content.tags)?;
-        write_member(sink, "options", &self.content.options)?;
-        sink.end_map()
+        stored.serialize(sink)
     }
 }
 
-fn write_member<K: Sink, T: Serialize>(sink: &mut K, key: &str, value: &T) -> Result<(), Error> {
-    sink.write_key(key)?;
-    value.serialize(sink)
-}
-
-/// What `Email` writes, before it is checked.
-#[derive(Deserialize)]
-struct StoredEmail {
-    id: String,
+/// An `Email` as a queue stores it, before it is checked. It borrows what it writes, so no file is copied for it, and
+/// owns what it reads.
+#[derive(Serialize, Deserialize)]
+struct StoredEmail<T, A, C> {
+    id: T,
     date: String,
-    mailable: String,
-    from: Address,
-    subject: String,
-    reply_to: Vec<Address>,
-    to: Vec<Address>,
-    cc: Vec<Address>,
-    bcc: Vec<Address>,
-    html: Option<String>,
-    text: Option<String>,
-    attachments: Vec<Attachment>,
-    headers: Vec<(String, String)>,
-    tags: Vec<(String, String)>,
-    options: Vec<StoredOption>,
+    mailable: T,
+    from: A,
+    /// Neither it nor the text is there where the provider makes the body.
+    html: Option<T>,
+    text: Option<T>,
+    content: C,
 }
 
 /// Checks the mail as if it was composed anew, so one that somebody changed on its way is no `Email` either.
 impl Deserialize for Email {
     fn deserialize<S: Source>(source: S) -> Result<Email, Error> {
-        let stored = StoredEmail::deserialize(source)?;
-        let content = Content {
-            subject: stored.subject,
-            reply_to: stored.reply_to,
-            to: stored.to,
-            cc: stored.cc,
-            bcc: stored.bcc,
-            attachments: stored.attachments,
-            headers: stored.headers,
-            tags: stored.tags,
-            options: stored.options,
-        };
-        let html = stored.html.map(Html);
-        let message = Message { from: Some(stored.from), id: None, html, text: stored.text, content };
+        let stored = StoredEmail::<String, Address, Content>::deserialize(source)?;
         let date = parse_rfc3339(&stored.date).map_err(|_| Error::custom("the date of the mail does not hold"))?;
-        let stamp = Stamp { id: stored.id, date, sender: None, mailable: stored.mailable };
-        Email::compose(message, stamp).map_err(|faults| Error::custom(&faults.to_string()))
+        let message = Message {
+            from: Some(stored.from),
+            id: Some(stored.id),
+            html: stored.html.map(Html),
+            text: stored.text,
+            content: stored.content,
+        };
+        Email::compose(message, date, stored.mailable).map_err(|faults| Error::custom(&faults.to_string()))
     }
 }
 
@@ -476,6 +445,14 @@ pub enum MessageFault {
         /// The place of the tag.
         position: usize,
     },
+    /// A header, a tag, or an option has the name of an earlier one. A `Message` puts the later one in its place, so
+    /// only an `Email` that was changed in its stored form has two.
+    RepeatedName {
+        /// What has the name: `header`, `tag`, or `option`.
+        what: &'static str,
+        /// The place of the later one.
+        position: usize,
+    },
     /// The content type of an attachment is none, or one that no file can have.
     InvalidMediaType {
         /// The place of the attachment.
@@ -521,6 +498,9 @@ impl fmt::Display for MessageFault {
             }
             MessageFault::InvalidTag { position } => {
                 write!(f, "name and value of tag {} are not made of 1 to {} {}", position, TAG_MAX_BYTES, words)
+            }
+            MessageFault::RepeatedName { what, position } => {
+                write!(f, "{} {} has the name of an earlier one", what, position)
             }
             MessageFault::InvalidMediaType { position } => {
                 write!(f, "the content type of attachment {} is none that a file can have", position)

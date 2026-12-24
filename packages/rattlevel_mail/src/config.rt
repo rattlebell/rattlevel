@@ -19,10 +19,18 @@ use crate::resend::Resend;
 use crate::ses::Ses;
 use crate::templates::{Brand, MailTemplates};
 
+/// The names of the mailers that the variables define.
+const RESEND_MAILER: &str = "resend";
+const SES_MAILER: &str = "ses";
+const FAILOVER_MAILER: &str = "failover";
+const LOG_MAILER: &str = "log";
+
 const MAILER: &str = "MAIL_MAILER";
+const SENDER: &str = "MAIL_FROM";
 const FAILOVER: &str = "MAIL_FAILOVER";
 const RESEND_KEY: &str = "RESEND_API_KEY";
 const REGION: &str = "AWS_REGION";
+const DEFAULT_REGION: &str = "AWS_DEFAULT_REGION";
 const ACCESS_KEY_ID: &str = "AWS_ACCESS_KEY_ID";
 const SECRET_ACCESS_KEY: &str = "AWS_SECRET_ACCESS_KEY";
 const RELATIVE_URI: &str = "AWS_CONTAINER_CREDENTIALS_RELATIVE_URI";
@@ -92,17 +100,17 @@ impl MailConfig {
     pub fn mailers(&self, client: &Client, log: &Log, templates: MailTemplates) -> Mailers {
         let mut mailers = Mailers::new(&self.mailer).from(self.sender.clone()).templates(templates);
         if let Some(key) = &self.resend_key {
-            mailers = mailers.with("resend", Resend::new(client.clone(), key.clone()));
+            mailers = mailers.with(RESEND_MAILER, Resend::new(client.clone(), key.clone()));
         }
         if let Some(ses) = &self.ses {
-            mailers = mailers.with("ses", ses.transport(client));
+            mailers = mailers.with(SES_MAILER, ses.transport(client));
         }
         if let Ok(transport) = LogTransport::new(log.clone(), self.environment) {
-            mailers = mailers.with("log", transport);
+            mailers = mailers.with(LOG_MAILER, transport);
         }
         if !self.failover.is_empty() {
             let names: Vec<&str> = self.failover.iter().map(String::as_str).collect();
-            mailers = mailers.with_failover("failover", &names);
+            mailers = mailers.with_failover(FAILOVER_MAILER, &names);
         }
         mailers
     }
@@ -148,7 +156,7 @@ impl FromEnv for MailConfig {
         let mut reader = Reader { env, faults: Vec::new() };
         let environment = reader.keep(Environment::from_env(env));
         let mailer: Option<String> = reader.read(MAILER);
-        let sender = reader.keep(env.read::<Address>("MAIL_FROM"));
+        let sender = reader.keep(env.read::<Address>(SENDER));
         let failover = reader.read_failover();
         let resend_key = reader.read(RESEND_KEY);
         let ses = reader.read_ses();
@@ -161,19 +169,20 @@ impl FromEnv for MailConfig {
         let chosen = mailer.iter().map(|name| (MAILER, name));
         for (key, name) in chosen.chain(failover.iter().map(|name| (FAILOVER, name))) {
             match name.as_str() {
-                "resend" if resend_key.is_none() => reader.miss(RESEND_KEY),
-                "ses" if ses.is_none() => reader.miss(REGION),
-                "failover" if failover.is_empty() => reader.miss(FAILOVER),
-                "log" if is_production => reader.refuse(key, &MailerFault::LogInProduction.to_string()),
+                RESEND_MAILER if resend_key.is_none() => reader.miss(RESEND_KEY),
+                // A fault of the other variable says why there is no region.
+                SES_MAILER if ses.is_none() && !reader.has_fault(DEFAULT_REGION) => reader.miss(REGION),
+                FAILOVER_MAILER if failover.is_empty() => reader.miss(FAILOVER),
+                LOG_MAILER if is_production => reader.refuse(key, &MailerFault::LogInProduction.to_string()),
                 _ => {}
             }
         }
-        let mailer = mailer.unwrap_or_else(|| "log".to_string());
+        let mailer = mailer.unwrap_or_else(|| LOG_MAILER.to_string());
 
         Faults::check(reader.faults)?;
         // Each of both is there, or it has a fault.
         let (Some(environment), Some(sender)) = (environment, sender) else {
-            return Err(VariableFault::Missing { key: "MAIL_FROM".to_string() }.into());
+            return Err(VariableFault::Missing { key: SENDER.to_string() }.into());
         };
         Ok(MailConfig { environment, mailer, sender, failover, resend_key, ses, brand })
     }
@@ -205,9 +214,18 @@ impl Reader<'_> {
 
     /// Keeps that the variable is missing, unless it has a fault already, which then says why it has no value.
     fn miss(&mut self, key: &str) {
-        if !self.faults.iter().any(|fault| fault.key() == key) {
+        if !self.has_fault(key) {
             self.faults.push(VariableFault::Missing { key: key.to_string() });
         }
+    }
+
+    fn has_fault(&self, key: &str) -> bool {
+        self.faults.iter().any(|fault| fault.key() == key)
+    }
+
+    /// What the value of the variable makes, or `None` where the fault is kept that it does not.
+    fn accept<T>(&mut self, key: &str, outcome: Result<T, MailerFault>) -> Option<T> {
+        outcome.map_err(|fault| self.refuse(key, &fault.to_string())).ok()
     }
 
     /// Keeps that the value does not do, once for each reason.
@@ -231,28 +249,20 @@ impl Reader<'_> {
     }
 
     /// What `ses` is set up with, or `None` without a region. Half a pair of keys is a fault without one too, since it
-    /// is a mistake whoever reads the pair.
+    /// is a mistake whoever reads the pair. The variables of a container count with a region alone, since AWS sets them
+    /// for every program there, also for one that has no `ses`.
     fn read_ses(&mut self) -> Option<SesConfig> {
-        let region = self.read_region();
+        // The first of both that is set.
+        let region = [REGION, DEFAULT_REGION].into_iter().find_map(|key| Some((key, self.read::<String>(key)?)));
         let configuration_set = self.read("SES_CONFIGURATION_SET");
         let fixed = self.read_fixed_credentials();
-        let region = region?;
+        let (key, name) = region?;
+        let region = self.accept(key, Region::parse(&name));
         let credentials = match fixed {
             Some(credentials) => CredentialsConfig::Fixed(credentials),
             None => self.read_container().map_or(CredentialsConfig::Machine, CredentialsConfig::Container),
         };
-        Some(SesConfig { region, configuration_set, credentials })
-    }
-
-    /// The region in the first of its variables that is set.
-    fn read_region(&mut self) -> Option<Region> {
-        let keys = [REGION, "AWS_DEFAULT_REGION"];
-        let (key, name) = keys.into_iter().find_map(|key| Some((key, self.read::<String>(key)?)))?;
-        let region = Region::parse(&name);
-        if region.is_none() {
-            self.refuse(key, &MailerFault::InvalidRegion.to_string());
-        }
-        region
+        Some(SesConfig { region: region?, configuration_set, credentials })
     }
 
     fn read_fixed_credentials(&mut self) -> Option<AwsCredentials> {
@@ -278,10 +288,10 @@ impl Reader<'_> {
     /// of AWS.
     fn read_container(&mut self) -> Option<ContainerEndpoint> {
         if let Some(path) = self.read::<String>(RELATIVE_URI) {
-            return self.keep_endpoint(RELATIVE_URI, &[CONTAINER_HOST, &path].concat());
+            return self.accept(RELATIVE_URI, ContainerEndpoint::new(&[CONTAINER_HOST, &path].concat()));
         }
         let url: String = self.read(FULL_URI)?;
-        let endpoint = self.keep_endpoint(FULL_URI, &url);
+        let endpoint = self.accept(FULL_URI, ContainerEndpoint::new(&url));
         let file: Option<String> = self.read("AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE");
         let token = self.read("AWS_CONTAINER_AUTHORIZATION_TOKEN");
         endpoint.map(|endpoint| match (file, token) {
@@ -289,14 +299,6 @@ impl Reader<'_> {
             (None, Some(token)) => endpoint.with_token(token),
             (None, None) => endpoint,
         })
-    }
-
-    fn keep_endpoint(&mut self, key: &str, url: &str) -> Option<ContainerEndpoint> {
-        let endpoint = ContainerEndpoint::new(url);
-        if endpoint.is_none() {
-            self.refuse(key, "no URL of a host that AWS gives credentials from");
-        }
-        endpoint
     }
 
     fn read_brand(&mut self, sender: Option<&Address>) -> Brand {
