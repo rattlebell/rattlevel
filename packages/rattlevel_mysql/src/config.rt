@@ -5,12 +5,12 @@
 use std::path::PathBuf;
 
 use rattlebell__mysql_async::{Password, ServerKey, Settings, SslMode, Trust};
-use rattlebell__rattlevel_app::{config, ConfigErrors, Env, FromEnv, VariableFault};
+use rattlebell__rattlevel_app::{config, ConfigErrors, Env, FromEnv, Secret, VariableFault};
 use rattlebell__rattlevel_database::server::{
-    has_parameter, LoginParts, ServerAddress, ServerLogin, ServerVariables, TlsChoice,
+    has_parameter, LoginParts, ServerAddress, ServerLogin, Servers, TlsChoice,
 };
 use rattlebell__rattlevel_database::Limits;
-use rattlebell__serialize::{Deserialize, Error, Source};
+use rattlebell__url::{parse, Url};
 
 use crate::completion::complete;
 use crate::server::ServerKind;
@@ -32,10 +32,7 @@ const PREFIX: &str = "DATABASE";
 /// It holds the password, so it has no `Debug` and no comparison.
 #[derive(Clone)]
 pub struct MySqlConfig {
-    kind: ServerKind,
-    server: Settings,
-    readers: Vec<ServerAddress>,
-    limits: Limits,
+    pub(crate) servers: Servers<MySqlLogin>,
 }
 
 impl MySqlConfig {
@@ -49,113 +46,58 @@ impl MySqlConfig {
     /// - A `statement_cache` of 0 keeps one prepared statement, since the client keeps one at least.
     /// - Its `answer_timeout` counts for nothing, since `ConnectionSettings::deadline` holds in its place.
     pub fn new(kind: ServerKind, server: Settings) -> MySqlConfig {
-        MySqlConfig { kind, server, readers: Vec::new(), limits: Limits::default() }
+        MySqlConfig { servers: Servers::new(MySqlLogin { kind, server }) }
     }
 
     /// Adds a server that is only read, such as a replica. The login and all else are those of the first one, but for
     /// TLS that is left to the host, which goes by its own.
-    pub fn reader(mut self, host: impl Into<String>, port: u16) -> MySqlConfig {
-        self.readers.push(ServerAddress::new(host, port));
-        self
+    pub fn reader(self, host: impl Into<String>, port: u16) -> MySqlConfig {
+        MySqlConfig { servers: self.servers.reader(host, port) }
     }
 
     /// How many connections the pool of each server keeps, and for how long.
-    pub fn limits(mut self, limits: Limits) -> MySqlConfig {
-        self.limits = limits;
-        self
+    pub fn limits(self, limits: Limits) -> MySqlConfig {
+        MySqlConfig { servers: self.servers.limits(limits) }
     }
 
     /// The settings of the client for the server that is written to, such as for a connection of its own that holds a
     /// lock. It asks for TLS wherever the connections of `rattlevel_database` do, and has no `answer_timeout`, as they
     /// have none.
     pub fn server(&self) -> Settings {
-        complete(self.server.clone())
-    }
-
-    pub(crate) fn kind(&self) -> ServerKind {
-        self.kind
-    }
-
-    pub(crate) fn pool_limits(&self) -> Limits {
-        self.limits
-    }
-
-    /// The settings of the client for each server that is only read.
-    pub(crate) fn readers(&self) -> Vec<Settings> {
-        self.readers.iter().map(|address| self.reader_at(address)).collect()
-    }
-
-    fn reader_at(&self, address: &ServerAddress) -> Settings {
-        let mut server = self.server.clone();
-        server.host = address.host().to_string();
-        server.port = address.port().unwrap_or(server.port);
-        complete(server)
+        complete(self.servers.login().server.clone())
     }
 }
 
 impl FromEnv for MySqlConfig {
     fn from_env(env: &Env) -> Result<MySqlConfig, ConfigErrors> {
-        let Variables { shared, server_key } = Variables::from_env(&env.prefixed(PREFIX))?;
-        let kind = shared.login().kind;
-        let mut server = shared.login().server.clone();
-        if let Some(password) = shared.password() {
-            server.password = Password::from(password.expose().as_str());
-        }
-        if let Some(choice) = shared.tls() {
-            server.ssl_mode = match choice {
-                TlsChoice::Require => SslMode::Verified,
-                TlsChoice::Disable => SslMode::Disabled,
-            };
-        }
-        if let Some(path) = shared.roots() {
-            server.trust = Trust::File(PathBuf::from(path));
-        }
+        let Variables { mut servers, server_key } = Variables::from_env(&env.prefixed(PREFIX))?;
         if let Some(path) = server_key {
-            server.server_key = ServerKey::File(PathBuf::from(path));
+            servers.login_mut().server.server_key = ServerKey::File(PathBuf::from(path));
         }
-        if let Some(count) = shared.prepared_statements() {
-            server.statement_cache = count;
-        }
-        Ok(MySqlConfig { kind, server, readers: shared.readers().to_vec(), limits: shared.limits() })
+        Ok(MySqlConfig { servers })
     }
 }
 
 config! {
     /// The variables behind the prefix: those of every server, and what MySQL and MariaDB have beside them.
     struct Variables {
-        shared: ServerVariables<MySqlLogin>,
+        servers: Servers<MySqlLogin>,
         server_key: Option<String> = "SERVER_KEY",
     }
 }
 
 config! {
     /// A URL says by its scheme which of the two servers it is, and the parts of a login do not.
-    struct KindBeside {
-        kind: NamedKind = "DIALECT",
-    }
-}
-
-/// The kind of the server, `mysql` or `mariadb` in a variable.
-struct NamedKind(ServerKind);
-
-impl Deserialize for NamedKind {
-    fn deserialize<S: Source>(source: S) -> Result<NamedKind, Error> {
-        match String::deserialize(source)?.as_str() {
-            "mysql" => Ok(NamedKind(ServerKind::MySql)),
-            "mariadb" => Ok(NamedKind(ServerKind::MariaDb)),
-            _ => Err(Error::custom("neither mysql nor mariadb")),
-        }
+    pub(crate) struct KindBeside {
+        kind: ServerKind = "DIALECT",
     }
 }
 
 /// The server and the login. Its `SslMode::Preferred` means that nobody said whether the connection needs TLS.
-struct MySqlLogin {
-    kind: ServerKind,
-    server: Settings,
-    /// The variables that say what the URL says too. `server` does not tell a default from a word that was said.
-    said: Vec<&'static str>,
-    /// Whether the URL sets the deadline of the client, which counts for nothing.
-    has_answer_timeout: bool,
+#[derive(Clone)]
+pub(crate) struct MySqlLogin {
+    pub(crate) kind: ServerKind,
+    pub(crate) server: Settings,
 }
 
 impl ServerLogin for MySqlLogin {
@@ -163,59 +105,77 @@ impl ServerLogin for MySqlLogin {
 
     fn from_url(url: &str) -> Result<MySqlLogin, String> {
         let mut server = Settings::from_url(url).map_err(|error| error.to_string())?;
-        let has = |parameter: &str| has_parameter(url, parameter);
-        if !has("ssl-mode") {
+        if !has_parameter(url, "ssl-mode") {
             // The client demands TLS then, on this machine too.
             server.ssl_mode = SslMode::Preferred;
         }
-        let said = [
-            ("DIALECT", true),
-            ("PASSWORD", has_password(url)),
-            ("TLS", server.ssl_mode != SslMode::Preferred),
-            ("TLS_ROOTS", has("ssl-ca")),
-            ("PREPARED_STATEMENTS", has("statement-cache")),
-            ("SERVER_KEY", has("server-public-key-path") || has("get-server-public-key")),
-        ];
-        Ok(MySqlLogin {
-            kind: kind_of(url),
-            server,
-            said: said.into_iter().filter(|(_, is_said)| *is_said).map(|(key, _)| key).collect(),
-            has_answer_timeout: has("answer-timeout"),
-        })
+        Ok(MySqlLogin { kind: kind_of(url), server })
     }
 
     fn from_parts(parts: LoginParts, beside: KindBeside) -> MySqlLogin {
-        let NamedKind(kind) = beside.kind;
         let mut server = Settings::new(parts.host(), parts.user());
         server.port = parts.port().unwrap_or(server.port);
         server.database = Some(parts.name().to_string());
         server.ssl_mode = SslMode::Preferred;
-        MySqlLogin { kind, server, said: Vec::new(), has_answer_timeout: false }
+        MySqlLogin { kind: beside.kind, server }
     }
 
-    fn said(&self) -> Vec<&'static str> {
-        self.said.clone()
+    /// By the URL, since the settings of the client do not tell a default from a word that was said.
+    fn said(&self, url: &str) -> Vec<(&'static str, bool)> {
+        let has = |parameter: &str| has_parameter(url, parameter);
+        vec![
+            ("DIALECT", true),
+            ("PASSWORD", has_password(url)),
+            ("TLS", self.server.ssl_mode != SslMode::Preferred),
+            ("TLS_ROOTS", has("ssl-ca")),
+            ("PREPARED_STATEMENTS", has("statement-cache")),
+            ("SERVER_KEY", has("server-public-key-path") || has("get-server-public-key")),
+        ]
     }
 
-    fn find_faults(&self, env: &Env) -> Vec<VariableFault> {
+    fn find_faults(&self, url: &str, env: &Env) -> Vec<VariableFault> {
         let no_database = "it names no database, such as orders in mysql://shop@db/orders";
         let deadline = "its answer-timeout counts for nothing, and ConnectionSettings::deadline bounds a call";
-        let faults = [(self.server.database.is_none(), no_database), (self.has_answer_timeout, deadline)];
+        let faults = [(self.server.database.is_none(), no_database), (has_parameter(url, "answer-timeout"), deadline)];
         faults.into_iter().filter(|(is_fault, _)| *is_fault).map(|(_, reason)| env.misfit("URL", reason)).collect()
+    }
+
+    fn set_password(&mut self, password: &Secret<String>) {
+        self.server.password = Password::from(password.expose().as_str());
+    }
+
+    fn set_tls(&mut self, choice: TlsChoice) {
+        self.server.ssl_mode = match choice {
+            TlsChoice::Require => SslMode::Verified,
+            TlsChoice::Disable => SslMode::Disabled,
+        };
+    }
+
+    fn set_roots(&mut self, path: String) {
+        self.server.trust = Trust::File(PathBuf::from(path));
+    }
+
+    fn set_prepared_statements(&mut self, count: usize) {
+        self.server.statement_cache = count;
+    }
+
+    fn set_address(&mut self, address: &ServerAddress) {
+        self.server.host = address.host().to_string();
+        self.server.port = address.port().unwrap_or(self.server.port);
     }
 }
 
 /// The kind that the scheme says, of a URL that the client took, so it is one of the two.
 fn kind_of(url: &str) -> ServerKind {
-    let scheme = url.split(':').next().unwrap_or("");
+    let url = parse(url).ok();
+    let scheme = url.as_ref().and_then(Url::scheme).unwrap_or_default();
     if scheme.eq_ignore_ascii_case("mariadb") { ServerKind::MariaDb } else { ServerKind::MySql }
 }
 
 /// Whether a URL that the client took has a password. The client shows none that it read, and takes an empty one for
-/// that of an account without a password. The user is there, and an `@` within it is escaped, so the first one ends
-/// the login.
+/// that of an account without a password.
 fn has_password(url: &str) -> bool {
-    let login = url.split('@').next().unwrap_or("");
-    let (_, login) = login.split_once("//").unwrap_or(("", login));
+    let url = parse(url).ok();
+    let login = url.as_ref().and_then(Url::user_info).unwrap_or_default();
     login.split_once(':').is_some_and(|(_, password)| !password.is_empty())
 }
