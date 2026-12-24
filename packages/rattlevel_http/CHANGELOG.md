@@ -11,3 +11,4 @@ What changed for a user of `rattlebell__rattlevel_http` in each release, the new
 - tell clients apart by their network, and tell one when to come back (#7)
 - share the content type of a name and a boxed future that borrows (#16)
 - validate typed input (#18)
+- tell what is wrong with a list of names as one fault (#24)
