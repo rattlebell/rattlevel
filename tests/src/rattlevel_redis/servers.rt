@@ -4,6 +4,9 @@
 //! The program has the server alone. The cases run one after the other, each behind a prefix of its own, and one that
 //! changes the server for all sets it back.
 
+mod queue;
+mod relay;
+
 use std::future::Future;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -21,10 +24,12 @@ use rattlebell__rattlevel_redis::rattlebell__redis_async::{
     Client, Command, Deadlines, FromReply, Request, Settings, SubscriberEvent,
 };
 use rattlebell__rattlevel_redis::{
-    redis_connector, ConnectionConfig, Redis, RedisConfig, RedisFault, RedisLocks, RedisRecords, RedisStore,
+    redis_connector, ConnectionConfig, LastingRedis, Redis, RedisConfig, RedisFault, RedisLocks, RedisRecords,
+    RedisStore,
 };
 
 use crate::stores::records::{id, record, time};
+use crate::stores::relays::RelayTest;
 use crate::stores::{hold_cache_store, hold_lock_store, hold_record_store};
 use crate::support::{
     bare_application, hour, soon, start_with_services, until_async, with_services, with_spans, Output, Steps,
@@ -37,7 +42,8 @@ redis_connector!(Connecting, Stream);
 /// The most bytes of JSON that `RedisStore` writes, half of what the client takes as one answer.
 const MOST_BYTES: usize = 32 * 1024 * 1024;
 
-pub fn run() {
+/// Runs every case, and over a relay between two connections what other packages do with one.
+pub fn run(relay_tests: &[RelayTest]) {
     shared_promises();
     with_server(cut_between_calls);
     with_server(cut_during_a_call);
@@ -54,6 +60,8 @@ pub fn run() {
     with_server(database);
     with_server(spans);
     with_server(closed);
+    queue::run();
+    relay::run(relay_tests);
 }
 
 fn settings() -> Settings {
@@ -99,11 +107,11 @@ impl Bench {
     }
 
     async fn locks(&self, redis: &Redis) -> Locks {
-        Locks::new(RedisLocks::open(redis.clone()).await.unwrap(), self.handle.clone())
+        Locks::new(RedisLocks::new(lasting(redis).await), self.handle.clone())
     }
 
     async fn records(&self, redis: &Redis) -> RedisRecords {
-        RedisRecords::open(redis.clone()).await.unwrap()
+        RedisRecords::new(lasting(redis).await)
     }
 
     /// Sends the words of the line to the server as one command.
@@ -141,6 +149,11 @@ impl Bench {
         self.cut().await;
         self.let_go().await;
     }
+}
+
+/// The connection for a store whose keys have to last, which the server under test lets them.
+async fn lasting(redis: &Redis) -> LastingRedis {
+    LastingRedis::open(redis.clone()).await.unwrap()
 }
 
 async fn number_of(counters: &Counters, key: &str) -> i64 {
@@ -202,13 +215,13 @@ async fn open_store(handle: Handle, tracer: Tracer, prefix: String) -> RedisStor
 }
 
 async fn open_locks(handle: Handle, tracer: Tracer, prefix: String) -> RedisLocks {
-    RedisLocks::open(Redis::open(&handle, Connecting, &config(&prefix), tracer).await.unwrap()).await.unwrap()
+    RedisLocks::new(lasting(&Redis::open(&handle, Connecting, &config(&prefix), tracer).await.unwrap()).await)
 }
 
 /// Holds the store of the records to its trait, which leaves no key behind.
 async fn hold_records(handle: Handle, tracer: Tracer, prefix: String) {
     let redis = Redis::open(&handle, Connecting, &config(&prefix), tracer).await.unwrap();
-    hold_record_store(RedisRecords::open(redis.clone()).await.unwrap()).await;
+    hold_record_store(RedisRecords::new(lasting(&redis).await)).await;
     let pattern = redis.key("*");
     let left: Vec<String> = redis.client().run(Request::new(Command::new("KEYS").arg(&pattern))).await.unwrap();
     assert!(left.is_empty(), "{:?}", left);
@@ -486,22 +499,17 @@ async fn broken_records(bench: Bench) {
 async fn throws_out_keys(bench: Bench) {
     let redis = bench.open(config("evicts:")).await;
     bench.send::<()>("CONFIG SET maxmemory-policy allkeys-lru").await;
-    let faults =
-        [RedisLocks::open(redis.clone()).await.err().unwrap(), RedisRecords::open(redis.clone()).await.err().unwrap()];
-    for fault in faults {
-        let text = fault.to_string();
-        assert!(text.contains("`default`") && text.contains("allkeys-lru"), "{}", text);
-        match fault {
-            RedisFault::Evicts { name, policy } => assert_eq!((&*name, &*policy), ("default", "allkeys-lru")),
-            _ => panic!("another fault: {}", text),
-        }
+    let fault = LastingRedis::open(redis.clone()).await.err().unwrap();
+    let text = fault.to_string();
+    assert!(text.contains("`default`") && text.contains("allkeys-lru"), "{}", text);
+    match fault {
+        RedisFault::Evicts { name, policy } => assert_eq!((&*name, &*policy), ("default", "allkeys-lru")),
+        _ => panic!("another fault: {}", text),
     }
-    let unchecked = Locks::new(RedisLocks::unchecked(redis.clone()), bench.handle.clone());
+    let unchecked = Locks::new(RedisLocks::new(LastingRedis::unchecked(redis.clone())), bench.handle.clone());
     assert!(unchecked.take("report", hour()).await.unwrap().is_some());
-    assert!(RedisRecords::unchecked(redis.clone()).save(session(1, 1, 1, "")).await.unwrap());
     bench.send::<()>("CONFIG SET maxmemory-policy noeviction").await;
-    assert!(RedisLocks::open(redis.clone()).await.is_ok());
-    assert!(RedisRecords::open(redis).await.is_ok());
+    assert!(LastingRedis::open(redis).await.is_ok());
 }
 
 /// A user without the right to `INFO`, and one whom the server does not know.
@@ -509,7 +517,7 @@ async fn users(bench: Bench) {
     bench.send::<()>("ACL SETUSER limited on >limited-password ~* &* +@all -info").await;
     let limited = settings().with_user("limited", "limited-password");
     let redis = bench.open(RedisConfig::new(ConnectionConfig::new(limited))).await;
-    match RedisLocks::open(redis).await.err().unwrap() {
+    match LastingRedis::open(redis).await.err().unwrap() {
         RedisFault::Untold { name, .. } => assert_eq!(name, "default"),
         fault => panic!("another fault: {}", fault),
     }
