@@ -1,4 +1,4 @@
-//! The cases as scripts for the clients of the servers, which scripts/check-databases.sh runs.
+//! The cases as scripts for the clients of the servers without a driver, which scripts/check-databases.sh runs.
 //!
 //! A statement and its values stand in a script as hexadecimal digits, and the server prepares the one and
 //! binds the others, as it does for a driver. So no client reads what a hostile case holds. `sqlite3` alone
@@ -7,33 +7,28 @@
 use std::fs;
 
 use rattlebell__hex as hex;
-use rattlebell__rattlevel_query::{
-    Dialect, MySqlParameter, Parameters, PostgresParameter, Row, SqliteParameter, Statement,
-};
+use rattlebell__rattlevel_query::{Dialect, MySqlParameter, Parameters, Row, SqliteParameter, Statement};
 
-use crate::rattlevel_query::case::{postgres_text, Case, ChangeRun, Run};
+use crate::rattlevel_query::case::{Case, ChangeRun, Run};
 use crate::rattlevel_query::fixture;
 
 /// Writes the files `tables.sql`, `cases.sql`, and `rows.txt` of each database into a folder of its own in
-/// `folder`, which has the name of its client but for that of PostgreSQL.
+/// `folder`, which has the name of its client.
 pub fn write_scripts(cases: &[Case], folder: &str) {
+    let sqlite_settings = ".mode list\n.separator \"\\t\"\n.nullvalue NULL\n";
     let databases = [
-        ("postgres", Dialect::Postgres),
-        ("mysql", Dialect::MySql),
-        ("mariadb", Dialect::MariaDb),
-        ("sqlite", Dialect::Sqlite),
+        ("mysql", Dialect::MySql, ""),
+        ("mariadb", Dialect::MariaDb, ""),
+        ("sqlite", Dialect::Sqlite, sqlite_settings),
     ];
-    for (name, dialect) in databases {
-        write_scripts_of(cases, dialect, &format!("{}/{}", folder, name));
+    for (name, dialect, settings) in databases {
+        write_scripts_of(cases, dialect, settings, &format!("{}/{}", folder, name));
     }
 }
 
-fn write_scripts_of(cases: &[Case], dialect: Dialect, folder: &str) {
-    let mut script = String::from(match dialect {
-        Dialect::Postgres => "set time zone 'UTC';\n\\pset null NULL\n",
-        Dialect::MySql | Dialect::MariaDb => "",
-        Dialect::Sqlite => ".mode list\n.separator \"\\t\"\n.nullvalue NULL\n",
-    });
+/// Writes the files of one database. The `settings` of its client stand before the cases.
+fn write_scripts_of(cases: &[Case], dialect: Dialect, settings: &str, folder: &str) {
+    let mut script = String::from(settings);
     let mut rows = String::new();
     for case in cases {
         let Some(run) = case.run(dialect) else {
@@ -51,7 +46,7 @@ fn write_scripts_of(cases: &[Case], dialect: Dialect, folder: &str) {
             }
         }
         if let Some(due) = case.rows_due(dialect) {
-            rows.push_str(&write_rows(due, dialect));
+            rows.push_str(&write_rows(due));
         }
     }
     fs::create_dir_all(folder).expect("the folder of a database can be made");
@@ -60,14 +55,12 @@ fn write_scripts_of(cases: &[Case], dialect: Dialect, folder: &str) {
     }
 }
 
-/// The rows as the client of the database writes them.
-fn write_rows(rows: &str, dialect: Dialect) -> String {
-    let write_cell = |cell: &str| match (cell, dialect) {
-        ("true", Dialect::Postgres) => String::from("t"),
-        ("false", Dialect::Postgres) => String::from("f"),
-        ("true", _) => String::from("1"),
-        ("false", _) => String::from("0"),
-        (cell, _) => String::from(cell),
+/// The rows as the clients write them, whose databases have numbers for `true` and `false`.
+fn write_rows(rows: &str) -> String {
+    let write_cell = |cell: &str| match cell {
+        "true" => String::from("1"),
+        "false" => String::from("0"),
+        cell => String::from(cell),
     };
     let write_line = |line: &str| {
         let cells: Vec<String> = line.split('|').map(write_cell).collect();
@@ -91,24 +84,19 @@ fn run_change(run: &ChangeRun, dialect: Dialect) -> String {
     let change = format!("{}{}", run_statements(run.plan.statements()), run_statements(run.plan.checks()));
     let after = run_statements(run.plan.after());
     let then: String = run.then.iter().map(run_statement).collect();
-    match dialect {
-        Dialect::Postgres => format!(
-            "begin;\ncreate schema rattlevel_schema;\ncreate schema other;\n\
-             set local search_path to rattlevel_schema, public;\n{}{}{}rollback;\n",
-            given, change, then
-        ),
-        Dialect::MySql | Dialect::MariaDb => format!(
-            "drop database if exists rattlevel_schema;\ndrop database if exists other;\n\
-             create database rattlevel_schema;\ncreate database other;\nuse rattlevel_schema;\n{}{}{}{}{}\
-             drop database rattlevel_schema;\ndrop database other;\nuse rattlevel_query;\n",
-            given, before, change, after, then
-        ),
-        Dialect::Sqlite => format!(
+    if dialect == Dialect::Sqlite {
+        return format!(
             ".connection 1\nattach ':memory:' as other;\npragma foreign_keys = on;\n\
              {}{}{}begin;\n{}commit;\n{}{}.connection 0\n.connection close 1\n",
             given, read, before, change, after, then
-        ),
+        );
     }
+    format!(
+        "drop database if exists rattlevel_schema;\ndrop database if exists other;\n\
+         create database rattlevel_schema;\ncreate database other;\nuse rattlevel_schema;\n{}{}{}{}{}\
+         drop database rattlevel_schema;\ndrop database other;\nuse rattlevel_query;\n",
+        given, before, change, after, then
+    )
 }
 
 fn run_statements(statements: &[Statement]) -> String {
@@ -118,62 +106,10 @@ fn run_statements(statements: &[Statement]) -> String {
 fn run_statement(statement: &Statement) -> String {
     let text = statement.text();
     match statement.parameters() {
-        Parameters::Postgres(parameters) => run_postgres(text, parameters),
+        Parameters::Postgres(_) => unreachable!("the driver runs the statements for PostgreSQL"),
         Parameters::MySql(parameters) => run_mysql(text, parameters),
         Parameters::Sqlite(parameters) => run_sqlite(text, parameters),
     }
-}
-
-fn run_postgres(text: &str, parameters: &[PostgresParameter]) -> String {
-    let statement = decode_postgres(text);
-    // The statement `prepare` of SQL takes no truncate and no change of a table, though the protocol of a driver
-    // does.
-    if parameters.is_empty() {
-        return format!("select {} \\gexec\n", statement);
-    }
-    // Arrays, because a function takes no more than 100 arguments.
-    let types: Vec<String> = parameters.iter().map(name_postgres_type).collect();
-    let values: Vec<String> = parameters.iter().map(quote_postgres_value).collect();
-    format!(
-        "select 'prepare s(' || array_to_string(array[{}], ', ') || ') as ' || {} \\gexec\n\
-         select 'execute s(' || array_to_string(array[{}], ', ') || ')' \\gexec\ndeallocate all;\n",
-        types.join(", "),
-        statement,
-        values.join(", ")
-    )
-}
-
-fn decode_postgres(text: &str) -> String {
-    format!("convert_from(decode('{}', 'hex'), 'UTF8')", hex::encode(text.as_bytes()))
-}
-
-/// The type a driver binds the parameter as, in quotes. One that the server has to infer is `unknown`, and so is one
-/// whose type stands in the text.
-fn name_postgres_type(parameter: &PostgresParameter) -> String {
-    let name = match parameter {
-        PostgresParameter::Null
-        | PostgresParameter::Text(_)
-        | PostgresParameter::Json(_)
-        | PostgresParameter::Time(_)
-        | PostgresParameter::Timestamp(_) => "unknown",
-        PostgresParameter::Bool(_) => "bool",
-        PostgresParameter::Int2(_) => "int2",
-        PostgresParameter::Int4(_) => "int4",
-        PostgresParameter::Int8(_) => "int8",
-        PostgresParameter::Float4(_) => "float4",
-        PostgresParameter::Float8(_) => "float8",
-        PostgresParameter::Numeric(_) => "numeric",
-        PostgresParameter::Bytea(_) => "bytea",
-        PostgresParameter::Uuid(_) => "uuid",
-        PostgresParameter::Date(_) => "date",
-        PostgresParameter::Timestamptz(_) => "timestamptz",
-    };
-    format!("'{}'", name)
-}
-
-fn quote_postgres_value(parameter: &PostgresParameter) -> String {
-    let quote = |text: String| format!("quote_literal({})", decode_postgres(&text));
-    postgres_text(parameter).map_or_else(|| String::from("'null'"), quote)
 }
 
 /// What a routine or an event begins with, which MySQL prepares neither to make nor to drop.

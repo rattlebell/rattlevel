@@ -26,13 +26,14 @@ it stand six packages, released together under one version:
 
 What an application can do without is a package of its own, which it adds:
 
-| Package                                                     | What it adds                    |
-| ----------------------------------------------------------- | ------------------------------- |
-| `rattlevel_postgres`, `rattlevel_mysql`, `rattlevel_sqlite` | the driver of one database each |
-| `rattlevel_redis`                                           | Redis                           |
-| [`rattlevel_mail`](packages/rattlevel_mail/README.md)       | mail                            |
-| `rattlevel_view`                                            | views, Vite, Inertia            |
-| `rattlevel_broadcast`                                       | broadcasts                      |
+| Package                                                       | What it adds                    |
+| ------------------------------------------------------------- | ------------------------------- |
+| [`rattlevel_postgres`](packages/rattlevel_postgres/README.md) | the driver of PostgreSQL        |
+| `rattlevel_mysql`, `rattlevel_sqlite`                         | the driver of one database each |
+| `rattlevel_redis`                                             | Redis                           |
+| [`rattlevel_mail`](packages/rattlevel_mail/README.md)         | mail                            |
+| `rattlevel_view`                                              | views, Vite, Inertia            |
+| `rattlevel_broadcast`                                         | broadcasts                      |
 
 bell has no features, so everything a package depends on is compiled and proven by everyone who installs it. That is why
 a core package takes no driver and nothing that only some applications need. The cut is complete: no further package is
@@ -91,7 +92,7 @@ hold applies to it here. What a package takes from the registry is held, which r
 | `scripts/check.sh`                | the check that builds and tests, the same on a machine and in CI                       |
 | `scripts/run-program.sh`          | the part of that check which builds and runs the test program and each example         |
 | `scripts/check-refused.mjs`       | the part of that check which builds the programs of `tests/refused`                    |
-| `scripts/check-databases.sh`      | the statements of `rattlevel_query` on real databases, on a machine and in CI alike    |
+| `scripts/check-databases.sh`      | the statements, the drivers, and migrations on real databases, also in CI              |
 | `scripts/check-verified-build.sh` | the verified build of each package, its tests, and each example, on a machine as in CI |
 | `scripts/check-modules.mjs`       | the check that refuses a circle of modules in a package, with its test                |
 | `scripts/check-processes.mjs`     | the check of how a process with an application starts, and ends by a signal           |
@@ -119,7 +120,8 @@ pnpm run check
 are a program: the first failed assertion ends it. It opens sockets on the loopback interface alone. On another machine
 than x86-64 Linux, `scripts/check-processes.mjs` is left out, and CI runs it.
 
-A change of `rattlevel_query` takes a second check, since SQL that looks right can still be refused by a database:
+A change of `rattlevel_query`, `rattlevel_database`, or a driver takes a second check, since SQL that looks right can
+still be refused by a database, and a driver shows on a server alone what it does:
 
 ```sh
 scripts/check-databases.sh

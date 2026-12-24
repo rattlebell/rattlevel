@@ -1,0 +1,100 @@
+//! What the tests of migrations share: a database that has nothing yet, and what a command did to it.
+
+use std::future::Future;
+
+use rattlebell__rattlevel_database::migrations::{
+    Migration, MigrationCommand, MigrationError, MigrationFault, Migrator, PlannedStep, StepFault, Steps,
+};
+use rattlebell__rattlevel_database::DatabaseError;
+use rattlebell__rattlevel_postgres::PostgresConfig;
+use rattlebell__rattlevel_query::schema::{create, id};
+
+use crate::database_tests::show;
+use crate::rattlevel_postgres::server::PostgresServer;
+use crate::rattlevel_postgres::support::{on_bench_with, Bench};
+
+/// The database that each of these tests makes anew.
+const DATABASE: &str = "rattlevel_migrations";
+
+/// The advisory locks in the database that a session has or waits for, as what stands behind the columns of a query.
+pub const LOCKS: &str = "from pg_locks where locktype = 'advisory' \
+    and database = (select oid from pg_database where datname = current_database())";
+
+/// Runs the test over a database that has nothing yet.
+pub fn on_new_database<F: Future, T: FnOnce(Bench) -> F>(server: &PostgresServer, test: T) -> F::Output {
+    on_new_database_with(server, &[], test)
+}
+
+/// The same with settings of the session.
+pub fn on_new_database_with<F, T>(server: &PostgresServer, settings: &[(&str, &str)], test: T) -> F::Output
+where
+    F: Future,
+    T: FnOnce(Bench) -> F,
+{
+    server.make_anew(DATABASE);
+    let mut login = server.login_to(DATABASE);
+    login.parameters.extend(settings.iter().map(|(name, value)| (name.to_string(), value.to_string())));
+    on_bench_with(server, PostgresConfig::new(login), test)
+}
+
+pub fn migrator(bench: &Bench, list: Vec<Migration>) -> Migrator {
+    Migrator::new(bench.database(), list).unwrap()
+}
+
+pub fn create_orders(steps: &mut Steps) {
+    steps.change(create("orders").add(id("id")));
+}
+
+/// Runs the command, which has to go well, and gives the migrations it moved as a line. What a preview of it said
+/// before is what ran, but for the statements of a `Steps::work`, which are the only updates here.
+pub async fn run_as_previewed(bench: &Bench, migrator: &Migrator, command: MigrationCommand) -> String {
+    let preview = migrator.preview(command).await.unwrap_or_else(|error| panic!("{}", error));
+    let mut due = preview.drops().to_vec();
+    let mut moves = Vec::new();
+    for planned in preview.migrations() {
+        moves.push(planned.migration().clone());
+        for step in planned.steps() {
+            match step {
+                PlannedStep::Statements(texts) => due.extend(texts.iter().cloned()),
+                PlannedStep::Work { .. } => {}
+                PlannedStep::DependsOnTable { table } => panic!("the statements of {} are known", table),
+            }
+        }
+    }
+    bench.heard.take();
+    let moved = migrator.run(command).await.unwrap_or_else(|error| panic!("{}", error));
+    let mut ran = bench.heard.take();
+    // What stands around the steps is in no preview: the lock, the transactions, the record, and the questions.
+    let around = ["select ", "begin", "commit", "with o as", "update ", "create table \"migrations\""];
+    let of_record = ["insert into \"migrations\"", "delete from \"migrations\""];
+    ran.retain(|text| !around.iter().chain(&of_record).any(|start| text.starts_with(start)));
+    assert_eq!(ran, due);
+    assert_eq!(moved, moves);
+    show(&moved)
+}
+
+/// The migration that failed, and the error of its statement.
+pub fn failed_statement(error: &MigrationError) -> (&str, &DatabaseError) {
+    match error.fault() {
+        MigrationFault::Failed { name, fault: StepFault::Statement(fault) } => (name, fault),
+        _ => panic!("{}", error),
+    }
+}
+
+/// Where each migration stands, such as `users Ran { batch: 1 }`.
+pub async fn show_status(migrator: &Migrator) -> String {
+    let status = migrator.status().await.unwrap_or_else(|error| panic!("{}", error));
+    status.iter().map(|one| format!("{} {:?}", one.name(), one.state())).collect::<Vec<String>>().join(", ")
+}
+
+/// The names of the tables of the application.
+pub async fn tables(bench: &Bench) -> String {
+    let text = "select coalesce(string_agg(tablename, ' ' order by tablename), '') from pg_tables \
+        where schemaname = any (current_schemas(false)) and tablename <> 'migrations'";
+    bench.look(text).await
+}
+
+/// Waits until no session has an advisory lock in the database, or asks for one.
+pub async fn until_unlocked(bench: &Bench) {
+    bench.until("the end of the lock", &["not exists (select ", LOCKS, ")"].concat()).await;
+}
