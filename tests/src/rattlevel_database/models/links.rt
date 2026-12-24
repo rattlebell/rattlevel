@@ -30,6 +30,8 @@ pub fn run() {
     linked_from_the_other_side();
     linked_from_the_other_side_within_a_transaction();
     the_latest_links_within_a_transaction();
+    attached_by_the_latest_links();
+    attached_by_one_read();
     violations_of_another_index();
     narrowed_relationships();
     columns_that_name_a_key();
@@ -137,6 +139,7 @@ fn assert_synced<K: PartialEq + std::fmt::Debug>(synced: &Synced<K>, attached: &
     assert_eq!((synced.attached(), synced.detached(), synced.updated()), (attached, detached, updated));
 }
 
+const ONE_KEY: &str = " and `post_tag`.`tag_id` in (?)";
 const TWO_KEYS: &str = " and `post_tag`.`tag_id` in (?, ?)";
 
 /// The insert of one link without a further column.
@@ -346,22 +349,39 @@ fn linked_from_the_other_side() {
     }
 }
 
-/// The first run goes back to its savepoint, so the transaction of the caller goes on.
+/// The first run goes back to its savepoint, so the transaction of the caller goes on. On MySQL each run reads the
+/// links that it found once more with a lock.
 fn linked_from_the_other_side_within_a_transaction() {
     for dialect in [Dialect::Postgres, Dialect::MySql] {
         on_bench(dialect, |bench| async move {
+            let reads_twice = dialect == Dialect::MySql;
             let transaction = bench.database().begin().await.unwrap();
-            reply_refused(&bench);
-            reply_links(&bench, &[link(7, 1), link(8, 0)]);
+            for links in [&[link(7, 1)][..], &[link(7, 1), link(8, 0)]] {
+                reply_links(&bench, links);
+                if reads_twice {
+                    bench.fake.reply(rows(links));
+                }
+                if links.len() == 1 {
+                    bench.fake.reply(failed(FailureKind::UniqueViolation));
+                }
+            }
             let synced = Post::tags().attach(&transaction, &post(1), [id(7), id(8)]).await.unwrap();
             assert_synced(&synced, &[], &[], &[]);
             transaction.commit().await.unwrap();
 
             let [begin, parent, links] = reads(dialect, TWO_KEYS);
+            let latest = |condition: &str| {
+                let [_, _, plain] = reads(dialect, condition);
+                reads_twice.then(|| [plain.as_str(), " for update"].concat())
+            };
             let (savepoint, release) = ("savepoint rattlevel_2", "release savepoint rattlevel_2");
-            let mut texts = vec![begin, savepoint.to_string(), parent.clone(), links.clone(), quote(dialect, INSERT)];
+            let mut texts = vec![begin, savepoint.to_string(), parent.clone(), links.clone()];
+            texts.extend(latest(ONE_KEY));
+            texts.push(quote(dialect, INSERT));
             texts.extend(["rollback to savepoint rattlevel_2", release, savepoint].map(str::to_string));
-            texts.extend([parent, links, release.to_string()]);
+            texts.extend([parent, links]);
+            texts.extend(latest(TWO_KEYS));
+            texts.push(release.to_string());
             let commit: &[&str] = if dialect == Dialect::Postgres { &["select 1", "commit"] } else { &["commit"] };
             texts.extend(commit.iter().map(|text| text.to_string()));
             assert_eq!(bench.fake.texts(), texts);
@@ -402,13 +422,14 @@ async fn read_of(bench: &Bench, database: &Database, call: Call) -> String {
 }
 
 /// A plain read within a transaction of the caller may show an old snapshot on MySQL and MariaDB, and one with a lock
-/// shows the latest links. `attach` goes without it, since the unique index tells it of a link that it did not see.
+/// shows the latest links. The first read of `attach` goes without it, since the unique index tells it of a link that
+/// it did not see.
 fn the_latest_links_within_a_transaction() {
     for dialect in DIALECTS {
         on_bench(dialect, |bench| async move {
             for call in CALLS {
                 let is_sync = matches!(call, Call::Sync | Call::SyncWith);
-                let [_, _, plain] = reads(dialect, if is_sync { "" } else { " and `post_tag`.`tag_id` in (?)" });
+                let [_, _, plain] = reads(dialect, if is_sync { "" } else { ONE_KEY });
                 assert_eq!(read_of(&bench, &bench.database(), call).await, plain, "{:?} on its own", call);
 
                 let is_locked = matches!(dialect, Dialect::MySql | Dialect::MariaDb)
@@ -418,6 +439,68 @@ fn the_latest_links_within_a_transaction() {
                 assert_eq!(read_of(&bench, &transaction, call).await, due, "{:?} in a transaction", call);
                 transaction.commit().await.unwrap();
             }
+        });
+    }
+}
+
+/// The texts of an `attach` of one key within a transaction of the caller on MySQL or MariaDB, whose plain read found
+/// the link, up to the commit of the caller.
+fn due_after_two_reads(dialect: Dialect, write: &str) -> Vec<String> {
+    let [begin, parent, plain] = reads(dialect, ONE_KEY);
+    let latest = [plain.as_str(), " for update"].concat();
+    let mut texts = vec![begin, "savepoint rattlevel_2".to_string(), parent, plain, latest];
+    texts.extend([write, "release savepoint rattlevel_2", "commit"].map(str::to_string));
+    texts
+}
+
+/// Another one took the link away, or changed it, since the snapshot that the plain read shows.
+fn attached_by_the_latest_links() {
+    for dialect in [Dialect::MySql, Dialect::MariaDb] {
+        on_bench(dialect, |bench| async move {
+            let transaction = bench.database().begin().await.unwrap();
+            reply_links(&bench, &[link(7, 1)]);
+            bench.fake.reply(rows::<PostTag>(&[]));
+            bench.fake.reply(changed(1));
+            let synced = Post::tags().attach(&transaction, &post(1), [id(7)]).await.unwrap();
+            assert_synced(&synced, &[id(7)], &[], &[]);
+            transaction.commit().await.unwrap();
+            assert_eq!(bench.fake.texts(), due_after_two_reads(dialect, INSERT));
+        });
+        on_bench(dialect, |bench| async move {
+            let transaction = bench.database().begin().await.unwrap();
+            // The snapshot has the value already, and the latest link has another one.
+            reply_links(&bench, &[link(7, 5)]);
+            bench.fake.reply(rows(&[link(7, 1)]));
+            bench.fake.reply(changed(1));
+            let links = [(id(7), at_position(5))];
+            let synced = Post::tags().attach_with(&transaction, &post(1), links).await.unwrap();
+            assert_synced(&synced, &[], &[], &[id(7)]);
+            transaction.commit().await.unwrap();
+            assert_eq!(bench.fake.texts(), due_after_two_reads(dialect, UPDATE));
+        });
+    }
+}
+
+/// A lock where no link is would hold the gap, and outside of a transaction of the caller the first read is the latest.
+fn attached_by_one_read() {
+    for dialect in [Dialect::MySql, Dialect::MariaDb] {
+        on_bench(dialect, |bench| async move {
+            let transaction = bench.database().begin().await.unwrap();
+            reply_links(&bench, &[]);
+            bench.fake.reply(changed(1));
+            let synced = Post::tags().attach(&transaction, &post(1), [id(7)]).await.unwrap();
+            assert_synced(&synced, &[id(7)], &[], &[]);
+            let [begin, parent, plain] = reads(dialect, ONE_KEY);
+            let mut texts = vec![begin, "savepoint rattlevel_2".to_string(), parent, plain];
+            texts.extend([INSERT, "release savepoint rattlevel_2"].map(str::to_string));
+            assert_eq!(bench.fake.texts(), texts);
+            transaction.commit().await.unwrap();
+        });
+        on_bench(dialect, |bench| async move {
+            reply_links(&bench, &[link(7, 1)]);
+            let synced = Post::tags().attach(&bench.database(), &post(1), [id(7)]).await.unwrap();
+            assert_synced(&synced, &[], &[], &[]);
+            assert_eq!(bench.fake.texts(), due(dialect, ONE_KEY, &[]));
         });
     }
 }
