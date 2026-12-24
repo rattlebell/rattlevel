@@ -4,7 +4,7 @@
 use rattlebell__rattlevel_database::driver::{Answer, DriverError};
 use rattlebell__rattlevel_database::{DatabaseSettings, FakeDriver};
 use rattlebell__rattlevel_query::{Dialect, Value};
-use rattlebell__rattlevel_queue::{DatabaseQueue, End, Ended, KeyLife, Pushed, QueueStore};
+use rattlebell__rattlevel_queue::{DatabaseQueue, End, Ended, KeyLife, Pushed, QueueStore, Woken};
 
 use crate::database_tests::{changed, connection, open, DIALECTS};
 use crate::rattlevel_queue::database::support::{due_rows, ending_row, in_backticks, replace_all, tables_of, told};
@@ -29,9 +29,9 @@ const TABLES: [&str; 8] = [
     "create table \"jobs\" (\"id\" uuid not null, \"queue\" varchar(100) not null, \"name\" varchar(100) not null, \
      \"payload\" text not null, \"due_at\" timestamptz(6), \"dispatched_at\" timestamptz(6) not null, \
      \"attempts\" bigint not null default 0, \"errors\" bigint not null default 0, \"token\" uuid, \
-     \"unique_key\" varchar(64), \"frees_key\" boolean not null default false, \"failed_at\" timestamptz(6), \
-     \"error\" text, \"followers\" text, \"batch_id\" uuid, \"weight\" bigint not null default 1, \
-     primary key (\"id\"))",
+     \"is_woken\" boolean not null default false, \"unique_key\" varchar(64), \
+     \"frees_key\" boolean not null default false, \"failed_at\" timestamptz(6), \"error\" text, \"followers\" text, \
+     \"batch_id\" uuid, \"weight\" bigint not null default 1, primary key (\"id\"))",
     "create index \"jobs_queue_due_at_id_index\" on \"jobs\" (\"queue\", \"due_at\", \"id\")",
     "create index \"jobs_due_at_id_index\" on \"jobs\" (\"due_at\", \"id\")",
     "create index \"jobs_batch_id_due_at_index\" on \"jobs\" (\"batch_id\", \"due_at\")",
@@ -50,7 +50,8 @@ const MYSQL_TABLES: [&str; 3] = [
      `queue` varchar(100) collate `utf8mb4_0900_bin` not null, \
      `name` varchar(100) collate `utf8mb4_0900_bin` not null, `payload` longtext not null, `due_at` datetime(6), \
      `dispatched_at` datetime(6) not null, `attempts` bigint not null default 0, `errors` bigint not null default 0, \
-     `token` char(36) character set ascii, `unique_key` varchar(64) collate `utf8mb4_0900_bin`, \
+     `token` char(36) character set ascii, `is_woken` boolean not null default 0, \
+     `unique_key` varchar(64) collate `utf8mb4_0900_bin`, \
      `frees_key` boolean not null default 0, `failed_at` datetime(6), `error` longtext, `followers` longtext, \
      `batch_id` char(36) character set ascii, `weight` bigint not null default 1, primary key (`id`), \
      index `jobs_queue_due_at_id_index` (`queue`, `due_at`, `id`), index `jobs_due_at_id_index` (`due_at`, `id`), \
@@ -66,7 +67,7 @@ const MYSQL_TABLES: [&str; 3] = [
 ];
 
 /// What `call_all` runs.
-const STATEMENTS: [&str; 38] = [
+const STATEMENTS: [&str; 40] = [
     // The push of two jobs.
     "insert into \"jobs\" (\"id\", \"queue\", \"name\", \"payload\", \"due_at\", \"dispatched_at\", \"batch_id\", \
      \"weight\", \"followers\") values ($1, $2, $3, $4, $5, $6, $7, $8, $9), \
@@ -100,15 +101,17 @@ const STATEMENTS: [&str; 38] = [
      and \"job_id\" = (select \"id\" from \"jobs\" where \"id\" in ($2)) and \"ends_at\" is null",
     "update \"jobs\" set \"due_at\" = $1, \"token\" = $2, \"attempts\" = $3, \"errors\" = $4, \"failed_at\" = $5, \
      \"error\" = $6 where \"id\" in ($7)",
-    "update \"jobs\" set \"token\" = $1, \"due_at\" = $2, \"attempts\" = \"attempts\" + $3 where \"id\" in ($4)",
+    "update \"jobs\" set \"token\" = $1, \"is_woken\" = $2, \"due_at\" = $3, \"attempts\" = \"attempts\" + $4 \
+     where \"id\" in ($5)",
     "select 1",
     "commit",
     // A lease that has its new end already.
     "update \"jobs\" set \"due_at\" = $1 where \"id\" = $2 and \"token\" = $3",
     "select \"id\" from \"jobs\" where \"id\" = $1 and \"token\" = $2",
     // The end of a job that comes again, of one that failed, and of one that has a key.
-    "update \"jobs\" set \"due_at\" = $1, \"token\" = $2, \"attempts\" = $3, \"errors\" = $4, \"failed_at\" = $5, \
-     \"error\" = $6 where \"id\" = $7 and \"token\" = $8 and \"batch_id\" is null",
+    "update \"jobs\" set \"due_at\" = case when \"is_woken\" = $1 then $2 else $3 end, \"token\" = $4, \
+     \"attempts\" = $5, \"errors\" = $6, \"failed_at\" = $7, \"error\" = $8 \
+     where \"id\" = $9 and \"token\" = $10 and \"batch_id\" is null",
     "update \"jobs\" set \"due_at\" = $1, \"token\" = $2, \"attempts\" = $3, \"errors\" = $4, \"failed_at\" = $5, \
      \"error\" = $6 where \"id\" = $7 and \"token\" = $8 and \"batch_id\" is null and \"frees_key\" = $9 \
      and \"followers\" is null",
@@ -145,6 +148,11 @@ const STATEMENTS: [&str; 38] = [
     "select 1",
     "commit",
     "delete from \"jobs\" where \"id\" in ($1, $2) and \"due_at\" is null",
+    // The wake of one that is woken already.
+    "update \"jobs\" set \"is_woken\" = $1, \
+     \"due_at\" = case when \"token\" is null and \"due_at\" > $2 then $3 else \"due_at\" end \
+     where \"id\" in ($4) and \"due_at\" is not null",
+    "select \"due_at\" is null as \"has_failed\" from \"jobs\" where \"id\" in ($1)",
 ];
 
 /// What the driver of PostgreSQL alone does at a commit.
@@ -191,7 +199,7 @@ impl Forms<'_> {
     }
 }
 
-const MYSQL: [(&str, &str); 4] = [
+const MYSQL: [(&str, &str); 5] = [
     (
         "values (?, ?, ?) on conflict do nothing",
         "values (?, ?, ?) as `new` on duplicate key update `job_keys`.`key` = `job_keys`.`key`",
@@ -199,6 +207,7 @@ const MYSQL: [(&str, &str); 4] = [
     (" on conflict do nothing", " as `new` on duplicate key update `jobs`.`id` = `jobs`.`id`"),
     // The row as it is, in a transaction that began before it was written too.
     ("`is_own` from `job_keys` where `key` = ?", "`is_own` from `job_keys` where `key` = ? for update"),
+    ("`has_failed` from `jobs` where `id` in (?)", "`has_failed` from `jobs` where `id` in (?) for update"),
     (
         "`due_at` is null and `id` < ? order by `due_at` desc, `jobs`.`id` desc",
         "`due_at` is null and (convert(`id` using utf8mb4) collate utf8mb4_bin \
@@ -262,6 +271,7 @@ fn texts_of(dialect: Dialect) -> Vec<String> {
         vec![changed(0)],
         vec![changed(1), failed_with_key(), changed(1), changed(1)],
         vec![changed(1)],
+        vec![changed(0), told(Value::Bool(false))],
     ];
     replies.into_iter().flatten().for_each(|reply| fake.reply(reply));
     with_runtime(|handle| {
@@ -293,4 +303,5 @@ async fn call_all(store: &DatabaseQueue) {
     assert_eq!(store.failed(Some(id(3)), 5).await.unwrap(), []);
     assert_eq!(store.retry(&[id(1), id(3)], at(2)).await.unwrap(), 2);
     assert_eq!(store.forget(&[id(1), id(3)]).await.unwrap(), 1);
+    assert_eq!(store.wake(id(1), at(3)).await.unwrap(), Woken::Goes);
 }

@@ -1,0 +1,183 @@
+#![dialect(Rust)]
+
+//! One turn of a run: its function from the begin up to its end or to a wait, or what undoes its finished steps.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use beasync::{race, Either, Handle};
+use rattlebell__rattlevel_app::{Caller, Log, Retry};
+use rattlebell__rattlevel_http::{Boxed, Error, Result};
+
+use crate::handlers::Attempt;
+use crate::names::{MAX_NAME_BYTES, QUEUE};
+use crate::outcome::Outcome;
+use crate::verdict::cut;
+use crate::workflow::keeper::{is_final, Keeper, Word};
+use crate::workflow::replay::explain_undoing;
+use crate::workflow::run::Run;
+use crate::workflow::runs::Runs;
+use crate::workflow::store::{NewRun, OpenTurn, RunEnd, RunState, UndoReason};
+
+/// The function of a workflow without its types: it reads the input, and gives the future of the output as JSON.
+pub(crate) type Function = Arc<dyn Fn(&Caller, &str) -> Result<Boxed<Result<String>>> + Send + Sync>;
+
+/// A claim of the job of a run.
+pub(crate) struct Called {
+    /// The name of the workflow whose function this is, and its version.
+    pub workflow: &'static str,
+    pub version: u32,
+    pub function: Function,
+    /// That of the job, whose functions find its `Attempt`.
+    pub caller: Caller,
+    pub input: String,
+}
+
+impl Called {
+    /// The future of the function, which has the run among its services.
+    #[unconfined]
+    fn call(&self, run: &Run) -> Result<Boxed<Result<String>>> {
+        (self.function)(&self.caller.with(run.clone()), &self.input)
+    }
+}
+
+/// Takes the next turn of the run that the job drives, and tells what becomes of the job.
+#[unconfined]
+pub(crate) async fn take_turn(
+    called: Called,
+    runs: Runs,
+    attempt: Attempt,
+    handle: Handle,
+    log: Log,
+) -> Result<Outcome> {
+    let began_at = runs.queue().now()?;
+    let (name, version) = (called.workflow.to_string(), called.version);
+    let opened = runs.store().open_turn(&NewRun { id: attempt.id(), name, version, started_at: began_at }).await?;
+    if opened.state.has_ended() {
+        return Ok(Outcome::Done);
+    }
+    check_version(&called, &opened.begun)?;
+    let reason = match &opened.state {
+        RunState::Undoing(reason) => Some(reason.clone()),
+        _ => None,
+    };
+    let log = log.named(QUEUE).with("turn", i64::from(opened.turn.number));
+    let keeper = Keeper { store: runs.store().clone(), queue: runs.queue().clone(), log, turn: opened.turn, began_at };
+    match reason {
+        Some(reason) => undo(called, keeper, handle, opened, reason).await,
+        None => go_on(called, keeper, handle, opened).await,
+    }
+}
+
+/// A run keeps to the function it began with. Where somebody changed either, the job fails and the run stays open.
+fn check_version(called: &Called, begun: &NewRun) -> Result<()> {
+    let NewRun { id, name, version, .. } = begun;
+    if *name == called.workflow && *version == called.version {
+        return Ok(());
+    }
+    let begun = format!("began as version {} of the workflow {:?}", version, cut(name, usize::from(MAX_NAME_BYTES)));
+    let own = format!("its job is for version {} of {:?}", called.version, called.workflow);
+    Err(Error::internal(&format!("the run {} {}, and {}", id, begun, own)).with_extension(Retry::Never))
+}
+
+/// Runs the function, which takes what its earlier turns kept.
+#[unconfined]
+async fn go_on(called: Called, keeper: Keeper, handle: Handle, opened: OpenTurn) -> Result<Outcome> {
+    let (run, receiver) = Run::open(keeper, handle, opened, false);
+    let word = match race(called.call(&run)?, receiver).await {
+        Either::First(Ok(output)) => match finish(run.keeper(), output).await {
+            Ok(outcome) => return Ok(outcome),
+            Err(word) => word,
+        },
+        Either::First(Err(error)) => Word::Failed(error.log_text().to_string()),
+        Either::Second(word) => word.unwrap_or_else(|_| Word::Erred(silent())),
+    };
+    let error = match word {
+        Word::Failed(error) => error,
+        other => return follow(run.keeper(), other),
+    };
+    // It is undone in a turn of its own, like one that is cancelled, so that there is one way to undo.
+    let keeper = run.keeper();
+    if keeper.store.undo(keeper.turn.run, &UndoReason::Failed(error.clone())).await?.is_none() {
+        return follow(keeper, Word::Lost);
+    }
+    keeper.log.with("error", error).warn("the run failed, and its finished steps are undone");
+    Ok(Outcome::GoOn(Duration::ZERO))
+}
+
+/// Ends the run with the output.
+#[unconfined]
+async fn finish(keeper: &Keeper, output: String) -> Result<Outcome, Word> {
+    match keeper.store.end(keeper.turn, &RunEnd::Done(output), keeper.now()?).await {
+        Ok(true) => {
+            keeper.log.info("the run is done");
+            Ok(Outcome::Done)
+        }
+        // Somebody cancelled it, which the next turn sees. Where another worker has the run, the job is lost as well.
+        Ok(false) => Ok(Outcome::GoOn(Duration::ZERO)),
+        Err(error) if is_final(&error) => Err(Word::Failed(error.log_text().to_string())),
+        Err(error) => Err(Word::Erred(error)),
+    }
+}
+
+/// Runs the function once more, up to its first step without a result, so that it tells what undoes the finished ones.
+/// Then it undoes these, the last one first.
+#[unconfined]
+async fn undo(
+    called: Called,
+    keeper: Keeper,
+    handle: Handle,
+    opened: OpenTurn,
+    reason: UndoReason,
+) -> Result<Outcome> {
+    let (run, receiver) = Run::open(keeper, handle, opened, true);
+    if let Either::Second(Ok(Word::Erred(error))) = race(called.call(&run)?, receiver).await {
+        return Err(error);
+    }
+    let mut undos = run.take_undos();
+    let mut fault = None;
+    while let Some(next) = undos.pop() {
+        match run.undo(next).await {
+            Ok(()) => {}
+            Err(Word::Failed(error)) => {
+                fault = Some(format!("{}, and no step before that one was undone", error));
+                break;
+            }
+            Err(word) => return follow(run.keeper(), word),
+        }
+    }
+    let unread = run.unread().map(|error| format!("{}, so no step behind it was undone", error));
+    let keeper = run.keeper();
+    let end = match (fault.or(unread), reason) {
+        (Some(fault), reason) => RunEnd::Failed(explain_undoing(&reason, &fault)),
+        (None, UndoReason::Cancelled) => RunEnd::Cancelled,
+        (None, UndoReason::Failed(error)) => RunEnd::Failed(error),
+    };
+    if !keeper.store.end(keeper.turn, &end, keeper.queue.now()?).await? {
+        return follow(keeper, Word::Lost);
+    }
+    match end {
+        RunEnd::Failed(error) => keeper.log.with("error", error).error("the run failed"),
+        RunEnd::Cancelled | RunEnd::Done(_) => keeper.log.info("the run is cancelled, and undone"),
+    }
+    Ok(Outcome::Done)
+}
+
+/// What becomes of the job by a word that leaves the run as it is.
+#[unconfined]
+fn follow(keeper: &Keeper, word: Word) -> Result<Outcome> {
+    match word {
+        Word::GoOn(pause) => Ok(Outcome::GoOn(pause)),
+        Word::Lost => {
+            keeper.log.warn("the run has another turn by now, or has ended");
+            Ok(Outcome::Done)
+        }
+        Word::Erred(error) => Err(error),
+        // Neither comes here: the one ends the function of a run that is undone alone, the other undoes the run.
+        Word::Stopped | Word::Failed(_) => Ok(Outcome::GoOn(Duration::ZERO)),
+    }
+}
+
+fn silent() -> Error {
+    Error::internal("the turn of a run ended without a word")
+}

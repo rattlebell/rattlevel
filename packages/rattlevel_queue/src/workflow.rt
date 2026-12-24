@@ -1,16 +1,201 @@
 #![dialect(Rust)]
 
-//! Workflows: work in several steps that goes on where it stopped, over days and over the end of a process. For now it
-//! has the store of their runs alone, over a database and in memory.
+//! Workflows: work in several steps that goes on where it stopped, over days and over the end of a process.
 
+mod commands;
 mod database;
+mod keeper;
 mod limits;
 mod memory;
+mod replay;
+mod run;
+mod runs;
 mod store;
+mod turn;
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use rattlebell__rattlevel_app::{LeadingArguments, ServiceKey};
+use rattlebell__rattlevel_http::{AsyncFunction, Boxed, Result};
+use rattlebell__serialize::{Deserialize, Serialize};
+
+use crate::handlers::{Jobs, Work};
+use crate::job::JobOptions;
+use crate::payload::{read_value, write_value};
+use crate::workflow::turn::{take_turn, Called, Function};
 
 pub use database::DatabaseRuns;
 pub(crate) use database::migrations;
 pub use memory::MemoryRuns;
+pub use run::{Run, StepOptions};
+pub use runs::{RunId, Runs};
 pub use store::{
     KeptRun, KeptSignal, KeptStep, NewRun, OpenTurn, RunEnd, RunState, StepState, Turn, UndoReason, WorkflowStore,
 };
+
+/// An hour, which one turn never needs, since it ends itself behind a step long before.
+const TURN_DEADLINE_SECS: u64 = 3_600;
+
+/// Work in several steps, which is the input of its function. The function takes it first, and the `Run` among its
+/// services:
+///
+/// ```
+/// #[derive(Serialize, Deserialize)]
+/// struct CheckOut {
+///     cart: u64,
+/// }
+///
+/// impl Workflow for CheckOut {
+///     const NAME: &'static str = "check-out";
+///     const VERSION: u32 = 1;
+/// }
+///
+/// async fn check_out(input: CheckOut, run: Run, payments: Payments, mailer: Mailer) -> Result<Receipt> {
+///     let key = run.id();
+///     let refund = payments.clone();
+///     let options = StepOptions::new().undo(move || async move { refund.refund(key).await });
+///     let receipt = run.step_with("charge", options, || async { payments.charge(key, input.cart).await }).await?;
+///     run.sleep("the time to send it back", Duration::from_secs(14 * 86_400)).await?;
+///     run.step("ask how it was", || async { mailer.ask(input.cart).await.map(|()| true) }).await?;
+///     Ok(receipt)
+/// }
+/// ```
+///
+/// **The function runs many times, and each finished step once.** A run goes on in turns. Each one begins the function
+/// anew, and a step whose result was kept gives that and does nothing. A wait ends the turn, and so does a step that is
+/// to be tried again. So a run holds no worker while it waits, and goes on in whichever process has a place for it.
+///
+/// So whatever stands outside of a step is repeated, and has to come out the same each time. What changes belongs into
+/// a step: the time, a random number, a call of a service, a look into the database. And a step runs at least once, as a
+/// job does: where the process dies after its work and before its result is kept, it runs again. So work outside of the
+/// process takes a key that stays the same, such as `Run::id` with the name of the step.
+///
+/// An `Err` that the function gives is the end of the run, as is a step that failed for good. Then what the finished
+/// steps named by `StepOptions::undo` undoes them, the last one first, and the run ends as `RunState::Failed`.
+///
+/// The input stands in the store as text, as a job does, so a secret does not belong there.
+pub trait Workflow: Serialize + Deserialize + Send + Sync + 'static {
+    /// The name its runs are kept under: lower-case ASCII letters, digits, `.`, `-`, and `_`, 80 at most. It stays when
+    /// the type gets another name.
+    const NAME: &'static str;
+
+    /// Which version of the function this is. A run keeps the one it began with.
+    ///
+    /// A change of the order, the names, or the number of the steps would mislead the runs that are open. So it takes
+    /// another version, as a type of its own with the same name, and the function of the one before stays in the list
+    /// until its runs have ended.
+    ///
+    /// Where the function of a version is missing, the job of its run fails, and the run stays open. Once the function
+    /// is back, `queue:retry` has it go on where it stopped.
+    const VERSION: u32;
+}
+
+/// The function of one version of a workflow.
+struct ListedWorkflow {
+    name: &'static str,
+    version: u32,
+    needs: Vec<ServiceKey>,
+    function: Function,
+}
+
+/// Every workflow of an application, each version with its function:
+///
+/// ```
+/// fn workflows() -> Workflows {
+///     Workflows::new().on(check_out).on(check_out_v1)
+/// }
+///
+/// let jobs = Jobs::new().on(send_invoice).join(workflows().jobs());
+/// ```
+///
+/// Give the list to `Runs::open`, and its jobs to the worker beside the others. A clone is the same list.
+#[derive(Clone, Default)]
+pub struct Workflows {
+    list: Vec<Arc<ListedWorkflow>>,
+}
+
+impl Workflows {
+    /// A list without workflows.
+    pub fn new() -> Workflows {
+        Workflows::default()
+    }
+
+    /// Adds the function of the workflow that it takes first. The services behind it are those that a handler of a job
+    /// can take, and the `Run`. The output is kept as JSON, which `()` has no form of, so a function without one gives
+    /// something small, such as `Ok(true)`.
+    #[unconfined]
+    pub fn on<W, Args, O, F>(mut self, function: F) -> Workflows
+    where
+        W: Workflow,
+        Args: LeadingArguments<W>,
+        O: Serialize + Send + 'static,
+        F: AsyncFunction<Args, Output = Result<O>>,
+    {
+        let call: Function = Arc::new(move |caller, input| {
+            let input = read_value::<W>(input, &format!("the input of the workflow {:?}", W::NAME))?;
+            Ok(into_text(caller.call(&function, input)?))
+        });
+        // The turn brings the run.
+        let run = ServiceKey::of::<Run>();
+        let needs = Args::needs().into_iter().filter(|need| *need != run).collect();
+        self.list.push(Arc::new(ListedWorkflow { name: W::NAME, version: W::VERSION, needs, function: call }));
+        self
+    }
+
+    /// The jobs that drive the runs, one for each version, under the name `workflow.<NAME>.<VERSION>`. They take the
+    /// service `Runs`. Join them to those of the application, for its `Worker` and its `commands`, by which the start
+    /// tells what a function lacks.
+    ///
+    /// They need a worker. An `AtOnceQueue` cannot run them, since a run goes on in many turns.
+    #[unconfined]
+    pub fn jobs(&self) -> Jobs {
+        self.list.iter().fold(Jobs::new(), |jobs, listed| {
+            let mut needs = listed.needs.clone();
+            let runs = ServiceKey::of::<Runs>();
+            if !needs.contains(&runs) {
+                needs.push(runs);
+            }
+            jobs.add_listed(job_name(listed.name, listed.version), run_options(), needs, into_work(listed.clone()))
+        })
+    }
+
+    pub(crate) fn has(&self, name: &str, version: u32) -> bool {
+        self.list.iter().any(|listed| listed.name == name && listed.version == version)
+    }
+}
+
+/// The work of the job that drives the runs of the workflow.
+#[unconfined]
+fn into_work(listed: Arc<ListedWorkflow>) -> Work {
+    Arc::new(move |caller, input| {
+        let called = Called {
+            workflow: listed.name,
+            version: listed.version,
+            function: listed.function.clone(),
+            caller: caller.clone(),
+            input: input.to_string(),
+        };
+        caller.call(&take_turn, called)
+    })
+}
+
+#[unconfined]
+fn into_text<O: Serialize + Send + 'static>(running: Boxed<Result<O>>) -> Boxed<Result<String>> {
+    Box::pin(write_output(running))
+}
+
+#[unconfined]
+async fn write_output<O: Serialize + Send + 'static>(running: Boxed<Result<O>>) -> Result<String> {
+    write_value(&running.await?, "the output of the run")
+}
+
+/// The name of the job that drives the runs of this version.
+pub(crate) fn job_name(name: &str, version: u32) -> String {
+    format!("workflow.{}.{}", name, version)
+}
+
+/// How the job of any run is run. Its attempts count for one turn, since each turn that goes well counts from anew.
+pub(crate) fn run_options() -> JobOptions {
+    JobOptions::new().deadline(Duration::from_secs(TURN_DEADLINE_SECS))
+}
