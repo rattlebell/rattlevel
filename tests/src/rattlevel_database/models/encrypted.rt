@@ -1,3 +1,182 @@
 //! Values that are encrypted in their column, over a cipher of the test.
 
-pub fn run() {}
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use rattlebell__rattlevel_database::driver::Answer;
+use rattlebell__rattlevel_database::{Cipher, Encrypted, Model};
+use rattlebell__rattlevel_http::{Error, Result as HttpResult, Status};
+use rattlebell__rattlevel_query::{set, table, Dialect, Expr, FromValue, IntoAssignments, ToValue, Value};
+use rattlebell__serialize::{Deserialize, Serialize};
+
+use crate::rattlevel_database::models::fixture::rows;
+use crate::rattlevel_database::support::{on_bench, DIALECTS};
+
+pub fn run() {
+    there_and_back();
+    another_text_each_time();
+    bound_to_its_column();
+    columns_without_a_table();
+    errors_that_tell_no_value();
+    a_row_with_one();
+    written_by_assignments();
+}
+
+#[derive(Debug, Clone, Model)]
+#[database(table = "patients")]
+struct Patient {
+    #[database(key)]
+    id: i64,
+    phone: Option<Encrypted<String>>,
+    #[database(rename = "home")]
+    address: Encrypted<Address>,
+    fax: Option<Encrypted<String>>,
+    score: Encrypted<f64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+struct Address {
+    street: String,
+    number: u32,
+}
+
+/// Turns the text around, behind its purpose and a number that counts up. It hides nothing, and that is enough here.
+struct Turning {
+    count: AtomicU64,
+}
+
+impl Turning {
+    fn new() -> Turning {
+        Turning { count: AtomicU64::new(0) }
+    }
+}
+
+impl Cipher for Turning {
+    fn encrypt(&self, purpose: &str, text: &str) -> HttpResult<String> {
+        let count = self.count.fetch_add(1, Ordering::SeqCst);
+        Ok(format!("{}|{}|{}", purpose, count, text.chars().rev().collect::<String>()))
+    }
+
+    fn decrypt(&self, purpose: &str, text: &str) -> HttpResult<String> {
+        let mut parts = text.splitn(3, '|');
+        match (parts.next(), parts.next(), parts.next()) {
+            (Some(own), Some(_), Some(turned)) if own == purpose => Ok(turned.chars().rev().collect()),
+            _ => Err(Error::internal("the cipher refuses it")),
+        }
+    }
+}
+
+fn text_of<T>(sealed: &Encrypted<T>) -> String {
+    match sealed.to_value().unwrap() {
+        Value::Text(text) => text,
+        other => panic!("no text but {:?}", other.kind()),
+    }
+}
+
+fn address() -> Address {
+    Address { street: "Main Street".to_string(), number: 5 }
+}
+
+fn there_and_back() {
+    let cipher = Turning::new();
+    let phone = Encrypted::seal(&cipher, Patient::phone(), &"030 1234".to_string()).unwrap();
+    // The plaintext is JSON, and the purpose the column with its table.
+    assert_eq!(text_of(&phone), "patients.phone|0|\"4321 030\"");
+    assert_eq!(phone.open(&cipher, Patient::phone()).unwrap(), "030 1234");
+    assert_eq!(phone.clone().open(&cipher, Patient::phone()).unwrap(), "030 1234");
+    let home = Encrypted::seal(&cipher, Patient::address(), &address()).unwrap();
+    assert!(text_of(&home).starts_with("patients.home|"));
+    assert_eq!(home.open(&cipher, Patient::address()).unwrap(), address());
+}
+
+fn another_text_each_time() {
+    let cipher = Turning::new();
+    let seal = || Encrypted::seal(&cipher, Patient::phone(), &"1".to_string()).unwrap();
+    assert_ne!(text_of(&seal()), text_of(&seal()));
+}
+
+/// What was copied into another column does not open there, and the fault is the one of the cipher.
+fn bound_to_its_column() {
+    let cipher = Turning::new();
+    let phone = Encrypted::seal(&cipher, Patient::phone(), &"030 1234".to_string()).unwrap();
+    let fault = phone.open(&cipher, Patient::fax()).err().unwrap();
+    assert_eq!(fault.status(), Status::INTERNAL_SERVER_ERROR);
+    assert_eq!(fault.detail(), Some("the cipher refuses it"));
+}
+
+fn columns_without_a_table() {
+    let cipher = Turning::new();
+    let bare = Expr::<Encrypted<String>>::column("phone");
+    let phone = Encrypted::seal(&cipher, Patient::phone(), &"1".to_string()).unwrap();
+    for fault in [
+        Encrypted::seal(&cipher, bare.clone(), &"1".to_string()).err().unwrap(),
+        phone.open(&cipher, bare.clone()).err().unwrap(),
+        phone.open(&cipher, Patient::phone().max()).err().unwrap(),
+    ] {
+        assert!(fault.detail().unwrap().contains("needs a column with its table"));
+    }
+}
+
+fn errors_that_tell_no_value() {
+    let cipher = Turning::new();
+    // No JSON has a form for it.
+    let fault = Encrypted::seal(&cipher, Patient::score(), &f64::NAN).err().unwrap();
+    assert_eq!(fault.detail(), Some("a value to encrypt has no form in JSON"));
+    // A text in a column whose type is another one by now.
+    let secret = cipher.encrypt("patients.home", "\"secret\"").unwrap();
+    let home = Encrypted::<Address>::from_value(&Value::Text(secret)).unwrap();
+    let fault = home.open(&cipher, Patient::address()).err().unwrap();
+    assert_eq!(fault.status(), Status::INTERNAL_SERVER_ERROR);
+    assert!(!format!("{:?}", fault).contains("secret"));
+    assert_eq!(format!("{:?}", home), "Encrypted(..)");
+    let wrong = Encrypted::<String>::from_value(&Value::BigInt(4711)).err().unwrap();
+    assert!(!wrong.to_string().contains("4711"));
+}
+
+fn patient(cipher: &Turning) -> Patient {
+    Patient {
+        id: 1,
+        phone: Some(Encrypted::seal(cipher, Patient::phone(), &"030 1234".to_string()).unwrap()),
+        address: Encrypted::seal(cipher, Patient::address(), &address()).unwrap(),
+        fax: None,
+        score: Encrypted::seal(cipher, Patient::score(), &0.5).unwrap(),
+    }
+}
+
+fn a_row_with_one() {
+    on_bench(Dialect::Postgres, |bench| async move {
+        let cipher = Turning::new();
+        let database = bench.database();
+        bench.fake.reply(rows(&[patient(&cipher)]));
+        let found = Patient::find(&database, 1).await.unwrap().unwrap();
+        assert_eq!(found.phone.as_ref().unwrap().open(&cipher, Patient::phone()).unwrap(), "030 1234");
+        assert_eq!(found.address.open(&cipher, Patient::address()).unwrap(), address());
+        assert!(found.fax.is_none());
+        assert!(!format!("{:?}", found).contains("patients."));
+        let names = ["id", "phone", "home", "fax", "score"];
+        let nulls = vec![Value::BigInt(1), Value::Null, Value::Null, Value::Null, Value::Null];
+        bench.fake.reply(Ok(Answer::of_rows(&names, vec![nulls]).unwrap()));
+        // The address is no `Option`, so a NULL is an error of the row.
+        assert!(Patient::find(&database, 1).await.is_err());
+    });
+}
+
+#[derive(IntoAssignments)]
+#[database(columns = Patient)]
+struct Contact {
+    phone: Option<Encrypted<String>>,
+    address: Encrypted<Address>,
+    #[database(optional)]
+    fax: Option<Option<Encrypted<String>>>,
+}
+
+fn written_by_assignments() {
+    let cipher = Turning::new();
+    for dialect in DIALECTS {
+        let Patient { phone, address, .. } = patient(&cipher);
+        let texts = set! { phone: text_of(phone.as_ref().unwrap()), home: text_of(&address) };
+        let contact = Contact { phone, address, fax: None };
+        let row = table("patients").filter(Patient::id().eq(1));
+        let statement = row.clone().update(contact.into_assignments()).build(dialect).unwrap();
+        assert_eq!(statement, row.update(texts).build(dialect).unwrap());
+    }
+}
