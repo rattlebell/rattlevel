@@ -281,10 +281,12 @@ fn jobs() -> Jobs {
     Jobs::new().on(send_invoice).add(
         handler(call_partner)
             .through(NoOverlap::by(of_partner))
-            .through(RateLimited::by(move |job| Limit::new("partner", 60, MINUTE).by(&of_partner(job)))),
+            .through(RateLimited::by(move |job: &CallPartner| Limit::new("partner", 60, MINUTE).by(&of_partner(job)))),
     )
 }
 ```
+
+Such a closure names the type of its job, since the compiler does not take it from the handler.
 
 | Middleware | What it does | Service it takes |
 | --- | --- | --- |
@@ -470,8 +472,10 @@ Jobs::new().on(send_invoice).join(rattlevel_mail::jobs())
 
 `Queue`, `QueueSettings`, `Jobs`, `JobHandler`, `Queued`, `Worker`, `Dispatch`, `Batch`, `Schedule`, `Entry`,
 `Scheduler`, the stores, and `TestClock` hold closures, connections, an error, or what a test changes, so they are no
-values and have neither a comparison nor a `Debug`. That of `NewJob`, `ClaimedJob`, and `Follower` leaves the payload
-out, so a test that has to show one prints the field.
+values and have neither a comparison nor a `Debug`. Neither have `NoOverlap`, `RateLimited`, and `PauseAfterErrors`,
+which hold the closure they were given, and `Next`, which holds the run of the handler. The `Debug` of `NewJob`,
+`ClaimedJob`, and `Follower` leaves the payload out, also within another record, so a test that has to show one prints
+the field.
 
 ## The tables
 
