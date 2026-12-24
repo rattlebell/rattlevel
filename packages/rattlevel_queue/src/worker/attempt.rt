@@ -3,7 +3,7 @@
 //! One attempt of a worker, from the claim to the end that the store has of it.
 
 use std::lang::rust::native::{Eq, Hash, Ord, PartialEq, PartialOrd};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use beasync::time::{sleep, timeout};
@@ -21,12 +21,26 @@ use crate::worker::lease::{HeldLease, Lease};
 /// How many attempts of a worker came to an end, by what became of the job. One whose lease was lost counts nowhere.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Worked {
+    done: u64,
+    again: u64,
+    failed: u64,
+}
+
+impl Worked {
     /// Those whose job is done.
-    pub done: u64,
+    pub fn done(&self) -> u64 {
+        self.done
+    }
+
     /// Those whose job comes again, after an error or since it wants to.
-    pub again: u64,
+    pub fn again(&self) -> u64 {
+        self.again
+    }
+
     /// Those whose job has failed for good.
-    pub failed: u64,
+    pub fn failed(&self) -> u64 {
+        self.failed
+    }
 }
 
 /// What the attempts of one run of a worker share.
@@ -47,18 +61,17 @@ impl Desk {
     /// How many attempts came to an end so far.
     #[unconfined]
     pub(crate) fn worked(&self) -> Worked {
-        match self.worked.lock() {
-            Ok(worked) => *worked,
-            Err(broken) => *broken.into_inner(),
-        }
+        *self.tally()
+    }
+
+    #[unconfined]
+    fn tally(&self) -> MutexGuard<'_, Worked> {
+        self.worked.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     #[unconfined]
     fn count(&self, end: &End) {
-        let mut worked = match self.worked.lock() {
-            Ok(worked) => worked,
-            Err(broken) => broken.into_inner(),
-        };
+        let mut worked = self.tally();
         let count = match end {
             End::Done => &mut worked.done,
             End::Later { .. } => &mut worked.again,
@@ -86,9 +99,9 @@ pub(crate) async fn attempt(desk: Arc<Desk>, claimed: ClaimedJob, lease: Arc<Lea
 /// The end that the store has now, or an `Err` where the job belongs to this worker no more.
 #[unconfined]
 async fn bring_to_end(desk: &Desk, claimed: &ClaimedJob, lease: &Arc<Lease>, report: &Report) -> Result<End> {
-    let refused = desk.runner.refuse(claimed);
-    let (end, now) = match refused {
-        Some(end) => (end, desk.queue.now()?),
+    let now = desk.queue.now()?;
+    let (end, now) = match desk.runner.refuse(claimed, now) {
+        Some(end) => (end, now),
         None => {
             let attempted = run_leased(desk, claimed, lease, report).await?;
             let now = desk.queue.now()?;
@@ -124,10 +137,21 @@ async fn run_until_cut(desk: &Desk, claimed: &ClaimedJob, report: &Report) -> At
     }
 }
 
+/// How long a worker pauses after its store has failed, before it asks again.
+pub(crate) fn pause_of_store() -> Backoff {
+    Backoff::doubling(Duration::from_secs(1), Duration::from_secs(30))
+}
+
+/// The error of a store that took longer than the worker waits.
+#[unconfined]
+pub(crate) fn unanswered() -> Error {
+    Error::internal("the store of the queue did not answer in time")
+}
+
 /// Has the store write the end, once at least, and again and again until the lease is over, also during a stop.
 #[unconfined]
 async fn write_end(desk: &Desk, lease: &Lease, end: &End, now: DateTime, report: &Report) -> Result<()> {
-    let backoff = Backoff::doubling(Duration::from_secs(1), Duration::from_secs(30));
+    let backoff = pause_of_store();
     let mut tries = 0u32;
     loop {
         let left = lease.left();
@@ -139,7 +163,7 @@ async fn write_end(desk: &Desk, lease: &Lease, end: &End, now: DateTime, report:
             Ok(Ok(false)) if tries > 0 && !left.is_zero() => return Ok(()),
             Ok(Ok(false)) => return Err(Error::internal("the job belongs to another worker")),
             Ok(Err(error)) => error,
-            Err(_) => Error::internal("the store of the queue did not answer in time"),
+            Err(_) => unanswered(),
         };
         let left = lease.left();
         if left.is_zero() {
