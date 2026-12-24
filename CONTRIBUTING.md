@@ -173,6 +173,10 @@ leaves a crate undecided, and so fails, at forms that `bell build` takes. `rattl
 - **A tuple of extractors whose `extract` does IO, judged in a function without a mark**, as
   `<(Service<A>, Views)>::check(facts)` in a `check`: "the function around this uses" that `extract`, "which may do any
   IO". Ask the extractors one by one, as `Inertia` of `rattlevel_view` does.
+- **A value whose drop does IO, in a function without a mark**, such as a `Client` of `http_client_async`, which holds a
+  `Handle`: each function that drops it, or that asks the `check` of a `Service` of a type that holds it, "uses" its
+  `Drop::drop`, "which may do any IO". Hold it behind a `Box<dyn Fn>` that a function with the mark makes, since behind
+  a `dyn` that function alone needs it, as the client for the server rendering of `rattlevel_view` is held.
 - **`include_str!` of a file that is no `.rt`**, such as a template beside the module: it "needs a UTF-8 file inside the
   folder of the crate's root", also where it stands there. Write the text into the module, or read the file at the start.
 

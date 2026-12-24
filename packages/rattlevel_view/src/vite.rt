@@ -10,11 +10,12 @@ use std::lang::rust::native::{Eq, Hash, Ord, PartialEq, PartialOrd};
 use std::path::{Path, PathBuf};
 
 use rattlebell__base64 as base64;
-use rattlebell__rattlevel_app::{read_bounded, FileFault};
-use rattlebell__rattlevel_http::{impl_fault, Faults, Redirect, Result};
+use rattlebell__rattlevel_app::{read_bounded, read_bounded_text, FileFault};
+use rattlebell__rattlevel_http::{impl_fault, Faults, Result};
 use rattlebell__sha2::{Digest, Sha256, Sha384};
 use rattlebell__template::{Html as TrustedHtml, Record};
 
+use crate::address::BaseAddress;
 use crate::markup::{text_or_null, Markup, Piece};
 use crate::nonce::Nonce;
 use crate::vite::manifest::Manifest;
@@ -42,8 +43,7 @@ const DEV_CLIENT: &str = "@vite/client";
 /// A template writes the elements of an entry by its name: `{{ vite["src/main.tsx"] }}`.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Vite {
-    /// What stands before the `/` of each file.
-    base: String,
+    base: BaseAddress,
     entries: Vec<Entry>,
     /// Empty for the server of Vite.
     version: String,
@@ -66,7 +66,7 @@ struct Asset {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-enum AssetKind {
+pub(crate) enum AssetKind {
     Style,
     /// A script that another one imports, which the browser loads early.
     Preload,
@@ -95,7 +95,8 @@ pub enum ViteFault {
         /// The name of the source.
         chunk: String,
     },
-    /// The address before the files is neither a path of the own site nor a URL of `http` or `https`.
+    /// No file can stand behind the address: it is neither a path of the own site nor a URL of `http` or `https`, or it
+    /// has a `?` or a `#`. That of the server of Vite is refused as a path too.
     Address(String),
 }
 
@@ -109,7 +110,8 @@ impl fmt::Display for ViteFault {
                 write!(f, "the manifest of Vite leads from `{}` to `{}`, which it does not have", entry, chunk)
             }
             ViteFault::Address(address) => {
-                write!(f, "the address `{}` of the assets is neither a path nor a URL of http or https", address)
+                let reason = "is neither a path nor a URL of http or https, or it has a `?` or a `#`";
+                write!(f, "the address `{}` of the assets {}", address, reason)
             }
         }
     }
@@ -122,11 +124,12 @@ impl Vite {
     /// `base`: a path such as `/build`, or a URL such as that of a network that delivers files.
     ///
     /// It reads the manifest and each file an entry leads to, once, for the hash that each element names. A name in
-    /// `entries` is the path of the source, as the manifest has it.
+    /// `entries` is the path of the source, as the manifest has it. The `Err` has every source that is missing and every
+    /// file that does not read, of all entries.
     #[unconfined]
     pub fn built(folder: impl AsRef<Path>, base: &str, entries: &[&str]) -> Result<Vite, Faults<ViteFault>> {
         let mut build = Build { folder: folder.as_ref().to_path_buf(), hashes: BTreeMap::new() };
-        let base = parse_base(base);
+        let base = BaseAddress::of_path_or_url(base).map_err(ViteFault::Address);
         let manifest = build.read_manifest();
         let mut faults = Vec::new();
         faults.extend(base.as_ref().err().cloned());
@@ -134,10 +137,7 @@ impl Vite {
         let mut found = Vec::new();
         if let Ok((manifest, _)) = &manifest {
             for name in entries {
-                match build.entry(manifest, name) {
-                    Ok(entry) => found.push(entry),
-                    Err(fault) => faults.push(fault),
-                }
+                found.push(build.entry(manifest, name, &mut faults));
             }
         }
         Faults::check(faults)?;
@@ -151,15 +151,13 @@ impl Vite {
     /// React needs `import "@vitejs/plugin-react/preamble"` first in the entry, since no template writes the script
     /// that Vite puts into a page it serves itself.
     pub fn dev_server(address: &str, entries: &[&str]) -> Result<Vite, Faults<ViteFault>> {
-        if Redirect::away(address).is_err() {
-            return Err(Faults::from(ViteFault::Address(address.to_string())));
-        }
+        let base = BaseAddress::of_url(address).map_err(ViteFault::Address)?;
         let asset = |kind, file: &str| Asset { kind, file: file.to_string(), integrity: None };
         let entries = entries.iter().map(|name| {
             let assets = vec![asset(AssetKind::Script, DEV_CLIENT), asset(AssetKind::of_entry(name), name)];
             Entry { name: name.to_string(), assets }
         });
-        Ok(Vite { base: without_end(address), entries: entries.collect(), version: String::new() })
+        Ok(Vite { base, entries: entries.collect(), version: String::new() })
     }
 
     /// A hash of the build, which is another one once any file of it changed, and empty for the server of Vite. A page
@@ -179,7 +177,7 @@ impl Vite {
 }
 
 impl Entry {
-    fn write(&self, base: &str, markup: &Markup, nonce: Option<&Nonce>) -> Result<TrustedHtml> {
+    fn write(&self, base: &BaseAddress, markup: &Markup, nonce: Option<&Nonce>) -> Result<TrustedHtml> {
         let nonce = nonce.map(|nonce| nonce.as_str());
         let mut elements = Vec::new();
         if let Some(nonce) = nonce {
@@ -187,7 +185,7 @@ impl Entry {
         }
         for asset in &self.assets {
             let values = Record::new()
-                .with("address", [base, "/", &asset.file].concat())
+                .with("address", base.join(&asset.file))
                 .with("integrity", text_or_null(asset.integrity.as_deref()))
                 .with("nonce", text_or_null(nonce));
             elements.push(match asset.kind {
@@ -211,61 +209,53 @@ impl Build {
     /// The manifest, and its hash as the version of the build: Vite names each file after its content.
     #[unconfined]
     fn read_manifest(&self) -> Result<(Manifest, String), ViteFault> {
-        let bytes = self.read(MANIFEST)?;
-        let version = base64::encode(&Sha256::digest(&bytes));
-        let text = String::from_utf8(bytes)
-            .map_err(|_| ViteFault::File { path: self.show(MANIFEST), fault: FileFault::NotUtf8 })?;
+        let text = read_bounded_text(&self.folder.join(MANIFEST), MAX_FILE_BYTES)
+            .map_err(|fault| self.unreadable(MANIFEST, fault))?;
+        let version = base64::encode(&Sha256::digest(text.as_bytes()));
         Ok((Manifest::parse(&text).map_err(ViteFault::Manifest)?, version))
     }
 
-    /// The entry with its files, or the first thing that is wrong with one.
+    /// The entry with each file of it that reads, and in `faults` what is wrong with it.
     #[unconfined]
-    fn entry(&mut self, manifest: &Manifest, name: &str) -> Result<Entry, ViteFault> {
-        let files = manifest.files_of(name).map_err(|chunk| match chunk == name {
-            true => ViteFault::NoEntry(chunk),
-            false => ViteFault::NoChunk { entry: name.to_string(), chunk },
-        })?;
+    fn entry(&mut self, manifest: &Manifest, name: &str, faults: &mut Vec<ViteFault>) -> Entry {
+        let (files, missing) = manifest.files_of(name);
+        for chunk in missing {
+            add_once(faults, match chunk == name {
+                true => ViteFault::NoEntry(chunk),
+                false => ViteFault::NoChunk { entry: name.to_string(), chunk },
+            });
+        }
         let mut assets = Vec::new();
-        for file in &files.styles {
-            assets.push(self.asset(AssetKind::Style, file)?);
+        for (kind, file) in files {
+            match self.asset(kind, file) {
+                Ok(asset) => assets.push(asset),
+                Err(fault) => add_once(faults, fault),
+            }
         }
-        for file in &files.imports {
-            assets.push(self.asset(AssetKind::Preload, file)?);
-        }
-        assets.push(self.asset(AssetKind::of_entry(&files.entry), &files.entry)?);
-        Ok(Entry { name: name.to_string(), assets })
+        Entry { name: name.to_string(), assets }
     }
 
     #[unconfined]
-    fn asset(&mut self, kind: AssetKind, file: &str) -> Result<Asset, ViteFault> {
-        if !self.hashes.contains_key(file) {
-            let hash = ["sha384-", &base64::encode(&Sha384::digest(&self.read(file)?))].concat();
-            self.hashes.insert(file.to_string(), hash);
+    fn asset(&mut self, kind: AssetKind, file: String) -> Result<Asset, ViteFault> {
+        if !self.hashes.contains_key(&file) {
+            let bytes = read_bounded(&self.folder.join(&file), MAX_FILE_BYTES)
+                .map_err(|fault| self.unreadable(&file, fault))?;
+            let hash = ["sha384-", &base64::encode(&Sha384::digest(&bytes))].concat();
+            self.hashes.insert(file.clone(), hash);
         }
-        Ok(Asset { kind, file: file.to_string(), integrity: self.hashes.get(file).cloned() })
+        Ok(Asset { kind, integrity: self.hashes.get(&file).cloned(), file })
     }
 
-    #[unconfined]
-    fn read(&self, file: &str) -> Result<Vec<u8>, ViteFault> {
-        read_bounded(&self.folder.join(file), MAX_FILE_BYTES)
-            .map_err(|fault| ViteFault::File { path: self.show(file), fault })
-    }
-
-    fn show(&self, file: &str) -> String {
-        self.folder.join(file).display().to_string()
+    fn unreadable(&self, file: &str, fault: FileFault) -> ViteFault {
+        ViteFault::File { path: self.folder.join(file).display().to_string(), fault }
     }
 }
 
-/// A path of the own site or a URL, as what stands before the `/` of each file.
-fn parse_base(text: &str) -> Result<String, ViteFault> {
-    if Redirect::to(text).is_err() && Redirect::away(text).is_err() {
-        return Err(ViteFault::Address(text.to_string()));
+/// Adds the fault where it is not told yet, since entries share their files.
+fn add_once(faults: &mut Vec<ViteFault>, fault: ViteFault) {
+    if !faults.contains(&fault) {
+        faults.push(fault);
     }
-    Ok(without_end(text))
-}
-
-fn without_end(address: &str) -> String {
-    address.trim_end_matches('/').to_string()
 }
 
 impl AssetKind {
