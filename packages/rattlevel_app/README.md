@@ -108,9 +108,9 @@ none is a fault of the start, and all of them come at once with the faults of th
 A service is a plain struct with a `Clone`, without type parameters, as a value of the state is. It is cloned for each
 use, so it holds what is shared behind an `Arc`.
 
-Five are there without a word: the `Handle` of the runtime, the `Log`, the `Background`, and in a request its `Context`
-and its `RequestParts`. Those are the head of the request, with its headers and with what the middleware put into its
-extensions until the service is made, such as who signed in.
+Seven are there without a word: the `Handle` of the runtime, the `Log`, the `Background`, the `Events`, the `Caller`,
+and in a request its `Context` and its `RequestParts`. Those are the head of the request, with its headers and with what
+the middleware put into its extensions until the service is made, such as who signed in.
 
 ## The log
 
@@ -295,6 +295,53 @@ async fn send_report(Service(locks): Service<Locks>, Service(reports): Service<R
   so, and it goes to no client.
 - `MemoryLocks` holds at most 10,000 locks, and gives an `Err` for one more, since it gives up none before its end.
 
+## Events
+
+An event says that something happened, and whoever fires it need not know who hears it. It is a plain struct with a
+`Clone`, and a listener is an async function of the event and of services. All of them stand in one list:
+
+```rust
+#[derive(Clone)]
+struct OrderPaid {
+    order: u64,
+}
+
+async fn reserve_goods(event: OrderPaid, stock: Stock) -> Result<()> { … }
+
+async fn tell_accounting(event: OrderPaid, accounting: Accounting, log: Log) -> Result<()> { … }
+
+let application = Application::new(router)
+    .services(services)
+    .listeners(Listeners::new().on(reserve_goods).on_or_log(tell_accounting));
+
+async fn pay(Service(events): Service<Events>, Path(order): Path<u64>) -> Result<Status> {
+    events.fire(OrderPaid { order }).await?;
+    Ok(Status::NO_CONTENT)
+}
+```
+
+- **The listeners of an event run one after the other, in the order of the list**, and `fire` returns after the last. To
+  answer before them, fire the event in the `Background`.
+- **What a fault does stands in the list.** An `Err` of one added by `on` goes to whoever fired the event, and none
+  after it runs, but what those before it did stays done. An `Err` of one added by `on_or_log` is logged, and the next
+  runs.
+- A listener with parameters is a type with the trait `Listener`, and `listener(value)` puts it into the list.
+- A listener runs outside of the request, so it can need no scoped service, and the event holds what it has to know. Its
+  `Log` is the one of the request all the same. A service that a listener lacks is a fault of the start.
+- `Application::record_events(&recorder)` is for a test: each event is recorded and no listener runs, and
+  `recorder.of::<OrderPaid>()` gives those of a type.
+
+### Listeners of other packages
+
+A package brings a listener of a kind of its own as a function around another one, such as `on(queued(send_receipt))`:
+
+- It gives a type that implements `AsyncFunction` for arguments of its own, which implement `LeadingArguments`. Their
+  `needs` are the services of the package and those of the listener inside, so the start tells what either lacks.
+- What runs the listener later, such as the worker of a queue, takes the service `Caller` and gives it the listener and
+  the event: `caller.call(&listener, event)?.await`.
+- One that does the same with each event, such as sending it to browsers, is a generic async function whose bound is a
+  trait of the package: `on(broadcast::<OrderPaid>)`.
+
 ## What is exact with several processes
 
 A store that several processes share, which a package of its own brings, makes some of this hold for all of them:
@@ -371,6 +418,8 @@ started.stop().await?;
 - No deadline for a handler, no reload without a stop, and no more than one process.
 - No schedule by the time of the day, and no jobs that outlive the process: `every` counts from the start, and the
   `Background` ends with the process.
+- No listener in a queue, no event that goes to browsers, and none that waits for the end of a transaction: they come
+  with the packages of the queue, the broadcast, and the database.
 - No store of a cache or of locks over a database or Redis, which other packages bring, and no value without an end.
 - No exporter of traces and no metrics.
 
