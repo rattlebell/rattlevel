@@ -9,7 +9,7 @@
 use std::marker::PhantomData;
 
 use rattlebell__rattlevel_http::Result as HttpResult;
-use rattlebell__rattlevel_query::{all, Assignment, BuildError, Expr, IntoAssignments, OrderList, Table, ToValue, Value};
+use rattlebell__rattlevel_query::{value, Assignment, Expr, IntoAssignments, OrderList, Query, Table, ToValue, Value};
 
 use crate::carried::Carried;
 use crate::database::Database;
@@ -26,12 +26,12 @@ use crate::models::table_row::{check_column, Held, TableRow};
 
 mod cardinality;
 mod condition;
-pub(crate) mod keys;
+mod keys;
 mod links;
 mod loading;
 mod number;
 
-pub use cardinality::{Cardinality, Children, Linked, Many, One, Owner, Required};
+pub use cardinality::{Cardinality, Children, Indirect, Linked, Many, One, Owner, Required};
 pub use links::Synced;
 pub use number::NumberOf;
 
@@ -60,6 +60,7 @@ pub use number::NumberOf;
 /// post still. The scopes of `C` hold, and so do those of a table between the two.
 ///
 /// `N` says how many rows a parent gets, and `L` what is loaded beside each, as in a `ModelQuery`.
+#[derive(Clone)]
 pub struct Relation<P, C, N, L = ()> {
     /// The column of the parent.
     near: Expr,
@@ -67,6 +68,8 @@ pub struct Relation<P, C, N, L = ()> {
     far: Expr,
     read_key: ReadKey,
     query: ModelQuery<C, L>,
+    /// How many rows a parent gets at most, `None` for any number.
+    most: Option<u64>,
     /// Whether a condition or a limit leaves out rows that belong to the parent.
     is_narrowed: bool,
     /// What a row has beside the key of its parent, for the query and for a row that `create` writes.
@@ -81,6 +84,12 @@ pub type HasMany<P, C, L = ()> = Relation<P, C, Many, L>;
 /// At most one row of `C`, which holds the key of the parent. `has_one` makes it.
 pub type HasOne<P, C, L = ()> = Relation<P, C, One, L>;
 
+/// Any number of rows of `C`, which belong to the parent by way of another table. `has_many` of `through` makes it.
+pub type HasManyThrough<P, C, L = ()> = Relation<P, C, Indirect<Many>, L>;
+
+/// At most one row of `C`, which belongs to the parent by way of another table. `has_one` of `through` makes it.
+pub type HasOneThrough<P, C, L = ()> = Relation<P, C, Indirect<One>, L>;
+
 /// The row of `C` whose key the parent holds. `belongs_to` makes it.
 pub type BelongsTo<P, C, L = ()> = Relation<P, C, Owner, L>;
 
@@ -89,7 +98,7 @@ pub type ManyToMany<P, C, T, L = ()> = Relation<P, C, Linked<T>, L>;
 
 /// The rows of `C` whose `column` holds the key of the parent.
 pub fn has_many<P: Model, C: TableRow>(column: Expr<P::Key>) -> HasMany<P, C> {
-    relation(P::key_column(), column.clone(), Many).naming::<C>(column.as_type())
+    held_by_child(column, Many)
 }
 
 /// The one row of `C` whose `column` holds the key of the parent. A parent without one gets `None`.
@@ -97,7 +106,7 @@ pub fn has_many<P: Model, C: TableRow>(column: Expr<P::Key>) -> HasMany<P, C> {
 /// With an order it is the first of many: `has_one(Comment::post_id()).order_by(Comment::created_at().desc())` is the
 /// newest comment of each post.
 pub fn has_one<P: Model, C: TableRow>(column: Expr<P::Key>) -> HasOne<P, C> {
-    relation(P::key_column(), column.clone(), One).naming::<C>(column.as_type())
+    held_by_child(column, One).at_most(1)
 }
 
 /// The row of `C` whose key the `column` of the parent holds. A parent whose column is NULL gets `None`, and so does
@@ -121,7 +130,7 @@ pub fn many_to_many<P: Model, C: Model, T: TableRow>(
 ///
 /// ```
 /// // The comments on every post of a user.
-/// pub fn comments_received() -> HasMany<User, Comment> {
+/// pub fn comments_received() -> HasManyThrough<User, Comment> {
 ///     through::<Post>().has_many(Post::user_id(), Comment::post_id())
 /// }
 /// ```
@@ -139,16 +148,33 @@ pub struct Through<D> {
 
 impl<D: Model> Through<D> {
     /// The rows of `C` whose `column` holds the key of a row of `D`, whose `between` holds that of the parent.
-    pub fn has_many<P: Model, C: TableRow>(self, between: Expr<P::Key>, column: Expr<D::Key>) -> HasMany<P, C> {
-        let on = D::key_column().eq(column.clone());
-        relation(P::key_column(), between, Many).joined::<D>(on).naming::<C>(column.as_type())
+    pub fn has_many<P: Model, C: TableRow>(
+        self,
+        between: Expr<P::Key>,
+        column: Expr<D::Key>,
+    ) -> HasManyThrough<P, C> {
+        by_way_of::<D, P, C, Many>(between, column, Many)
     }
 
     /// The one row of `C`, as `has_one` gives it.
-    pub fn has_one<P: Model, C: TableRow>(self, between: Expr<P::Key>, column: Expr<D::Key>) -> HasOne<P, C> {
-        let on = D::key_column().eq(column.clone());
-        relation(P::key_column(), between, One).joined::<D>(on).naming::<C>(column.as_type())
+    pub fn has_one<P: Model, C: TableRow>(self, between: Expr<P::Key>, column: Expr<D::Key>) -> HasOneThrough<P, C> {
+        by_way_of::<D, P, C, One>(between, column, One).at_most(1)
     }
+}
+
+/// The rows of `C` whose `column` holds the key of the parent.
+fn held_by_child<P: Model, C: TableRow, N>(column: Expr<P::Key>, cardinality: N) -> Relation<P, C, N> {
+    relation(P::key_column(), column.clone(), cardinality).naming::<C>(column.as_type())
+}
+
+/// The rows of `C` whose `column` holds the key of a row of `D`, whose `between` holds that of the parent.
+fn by_way_of<D: Model, P: Model, C: TableRow, N>(
+    between: Expr<P::Key>,
+    column: Expr<D::Key>,
+    cardinality: N,
+) -> Relation<P, C, Indirect<N>> {
+    let on = D::key_column().eq(column.clone());
+    relation(P::key_column(), between, Indirect::of(cardinality)).joined::<D>(on).naming::<C>(column.as_type())
 }
 
 fn relation<P: TableRow, C: TableRow, K: ModelKey, N>(
@@ -162,27 +188,13 @@ fn relation<P: TableRow, C: TableRow, K: ModelKey, N>(
         far: far.as_type(),
         read_key: read_key::<K>,
         query: ModelQuery::new(),
+        most: None,
         is_narrowed: false,
         given: Vec::new(),
         cardinality,
         parent: PhantomData,
     };
     relation.naming::<P>(near)
-}
-
-impl<P, C, N: Clone, L: Clone> Clone for Relation<P, C, N, L> {
-    fn clone(&self) -> Relation<P, C, N, L> {
-        Relation {
-            near: self.near.clone(),
-            far: self.far.clone(),
-            read_key: self.read_key,
-            query: self.query.clone(),
-            is_narrowed: self.is_narrowed,
-            given: self.given.clone(),
-            cardinality: self.cardinality.clone(),
-            parent: PhantomData,
-        }
-    }
 }
 
 impl<P: TableRow, C: TableRow, N, L> Relation<P, C, N, L> {
@@ -196,9 +208,14 @@ impl<P: TableRow, C: TableRow, N, L> Relation<P, C, N, L> {
         self.change(|query| query.order_by(orders))
     }
 
-    /// Gives each parent `limit` rows at most, the first in the order. It is no limit over all parents.
+    /// Gives each parent `limit` rows at most, the first in the order. It is no limit over all parents. Of two limits
+    /// the smaller one holds.
     pub fn limit(self, limit: u64) -> Relation<P, C, N, L> {
-        self.narrow(|query| query.limit(limit))
+        let lower = |mut query: Query| {
+            let present = query.take_limit();
+            query.limit(present.map_or(limit, |present| present.min(limit)))
+        };
+        self.narrow(|query| query.change(lower))
     }
 
     /// Leaves the scope `S` of the related model out.
@@ -210,6 +227,9 @@ impl<P: TableRow, C: TableRow, N, L> Relation<P, C, N, L> {
     /// `Post::comments().of(&post).count(&database).await?`. A parent whose column is NULL has none.
     ///
     /// It gives the rows of `C`, also where a table stands between. So a `delete` of it deletes those rows, no link.
+    /// Of a `has_one` with an order it is the first row alone, for a `delete` too.
+    ///
+    /// The server compares the keys, a text by the collation of its column, so that an index can serve.
     pub fn of(&self, parent: &P) -> ModelQuery<C, L>
     where
         L: Clone,
@@ -218,7 +238,23 @@ impl<P: TableRow, C: TableRow, N, L> Relation<P, C, N, L> {
         let key = Held::of(parent, &self.near);
         // `eq` would ask for the rows without a parent.
         let is_of_parent = if matches!(key.to_value(), Ok(Value::Null)) { far.is_in::<Value>([]) } else { far.eq(key) };
-        self.query.clone().filter(is_of_parent)
+        self.for_one_parent().filter(is_of_parent)
+    }
+
+    /// The query of the related rows with the limit that holds for each parent: its own, and without one `most`, where
+    /// an order says which rows come first.
+    fn for_one_parent(&self) -> ModelQuery<C, L>
+    where
+        L: Clone,
+    {
+        let most = self.most;
+        self.query.clone().change(|query| {
+            let mut asked = query.clone();
+            match most {
+                Some(most) if asked.take_limit().is_none() && !asked.take_orders().is_empty() => query.limit(most),
+                _ => query,
+            }
+        })
     }
 
     /// Holds the column of the related rows to the value, and gives it to each that `create` writes. A column that is
@@ -227,6 +263,10 @@ impl<P: TableRow, C: TableRow, N, L> Relation<P, C, N, L> {
         self.given.push(column.clone().set(&value));
         let own = column.clone().as_type();
         self.change(|query| query.filter(column.eq(value))).naming::<C>(own)
+    }
+
+    fn at_most(self, most: u64) -> Relation<P, C, N, L> {
+        Relation { most: Some(most), ..self }
     }
 
     /// Reads a table between beside that of `C`, with its scopes.
@@ -239,7 +279,10 @@ impl<P: TableRow, C: TableRow, N, L> Relation<P, C, N, L> {
     /// Makes the relationship an error where the column is none of `T`. A server would not always tell: inside of
     /// `exists` it takes a column of the parent for that of the row outside, and each parent would have a row.
     fn naming<T: TableRow>(self, column: Expr) -> Relation<P, C, N, L> {
-        self.change(|query| query.filter(Condition::of(ColumnOf::<T> { column, table: PhantomData })))
+        match check_column::<T>(&column) {
+            Ok(()) => self,
+            Err(error) => self.change(|query| query.filter(value(Held::fault(error)).as_type::<bool>())),
+        }
     }
 
     /// A change that leaves out rows which belong to the parent.
@@ -249,6 +292,25 @@ impl<P: TableRow, C: TableRow, N, L> Relation<P, C, N, L> {
 
     fn change(self, change: impl FnOnce(ModelQuery<C, L>) -> ModelQuery<C, L>) -> Relation<P, C, N, L> {
         Relation { query: change(self.query), ..self }
+    }
+
+    /// The same relationship with another query or another cardinality, whose types may differ.
+    fn rebuilt<O, M>(
+        self,
+        query: impl FnOnce(ModelQuery<C, L>) -> ModelQuery<C, O>,
+        cardinality: impl FnOnce(N) -> M,
+    ) -> Relation<P, C, M, O> {
+        Relation {
+            near: self.near,
+            far: self.far,
+            read_key: self.read_key,
+            query: query(self.query),
+            most: self.most,
+            is_narrowed: self.is_narrowed,
+            given: self.given,
+            cardinality: cardinality(self.cardinality),
+            parent: PhantomData,
+        }
     }
 }
 
@@ -266,16 +328,7 @@ impl<P: TableRow, C: TableRow, N> Relation<P, C, N> {
     /// let posts = Post::query().with(Post::comments().with(Comment::author())).all(&database).await?;
     /// ```
     pub fn with<R: Related<C>>(self, related: R) -> Relation<P, C, N, Ahead<R>> {
-        Relation {
-            near: self.near,
-            far: self.far,
-            read_key: self.read_key,
-            query: self.query.with(related),
-            is_narrowed: self.is_narrowed,
-            given: self.given,
-            cardinality: self.cardinality,
-            parent: PhantomData,
-        }
+        self.rebuilt(|query| query.with(related), |own| own)
     }
 }
 
@@ -283,23 +336,13 @@ impl<P: TableRow, C: TableRow, L> BelongsTo<P, C, L> {
     /// The row itself in the place of an `Option`, where every parent has one. A parent without is an error of the
     /// server, also where a scope leaves its row out.
     pub fn required(self) -> Relation<P, C, Required, L> {
-        Relation {
-            near: self.near,
-            far: self.far,
-            read_key: self.read_key,
-            query: self.query,
-            is_narrowed: self.is_narrowed,
-            given: self.given,
-            cardinality: Required::of::<C>(),
-            parent: PhantomData,
-        }
+        self.rebuilt(|query| query, |_| Required::of::<C>())
     }
 }
 
 impl<P: TableRow, C: Model, N: Children, L> Relation<P, C, N, L> {
     /// Inserts a row of the parent, as `Model::create` does, with the key of the parent in its column. A `row` that
-    /// names the column too is an error, and so is a relationship by way of another table, since a row of `C` has no
-    /// column for the parent then.
+    /// names the column too is an error.
     ///
     /// ```
     /// let comment = Post::comments().create(&database, &post, Comment::text().set("Well said")).await?;
@@ -329,15 +372,3 @@ impl<T: TableRow> Resolve for ScopesOf<T> {
     }
 }
 
-/// Nothing that a row has to be, but an error where the column is none of `T`.
-struct ColumnOf<T> {
-    column: Expr,
-    table: PhantomData<fn() -> T>,
-}
-
-impl<T: TableRow> Resolve for ColumnOf<T> {
-    fn resolve(&self, _carried: &Carried) -> HttpResult<Expr<bool>> {
-        check_column::<T>(&self.column)?;
-        Ok(all::<Expr<bool>>([]))
-    }
-}

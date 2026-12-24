@@ -2,8 +2,8 @@
 
 use rattlebell__rattlevel_database::driver::{Answer, DriverError};
 use rattlebell__rattlevel_database::{
-    belongs_to, has_many, load, many_to_many, through, BelongsTo, Cardinality, Condition, Database, HasMany, ManyToMany,
-    Model, NumberOf, Relation,
+    belongs_to, has_many, load, many_to_many, through, BelongsTo, Cardinality, Condition, Database, HasMany,
+    HasManyThrough, ManyToMany, Model, NumberOf, Relation,
 };
 use rattlebell__rattlevel_query::{Decimal, Dialect, PostgresParameter, ToValue, Value};
 
@@ -14,13 +14,14 @@ use crate::rattlevel_database::models::fixture::{
 };
 use crate::rattlevel_database::models::loading::notes;
 use crate::rattlevel_database::models::scopes::last_condition;
-use crate::rattlevel_database::support::{detail_of, on_bench, Bench};
+use crate::rattlevel_database::support::{changed, detail_of, on_bench, Bench};
 
 pub fn run() {
     whether_each_kind_has_a_row();
     joined_with_other_conditions();
     conditions_in_a_relationship();
     a_model_related_to_itself();
+    changes_of_a_table_that_the_condition_reads();
     scopes_in_a_condition();
     orders_and_a_limit_that_go();
     columns_of_another_table();
@@ -32,6 +33,7 @@ pub fn run() {
     several_numbers();
     more_parents_than_a_statement_takes();
     scopes_and_conditions_of_a_number();
+    keys_in_two_spellings();
     a_limit_has_no_number();
 }
 
@@ -42,17 +44,20 @@ async fn condition_of<M: Model>(bench: &Bench, database: &Database, condition: C
     last_condition(bench)
 }
 
-/// That the column of the parent is among the related ones.
+/// That the column of the parent is among the related ones. These are read as a table, since MySQL changes none that a
+/// condition of the change reads otherwise.
 fn among(near: &str, far: &str, rest: &str) -> String {
-    format!("{} is not null and {} in (select {} from {})", near, near, far, rest)
+    let (_, column) = far.split_once('.').unwrap();
+    format!(
+        "{} is not null and {} in (select `related`.{} from (select {} from {}) as `related`)",
+        near, near, column, far, rest
+    )
 }
 
-/// The same for a comment that is related to others. They are read as a table, since MySQL changes none that a
-/// condition of the change reads.
+/// The same for a comment that is related to others.
 fn among_comments(near: &str, far: &str) -> String {
-    let rest = format!("`comments` where `comments`.`{}` is not null", far);
-    let comments = format!("(select `comments`.`{}` from {}) as `related`", far, rest);
-    among(near, &format!("`related`.`{}`", far), &comments)
+    let far = format!("`comments`.`{}`", far);
+    among(near, &far, &format!("`comments` where {} is not null", far))
 }
 
 /// The condition for a post with comments.
@@ -142,6 +147,47 @@ fn a_model_related_to_itself() {
     });
 }
 
+#[derive(Debug, Clone, Model)]
+#[database(table = "members")]
+struct Member {
+    #[database(key)]
+    id: i64,
+    manager_id: Option<i64>,
+}
+
+#[derive(Debug, Clone, Model)]
+#[database(table = "tasks")]
+struct Task {
+    #[database(key)]
+    id: i64,
+    member_id: i64,
+}
+
+/// The changed table stands between the two of a relationship, and in the condition of a relationship.
+fn changes_of_a_table_that_the_condition_reads() {
+    on_bench(Dialect::MySql, |bench| async move {
+        let database = bench.database();
+        bench.fake.reply(changed(1));
+        // The tasks of those whom a member manages.
+        let tasks = through::<Member>().has_many::<Member, Task>(Member::manager_id(), Task::member_id());
+        Member::query().filter(tasks.exists()).delete(&database).await.unwrap();
+        let rest = "`tasks` inner join `members` on `members`.`id` = `tasks`.`member_id` \
+            where `members`.`manager_id` is not null";
+        let due = among("`members`.`id`", "`members`.`manager_id`", rest);
+        assert_eq!(bench.fake.texts(), [format!("delete from `members` where {}", due)]);
+
+        bench.fake.reply(changed(1));
+        let post: BelongsTo<Comment, Post> = belongs_to(Comment::post_id());
+        let discussed = post.filter(Post::comments().filter(Comment::votes().gt(100)).exists());
+        let comments = Comment::query().filter(discussed.exists());
+        comments.update(&database, Comment::votes().set(0)).await.unwrap();
+        let liked = "`comments` where `comments`.`votes` > ? and `comments`.`post_id` is not null";
+        let has_liked = among("`posts`.`id`", "`comments`.`post_id`", liked);
+        let rest = format!("`posts` where `posts`.`deleted_at` is null and {} and `posts`.`id` is not null", has_liked);
+        assert_eq!(last_condition(&bench), among("`comments`.`post_id`", "`posts`.`id`", &rest));
+    });
+}
+
 fn scopes_in_a_condition() {
     on_bench(Dialect::Postgres, |bench| async move {
         let database = bench.database();
@@ -184,9 +230,9 @@ fn columns_of_another_table() {
         assert!(Post::query().filter(link.exists()).all(&database).await.is_err());
         let other: ManyToMany<Post, Tag, PostTag> = many_to_many(PostTag::post_id(), Tag::id());
         assert!(Post::query().filter(other.exists()).all(&database).await.is_err());
-        let between: HasMany<User, Comment> = through::<Post>().has_many(User::id(), Comment::post_id());
+        let between: HasManyThrough<User, Comment> = through::<Post>().has_many(User::id(), Comment::post_id());
         assert!(User::query().filter(between.exists()).all(&database).await.is_err());
-        let behind: HasMany<User, Comment> = through::<Post>().has_many(Post::user_id(), Post::id());
+        let behind: HasManyThrough<User, Comment> = through::<Post>().has_many(Post::user_id(), Post::id());
         assert!(User::query().filter(behind.exists()).all(&database).await.is_err());
         assert!(bench.fake.asked().is_empty());
     });
@@ -360,13 +406,27 @@ fn scopes_and_conditions_of_a_number() {
         let of = |scopes: &str| {
             let text = format!(
                 "select `notes`.`text`, count(*) from `notes` where `notes`.`id` > ? and {}`notes`.`text` in (?) \
-                group by `notes`.`text`",
+                group by `notes`.`text`, convert_to(`notes`.`text`, 'UTF8')",
                 scopes
             );
             quote(Dialect::Postgres, &text)
         };
         let due = [of("`notes`.`tenant_id` = ? and `notes`.`deleted_at` is null and "), of("")];
         assert_eq!(bench.fake.texts(), due);
+    });
+}
+
+/// The collation of MySQL takes the two keys for one, and the program does not.
+fn keys_in_two_spellings() {
+    on_bench(Dialect::MySql, |bench| async move {
+        let count = notes().without::<OfTenant>().with_deleted().count();
+        let small = Country { code: "de".to_string(), ..germany() };
+        bench.fake.reply(numbers(&[("de", Value::BigInt(1)), ("DE", Value::BigInt(2))]));
+        let loaded = load(&bench.database(), vec![germany(), small.clone()], count).await.unwrap();
+        assert_eq!(loaded, [(germany(), 2), (small, 1)]);
+        let due = "select `notes`.`text`, count(*) from `notes` where `notes`.`text` in (?, ?) \
+            group by `notes`.`text`, cast(`notes`.`text` as binary)";
+        assert_eq!(bench.fake.texts(), [due]);
     });
 }
 
