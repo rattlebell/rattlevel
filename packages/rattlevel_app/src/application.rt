@@ -2,36 +2,30 @@
 
 //! An application from its start to its stop.
 
-use std::env;
+mod process;
+
 use std::fmt;
-use std::future::{pending, Future};
-use std::io::{self, Cursor};
+use std::future::Future;
+use std::io;
 use std::net::SocketAddr;
-use std::process::ExitCode;
 use std::signal::Signal;
-use std::sync::{mpsc, Arc};
-use std::thread;
+use std::sync::Arc;
 use std::time::Duration;
 
-use beasync::{block_on, Handle, Runtime};
+use beasync::Handle;
 use rattlebell__http_async::Settings;
 use rattlebell__rattlevel_http::{impl_fault, AsyncFunction, BuildFault, Dispatcher, Error, Router};
 use rattlebell__tracing::EndedSpan;
 
 use crate::background::{Background, BackgroundWork};
 use crate::command_line::CommandFault;
-use crate::commands::{Call, Commands, Errand};
-use crate::console::{Answers, Console, Outlets};
+use crate::commands::Commands;
 use crate::events::{EventRecorder, Events, Listeners};
 use crate::exit::Exit;
-use crate::layout::escape_lines;
 use crate::log::{describe_error, Log, Logger};
-use crate::ran::{Buffer, Ran};
 use crate::server::serve_connections;
 use crate::services::{Caller, Container, Job, ServiceArguments, ServiceFault, ServiceKey, Services};
-use crate::shutdown::Shutdown;
 use crate::sockets::AppListener;
-use crate::stream::Stream;
 use crate::ticks::{Tick, Ticking};
 use crate::trace::{OnSpan, Trace};
 
@@ -60,8 +54,7 @@ pub struct Application {
     router: Router,
     services: Services,
     commands: Commands,
-    /// None where the application chose no output.
-    logger: Option<Logger>,
+    logger: Logger,
     steps: Vec<Step>,
     ticks: Vec<Tick>,
     listeners: Listeners,
@@ -84,15 +77,15 @@ struct Step {
 }
 
 impl Application {
-    /// An application that answers with the routes of `router`, without services, hooks, ticks, and commands. The log
-    /// of the server goes to the standard output, and that of a command to the standard error.
+    /// An application that answers with the routes of `router`, without services, hooks, ticks, and commands, and with
+    /// the log of `Logger::new`.
     #[unconfined]
     pub fn new(router: Router) -> Application {
         Application {
             router,
             services: Services::new(),
             commands: Commands::new(),
-            logger: None,
+            logger: Logger::new(),
             steps: Vec::new(),
             ticks: Vec::new(),
             listeners: Listeners::new(),
@@ -119,7 +112,7 @@ impl Application {
     /// Where the log goes, that of the server and that of a command.
     #[unconfined]
     pub fn log(mut self, logger: Logger) -> Application {
-        self.logger = Some(logger);
+        self.logger = logger;
         self
     }
 
@@ -202,20 +195,14 @@ impl Application {
     /// Checks everything, builds the single services, runs the hooks of the start, and starts the ticks. It opens no
     /// socket, so a test starts an application this way and asks its `Started::dispatcher` by a `Client`.
     #[unconfined]
-    pub async fn start(mut self, handle: &Handle) -> Result<Started, StartFault> {
-        let log = self.open_log();
+    pub async fn start(self, handle: &Handle) -> Result<Started, StartFault> {
+        let (log, settings) = (self.logger.log(), self.settings);
         let Prepared { dispatcher, container, background, steps, ticks, on_span } = self.prepare(handle, &log).await?;
         let mut hooks = Hooks { steps, container: container.clone(), background, log: log.named(APPLICATION) };
         hooks.start().await?;
         let dispatcher = dispatcher.wrapped_in(Trace { log: log.clone(), on_span });
         let ticking = Ticking::start(handle, ticks, &container, &log);
-        Ok(Started { dispatcher, ticking, hooks })
-    }
-
-    /// What the parts of the application write lines by, of which it opens one output.
-    #[unconfined]
-    fn open_log(&mut self) -> Log {
-        self.logger.get_or_insert_with(Logger::new).log()
+        Ok(Started { dispatcher, ticking, hooks, settings })
     }
 
     /// Checks everything and builds the single services, for the server and for a command alike.
@@ -260,202 +247,12 @@ impl Application {
     /// verified build refuses a program that spawns it as a task.
     #[unconfined]
     pub async fn serve<L: AppListener, P: Future>(
-        mut self,
+        self,
         handle: &Handle,
         listener: L,
         stop: P,
     ) -> Result<(), RunError> {
-        let settings = self.settings;
-        let log = self.open_log();
-        let started = self.start(handle).await.map_err(RunError::Start)?;
-        started.serve(handle, settings, &log, listener, stop).await
-    }
-
-    /// Starts the application, listens on `address`, and serves it until the process gets `SIGTERM` or `SIGINT`. Then
-    /// it stops in order: it takes no new connection, lets the requests under way end for at most `Deadlines::stop`,
-    /// runs each tick a last time, and runs the hooks of the stop, each once no work is left in the background. An
-    /// address that cannot be listened on is told after the start, and the application is stopped in order then too.
-    ///
-    /// A second signal ends `run` at once, whatever the application does, with the fault that ended the application
-    /// before, or else with `RunError::Cut`. What still runs then ends with the process, so this is the last call of
-    /// its `main`.
-    ///
-    /// Once the application has stopped, or did not start, `run` waits for the tasks it spawned to give their workers
-    /// back, for at most `Deadlines::stop`. So a task that never does holds up no program whose start failed.
-    ///
-    /// `L` is a type that `sockets!` declared. The process must not have started a thread before. The application runs
-    /// and is dropped on threads of its own, never on the one that calls this.
-    #[unconfined]
-    pub fn run<L: AppListener>(self, address: SocketAddr) -> Result<(), RunError> {
-        self.drive::<L>(Work::Serve(address)).map(|_| ())
-    }
-
-    /// Does what the words of the process ask for: the server, as `run` serves it, for `serve` and for no word at all,
-    /// the help for `help` and `--help`, or a command of `commands`. It is the `main` of an application with commands:
-    ///
-    /// ```
-    /// fn main() -> Result<ExitCode, Box<dyn Error>> {
-    ///     let config = AppConfig::from_env(&Env::load()?)?;
-    ///     Ok(build_application(&config).main::<Listening>(config.address()))
-    /// }
-    /// ```
-    ///
-    /// A command has the single services, after the same checks as those of the start, and the work it leaves in the
-    /// `Background` is waited for. No hook and no tick runs around it, since these belong to the server. The first
-    /// signal drops it where it stands, unless it takes `Stopping`, and a second one ends the process at once.
-    ///
-    /// The code is that of the command, 1 for an `Err`, whose detail goes to the standard error, 2 for words that do
-    /// not fit, and 128 and the number of the signal that ended a command. As `run` it is the last call of its `main`,
-    /// and the process must not have started a thread before.
-    #[unconfined]
-    pub fn main<L: AppListener>(self, address: SocketAddr) -> ExitCode {
-        let errand = match env::try_args() {
-            Ok(words) => self.commands.read(words.skip(1).collect()),
-            Err(_) => Errand::Refused("a word is no UTF-8".to_string()),
-        };
-        let errors = Stream::to(io::stderr());
-        let outcome = match errand {
-            Errand::Serve => self.drive::<L>(Work::Serve(address)),
-            Errand::Run(call) => self.drive::<L>(Work::Command(call, Outlets::of_process())),
-            Errand::Help(text) => Ok(tell(&Stream::to(io::stdout()), &text, Exit::from(()))),
-            Errand::Refused(text) => Ok(tell(&errors, &text, Exit::MISUSED)),
-        };
-        let exit = outcome.unwrap_or_else(|error| tell(&errors, &format!("error: {}", error), Exit::FAILED));
-        ExitCode::from(exit.code())
-    }
-
-    /// Runs the command that the words name, as `main` does it, without a process, for a test. `answers` are the lines
-    /// that somebody types, and behind the last of them the safe answers stand.
-    ///
-    /// ```
-    /// let ran = build_application(&config).command(&handle, &["guests:prune", "--days", "7"], &["yes"]).await;
-    /// assert_eq!((ran.code(), ran.output()), (0, "They are gone.\n"));
-    /// ```
-    ///
-    /// The server is none of these commands, for which `start` stands.
-    #[unconfined]
-    pub async fn command(self, handle: &Handle, words: &[&str], answers: &[&str]) -> Ran {
-        let (output, errors) = (Buffer::new(), Buffer::new());
-        let lines: String = answers.iter().map(|answer| format!("{}\n", answer)).collect();
-        let outlets = Outlets {
-            output: Stream::to(output.clone()),
-            errors: Stream::to(errors.clone()),
-            answers: Some(Answers::from(Cursor::new(lines.into_bytes()))),
-        };
-        let exit = match self.commands.read(words.iter().map(|word| word.to_string()).collect()) {
-            Errand::Run(call) => {
-                let failing = outlets.errors.clone();
-                match self.run_command(handle, call, outlets, pending()).await {
-                    Ok(exit) => exit,
-                    Err(fault) => tell(&failing, &format!("error: {}", fault), Exit::FAILED),
-                }
-            }
-            Errand::Serve => tell(&outlets.errors, "error: `start` serves in a test", Exit::FAILED),
-            Errand::Help(text) => tell(&outlets.output, &text, Exit::from(())),
-            Errand::Refused(text) => tell(&outlets.errors, &text, Exit::MISUSED),
-        };
-        Ran { exit, output: output.text(), errors: errors.text() }
-    }
-
-    /// Runs the command until its end, or until `stop` gives a signal where it takes no `Stopping`.
-    #[unconfined]
-    async fn run_command<P: Future<Output = Signal>>(
-        mut self,
-        handle: &Handle,
-        call: Call,
-        outlets: Outlets,
-        stop: P,
-    ) -> Result<Exit, StartFault> {
-        let log = self.logger.get_or_insert_with(|| Logger::over(outlets.errors.clone())).log();
-        let console = Console::new(handle, outlets, call.manner);
-        let Prepared { container, background, .. } = self.prepare(handle, &log).await?;
-        let exit = match call.run(&container, console.clone(), stop).await {
-            Ok(exit) => exit,
-            Err(error) => {
-                console.fail(&error);
-                Exit::FAILED
-            }
-        };
-        background.close().await;
-        Ok(exit)
-    }
-
-    /// Does the work on a thread of its own, with a runtime and the signals.
-    #[unconfined]
-    fn drive<L: AppListener>(self, work: Work) -> Result<Exit, RunError> {
-        let patience = self.settings.deadlines.stop;
-        let shutdown = Shutdown::subscribe().map_err(|error| RunError::Runtime(error.kind()))?;
-        let (progress, steps) = mpsc::channel::<Progress>();
-        let cut = progress.clone();
-        let stop = shutdown
-            .watch(move || {
-                let _ = cut.send(Progress::Cut);
-            })
-            .map_err(|error| RunError::Runtime(error.kind()))?;
-        let runtime = Runtime::new().map_err(|error| RunError::Runtime(error.kind()))?;
-        // Nobody joins it, since a factory, a hook, or the drop of the runtime can hold it for ever.
-        thread::Builder::new()
-            .spawn(move || {
-                let outcome = block_on(self.do_work::<L, _>(runtime.handle(), work, stop));
-                let _ = progress.send(Progress::Ended(outcome));
-                drop(runtime);
-                let _ = progress.send(Progress::Released);
-            })
-            .map_err(|error| RunError::Runtime(error.kind()))?;
-        let outcome = match steps.recv() {
-            Ok(Progress::Ended(outcome)) => outcome,
-            Ok(Progress::Cut) => return Err(RunError::Cut),
-            // The thread of the application tells its outcome first, in any case.
-            Ok(Progress::Released) | Err(_) => return Err(RunError::Runtime(io::ErrorKind::BrokenPipe)),
-        };
-        match steps.recv_timeout(patience) {
-            Ok(Progress::Cut) => outcome.and(Err(RunError::Cut)),
-            _ => outcome,
-        }
-    }
-
-    #[unconfined]
-    async fn do_work<L: AppListener, P: Future<Output = Signal>>(
-        self,
-        handle: &Handle,
-        work: Work,
-        stop: P,
-    ) -> Result<Exit, RunError> {
-        match work {
-            Work::Serve(address) => self.serve_on::<L, P>(handle, address, stop).await.map(Exit::from),
-            Work::Command(call, outlets) => {
-                self.run_command(handle, call, outlets, stop).await.map_err(RunError::Start)
-            }
-        }
-    }
-
-    #[unconfined]
-    async fn serve_on<L: AppListener, P: Future>(
-        mut self,
-        handle: &Handle,
-        address: SocketAddr,
-        stop: P,
-    ) -> Result<(), RunError> {
-        let settings = self.settings;
-        let log = self.open_log();
-        let started = self.start(handle).await.map_err(RunError::Start)?;
-        match L::bind(handle, address) {
-            Ok(listener) => started.serve(handle, settings, &log, listener, stop).await,
-            Err(error) => {
-                // A hook that fails here is in the log.
-                let _ = started.stop().await;
-                Err(RunError::Bind { address, kind: error.kind() })
-            }
-        }
-    }
-}
-
-/// Writes the text for whoever called the process, and gives the exit, or that of a failure where nobody reads it.
-#[unconfined]
-fn tell(outlet: &Stream, text: &str, exit: Exit) -> Exit {
-    match outlet.write_line(&escape_lines(text)) {
-        Ok(()) => exit,
-        Err(_) => Exit::FAILED,
+        self.start(handle).await.map_err(RunError::Start)?.serve(handle, listener, stop).await
     }
 }
 
@@ -467,22 +264,6 @@ struct Prepared {
     steps: Vec<Step>,
     ticks: Vec<Tick>,
     on_span: Option<OnSpan>,
-}
-
-/// What a process does.
-enum Work {
-    Serve(SocketAddr),
-    Command(Call, Outlets),
-}
-
-/// What `Application::drive` waits for.
-enum Progress {
-    /// The application stopped or did not start, and its runtime still stands.
-    Ended(Result<Exit, RunError>),
-    /// The runtime is dropped, and with it every task.
-    Released,
-    /// The second signal came.
-    Cut,
 }
 
 /// The hooks of an application whose single services are built, with the work in the background, which ends before each
@@ -542,6 +323,7 @@ pub struct Started {
     dispatcher: Dispatcher,
     ticking: Ticking,
     hooks: Hooks,
+    settings: Settings,
 }
 
 impl Started {
@@ -564,12 +346,11 @@ impl Started {
     async fn serve<L: AppListener, P: Future>(
         self,
         handle: &Handle,
-        settings: Settings,
-        log: &Log,
         listener: L,
         stop: P,
     ) -> Result<(), RunError> {
-        let served = serve_connections(handle, settings, listener, self.dispatcher(), log, stop).await;
+        let served =
+            serve_connections(handle, self.settings, listener, &self.dispatcher, &self.hooks.log, stop).await;
         let stopped = self.stop().await;
         served.map_err(|error| RunError::Accept(error.kind()))?;
         stopped.map_err(RunError::Stop)
@@ -668,7 +449,20 @@ pub enum RunError {
     Stop(StopFault),
     /// A second signal came before the start, the stop, or the wait for the tasks was done, and no fault before it. So
     /// requests, ticks, hooks, and the rest of a task may be missing.
-    Cut,
+    Cut {
+        /// That signal.
+        signal: Signal,
+    },
+}
+
+impl RunError {
+    /// How `main` ends a process with it.
+    fn exit(&self) -> Exit {
+        match self {
+            RunError::Cut { signal } => Exit::of_signal(*signal),
+            _ => Exit::FAILED,
+        }
+    }
 }
 
 impl fmt::Display for RunError {
@@ -679,7 +473,7 @@ impl fmt::Display for RunError {
             RunError::Start(fault) => write!(f, "{}", fault),
             RunError::Accept(kind) => write!(f, "the server accepts no connection any more: {}", kind),
             RunError::Stop(fault) => write!(f, "{}", fault),
-            RunError::Cut => write!(f, "a second signal cut the stop short"),
+            RunError::Cut { .. } => write!(f, "a second signal cut the stop short"),
         }
     }
 }
