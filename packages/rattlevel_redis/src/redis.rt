@@ -7,10 +7,10 @@ use std::future::Future;
 use std::sync::Arc;
 
 use beasync::{join_all, Handle};
-use rattlebell__rattlevel_app::{Retry, SpanKind, Tracer};
+use rattlebell__rattlevel_app::{MemoryRelay, Retry, SpanKind, Tracer};
 use rattlebell__rattlevel_http::{AnyConnector, Error, Faults, Result};
 use rattlebell__redis::commands::ping;
-use rattlebell__redis_async::{Client, Error as RedisError, FromReply, Reply, Request};
+use rattlebell__redis_async::{Backlog, Client, Error as RedisError, FromReply, Reply, Request, Subscriber};
 
 use crate::config::{ConnectionConfig, RedisConfig, DEFAULT};
 use crate::connector::{AnswerFuture, RedisConnector};
@@ -24,6 +24,9 @@ const TARGET: &str = "redis";
 /// answer ends the connection that all commands of the process share, and what is under way on it is lost. The bound is
 /// one of this package, since `Settings` does not tell the limit that `with_replies` sets.
 pub(crate) const MAX_ANSWER_BYTES: usize = 32 * 1024 * 1024;
+
+/// What waits for the reader of a relay at most, as in a `MemoryRelay`.
+pub(crate) const RELAY_BACKLOG: Backlog = Backlog { messages: MemoryRelay::MAX_TEXTS, bytes: MemoryRelay::MAX_BYTES };
 
 /// One connection of an application, which leads to the others by `connection`. It is a service, which a factory opens
 /// at the start and a hook closes at the stop:
@@ -47,7 +50,8 @@ pub(crate) const MAX_ANSWER_BYTES: usize = 32 * 1024 * 1024;
 /// let recent: Vec<String> = redis.traced("LRANGE", redis.client().run(lrange(&key, 0, 9))).await?;
 /// ```
 ///
-/// A library sends it by `run`, since the verified build refuses one that awaits a call of the client.
+/// A library sends by `run` and listens by `subscribe`, since the verified build refuses one that awaits these calls of
+/// the client itself.
 ///
 /// A clone is cheap and names the same connection. Commands that block, transactions, and `watch` take a connection of
 /// the pool of the client, and a subscriber has its own, so none of them holds up what the others share.
@@ -64,8 +68,13 @@ struct Connection {
     name: String,
     prefix: String,
     client: Client,
+    /// The same server for the subscribers of the relays, with `RELAY_BACKLOG` in place of the backlog of the settings.
+    /// It opens nothing until a relay listens.
+    relay_client: Client,
     /// `RedisConnector::run` of the connector of the program.
-    run: for<'a> fn(&'a Client, Request<Reply>) -> AnswerFuture<'a>,
+    run: for<'a> fn(&'a Client, Request<Reply>) -> AnswerFuture<'a, Reply>,
+    /// `RedisConnector::subscribe` of the same.
+    subscribe: for<'a> fn(&'a Subscriber, &'a [&'a [u8]]) -> AnswerFuture<'a, ()>,
 }
 
 impl Redis {
@@ -84,8 +93,16 @@ impl Redis {
         Faults::check(config.find_faults())?;
         let connector = AnyConnector::new(connector);
         let connect = |name: &str, connection: &ConnectionConfig| {
-            let client = Client::new(handle, connector.clone(), connection.settings.clone());
-            Arc::new(Connection { name: name.to_string(), prefix: connection.prefix.clone(), client, run: C::run })
+            let settings = connection.settings.clone();
+            let relay_settings = settings.clone().with_backlog(RELAY_BACKLOG);
+            Arc::new(Connection {
+                name: name.to_string(),
+                prefix: connection.prefix.clone(),
+                client: Client::new(handle, connector.clone(), settings),
+                relay_client: Client::new(handle, connector.clone(), relay_settings),
+                run: C::run,
+                subscribe: C::subscribe,
+            })
         };
         let default = connect(DEFAULT, &config.default);
         let mut all = vec![default.clone()];
@@ -149,6 +166,26 @@ impl Redis {
         self.traced(name, self.answer(request)).await
     }
 
+    /// Has the subscriber listen to the channels too, in a span under the name `SUBSCRIBE`, and returns once the server
+    /// confirmed each. It is the way of a library, as `run` is. What the subscriber hears, a library awaits itself:
+    ///
+    /// ```
+    /// pub async fn hear_news(redis: &Redis) -> Result<Option<Vec<u8>>, Error> {
+    ///     let subscriber = redis.client().subscriber();
+    ///     redis.subscribe(&subscriber, &[&redis.key("news")]).await?;
+    ///     while let Some(event) = subscriber.next().await {
+    ///         if let SubscriberEvent::Message(message) = event {
+    ///             return Ok(Some(message.payload));
+    ///         }
+    ///     }
+    ///     Ok(None)
+    /// }
+    /// ```
+    #[unconfined]
+    pub async fn subscribe(&self, subscriber: &Subscriber, channels: &[&[u8]]) -> Result<(), RedisError> {
+        self.traced("SUBSCRIBE", (self.connection.subscribe)(subscriber, channels)).await
+    }
+
     /// The same connection with the spans of the tracer, such as that of a request, below whose span they lie then.
     #[unconfined]
     pub fn within(&self, tracer: &Tracer) -> Redis {
@@ -156,7 +193,8 @@ impl Redis {
     }
 
     /// Closes every connection of the application, once the calls under way have their answer. Each later call is an
-    /// `Err`. It is the hook of `Application::on_stop`.
+    /// `Err`. It is the hook of `Application::on_stop`. A subscriber, that of a `RedisRelay` too, has a connection of
+    /// its own, which ends once the subscriber is dropped.
     #[unconfined]
     pub async fn close(self) -> Result<()> {
         join_all(self.all.iter().map(|connection| connection.client.close()).collect()).await;
@@ -166,6 +204,12 @@ impl Redis {
     /// The name of the connection, for a fault.
     pub(crate) fn name(&self) -> &str {
         &self.connection.name
+    }
+
+    /// A subscriber that holds as much as a relay may, whatever backlog the settings of the connection say.
+    #[unconfined]
+    pub(crate) fn relay_subscriber(&self) -> Subscriber {
+        self.connection.relay_client.subscriber()
     }
 
     /// The answer to the request, in its span. The `Err` names the connection, and holds no key and no value.

@@ -169,8 +169,9 @@ leaves a crate undecided, and so fails, at forms that `bell build` takes. `rattl
   `async fn`**, such as the `timeout` of `beasync`: "the MIR of" the library "fails its type check with
   `--max-type-depth`". The package that has the function is accepted, and so is a program that awaits it, so only a
   library over it shows the fault. In a function of your own, hand on the future of an `async fn` in place of the block.
-  Where another package has the function, as `redis_async` 0.1.0 has `Client::run`, let a macro write the call into the
-  program and keep it as a pointer to a function, as `redis_connector!` of `rattlevel_redis` does.
+  Where another package has the function, as `redis_async` 0.1.0 has `Client::run` and `Subscriber::subscribe`, let a
+  macro write the call into the program and keep it as a pointer to a function, as `redis_connector!` of
+  `rattlevel_redis` does with these two. `Subscriber::next` hands on no block, so a library may await it itself.
 - **An `async fn` in an impl whose parameter has an `Fn` bound**, such as a trait of handlers implemented for every
   function: "proofs don't support this bound on a function that is `async` yet". Write a plain `fn` that gives a
   `Pin<Box<dyn Future<Output = _> + Send>>` and boxes an `async` block.
