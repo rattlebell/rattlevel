@@ -219,7 +219,7 @@ repository runs every statement of the tests on the oldest and the newest of the
 | `generated_virtual`, and `change` into a generated column | PostgreSQL |
 | `comment` of a column, `geometry`, and the indexes `full_text` and `spatial` | SQLite |
 | an index over an expression | MariaDB |
-| `bytes` of a text in a definition, such as an index over it | PostgreSQL |
+| `bytes` of a text in an index or a generated column | PostgreSQL |
 | `ReferenceAction::SetDefault` | MySQL, MariaDB, which would take it and not carry it out |
 
 What the databases do differently and this package does not hide:
