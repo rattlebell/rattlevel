@@ -1,0 +1,366 @@
+//! `Access`, `Policy`, and `Authorize`: who may do what, asked in a handler and before a route.
+
+use std::time::Duration;
+
+use rattlebell__rattlevel_auth::{Access, Authorize, Guard, Policy, Sessions, SignedIn};
+use rattlebell__rattlevel_http::{Error, Form, IntoResponse, Method, Path, Reply, Request, Response, Result, Routes};
+use rattlebell__rattlevel_http::{Status, Text};
+use rattlebell__serialize::Deserialize;
+
+use super::shop::{enter, enter_to_stay, pages, sign_in_pages, way_of, Customer, Customers, Shop, ADA, BOB, PASSWORD};
+use super::support::{assert_tells, start_fault, is_success, on_site, Browser, SESSION};
+use crate::lawful::holds_laws;
+
+pub fn run() {
+    answers();
+    policies();
+    policies_in_a_handler();
+    gates();
+    hidden_routes();
+    gates_with_an_answer();
+    sends_guests_away();
+    keeps_the_page();
+    pages_that_are_not_kept();
+    sends_users_away();
+    asks_for_a_proof();
+    faults_at_the_start();
+}
+
+fn answers() {
+    assert!(holds_laws(&Access::allow(), &Access::from(true), &Access::deny("No.")));
+    assert!(holds_laws(&Access::deny("No."), &Access::deny("No."), &Access::hide()));
+    assert!(Access::allow().is_allowed() && !Access::hide().is_allowed() && !Access::from(false).is_allowed());
+    assert!(Access::allow().require().is_ok());
+    for (access, code, message) in [
+        (Access::from(false), 403, "You may not do this."),
+        (Access::deny("The order is not paid yet."), 403, "The order is not paid yet."),
+        (Access::hide(), 404, Error::of(Status::NOT_FOUND).message()),
+    ] {
+        let error = access.require().unwrap_err();
+        assert_eq!((error.status().code(), error.message(), error.detail()), (code, message, None));
+    }
+}
+
+struct Order {
+    customer: u64,
+    is_sent: bool,
+}
+
+#[derive(Clone, Copy)]
+enum OrderAction {
+    Read,
+    Cancel,
+}
+
+impl Policy<Customer> for Order {
+    type Action = OrderAction;
+
+    fn before(&self, customer: &Customer, action: &OrderAction) -> Option<Access> {
+        // Bob reads every order, and cancels none but his own.
+        (customer.mail == BOB && matches!(action, OrderAction::Read)).then(Access::allow)
+    }
+
+    fn judge(&self, customer: &Customer, action: OrderAction) -> Access {
+        match action {
+            _ if self.customer != customer.id => Access::hide(),
+            OrderAction::Read => Access::allow(),
+            OrderAction::Cancel if self.is_sent => Access::deny("The order is on its way already."),
+            OrderAction::Cancel => Access::allow(),
+        }
+    }
+}
+
+fn policies() {
+    let shop = Shop::new();
+    let (ada, bob) = (shop.customers.get(ADA), shop.customers.get(BOB));
+    let (open, sent) = (Order { customer: 7, is_sent: false }, Order { customer: 7, is_sent: true });
+    assert!(open.access(&ada, OrderAction::Read).is_allowed() && open.access(&ada, OrderAction::Cancel).is_allowed());
+    assert_eq!(sent.access(&ada, OrderAction::Cancel), Access::deny("The order is on its way already."));
+    assert_eq!(sent.access(&bob, OrderAction::Read), Access::allow());
+    assert_eq!(sent.judge(&bob, OrderAction::Read), Access::hide());
+    assert_eq!(open.access(&bob, OrderAction::Cancel), Access::hide());
+    assert!(open.authorize(&ada, OrderAction::Cancel).is_ok());
+    assert_eq!(open.authorize(&bob, OrderAction::Cancel).unwrap_err().status().code(), 404);
+}
+
+/// Cancels the order of that customer.
+async fn cancel(SignedIn(customer): SignedIn<Customer>, Path((owner, is_sent)): Path<(u64, bool)>) -> Result<String> {
+    Order { customer: owner, is_sent }.authorize(&customer, OrderAction::Cancel)?;
+    Ok("cancelled".to_string())
+}
+
+fn policies_in_a_handler() {
+    let shop = Shop::new();
+    let application = shop.application(|routes| {
+        pages(routes);
+        routes.get("/cancel/{owner}/{sent}", cancel);
+    });
+    on_site(application, |site| async move {
+        let browser = site.browser();
+        enter(&browser, ADA).await;
+        assert_eq!(browser.read("/cancel/7/false").await, "cancelled");
+        let sent = browser.get("/cancel/7/true").await;
+        assert_eq!(sent.status().code(), 403);
+        assert!(sent.text().unwrap().contains("The order is on its way already."));
+        assert_eq!(browser.get("/cancel/8/false").await.status().code(), 404);
+    });
+}
+
+/// Lets a customer into the shop with their id. That of Bob hides from everybody else.
+async fn may_enter(SignedIn(customer): SignedIn<Customer>, Path(shop): Path<u64>) -> Access {
+    match shop {
+        _ if shop == customer.id => Access::allow(),
+        8 => Access::hide(),
+        _ => Access::deny("This shop belongs to somebody else."),
+    }
+}
+
+async fn show_shop(Path(shop): Path<u64>) -> String {
+    format!("shop {}", shop)
+}
+
+fn shops(routes: &mut Routes) {
+    pages(routes);
+    routes.group(|routes| {
+        routes.middleware(Authorize::by(may_enter));
+        routes.get("/shops/{shop}", show_shop);
+        routes.post("/shops/{shop}", |Text(text): Text| async move { text });
+    });
+}
+
+fn gates() {
+    let shop = Shop::new();
+    on_site(shop.application(shops), |site| async move {
+        let browser = site.browser();
+        // What an argument of the gate says stands: a guest, and a path that names no shop.
+        assert_eq!(browser.get("/shops/7").await.status().code(), 401);
+        enter(&browser, ADA).await;
+        assert_eq!(browser.get("/shops/x").await.status().code(), 404);
+        assert_eq!(browser.read("/shops/7").await, "shop 7");
+        let reply = browser.get("/shops/9").await;
+        assert_eq!(reply.status().code(), 403);
+        assert!(reply.text().unwrap().contains("This shop belongs to somebody else."));
+        // The body is still there for the handler.
+        let reply = browser.send(Request::builder(Method::Post, "/shops/7").body("new prices")).await;
+        assert_eq!(reply.text().unwrap(), "new prices");
+        let reply = browser.send(Request::builder(Method::Post, "/shops/9").body("new prices")).await;
+        assert_eq!(reply.status().code(), 403);
+    });
+}
+
+fn hidden_routes() {
+    let shop = Shop::new();
+    on_site(shop.application(shops), |site| async move {
+        let browser = site.browser();
+        enter(&browser, ADA).await;
+        let (hidden, missing) = (browser.get("/shops/8").await, browser.get("/nowhere").await);
+        assert_eq!((hidden.status().code(), hidden.text().unwrap()), (404, missing.text().unwrap()));
+        assert_eq!(hidden.headers().text("content-type"), missing.headers().text("content-type"));
+    });
+}
+
+/// Answers by itself, fails, or lets the request through, as the path says.
+async fn judge_by_name(Path(name): Path<String>) -> Result<(), Response> {
+    match name.as_str() {
+        "sold" => Err(Error::new(Status::CONFLICT, "It was sold.").into_response()),
+        _ => Ok(()),
+    }
+}
+
+async fn judge_or_fail(Path(name): Path<String>) -> Result<Access> {
+    match name.as_str() {
+        "broken" => Err(Error::new(Status::SERVICE_UNAVAILABLE, "Nobody knows.")),
+        name => Ok(Access::from(name != "closed")),
+    }
+}
+
+fn gates_with_an_answer() {
+    let shop = Shop::new();
+    let application = shop.application(|routes| {
+        routes.middleware(Authorize::by(judge_by_name)).middleware(Authorize::by(judge_or_fail));
+        routes.get("/{name}", |Path(name): Path<String>| async move { name });
+    });
+    on_site(application, |site| async move {
+        let browser = site.browser();
+        assert_eq!(browser.read("/open").await, "open");
+        for (target, code) in [("/sold", 409), ("/broken", 503), ("/closed", 403)] {
+            assert_eq!(browser.get(target).await.status().code(), code, "{}", target);
+        }
+    });
+}
+
+/// The pages behind the gates that the package has.
+fn guarded(routes: &mut Routes) {
+    routes.middleware(Sessions::in_records()).middleware(<Guard<Customers>>::by_session());
+    routes.group(|routes| {
+        routes.middleware(Authorize::guest_or_to("/me"));
+        routes.get("/sign-in", || async { "Who are you?" });
+    });
+    sign_in_pages(routes);
+    routes.group(|routes| {
+        routes.middleware(Authorize::signed_in_or_to("/sign-in"));
+        routes.get("/basket", || async { "the basket" });
+        routes.post("/basket", || async { "ordered" });
+        routes.group(|routes| {
+            routes.middleware(Authorize::confirmed_or_to("/confirm-password"));
+            routes.get("/account", || async { "the account" });
+        });
+    });
+    routes.group(|routes| {
+        routes.middleware(Authorize::confirmed_or_to("/confirm-password"));
+        routes.get("/keys", || async { "the keys" });
+    });
+}
+
+/// The reply to a browser that wants a page.
+async fn visit(browser: &Browser, method: Method, target: &str) -> Reply {
+    browser.send(Request::builder(method, target).header("accept", "text/html")).await
+}
+
+fn sends_guests_away() {
+    let shop = Shop::new();
+    on_site(shop.application(guarded), |site| async move {
+        let browser = site.browser();
+        for target in ["/basket", "/account"] {
+            assert_eq!(way_of(&visit(&browser, Method::Get, target).await), "/sign-in");
+            // A program has nothing of a page.
+            let reply = browser.get(target).await;
+            assert_eq!(reply.status().code(), 401);
+            assert!(reply.text().unwrap().contains("Sign in first."));
+        }
+        assert_eq!(way_of(&visit(&browser, Method::Post, "/basket").await), "/sign-in");
+        assert_eq!(visit(&browser, Method::Get, "/sign-in").await.text().unwrap(), "Who are you?");
+        assert_eq!(way_after_sign_in(&browser).await, "/account");
+        assert_eq!(visit(&browser, Method::Get, "/account").await.text().unwrap(), "the account");
+        assert_eq!(visit(&browser, Method::Post, "/basket").await.text().unwrap(), "ordered");
+    });
+}
+
+/// Signs in, and gives where the browser is sent then.
+async fn way_after_sign_in(browser: &Browser) -> String {
+    way_of(&browser.post("/sign-in", &[("mail", ADA), ("password", PASSWORD)]).await)
+}
+
+fn keeps_the_page() {
+    let shop = Shop::new();
+    on_site(shop.application(guarded), |site| async move {
+        let browser = site.browser();
+        visit(&browser, Method::Get, "/basket?item=1&note=%2F%2Fexample.com").await;
+        // A try that fails does not forget it.
+        browser.post("/sign-in", &[("mail", ADA), ("password", "a wrong password")]).await;
+        assert_eq!(way_after_sign_in(&browser).await, "/basket?item=1&note=%2F%2Fexample.com");
+        // Once, and for half an hour.
+        assert_eq!(way_after_sign_in(&browser).await, "/me");
+        let late = site.browser();
+        visit(&late, Method::Get, "/basket").await;
+        shop.spy.let_pass(Duration::from_secs(30 * 60)).await;
+        assert_eq!(way_after_sign_in(&late).await, "/me");
+    });
+}
+
+fn pages_that_are_not_kept() {
+    let shop = Shop::new();
+    on_site(shop.application(guarded), |site| async move {
+        let long = format!("/basket?{}", "a".repeat(1_020));
+        for (method, target) in [(Method::Post, "/basket"), (Method::Get, &long)] {
+            let browser = site.browser();
+            assert_eq!(way_of(&visit(&browser, method, target).await), "/sign-in");
+            // So nobody gets a session by it.
+            assert!(browser.cookie(SESSION).is_none());
+            assert_eq!(way_after_sign_in(&browser).await, "/me");
+        }
+        let program = site.browser();
+        program.get("/basket").await;
+        assert!(program.cookie(SESSION).is_none());
+    });
+}
+
+fn sends_users_away() {
+    let shop = Shop::new();
+    on_site(shop.application(guarded), |site| async move {
+        let browser = site.browser();
+        enter(&browser, ADA).await;
+        assert_eq!(way_of(&visit(&browser, Method::Get, "/sign-in").await), "/me");
+        assert!(is_success(&browser.post("/sign-out", &[]).await));
+        assert_eq!(visit(&browser, Method::Get, "/sign-in").await.text().unwrap(), "Who are you?");
+    });
+}
+
+fn asks_for_a_proof() {
+    let shop = Shop::new();
+    on_site(shop.application(guarded), |site| async move {
+        let browser = site.browser();
+        assert_eq!(visit(&browser, Method::Get, "/keys").await.status().code(), 401);
+        enter_to_stay(&browser, ADA).await;
+        assert_eq!(browser.read("/keys").await, "the keys");
+        shop.spy.let_pass(Duration::from_secs(3_590)).await;
+        assert_eq!(browser.read("/keys").await, "the keys");
+        shop.spy.let_pass(Duration::from_secs(10)).await;
+        // The session stands, and the proof is too old.
+        let reply = browser.get("/keys").await;
+        assert_eq!((browser.read("/me").await, reply.status().code()), (ADA.to_string(), 403));
+        assert!(reply.text().unwrap().contains("Confirm first who you are."));
+        assert_eq!(way_of(&visit(&browser, Method::Get, "/keys").await), "/confirm-password");
+        assert!(is_success(&browser.post("/confirm-password", &[("password", PASSWORD)]).await));
+        assert_eq!(browser.read("/keys").await, "the keys");
+        // Whoever is only remembered proves it first.
+        browser.drop_cookie(SESSION);
+        assert_eq!((browser.read("/me").await, browser.get("/keys").await.status().code()), (ADA.to_string(), 403));
+        assert!(is_success(&browser.post("/confirm", &[]).await));
+        assert_eq!(browser.read("/keys").await, "the keys");
+    });
+}
+
+#[derive(Deserialize)]
+struct Prices {
+    #[allow(dead_code)]
+    price: u64,
+}
+
+async fn may_price(Form(_prices): Form<Prices>) -> Access {
+    Access::allow()
+}
+
+fn faults_at_the_start() {
+    let shop = Shop::new();
+    let fault = start_fault(shop.services(), |routes| {
+        routes.middleware(Sessions::in_records()).middleware(<Guard<Customers>>::by_session());
+        for (index, path) in ["https://example.com/", "//example.com", "sign-in"].iter().enumerate() {
+            routes.group(|routes| {
+                routes.middleware(Authorize::signed_in_or_to(path));
+                routes.get(&format!("/{}", index), || async {});
+            });
+        }
+        routes.group(|routes| {
+            routes.middleware(Authorize::guest_or_to("//example.com/guest"));
+            routes.middleware(Authorize::confirmed_or_to("//example.com/proof"));
+            routes.get("/last", || async {});
+        });
+    });
+    for path in ["https://example.com/", "//example.com", "sign-in", "//example.com/guest", "//example.com/proof"] {
+        assert_tells(&fault, &[&format!("it cannot send anybody to {:?}: ", path)]);
+    }
+
+    // What a gate asks for has to be there, and a gate that takes the body leaves none.
+    let fault = start_fault(shop.services(), |routes| {
+        routes.middleware(Authorize::by(may_enter));
+        routes.get("/shops/{shop}", show_shop);
+    });
+    assert_tells(&fault, &["no `Guard` before it knows the users \"customers\""]);
+    let fault = start_fault(shop.services(), |routes| {
+        routes.middleware(Authorize::by(judge_by_name));
+        routes.get("/shops", || async {});
+    });
+    assert_tells(&fault, &["/shops"]);
+    let fault = start_fault(shop.services(), |routes| {
+        routes.middleware(Authorize::by(may_price));
+        routes.post("/prices", |Text(text): Text| async move { text });
+    });
+    assert_tells(&fault, &["takes the body of the request before it"]);
+    // Beside a path that leads nowhere, it is told what the gate needs.
+    let fault = start_fault(shop.services(), |routes| {
+        routes.middleware(<Guard<Customers>>::by_token()).middleware(Authorize::signed_in_or_to("sign-in"));
+        routes.get("/", || async {});
+    });
+    assert_tells(&fault, &["no `Sessions` before it gives a session", "it cannot send anybody to \"sign-in\": "]);
+}

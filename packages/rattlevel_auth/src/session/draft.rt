@@ -5,6 +5,7 @@
 use std::lang::rust::native::{Eq, Hash, Ord, PartialEq, PartialOrd};
 use std::time::Duration;
 
+use rattlebell__cookie::SetCookie;
 use rattlebell__serialize::{Deserialize, Serialize};
 
 use crate::clock::UnixMillis;
@@ -14,6 +15,7 @@ use crate::records::Owner;
 use crate::secret::SecretBytes;
 use crate::session::fault::SessionFault;
 use crate::session::values::{Change, Rewrite, SessionValues};
+use crate::users::Stamp;
 
 /// What the middleware sets for each of its sessions.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -27,15 +29,26 @@ pub(crate) struct Rules {
     pub policy: CookiePolicy,
 }
 
-/// Who a session is, beside its values.
+/// What a session is, beside its values.
 #[derive(Clone, Serialize, Deserialize)]
 pub(crate) struct Standing {
     /// The id, which the cookie of the visitor holds.
     pub secret: SecretBytes,
-    /// Who is signed in. A new one always comes with a new id.
-    pub owner: Option<Owner>,
+    /// `None` for a guest. Another one always comes with a new id.
+    pub sign_in: Option<SignIn>,
     /// No use of the session moves this end.
     pub lifetime_ends_at: UnixMillis,
+}
+
+/// Who is signed in by a session, and what that rests on.
+#[derive(Clone, Serialize, Deserialize)]
+pub(crate) struct SignIn {
+    /// The user, whatever the kind of users is.
+    pub owner: Owner,
+    /// The one of the user when the session began. Where the user has another one, the sign in is good no more.
+    pub stamp: Stamp,
+    /// When the user last proved in this session who they are. A browser that is only remembered has proven nothing.
+    pub proven_at: Option<UnixMillis>,
 }
 
 /// A session as a request brings it.
@@ -43,6 +56,24 @@ pub(crate) struct Standing {
 pub(crate) struct Snapshot {
     pub standing: Standing,
     pub values: SessionValues,
+}
+
+/// What a request brings of a session.
+pub(crate) enum Brought {
+    /// None that stands.
+    Nothing,
+    /// The id from before, of one that goes on under another id since a moment ago. The browser has the other one by
+    /// now, or is about to get it.
+    Late,
+    Session(Snapshot),
+}
+
+/// A cookie that the package sets beside those of the session and of its token.
+#[derive(Clone)]
+pub(crate) struct OtherCookie {
+    pub cookie: SetCookie,
+    /// Whether the browser gets it only where the session stands.
+    pub is_bound: bool,
 }
 
 /// What becomes of the session that the request came with.
@@ -57,6 +88,10 @@ pub(crate) enum Course {
     Begun,
     /// It ends, and what the request puts after that belongs to a new one.
     Ended,
+    /// It is left as it is, since its sign in is good no more, and what the request puts after that belongs to a new
+    /// one. Neither its record nor the cookie of the browser is touched: another request may be about to give the user
+    /// a new stamp and this session a new id, and then takes the values along.
+    Dropped,
 }
 
 /// What a request leaves of its session so far.
@@ -71,6 +106,10 @@ pub(crate) struct Draft {
     pub is_id_used: bool,
     /// The cookie by which a script learns the token of the session, where the visitor needs one.
     pub token_cookie: Option<TokenCookie>,
+    /// At most one of each name.
+    pub other_cookies: Vec<OtherCookie>,
+    /// Whether the request came with the id from before, see `Brought::Late`.
+    pub is_late: bool,
     /// When the request came.
     pub now: UnixMillis,
     pub rules: Rules,
@@ -78,24 +117,54 @@ pub(crate) struct Draft {
 
 impl Draft {
     /// The session that the request brought, or one of `secret` that nobody sees until something is put into it.
-    pub(crate) fn new(brought: Option<Snapshot>, secret: SecretBytes, now: UnixMillis, rules: Rules) -> Draft {
-        let Snapshot { standing, values } = brought.unwrap_or_else(|| {
-            let standing = Standing { secret, owner: None, lifetime_ends_at: now.after(rules.lifetime) };
-            Snapshot { standing, values: SessionValues::default() }
-        });
-        let (course, changes) = (Course::Kept, Vec::new());
-        Draft { standing, values, course, changes, is_id_used: false, token_cookie: None, now, rules }
+    pub(crate) fn new(brought: Brought, secret: SecretBytes, now: UnixMillis, rules: Rules) -> Draft {
+        let is_late = matches!(brought, Brought::Late);
+        let Snapshot { standing, values } = match brought {
+            Brought::Session(snapshot) => snapshot,
+            Brought::Nothing | Brought::Late => {
+                let standing = Standing { secret, sign_in: None, lifetime_ends_at: now.after(rules.lifetime) };
+                Snapshot { standing, values: SessionValues::default() }
+            }
+        };
+        Draft {
+            standing,
+            values,
+            course: Course::Kept,
+            changes: Vec::new(),
+            is_id_used: false,
+            token_cookie: None,
+            other_cookies: Vec::new(),
+            is_late,
+            now,
+            rules,
+        }
     }
 
     /// Whether nobody misses the session where it is not kept.
     pub(crate) fn is_blank(&self) -> bool {
         let is_used = self.is_id_used || self.token_cookie.is_some();
-        !is_used && self.standing.owner.is_none() && self.values.is_empty()
+        !is_used && self.standing.sign_in.is_none() && self.values.is_empty()
     }
 
     /// Whether the visitor needs the cookie of the token, and has none of this session.
     pub(crate) fn lacks_token_cookie(&self) -> bool {
         self.token_cookie.as_ref().is_some_and(|cookie| !cookie.holds_token_of(&self.standing.secret))
+    }
+
+    /// Whether the browser gets a cookie that is only good as long as the session stands.
+    pub(crate) fn gives_bound_cookie(&self) -> bool {
+        self.lacks_token_cookie() || self.other_cookies.iter().any(|other| other.is_bound)
+    }
+
+    /// Sets a cookie in the place of one of its name.
+    pub(crate) fn set_cookie(&mut self, cookie: SetCookie, is_bound: bool) {
+        self.other_cookies.retain(|other| other.cookie.name() != cookie.name());
+        self.other_cookies.push(OtherCookie { cookie, is_bound });
+    }
+
+    /// Takes back a value for the cookie of the name, so that the browser keeps the one that it has. A removal stays.
+    pub(crate) fn withdraw_cookie(&mut self, name: &str) {
+        self.other_cookies.retain(|other| other.cookie.name() != name || other.cookie.value().is_empty());
     }
 
     /// When the session ends if nobody uses it after `now`.
@@ -134,19 +203,44 @@ impl Draft {
         }
     }
 
-    /// Goes on under a new id with a new lifetime. The values come along only where a guest signs in, or the owner does
-    /// so again.
-    pub(crate) fn begin(&mut self, secret: SecretBytes, owner: Option<Owner>) {
-        let is_same_visitor = owner.is_some() && (self.standing.owner.is_none() || self.standing.owner == owner);
-        if !is_same_visitor {
-            self.values = SessionValues::default();
-            self.changes.clear();
-            self.course = Course::Ended;
-        } else if self.course != Course::Ended {
+    /// Goes on under a new id with another stamp or another proof of whoever is signed in.
+    pub(crate) fn renew_with(&mut self, secret: SecretBytes, sign_in: SignIn) {
+        self.standing.sign_in = Some(sign_in);
+        self.renew(secret);
+    }
+
+    /// Goes on under a new id with a new lifetime for whoever has just signed in. The values of a guest come along, and
+    /// so do those of the same user, but none of another one.
+    pub(crate) fn begin(&mut self, secret: SecretBytes, sign_in: SignIn) {
+        if self.standing.sign_in.as_ref().is_some_and(|before| before.owner != sign_in.owner) {
+            self.clear(Course::Ended);
+        } else if !matches!(self.course, Course::Ended | Course::Dropped) {
             self.course = Course::Begun;
         }
+        self.stand_anew(secret, Some(sign_in));
+    }
+
+    /// Goes on as a new guest without a value.
+    pub(crate) fn end(&mut self, secret: SecretBytes) {
+        self.clear(Course::Ended);
+        self.stand_anew(secret, None);
+    }
+
+    /// The same, and leaves the session that the request brought as it is.
+    pub(crate) fn drop_session(&mut self, secret: SecretBytes) {
+        self.clear(if self.course == Course::Ended { Course::Ended } else { Course::Dropped });
+        self.stand_anew(secret, None);
+    }
+
+    fn clear(&mut self, course: Course) {
+        self.values = SessionValues::default();
+        self.changes.clear();
+        self.course = course;
+    }
+
+    fn stand_anew(&mut self, secret: SecretBytes, sign_in: Option<SignIn>) {
         self.is_id_used = false;
-        self.standing = Standing { secret, owner, lifetime_ends_at: self.now.after(self.rules.lifetime) };
+        self.standing = Standing { secret, sign_in, lifetime_ends_at: self.now.after(self.rules.lifetime) };
     }
 
     /// The draft as it is to be written. This one keeps its values, so that they can still be read, and lets go of the

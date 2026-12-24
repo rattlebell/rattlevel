@@ -1,0 +1,112 @@
+#![dialect(Rust)]
+
+//! The middleware that lets a request through to its handler, or answers it in the place of one.
+
+use std::sync::Arc;
+
+use rattlebell__rattlevel_http::{
+    Arguments, AsyncFunction, Boxed, Error, IntoResponse, Middleware, Next, Request, Response, Result, RouteFacts,
+};
+
+use crate::access::Access;
+
+/// Lets only those requests through that a gate allows.
+///
+/// ```
+/// async fn may_edit(SignedIn(member): SignedIn<Member>, Path(shop): Path<u64>) -> Access {
+///     Access::from(member.shops.contains(&shop))
+/// }
+///
+/// routes.group(|shop| {
+///     shop.middleware(<Guard<Staff>>::by_session()).middleware(Authorize::by(may_edit));
+///     shop.get("/shops/{shop}/prices", edit_prices);
+/// });
+/// ```
+///
+/// The four gates that nearly every application needs are here: `signed_in_or_to`, `guest_or_to`, `confirmed_or_to`,
+/// and `able_to`.
+#[derive(Clone)]
+pub struct Authorize {
+    judge: Arc<dyn Fn(Request) -> Boxed<Result<Request, Response>> + Send + Sync>,
+    check: fn(&mut RouteFacts<'_>) -> Vec<String>,
+    /// What is wrong with it wherever it stands.
+    fault: Option<String>,
+}
+
+/// What a gate gives to `Authorize::by`: an `Access`, a `Result` of one, or a `Result<(), Response>`, whose `Err`
+/// answers the request.
+pub trait Judgement: Send + 'static {
+    /// Goes on, or gives the answer in the place of the handler.
+    fn into_answer(self) -> Result<(), Response>;
+}
+
+impl Judgement for Access {
+    fn into_answer(self) -> Result<(), Response> {
+        self.require().map_err(|error| error.into_response())
+    }
+}
+
+impl Judgement for Result<Access, Error> {
+    fn into_answer(self) -> Result<(), Response> {
+        self.and_then(|access| access.require()).map_err(|error| error.into_response())
+    }
+}
+
+impl Judgement for Result<(), Response> {
+    fn into_answer(self) -> Result<(), Response> {
+        self
+    }
+}
+
+impl Authorize {
+    /// Asks the gate, an async function whose arguments are extractors as those of a handler are. One that needs what
+    /// the route does not have is a fault of the start.
+    ///
+    /// A gate that takes the body leaves none for the handler, which is a fault of the start too.
+    #[unconfined]
+    pub fn by<Args, Gate, Answer>(gate: Gate) -> Authorize
+    where
+        Gate: AsyncFunction<Args, Output = Answer> + Clone,
+        Args: Arguments + 'static,
+        Answer: Judgement,
+    {
+        let judge = move |mut request: Request| -> Boxed<Result<Request, Response>> {
+            let gate = gate.clone();
+            Box::pin(async move {
+                let arguments = Args::take(&mut request).await.map_err(|error| error.into_response())?;
+                gate.run_with(arguments).await.into_answer()?;
+                Ok(request)
+            })
+        };
+        Authorize { judge: Arc::new(judge), check: Args::check, fault: None }
+    }
+
+    /// One that no route can start with, for the reason and for those of the arguments that its gate would have.
+    #[unconfined]
+    pub(crate) fn never<Args: Arguments + 'static>(fault: String) -> Authorize {
+        Authorize { judge: Arc::new(refuse), check: Args::check, fault: Some(fault) }
+    }
+}
+
+/// What a gate with a fault of the start answers, though no request ever comes to one.
+#[unconfined]
+fn refuse(_request: Request) -> Boxed<Result<Request, Response>> {
+    Box::pin(async { Err(Error::internal("a gate with a fault of the start was asked").into_response()) })
+}
+
+impl Middleware for Authorize {
+    #[unconfined]
+    fn check(&self, facts: &mut RouteFacts<'_>) -> Vec<String> {
+        let mut reasons = (self.check)(facts);
+        reasons.extend(self.fault.clone());
+        reasons
+    }
+
+    #[unconfined]
+    async fn handle(&self, request: Request, next: Next) -> Response {
+        match (self.judge)(request).await {
+            Ok(request) => next.run(request).await,
+            Err(response) => response,
+        }
+    }
+}

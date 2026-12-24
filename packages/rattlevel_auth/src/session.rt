@@ -13,14 +13,15 @@ pub use fault::SessionFault;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
-use rattlebell__rattlevel_http::{Error, Extract, Request, Result, RouteFacts};
+use rattlebell__cookie::SetCookie;
+use rattlebell__rattlevel_http::{Extract, Request, Result, RouteFacts};
 use rattlebell__serialize::{json, Deserialize, Serialize};
 
 use crate::clock::UnixMillis;
+use crate::cookies::CookiePolicy;
 use crate::csrf_token::TokenCookie;
-use crate::records::Owner;
 use crate::secret::SecretBytes;
-use crate::session::draft::{Draft, Rules, Snapshot};
+use crate::session::draft::{Brought, Draft, Rules, SignIn};
 use crate::session::values::{Change, Rewrite};
 
 /// The name of a value in a session, and its type. `session_keys!` declares one.
@@ -79,6 +80,9 @@ macro_rules! session_keys {
 /// - A session that ended, or that goes on under a new id, takes the changes no more. They are dropped, and the log
 ///   warns.
 ///
+/// A request that comes with the id from before, up to a minute after the new one, is that of a guest without a value.
+/// It changes neither the session nor the cookie, and it can do no more than end the session or sign in.
+///
 /// A session in a cookie has none of this, see `Sessions::in_cookie`.
 #[derive(Clone)]
 pub struct Session {
@@ -100,7 +104,7 @@ pub(crate) struct OpenSession {
 impl OpenSession {
     /// Opens the session that the request brought, or a new one, which nobody sees until something is put into it.
     #[unconfined]
-    pub(crate) fn new(brought: Option<Snapshot>, now: UnixMillis, rules: Rules) -> Result<OpenSession> {
+    pub(crate) fn new(brought: Brought, now: UnixMillis, rules: Rules) -> Result<OpenSession> {
         let draft = Draft::new(brought, SecretBytes::draw()?, now, rules);
         let state = Arc::new(Mutex::new(State { draft, is_closed: false }));
         Ok(OpenSession { session: Session { state } })
@@ -192,7 +196,7 @@ impl Session {
     }
 
     /// Gives the session a new id and keeps the rest, so that whoever knew the one before has nothing. Call it where a
-    /// visitor signs in or gets more rights.
+    /// visitor gets more rights. The actions of `Auth` do it by themselves.
     #[unconfined]
     pub fn renew(&self) -> Result<()> {
         let secret = SecretBytes::draw()?;
@@ -200,22 +204,90 @@ impl Session {
         Ok(())
     }
 
-    /// Ends the session: every value goes, and whoever is signed in is so no more. What is put after that begins a new
-    /// one.
+    /// Ends the session: every value goes, and whoever is signed in is so no more, also where another request gives it
+    /// a new id at the same time. What is put after that begins a new one.
     #[unconfined]
     pub fn end(&self) -> Result<()> {
         let secret = SecretBytes::draw()?;
-        self.open_state()?.draft.begin(secret, None);
+        self.open_state()?.draft.end(secret);
         Ok(())
     }
 
     /// Begins a new session for whoever has just signed in. The values of a guest come along, and those of another
-    /// owner do not.
+    /// user do not.
     #[unconfined]
-    pub(crate) fn begin_for(&self, owner: Owner) -> Result<()> {
+    pub(crate) fn begin_for(&self, sign_in: SignIn) -> Result<()> {
         let secret = SecretBytes::draw()?;
-        self.open_state()?.draft.begin(secret, Some(owner));
+        self.open_state()?.draft.begin(secret, sign_in);
         Ok(())
+    }
+
+    /// Gives the session a new id, with another stamp or another proof of whoever is signed in. Where the session has
+    /// ended in the meantime, nobody is.
+    #[unconfined]
+    pub(crate) fn renew_with(&self, sign_in: SignIn) -> Result<()> {
+        let secret = SecretBytes::draw()?;
+        self.open_state()?.draft.renew_with(secret, sign_in);
+        Ok(())
+    }
+
+    /// Goes on as a new guest, and leaves the session that the request brought as it is, since the sign in it holds is
+    /// good no more. So is the cookie of the browser, which may be a newer one by now.
+    #[unconfined]
+    pub(crate) fn drop_session(&self) -> Result<()> {
+        let secret = SecretBytes::draw()?;
+        self.open_state()?.draft.drop_session(secret);
+        Ok(())
+    }
+
+    /// Who is signed in, and what that rests on.
+    #[unconfined]
+    pub(crate) fn sign_in(&self) -> Result<Option<SignIn>, SessionFault> {
+        self.open_state().map(|state| state.draft.standing.sign_in.clone())
+    }
+
+    /// Whom the browser gives the cookies of this session, and with them those that go beside it.
+    #[unconfined]
+    pub(crate) fn cookie_policy(&self) -> Result<CookiePolicy, SessionFault> {
+        self.open_state().map(|state| state.draft.rules.policy.clone())
+    }
+
+    /// Whether the request came with the id from before of a session that has another one since a moment ago. Then the
+    /// browser is about to get that one, and a session that this request begins would take its place.
+    #[unconfined]
+    pub(crate) fn came_late(&self) -> Result<bool, SessionFault> {
+        self.open_state().map(|state| state.draft.is_late)
+    }
+
+    /// Sets a cookie beside that of the session, whatever becomes of the session.
+    #[unconfined]
+    pub(crate) fn set_cookie(&self, cookie: SetCookie) -> Result<(), SessionFault> {
+        self.open_state()?.draft.set_cookie(cookie, false);
+        Ok(())
+    }
+
+    /// Sets a cookie that is good only as long as the session stands, so the browser gets it only where that does.
+    #[unconfined]
+    pub(crate) fn set_bound_cookie(&self, cookie: SetCookie) -> Result<(), SessionFault> {
+        self.open_state()?.draft.set_cookie(cookie, true);
+        Ok(())
+    }
+
+    /// Takes back a value for the cookie with that whole name, so that the browser keeps the one that it has. A removal
+    /// stays.
+    #[unconfined]
+    pub(crate) fn withdraw_cookie(&self, name: &str) -> Result<(), SessionFault> {
+        self.open_state()?.draft.withdraw_cookie(name);
+        Ok(())
+    }
+
+    /// The value that was set for the cookie with that whole name, which is empty for a removal, or `None` where
+    /// nothing was set.
+    #[unconfined]
+    pub(crate) fn cookie_set(&self, name: &str) -> Result<Option<String>, SessionFault> {
+        let state = self.open_state()?;
+        let other = state.draft.other_cookies.iter().find(|other| other.cookie.name() == name);
+        Ok(other.map(|other| other.cookie.value().to_string()))
     }
 
     /// The id, for a value that is bound to it.
@@ -263,17 +335,11 @@ impl Session {
 
 impl Extract for Session {
     fn check(facts: &mut RouteFacts<'_>) -> Result<(), String> {
-        if facts.is_given::<Session>() {
-            return Ok(());
-        }
-        Err("no `Sessions` before it gives a session".to_string())
+        facts.need_given::<Session>("no `Sessions` before it gives a session")
     }
 
     async fn extract(request: &mut Request) -> Result<Session> {
-        match request.extensions().get::<Session>() {
-            Some(session) => Ok(session.clone()),
-            None => Err(Error::internal("the request has no session, since no `Sessions` stands before it")),
-        }
+        request.need_given::<Session>("the request has no session, since no `Sessions` stands before it")
     }
 }
 

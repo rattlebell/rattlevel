@@ -7,8 +7,9 @@ use std::marker::PhantomData;
 use rattlebell__rattlevel_http::{Error, Result};
 use rattlebell__serialize::{json, Deserialize, Serialize};
 
+use crate::busy::{busy, MAX_TRIES};
 use crate::clock::UnixMillis;
-use crate::records::{Owner, Record, RecordId, RecordKind, Records};
+use crate::records::{Owner, Record, RecordId, RecordKind, Records, MAX_DATA_LEN};
 use crate::secret::SecretBytes;
 
 /// The records of one kind, whose data is a `D`.
@@ -65,14 +66,21 @@ impl<D: Serialize + Deserialize> Ledger<D> {
     /// The record that the secret opens, where it ends after `now`.
     #[unconfined]
     pub(crate) async fn find(&self, secret: &SecretBytes, now: UnixMillis) -> Result<Option<Held<D>>> {
-        self.read(RecordId::of(&self.kind, secret.as_bytes()), now).await
+        self.find_by_id(RecordId::of(&self.kind, secret.as_bytes()), now).await
     }
 
     #[unconfined]
-    async fn read(&self, id: RecordId, now: UnixMillis) -> Result<Option<Held<D>>> {
+    async fn find_by_id(&self, id: RecordId, now: UnixMillis) -> Result<Option<Held<D>>> {
         let found = self.records.store.find(id).await?;
         let found = found.filter(|record| record.ends_at > now && record.kind == self.kind);
         Ok(found.and_then(|record| self.hold(record)))
+    }
+
+    /// Every record of the owner that ends after `now`.
+    #[unconfined]
+    pub(crate) async fn list(&self, owner: &Owner, now: UnixMillis) -> Result<Vec<Held<D>>> {
+        let found = self.records.store.list(&self.kind, owner).await?;
+        Ok(found.into_iter().filter(|record| record.ends_at > now).filter_map(|record| self.hold(record)).collect())
     }
 
     fn hold(&self, record: Record) -> Option<Held<D>> {
@@ -82,6 +90,11 @@ impl<D: Serialize + Deserialize> Ledger<D> {
 }
 
 impl<D: Serialize + Deserialize> Held<D> {
+    /// Its name, which opens nothing.
+    pub(crate) fn id(&self) -> RecordId {
+        self.id
+    }
+
     /// Whose record it is.
     pub(crate) fn owner(&self) -> Option<&Owner> {
         self.owner.as_ref()
@@ -97,10 +110,21 @@ impl<D: Serialize + Deserialize> Held<D> {
         &self.data
     }
 
+    /// The same, for whoever is done with the record.
+    pub(crate) fn into_data(self) -> D {
+        self.data
+    }
+
     /// The record as it stands by now, or `None` where it is gone, after another write came before one of this one.
     #[unconfined]
     pub(crate) async fn find_again(&self, now: UnixMillis) -> Result<Option<Held<D>>> {
-        self.ledger.read(self.id, now).await
+        self.find_other(self.id, now).await
+    }
+
+    /// The record of that id among those of the same kind, where it ends after `now`.
+    #[unconfined]
+    pub(crate) async fn find_other(&self, id: RecordId, now: UnixMillis) -> Result<Option<Held<D>>> {
+        self.ledger.find_by_id(id, now).await
     }
 
     /// Writes other data and another end into the record. `false` says that another write came first, and then this one
@@ -121,10 +145,31 @@ impl<D: Serialize + Deserialize> Held<D> {
         self.ledger.records.store.remove(self.id, self.version).await
     }
 
+    /// Removes the record, whatever another request wrote into it in the meantime. `false` says that somebody else did.
+    #[unconfined]
+    pub(crate) async fn remove_newest(self, now: UnixMillis) -> Result<bool> {
+        let mut held = self;
+        for _ in 0..MAX_TRIES {
+            if held.remove().await? {
+                return Ok(true);
+            }
+            match held.find_again(now).await? {
+                Some(newer) => held = newer,
+                None => return Ok(false),
+            }
+        }
+        Err(busy("others wrote a record each time this request tried to remove it"))
+    }
+
     /// Writes what it holds as the next version.
     #[unconfined]
     async fn write_next(&mut self) -> Result<bool> {
         let (version, data) = (self.version.saturating_add(1), json::to_string(&self.data)?);
+        if data.len() > MAX_DATA_LEN {
+            let (kind, most) = (&self.ledger.kind, MAX_DATA_LEN);
+            let detail = format!("the data of a record of the kind {} take more than {} bytes", kind, most);
+            return Err(Error::internal(&detail));
+        }
         let record = Record::new(self.id, self.ledger.kind.clone(), self.owner.clone(), version, self.ends_at, data);
         let is_written = self.ledger.records.store.save(record).await?;
         if is_written {

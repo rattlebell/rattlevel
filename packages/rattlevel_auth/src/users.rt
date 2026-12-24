@@ -1,0 +1,198 @@
+#![dialect(Rust)]
+
+//! The users of an application, as the application gives them, and the one way to change what proves a user.
+
+use std::any::Any;
+use std::future::Future;
+use std::lang::rust::native::{Eq, Hash, Ord, PartialEq, PartialOrd};
+
+use rattlebell__rattlevel_http::Result;
+use rattlebell__serialize::{Deserialize, Serialize};
+
+use crate::busy::{busy, MAX_TRIES};
+use crate::passwords::PasswordHash;
+use crate::records::{check_kind_name, Owner};
+use crate::secret::SecretBytes;
+
+/// Where the users of one kind are kept, such as the customers of a shop. It is a service of the application.
+///
+/// ```
+/// impl Users for Customers {
+///     type User = Customer;
+///
+///     async fn find(&self, id: &str) -> Result<Option<Customer>> { … }
+///
+///     async fn find_by_name(&self, name: &str) -> Result<Option<Customer>> { … }
+///
+///     async fn replace_credentials(&self, id: &str, old: &Credentials, new: &Credentials) -> Result<bool> { … }
+/// }
+/// ```
+///
+/// An `Err` is the answer of the request, so its detail names what went wrong and holds no personal value.
+pub trait Users: Any + Clone + Send + Sync {
+    /// One of them.
+    type User: Account;
+
+    /// The user of the id, or `None` where there is none any more, and where the user may not sign in. A guard asks
+    /// this at each request.
+    #[unconfined]
+    fn find(&self, id: &str) -> impl Future<Output = Result<Option<Self::User>>> + Send;
+
+    /// The user whom somebody means who signs in, by a mail address or whatever name the application takes. The text
+    /// comes from the client as it is.
+    ///
+    /// `Auth::attempt` counts the tries for a name without the case of its letters and the blanks around it. So where
+    /// this finds one user by names that differ in more than that, such as with and without the dots of a mail address,
+    /// hand `Auth::attempt` the one form of them, or each spelling has tries of its own.
+    #[unconfined]
+    fn find_by_name(&self, name: &str) -> impl Future<Output = Result<Option<Self::User>>> + Send;
+
+    /// Writes the new credentials where the user still has the old ones, both the hash and the stamp of them. `false`
+    /// says that nothing was written, since another change came first.
+    ///
+    /// The store does this in one step of its own, such as an `UPDATE … WHERE id = … AND stamp = … AND …`, never by a
+    /// read and a write.
+    #[unconfined]
+    fn replace_credentials(
+        &self,
+        id: &str,
+        old: &Credentials,
+        new: &Credentials,
+    ) -> impl Future<Output = Result<bool>> + Send;
+}
+
+/// One user, as `Users` gives it. Each kind of users has a type of its own, by which a handler asks for one.
+///
+/// ```
+/// impl Account for Customer {
+///     const NAME: &'static str = "customers";
+///
+///     fn id(&self) -> String { … }
+///
+///     fn credentials(&self) -> Credentials { … }
+/// }
+/// ```
+pub trait Account: Any + Clone + Send + Sync {
+    /// The name of its kind, at most 32 lower-case letters, digits, and underscores, and that of no other kind. It
+    /// stands in every record of a user, so an application that changes it signs all of them out.
+    const NAME: &'static str;
+
+    /// The id among the users of its kind, which no other one ever gets, at most 200 bytes.
+    fn id(&self) -> String;
+
+    /// What proves the user.
+    fn credentials(&self) -> Credentials;
+}
+
+/// What proves a user: the hash of a password, where there is one, and the stamp.
+///
+/// The application keeps both beside the user, in two columns of text. It has neither a `Debug` nor a comparison.
+#[derive(Clone)]
+pub struct Credentials {
+    password_hash: Option<PasswordHash>,
+    stamp: Stamp,
+}
+
+impl Credentials {
+    /// Those that the application reads back.
+    pub fn new(password_hash: Option<PasswordHash>, stamp: Stamp) -> Credentials {
+        Credentials { password_hash, stamp }
+    }
+
+    /// Those of a new user, with a stamp of their own. A user who signs in by a passkey or by another site alone has no
+    /// hash.
+    #[unconfined]
+    pub fn begin(password_hash: Option<PasswordHash>) -> Result<Credentials> {
+        Ok(Credentials { password_hash, stamp: Stamp::draw()? })
+    }
+
+    /// The hash that `Passwords` made.
+    pub fn password_hash(&self) -> Option<&PasswordHash> {
+        self.password_hash.as_ref()
+    }
+
+    /// The stamp.
+    pub fn stamp(&self) -> &Stamp {
+        &self.stamp
+    }
+}
+
+/// A random text beside the password of a user, by which everything that rests on the user ends at once.
+///
+/// Each session, each remembered browser, and each token for a new password holds the stamp of the moment it was made
+/// in. A new password brings a new stamp, so whatever holds the one before is worth nothing from then on. It opens
+/// nothing by itself. Any text is one, so a column that an application adds to its users may begin empty.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct Stamp(String);
+
+impl Stamp {
+    /// The one that the application reads back.
+    pub fn new(text: &str) -> Stamp {
+        Stamp(text.to_string())
+    }
+
+    /// The text of it, 43 characters where the package made it.
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    #[unconfined]
+    fn draw() -> Result<Stamp> {
+        Ok(Stamp(SecretBytes::draw()?.to_text()))
+    }
+}
+
+/// Why the users of the type `A` have no name.
+pub(crate) fn check_name<A: Account>() -> Result<(), String> {
+    check_kind_name("", A::NAME)
+}
+
+/// The user as the owner of a record.
+pub(crate) fn owner_of<A: Account>(user: &A) -> Result<Owner> {
+    Ok(Owner::new(A::NAME, &user.id())?)
+}
+
+/// The id of the owner, where it is one of the users of the type `A`.
+pub(crate) fn id_among<A: Account>(owner: Option<&Owner>) -> Option<String> {
+    owner.filter(|owner| owner.provider() == A::NAME).map(|owner| owner.id().to_string())
+}
+
+/// The user of the id, where the stamp is still the one.
+#[unconfined]
+pub(crate) async fn find_with_stamp<U: Users>(users: &U, id: &str, stamp: &Stamp) -> Result<Option<U::User>> {
+    Ok(users.find(id).await?.filter(|user| user.credentials().stamp == *stamp))
+}
+
+/// Gives the user a new stamp in place of `stamp`, and a new hash where there is one, and says which stamp it is.
+/// `None` says that the user has another one already, or is gone, so that nothing rests on `stamp` any more.
+#[unconfined]
+pub(crate) async fn replace_stamp<U: Users>(
+    users: &U,
+    id: &str,
+    stamp: &Stamp,
+    password_hash: Option<PasswordHash>,
+) -> Result<Option<Stamp>> {
+    let next = Stamp::draw()?;
+    for _ in 0..MAX_TRIES {
+        let Some(user) = find_with_stamp(users, id, stamp).await? else {
+            return Ok(None);
+        };
+        let old = user.credentials();
+        let password_hash = password_hash.clone().or(old.password_hash.clone());
+        let new = Credentials { password_hash, stamp: next.clone() };
+        if users.replace_credentials(id, &old, &new).await? {
+            return Ok(Some(next));
+        }
+        // Another sign in made the hash anew under the same stamp, which changes nothing here.
+    }
+    Err(busy("the credentials of a user changed each time a new stamp was to be written"))
+}
+
+/// Puts a new hash of the same password in the place of the old one. Where another change came first, that one stands.
+#[unconfined]
+pub(crate) async fn replace_hash<U: Users>(users: &U, user: &U::User, password_hash: PasswordHash) -> Result<()> {
+    let old = user.credentials();
+    let new = Credentials { password_hash: Some(password_hash), stamp: old.stamp.clone() };
+    users.replace_credentials(&user.id(), &old, &new).await?;
+    Ok(())
+}

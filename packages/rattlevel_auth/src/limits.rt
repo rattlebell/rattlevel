@@ -1,0 +1,80 @@
+#![dialect(Rust)]
+
+//! How often somebody guesses a password, by the account and by the address.
+
+use std::net::IpAddr;
+use std::time::Duration;
+
+use rattlebell__hex as hex;
+use rattlebell__rattlevel_app::{Limit, RateLimiter};
+use rattlebell__rattlevel_http::{Error, Result};
+
+use crate::failure::SignInFailure;
+use crate::keys::{AppKeys, Purpose, KEY_LEN};
+
+const MINUTE_SECONDS: u64 = 60;
+
+const HOUR_SECONDS: u64 = 60 * 60;
+
+/// For one account from one client, in a minute.
+const MAX_FROM_CLIENT: u32 = 5;
+
+/// From one client in a minute, whatever the accounts are. The right passwords count too, so it leaves room for many
+/// users behind one address.
+const MAX_OF_CLIENT: u32 = 60;
+
+/// For one account in an hour, wherever the tries come from.
+const MAX_OF_ACCOUNT: u32 = 100;
+
+/// The tries of one client at the passwords of the accounts.
+pub(crate) struct Tries {
+    limiter: RateLimiter,
+    keys: AppKeys,
+    client: IpAddr,
+}
+
+/// A try that was counted, before anybody looks at its password.
+pub(crate) struct Counted {
+    /// The one limit that the right password ends. It proves that this client may have the account, and nothing of the
+    /// tries from elsewhere. Nor does it end that of the client, since one with an account of its own would empty it
+    /// between two guesses at that of somebody else.
+    from_client: Limit,
+}
+
+impl Tries {
+    /// Those of the client.
+    pub(crate) fn new(limiter: RateLimiter, keys: AppKeys, client: IpAddr) -> Tries {
+        Tries { limiter, keys, client }
+    }
+
+    /// Counts a try at the account, whatever text names it, or refuses it where there were too many.
+    #[unconfined]
+    pub(crate) async fn count(&self, account: &str) -> Result<Counted, SignInFailure> {
+        let account = self.seal(account)?;
+        let (minute, hour) = (Duration::from_secs(MINUTE_SECONDS), Duration::from_secs(HOUR_SECONDS));
+        let from_client = Limit::new("password of an account from a client", MAX_FROM_CLIENT, minute);
+        let from_client = from_client.by(&account).by_client(self.client);
+        let of_client = Limit::new("passwords from a client", MAX_OF_CLIENT, minute).by_client(self.client);
+        let everywhere = Limit::new("password of an account", MAX_OF_ACCOUNT, hour).by(&account);
+        // The first that is exceeded ends the count, so a client that is refused uses up no try of the others.
+        let standing = self.limiter.take(&[from_client.clone(), of_client, everywhere]).await?;
+        if standing.is_exceeded() {
+            return Err(SignInFailure::TooMany { wait: standing.wait() });
+        }
+        Ok(Counted { from_client })
+    }
+
+    /// Forgets the tries of the client at the account, since this one was the right password.
+    #[unconfined]
+    pub(crate) async fn succeed(&self, counted: Counted) -> Result<()> {
+        self.limiter.forget(&[counted.from_client]).await
+    }
+
+    /// What stands for the account in the store of the limiter. It may be a mail address, so nobody without the key of
+    /// the application can tell which one it is, also with a list of them at hand.
+    fn seal(&self, account: &str) -> Result<String> {
+        let sealed: Option<[u8; KEY_LEN]> =
+            self.keys.current().derive(Purpose::Package("account of a try"), account.as_bytes());
+        Ok(hex::encode(&sealed.ok_or_else(|| Error::internal("nothing can be derived for the account of a try"))?))
+    }
+}

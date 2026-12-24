@@ -1,8 +1,8 @@
 # @rattlebell/rattlevel_auth
 
-Who a request comes from, and what stays between two of them, for the web framework rattlevel: sessions, protection
-against forged forms, the hashing of passwords, and encryption under a key of the application. It builds on
-[`rattlevel_app`][rattlevel_app], whose services it takes.
+Who a request comes from, what its user may do, and what stays between two of them, for the web framework rattlevel:
+sessions, protection against forged forms, the sign in of users and of programs, their rights, the hashing of passwords,
+and encryption under a key of the application. It builds on [`rattlevel_app`][rattlevel_app], whose services it takes.
 
 Built without proofs so far: its functions are partial, so a `#[total]` caller cannot call them yet. Under 0.x a minor
 version may break the API.
@@ -112,7 +112,7 @@ prefix `__Host-`. A browser takes `http://localhost` for secure too; for another
 | ---------------------------- | ------------------------ | ------------------------------------------ |
 | Needs the service            | `Records`                | `AppKeys`                                  |
 | The cookie holds             | a random id              | the whole session, encrypted               |
-| Bound of the values          | 64 KiB of JSON           | 2560 bytes of JSON                         |
+| Bound of the values          | 64 KiB of JSON           | 2 KiB of JSON                              |
 | Two requests at once         | both count, as below     | the last response wins with all its values |
 | A stolen copy after an `end` | is worth nothing         | is good until its end                      |
 
@@ -125,6 +125,9 @@ prefix `__Host-`. A browser takes `http://localhost` for secure too; for another
   A handler that hands its `Session` to a task gets `SessionFault::Closed` from a change after that.
 - **No shared cache keeps the page of a visitor.** A response that sets any cookie, or says nothing of caches, gets
   `cache-control: private, no-cache`.
+- **No cookie goes with an answer that takes the connection over**, such as that to a WebSocket. Its handler reads the
+  session and knows its user. But a new id or a sign in there never reaches the browser, and neither does a value of a
+  session that stands in a cookie.
 
 ### Two requests at once
 
@@ -136,24 +139,243 @@ request learns that another one wrote first. Its changes then run again on what 
   the old one.
 - Of two `put`s of one value the later response wins, and the log warns with the name of the value.
 - A session that ended or got a new id in the meantime takes no change any more, and the log warns.
+- An `end` ends the session, also where another request gives it a new id at the same time.
+- Of two sign ins each begins a session, since both rest on a proof and the browser goes on with either. The second one
+  takes along the values that the session has by then where the user is the same, as after a double click on the
+  button. Where the session is somebody else's by then, or has ended, it begins without them.
+- A sign in beside a `renew` of the guest takes along the values that the guest had when the sign in came, and none that
+  another request put there since then, be it before the new id or after it.
 - After eight tries the request gets a 503.
 
 A session that gets a new id is written under it before the record of the old one goes. So where the store fails in
 between, the visitor still has the old one.
 
+A browser may have sent more requests with the old id before it learns the new one. For a minute the server knows such
+a request, and treats it as that of a guest: it sees no value of the session, since the new id is there to shake off
+whoever knew the old one, its changes are lost with a warning in the log, and it sets no cookie, so the browser keeps
+the new one. It can do two things. An `end` ends the session under its new id, and a sign in begins a session of its
+own, as the second of two at once does.
+
 ### Two kinds of visitors
 
 Customers and staff take one `Sessions` each, on a group of routes of their own and under two names of the cookie:
-`Sessions::in_records().cookie_name("staff")`. A route has one session.
+`Sessions::in_records().cookie_name("staff")`. A route has one session, and a session has one user.
+
+## Users
+
+The package knows no table. An application says who its users are and where they stand, by two traits:
+
+```rust
+#[derive(Clone)]
+struct Customer {
+    id: u64,
+    mail: String,
+    credentials: Credentials,
+}
+
+impl Account for Customer {
+    const NAME: &'static str = "customers";
+
+    fn id(&self) -> String {
+        self.id.to_string()
+    }
+
+    fn credentials(&self) -> Credentials {
+        self.credentials.clone()
+    }
+}
+
+/// The service that finds them, such as a struct with the pool of a database.
+impl Users for Customers {
+    type User = Customer;
+
+    async fn find(&self, id: &str) -> Result<Option<Customer>> { … }
+
+    async fn find_by_name(&self, name: &str) -> Result<Option<Customer>> { … }
+
+    async fn replace_credentials(&self, id: &str, old: &Credentials, new: &Credentials) -> Result<bool> { … }
+}
+```
+
+What finds or changes users names the service, such as `Guard<Customers>` and `Auth<Customers>`, and what is about one
+of them names its type, such as `SignedIn<Customer>` and `ApiTokens<Customer>`.
+
+`Credentials` are two columns of text beside a user: the `PasswordHash`, where there is one, and the **stamp**, a
+random text that `Credentials::begin` draws. `Passwords::hash` makes the hash, and `PasswordHash::from_stored` reads
+that of the column. Everything that rests on a user holds the stamp of the moment it was made in, and is worth nothing
+once the user has another one. So one write ends all of it at once, in every process and in a session that no store
+holds:
+
+- `Auth::change_password`, `Auth::sign_out_others`, `PasswordResets::reset`, and the theft of a cookie that `remember`
+  set give a new stamp. That ends every other session, every remembered browser, and every token for a new password.
+- `Auth::sign_out` ends this session alone, and what this browser is remembered by.
+- A new hash of the same password, as the parameters rise, keeps the stamp and ends nothing.
+- `ApiTokens::revoke_all` ends the tokens of programs, which nothing above does.
+
+A user whom `find` does not give any more is signed out too, so an application that blocks somebody leaves them out
+there.
+
+A request whose session rests on another stamp goes on as that of a guest, with none of the values. It leaves the record
+of the session and the cookie of the browser as they are, since another request of the same browser may be the one that
+changes the password, and is about to write both.
+
+`Auth::attempt` hands `find_by_name` the name as the client sent it, and counts the tries for a name without the case of
+its letters and the blanks around it. Where a lookup finds one user by names that differ in more than that, such as with
+and without the dots of a mail address, hand `attempt` the one form of them, or each spelling has tries of its own.
+
+## The sign in
+
+```rust
+async fn open_limiter(background: Background) -> Result<RateLimiter> {
+    Ok(RateLimiter::new(Cache::new(MemoryStore::new(), background)))
+}
+
+let services = Services::new()
+    .value(Records::in_memory())
+    .value(config.keys.clone())
+    .value(customers)
+    .single(Passwords::start)
+    .single(open_limiter);
+
+routes.middleware(Sessions::in_records()).middleware(Csrf::new()).middleware(<Guard<Customers>>::by_session());
+
+async fn sign_in(auth: Auth<Customers>, Form(form): Form<SignInForm>) -> Result<Redirect> {
+    auth.attempt(&form.mail, &form.password).await?;
+    if form.stay {
+        auth.remember().await?;
+    }
+    auth.intended_or("/orders")
+}
+
+async fn show_orders(SignedIn(customer): SignedIn<Customer>) -> Result<Html<String>> { … }
+```
+
+`Guard` finds out who sends a request, and a handler takes that as an argument:
+
+| Argument                     | What it gives                                                             |
+| ---------------------------- | ------------------------------------------------------------------------- |
+| `SignedIn<Customer>`         | the user; a guest gets a 401                                              |
+| `Result<SignedIn<Customer>>` | the user, or an `Err` for a guest, for a page that has something for both |
+| `Identity`                   | whether it is a guest, whose request it is, by which way, and what it may |
+| `Auth<Customers>`            | the actions: sign in and out, `remember`, a new password, and `confirm`   |
+
+Where a route has both, `Csrf` stands before the `Guard`, or the application does not start: the guard may sign in a
+remembered browser and change its cookie, which a forged form must not bring about. A route with a guard by the session
+and no `Csrf` does start, so put it there yourself: nothing else asks where a form comes from.
+
+- **`attempt` tells nobody who has an account.** A name that nobody has takes the time of a wrong password and fails
+  alike. A handler that shows its form again matches on `SignInFailure`; `?` makes it a 422 or a 429.
+- **Tries are bounded** by the `RateLimiter` of `rattlevel_app`: 5 a minute for a name from one address, 60 a minute
+  from an address, and 100 an hour for a name from everywhere. Every try counts, a right one and one that the server
+  fails to judge among them, and the right password ends the first of the three alone. Whoever spends the 100 of
+  somebody else keeps them from a sign in by the password for as long as it goes on, but not from a browser that is
+  signed in or remembered, and `Auth::sign_in` after a reset asks no limit. The store of the limiter has a name only as
+  `AppKeys` seals it, since it may be a mail address.
+- **Each sign in, sign out, and proof gives the session a new id.** The values of a guest stay with the user who signs
+  in, and those of another user go.
+- **`remember`** lets a browser come back after its session has ended, for 30 days from the call and from each time that
+  it comes back. Its cookie holds a token that changes as it is used, at most once a minute. A token that comes back
+  more than a minute after its change was copied: the user is signed out everywhere, and the log warns. That also
+  happens to a browser which never got the answer with the new token and comes back later than that. A browser that
+  comes back has proven nothing yet, so `confirmed_or_to` asks it for the password. A request that offers to speak
+  another protocol, as a WebSocket begins, has the user for itself alone: it leaves the session as it is, and changes
+  the token only where the answer is no 101.
+- What an action does shows in `SignedIn` and `Identity` from the next request on.
+
+Two kinds of users, such as customers and staff, are two types with `Account`, each with its `Users`, a `Guard`, and
+best with `Sessions` of its own, as above. A route has one guard.
+
+A sign in by a passkey or by another site ends in `Auth::sign_in(&user)`, and a proof by one in `Auth::confirm`. A user
+who has no password has `Credentials` without a hash.
+
+## Programs
+
+`ApiTokens` makes the bearer tokens by which a program acts for a user, each with a name, an end, and its `Abilities`,
+such as `orders:read`. `Guard::by_token` takes them, and `Guard::by_session_or_token` both a browser and a program: a
+request with a token is judged by that alone, and a bad one is a 401 and never a guest. The text of a token is shown
+once, since the store has its hash. `list` and `revoke` are for the page where a user sees them.
+
+## Links in a mail
+
+`PasswordResets` makes the token for a new password, which is good for an hour and once. `OneTimeTokens` makes one for
+any other purpose. A purpose says what of the user the token rests on, so that a link to a new address is worth nothing
+once the address is another one, and what it carries for whoever redeems it:
+
+```rust
+struct AddressChange;
+
+impl OneTimePurpose for AddressChange {
+    type Users = Customers;
+    type Carried = String;
+
+    const NAME: &'static str = "address_change";
+
+    fn state(customer: &Customer) -> String {
+        customer.mail.clone()
+    }
+}
+
+async fn change_address(Path(token): Path<String>, changes: OneTimeTokens<AddressChange>) -> Result<Redirect> {
+    let Some((customer, mail)) = changes.redeem(&token).await? else {
+        return Err(Error::new(Status::NOT_FOUND, "The link is not good any more."));
+    };
+    …
+}
+```
+
+A purpose that says all by its name and its user, such as the check of the address somebody has, carries `Nothing`. What
+a token carries stands in the store as it is, and of the state a hash alone.
+
+The mail itself is the part of the application. Answer a request for a new password alike whether somebody has the
+address or not, and bound how often it is asked.
+
+## Rights
+
+A gate is a function that gives an `Access`: `allow`, `deny` with a reason that the client reads and a 403, or `hide`
+with the 404 of a path that does not exist. A `Policy` keeps all gates over one type in one place, as a `match` over its
+actions:
+
+```rust
+impl Policy<Customer> for Order {
+    type Action = OrderAction;
+
+    fn judge(&self, customer: &Customer, action: OrderAction) -> Access {
+        match action {
+            _ if self.customer != customer.id => Access::hide(),
+            OrderAction::Read => Access::allow(),
+            OrderAction::Cancel if self.is_sent => Access::deny("The order is on its way already."),
+            OrderAction::Cancel => Access::allow(),
+        }
+    }
+}
+
+order.authorize(&customer, OrderAction::Cancel)?;
+```
+
+`Authorize` asks before a route. Its gate is an async function with the arguments of a handler, and four are here:
+
+| `Authorize`                   | Lets through                            | Anybody else                             |
+| ----------------------------- | --------------------------------------- | ---------------------------------------- |
+| `by(gate)`                    | whom the gate allows                    | gets what the gate answers               |
+| `signed_in_or_to("/sign-in")` | a user                                  | goes there, and back by `intended_or`    |
+| `guest_or_to("/")`            | a guest                                 | goes there                               |
+| `confirmed_or_to("/confirm")` | a user with a proof from the last hour  | goes there, and back; a guest gets a 401 |
+| `able_to("orders:read")`      | a token with the ability, and a session | gets a 403, and a guest a 401            |
+
+A client that wants JSON gets the 401 or the 403 in place of a redirect. A redirect stays on the own site: a path that
+leads to another one is a fault of the start, and only the path of a `GET` is kept, for half an hour.
 
 ## The records
 
-`Records` is the one place where the server keeps what a secret of a client opens. The sessions stand there today, and
-the tokens and the sign ins that come next will too, so an application needs one table for all of them.
+`Records` is the one place where the server keeps what a secret of a client opens: the sessions, the remembered
+browsers, the tokens of programs, and those in a mail. So an application needs one table for all of them. A guard and
+`Auth` need it also where the session stands in a cookie.
+
 `Records::in_memory()` is for a program that runs as one process and may forget them: it holds at most 64 MiB, and where
 that is full, guests lose their session for a new one, and nobody who is signed in does.
 
-Any other place is a `RecordStore`, a trait with five async functions:
+Any other place is a `RecordStore`, a trait with the five functions `find`, `save`, `remove`, `list`, and
+`remove_ended`. Each gives a `StoreFuture` of `rattlevel_app`, as those of a `CacheStore` do. It keeps a `Record`:
 
 | Field     | What it is                                                                   |
 | --------- | ---------------------------------------------------------------------------- |
@@ -162,10 +384,11 @@ Any other place is a `RecordStore`, a trait with five async functions:
 | `owner`   | whose it is, such as `users:7`, at most 255 bytes, or nobody's               |
 | `version` | 1 for a new one, and one more with each write, a number of 64 bits           |
 | `ends_at` | the end, a `UnixMillis`: the milliseconds since 1970, a number of 64 bits    |
-| `data`    | a text of JSON, at most a little more than 64 KiB                            |
+| `data`    | a text of JSON, at most 256 KiB                                              |
 
 In a table the `id` is the primary key, `list` asks for an index over the owner and the kind, and `remove_ended` for one
-over `ends_at`.
+over `ends_at`. More data than that is an `Err` and is not written, such as a token with a name that somebody sent
+without an end, so a store can say how much it reads at once.
 
 `save` writes a version only in the place of the one before it, in one step of the database such as
 `UPDATE … WHERE id = … AND version = …`, and says by a `bool` whether it did. All that is promised above rests on this.
@@ -221,19 +444,22 @@ match passwords.verify(&password, &hash).await? {
   taking something for valid.
 - A `ProtectedCookie` is good for whoever has it until its end, any number of times. What must end earlier belongs into
   a session.
-- `AppKey`, `AppKeys`, `CsrfToken`, `Decrypted`, `MemoryRecords`, `Passwords`, `ProtectedCookie`, `Records`, and
-  `Session` hold secrets or shared state, so they have neither a `Debug` nor a comparison. The `Debug` of a `Record`
-  leaves out its owner and its data.
+- The names of session values that begin with an underscore belong to the package.
+- `AppKey`, `AppKeys`, `Credentials`, `CsrfToken`, `Decrypted`, `MemoryRecords`, `NewApiToken`, `PasswordHash`,
+  `Passwords`, `ProtectedCookie`, `Records`, and `Session` hold secrets or shared state, so they have neither a `Debug`
+  nor a comparison. Nor have the arguments of a handler that hold these, such as `Auth`, and the middleware.
+  `SignInFailure` has a `Debug` alone, since it holds an `Error`. The `Debug` of a `Record` leaves out its owner and its
+  data.
 
 ## Not here
 
-- No sign in and no rights yet: the users, the guards, the tokens, and the policies come next, on the records and the
-  sessions above.
 - No value that waits for the next page alone, no old input, and no faults of a form across a redirect yet.
-- No passkeys and no sign in by another site in 0.1.0. Both end where a sign in by a password does, with a session of a
-  known user, so a package or an application can add them on top.
-- No check of a hash of bcrypt, since no published package has it: such a text is a wrong password. A new password by a
-  mail is the way out for the users of an older application.
+- No passkeys and no sign in by another site in 0.1.0. Both end where a sign in by a password does, in `Auth::sign_in`,
+  so a package or an application can add them on top.
+- No second factor, and so no check of a password that signs nobody in.
+- No check of a hash of bcrypt, since no published package has it: such a text is a wrong password. `PasswordResets` is
+  the way out for the users of an older application.
+- No mail: the application sends the link with the token.
 - No store over a database or Redis: they come with the packages that hold the connection.
 
 ## License

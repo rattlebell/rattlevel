@@ -1,0 +1,147 @@
+#![dialect(Rust)]
+
+//! The gates that nearly every application needs: for a user, for a guest, for a fresh proof, and for an ability.
+
+use std::time::Duration;
+
+use rattlebell__rattlevel_http::{
+    Arguments, AsyncFunction, Error, Extract, IntoResponse, Method, Redirect, Request, Response, Result, Status,
+};
+
+use crate::authorize::{Authorize, Judgement};
+use crate::clock::now;
+use crate::identity::{ask_for_token, Identity};
+use crate::session::Session;
+use crate::signed_session::keep_intended;
+
+/// How long a proof of who somebody is counts as a fresh one.
+const FRESH_SECONDS: u64 = 60 * 60;
+
+/// The longest target of a page that a session keeps.
+const MAX_INTENDED_LEN: usize = 1024;
+
+impl Authorize {
+    /// Lets a user through, and sends a guest to `path`, the page of the sign in. The page that the guest asked for is
+    /// kept for `Auth::intended_or`. A client that wants JSON gets a 401.
+    ///
+    /// It stands behind a `Guard` and `Sessions`, as `confirmed_or_to` does.
+    #[unconfined]
+    pub fn signed_in_or_to(path: &str) -> Authorize {
+        Authorize::sending_to(path, |target| {
+            move |identity: Identity, session: Session, asked: Asked| {
+                let target = target.clone();
+                async move {
+                    if identity.is_guest() {
+                        return Err(asked.leave_for(target, &session, identity.refuse_guest()));
+                    }
+                    Ok(())
+                }
+            }
+        })
+    }
+
+    /// Lets a guest through, and sends a user to `path`. It is for the page of the sign in itself.
+    #[unconfined]
+    pub fn guest_or_to(path: &str) -> Authorize {
+        Authorize::sending_to(path, |target| {
+            move |identity: Identity| {
+                let target = target.clone();
+                async move {
+                    if identity.is_guest() {
+                        return Ok(());
+                    }
+                    Err(target.into_response())
+                }
+            }
+        })
+    }
+
+    /// Lets a user through who proved in the last hour who they are, by a sign in, `Auth::confirm_password`, or
+    /// `Auth::confirm`, and sends any other one to `path`, the page that asks for the password. The page is kept as
+    /// `signed_in_or_to` keeps it. A client that wants JSON gets a 403, and a guest a 401.
+    ///
+    /// A browser that is only remembered has proven nothing yet, and a token never does.
+    #[unconfined]
+    pub fn confirmed_or_to(path: &str) -> Authorize {
+        Authorize::sending_to(path, |target| {
+            move |identity: Identity, session: Session, asked: Asked| {
+                let target = target.clone();
+                async move {
+                    if identity.is_guest() {
+                        return Err(identity.refuse_guest().into_response());
+                    }
+                    let now = now().map_err(|error| error.into_response())?;
+                    let fresh = Duration::from_secs(FRESH_SECONDS);
+                    if identity.proven_at().is_some_and(|proven_at| now < proven_at.after(fresh)) {
+                        return Ok(());
+                    }
+                    let refusal = Error::new(Status::FORBIDDEN, "Confirm first who you are.");
+                    Err(asked.leave_for(target, &session, refusal))
+                }
+            }
+        })
+    }
+
+    /// Lets a request through whose token has the ability, or that comes by a session, as `Identity::is_able` says. It
+    /// stands behind a `Guard`. Any other token gets a 403, and a guest a 401.
+    #[unconfined]
+    pub fn able_to(ability: &str) -> Authorize {
+        let ability = ability.to_string();
+        Authorize::by(move |identity: Identity| {
+            let is_able = identity.is_able(&ability);
+            async move {
+                if identity.is_guest() {
+                    return Err(identity.refuse_guest().into_response());
+                }
+                if !is_able {
+                    let error = Error::new(Status::FORBIDDEN, "The token may not do this.");
+                    return Err(ask_for_token(error, "Bearer error=\"insufficient_scope\"").into_response());
+                }
+                Ok(())
+            }
+        })
+    }
+
+    /// Asks the gate that `make` gives for the way to the path. A path that leads nowhere is a fault of the start.
+    #[unconfined]
+    fn sending_to<Args, Gate, Answer>(path: &str, make: impl FnOnce(Redirect) -> Gate) -> Authorize
+    where
+        Gate: AsyncFunction<Args, Output = Answer> + Clone,
+        Args: Arguments + 'static,
+        Answer: Judgement,
+    {
+        match Redirect::to(path) {
+            Ok(target) => Authorize::by(make(target)),
+            Err(fault) => Authorize::never::<Args>(format!("it cannot send anybody to {:?}: {}", path, fault)),
+        }
+    }
+}
+
+/// What a request asked for, as far as a gate that sends it away needs it.
+struct Asked {
+    wants_json: bool,
+    /// The path and the query, where they name a page that a browser can ask for again.
+    page: Option<String>,
+}
+
+impl Extract for Asked {
+    async fn extract(request: &mut Request) -> Result<Asked> {
+        let target = request.path_and_query();
+        let is_page = *request.method() == Method::Get && target.len() <= MAX_INTENDED_LEN;
+        Ok(Asked { wants_json: request.wants_json(), page: is_page.then_some(target) })
+    }
+}
+
+impl Asked {
+    /// Sends a browser to the target and keeps the page, and gives any other client the refusal.
+    #[unconfined]
+    fn leave_for(self, target: Redirect, session: &Session, refusal: Error) -> Response {
+        if self.wants_json {
+            return refusal.into_response();
+        }
+        if let Some(page) = &self.page {
+            keep_intended(session, page);
+        }
+        target.into_response()
+    }
+}

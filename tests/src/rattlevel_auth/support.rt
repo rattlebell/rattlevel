@@ -4,13 +4,20 @@ use std::collections::BTreeMap;
 use std::future::Future;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
-use beasync::{block_on, Handle, Runtime};
-use rattlebell__rattlevel_app::Application;
+use beasync::{block_on, join, yield_now, Handle, Runtime};
+use rattlebell__rattlevel_app::{Application, Services, StoreFuture};
 use rattlebell__rattlevel_auth::{MemoryRecords, Owner, Record, RecordId, RecordKind, RecordStore, UnixMillis};
-use rattlebell__rattlevel_http::{Client, Error, Method, Reply, Request, RequestBuilder, Result};
+use rattlebell__rattlevel_http::{Client, Error, Extract, Method, Reply, Request, RequestBuilder, Result, Routes};
 
-use crate::support::client_of;
+use crate::support::{application, client_of, refuse, until, Gate, Output, Steps};
+
+/// The cookie of a session.
+pub const SESSION: &str = "__Host-session";
+
+/// The cookie by which a browser is remembered as a customer of the shop.
+pub const REMEMBER: &str = "__Host-remember_customers";
 
 /// The site of a test at work.
 pub struct Site {
@@ -65,6 +72,16 @@ impl Browser {
         self.send(Request::builder(Method::Get, target)).await
     }
 
+    /// The reply to a `POST` of the form.
+    pub async fn post(&self, target: &str, fields: &[(&str, &str)]) -> Reply {
+        self.send(Request::builder(Method::Post, target).form(fields)).await
+    }
+
+    /// The reply to a `GET` with the header `authorization`.
+    pub async fn get_as(&self, target: &str, authorization: &str) -> Reply {
+        self.send(Request::builder(Method::Get, target).header("authorization", authorization)).await
+    }
+
     /// The text of the page, which has to be there. That of a handler without a value is empty.
     pub async fn read(&self, target: &str) -> String {
         let reply = self.get(target).await;
@@ -75,6 +92,11 @@ impl Browser {
     /// The value of the cookie.
     pub fn cookie(&self, name: &str) -> Option<String> {
         self.cookies.lock().unwrap().get(name).cloned()
+    }
+
+    /// Forgets the cookie, as a browser does with one whose time is over.
+    pub fn drop_cookie(&self, name: &str) {
+        self.cookies.lock().unwrap().remove(name);
     }
 
     /// Sets the cookie by hand, as whoever stole it would.
@@ -99,6 +121,52 @@ pub fn changes_of(reply: &Reply) -> Vec<String> {
     changes.iter().map(|change| String::from_utf8(change.to_vec()).unwrap()).collect()
 }
 
+/// Where a request of a test waits while another one overtakes it. A clone is the same place, and a service.
+#[derive(Clone)]
+pub struct Hold {
+    gate: Gate,
+    steps: Steps,
+}
+
+impl Hold {
+    pub fn new() -> Hold {
+        Hold { gate: Gate::new(), steps: Steps::new() }
+    }
+
+    /// Waits until the other request has ended.
+    pub async fn pass(&self) -> Result<()> {
+        self.gate.pass(&self.steps).await
+    }
+
+    /// What both give, where `slow` waits here once, and `quick` runs in the meantime.
+    pub async fn overtake<S: Future, Q: Future>(&self, handle: &Handle, slow: S, quick: Q) -> (S::Output, Q::Output) {
+        let begun = self.steps.count() + 1;
+        let overtaking = async {
+            let steps = self.steps.clone();
+            until(handle, "the slow request", move || steps.count() == begun).await;
+            let output = quick.await;
+            self.gate.open(1);
+            output
+        };
+        join(slow, overtaking).await
+    }
+}
+
+/// The fault of an application with the services, whose start has to fail.
+pub fn start_fault<F: FnOnce(&mut Routes)>(services: Services, define: F) -> String {
+    refuse(application(&Output::new(), define).services(services)).to_string()
+}
+
+/// Panics where one of the texts is not in the fault.
+pub fn assert_tells(fault: &str, texts: &[&str]) {
+    for text in texts {
+        assert!(fault.contains(text), "{:?} is not in {}", text, fault);
+    }
+}
+
+/// A handler that asks for the value and does nothing with it, for a test of the start.
+pub async fn take<T: Extract + 'static>(_value: T) {}
+
 /// A store in memory that a test looks into and breaks. A clone is the same store.
 #[derive(Clone)]
 pub struct Spy {
@@ -110,6 +178,8 @@ pub struct Spy {
     is_full: Arc<AtomicBool>,
     /// How many more writes another one seems to come before.
     conflicts: Arc<AtomicUsize>,
+    /// Whether the next read fails.
+    is_dazed: Arc<AtomicBool>,
 }
 
 impl Spy {
@@ -120,6 +190,7 @@ impl Spy {
             is_broken: Arc::new(AtomicBool::new(false)),
             is_full: Arc::new(AtomicBool::new(false)),
             conflicts: Arc::new(AtomicUsize::new(0)),
+            is_dazed: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -143,6 +214,37 @@ impl Spy {
         self.records.find(id).await.unwrap().is_some()
     }
 
+    /// How many records of the kind stand, without those that only name the one that came in the place of a session.
+    pub async fn count_of(&self, kind: &str) -> usize {
+        let is_mark = |record: &Record| ["Moved", "Replaced"].iter().any(|mark| record.data().contains(*mark));
+        let is_counted = |record: &Record| record.kind().as_str() == kind && !is_mark(record);
+        self.standing().await.iter().filter(|record| is_counted(record)).count()
+    }
+
+    /// Lets so much time pass for all that stands: every time that a record holds moves back by as much.
+    pub async fn let_pass(&self, time: Duration) {
+        let millis = time.as_millis() as u64;
+        for record in self.standing().await {
+            let ends_at = UnixMillis::new(record.ends_at().as_u64() - millis);
+            let (kind, owner) = (record.kind().clone(), record.owner().cloned());
+            let data = move_times_back(record.data(), millis);
+            let aged = Record::new(record.id(), kind, owner, record.version() + 1, ends_at, data);
+            assert!(self.records.save(aged).await.unwrap());
+        }
+    }
+
+    /// The records that stand, each as it was written last.
+    async fn standing(&self) -> Vec<Record> {
+        let mut ids: Vec<RecordId> = self.saved.lock().unwrap().iter().map(|record| record.id()).collect();
+        ids.sort();
+        ids.dedup();
+        let mut records = Vec::new();
+        for id in ids {
+            records.extend(self.records.find(id).await.unwrap());
+        }
+        records
+    }
+
     /// Lets every call from now on fail.
     pub fn break_down(&self) {
         self.is_broken.store(true, Ordering::SeqCst);
@@ -158,6 +260,11 @@ impl Spy {
         self.conflicts.store(count, Ordering::SeqCst);
     }
 
+    /// Lets the next read of a record fail, and no other call.
+    pub fn daze(&self) {
+        self.is_dazed.store(true, Ordering::SeqCst);
+    }
+
     fn judge(&self) -> Result<()> {
         if self.is_broken.load(Ordering::SeqCst) {
             return Err(Error::internal("the store is down"));
@@ -166,41 +273,73 @@ impl Spy {
     }
 }
 
+/// The JSON with each time in it so many milliseconds earlier. A time is a number of 13 digits after a colon, which
+/// nothing else in a record of a test is.
+fn move_times_back(data: &str, millis: u64) -> String {
+    let parts: Vec<String> = data.split(':').map(|part| move_time_back(part, millis)).collect();
+    parts.join(":")
+}
+
+fn move_time_back(part: &str, millis: u64) -> String {
+    let rest = part.trim_start_matches(|part: char| part.is_ascii_digit());
+    match part[..part.len() - rest.len()].parse::<u64>() {
+        Ok(time) if part.len() - rest.len() == 13 => format!("{}{}", time - millis, rest),
+        _ => part.to_string(),
+    }
+}
+
 impl RecordStore for Spy {
-    async fn find(&self, id: RecordId) -> Result<Option<Record>> {
-        self.judge()?;
-        self.records.find(id).await
+    fn find(&self, id: RecordId) -> StoreFuture<'_, Option<Record>> {
+        Box::pin(async move {
+            self.judge()?;
+            if self.is_dazed.swap(false, Ordering::SeqCst) {
+                return Err(Error::internal("the store is dazed"));
+            }
+            let record = self.records.find(id).await;
+            // Another request gets its turn between a read and what follows it, as with a store at the end of a
+            // network.
+            yield_now().await;
+            record
+        })
     }
 
-    async fn save(&self, record: Record) -> Result<bool> {
-        self.judge()?;
-        if record.version() == 1 && self.is_full.load(Ordering::SeqCst) {
-            return Err(Error::internal("the store is full"));
-        }
-        let left = self.conflicts.load(Ordering::SeqCst);
-        if left > 0 && record.version() > 1 {
-            self.conflicts.store(left - 1, Ordering::SeqCst);
-            return Ok(false);
-        }
-        let is_saved = self.records.save(record.clone()).await?;
-        if is_saved {
-            self.saved.lock().unwrap().push(record);
-        }
-        Ok(is_saved)
+    fn save(&self, record: Record) -> StoreFuture<'_, bool> {
+        Box::pin(async move {
+            self.judge()?;
+            if record.version() == 1 && self.is_full.load(Ordering::SeqCst) {
+                return Err(Error::internal("the store is full"));
+            }
+            let left = self.conflicts.load(Ordering::SeqCst);
+            if left > 0 && record.version() > 1 {
+                self.conflicts.store(left - 1, Ordering::SeqCst);
+                return Ok(false);
+            }
+            let is_saved = self.records.save(record.clone()).await?;
+            if is_saved {
+                self.saved.lock().unwrap().push(record);
+            }
+            Ok(is_saved)
+        })
     }
 
-    async fn remove(&self, id: RecordId, version: u64) -> Result<bool> {
-        self.judge()?;
-        self.records.remove(id, version).await
+    fn remove(&self, id: RecordId, version: u64) -> StoreFuture<'_, bool> {
+        Box::pin(async move {
+            self.judge()?;
+            self.records.remove(id, version).await
+        })
     }
 
-    async fn list(&self, kind: RecordKind, owner: Owner) -> Result<Vec<Record>> {
-        self.judge()?;
-        self.records.list(kind, owner).await
+    fn list<'a>(&'a self, kind: &'a RecordKind, owner: &'a Owner) -> StoreFuture<'a, Vec<Record>> {
+        Box::pin(async move {
+            self.judge()?;
+            self.records.list(kind, owner).await
+        })
     }
 
-    async fn remove_ended(&self, now: UnixMillis) -> Result<u64> {
-        self.judge()?;
-        self.records.remove_ended(now).await
+    fn remove_ended(&self, now: UnixMillis) -> StoreFuture<'_, u64> {
+        Box::pin(async move {
+            self.judge()?;
+            self.records.remove_ended(now).await
+        })
     }
 }
