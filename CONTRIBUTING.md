@@ -224,6 +224,12 @@ leaves a crate undecided, and so fails, at forms that `bell build` takes. `rattl
   same holds for a closure with an `async` block that uses no type parameter: put it into a function without any.
 - **A `{:?}` of references inside of references in an `async` block**, such as a `&[(&str, &str)]`: "no proof can be
   generated yet for a call that needs a bound between lifetimes". Print a text.
+- **An `async fn` in an impl over a type parameter whose bound is a trait with a parameter of its own**, such as
+  `impl<U: Users, P: OneTimePurpose<U>> Extract for OneTimeTokens<U, P>`: "expected type" `ByLifetimes`, "but this has
+  type" a `List`. Make the parameter of the trait an associated type, as `OneTimePurpose` of `rattlevel_auth` does with
+  its `Users`.
+- **`Service::check` of a service whose `Clone` does IO**, since it holds a `Handle`, called in the `check` of an
+  extractor: "the function around this uses" that `clone`, "which may do any IO". Mark the `check` `#[unconfined]`.
 
 Where the verified build takes a part in no form, leave the part out and say so in the README of the package. No rule is
 loosened for it.
