@@ -71,8 +71,9 @@ stores on a server to the promises of those in memory, and have so many modules 
    A test may open sockets, on the loopback interface alone, on a port the system picks. It waits for what it expects
    and not for a time, and where a deadline is the thing tested, it sets a short one.
 
-   **Differs:** what a driver does on a server is tested on one. `scripts/check-databases.sh` starts the test program
-   with an argument for each server, so `run` holds only the tests that need none.
+   **Differs:** what a driver or a store does on a server is tested on one. `scripts/check-databases.sh` and
+   `scripts/check-redis.sh` start the test program with an argument for each server, so `run` holds only the tests that
+   need none.
 
    **Differs:** a package here has more parts than one of `rattlebell/io`, so its `run` calls one submodule per part,
    `tests/src/<name>/<part>.rt`. And what a package promises not to compile, such as a comparison of a column with a
