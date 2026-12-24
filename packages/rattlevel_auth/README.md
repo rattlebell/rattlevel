@@ -188,8 +188,8 @@ async fn show_form(errors: FieldErrors, flash: Flash) -> Result<Html<String>> {
 - **It is over five minutes after the answer that left it**, and with the session. What is flashed after an `end`
   belongs to the next session.
 - **It takes at most half of the session**, so that a form nobody comes back to leaves room for the values of the
-  application. Where there is no room for all of it, what came first goes. Flash data that have no room by themselves
-  are dropped, and the log warns.
+  application, and less where these take more than the other half. Where there is no room for all of it, what came
+  first goes. Flash data that have no room by themselves are dropped, and the log warns.
 
 `Sessions` stands around whatever makes another answer of a redirect, such as `HandleInertia` of `rattlevel_view`, and
 still learns its target from the `Redirect` in the extensions of the response. A middleware that lets the browser load a
