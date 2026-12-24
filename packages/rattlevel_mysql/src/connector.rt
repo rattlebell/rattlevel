@@ -14,30 +14,104 @@ pub type Client = client::Client<AnyConnector>;
 /// A connection of the client, which `connection_of` gives out.
 pub type ClientConnection = client::Connection<AnySocket>;
 
+/// The rows of a statement as the client reads them, one after the other.
+pub type ClientResults<'a> = client::Results<'a, AnySocket>;
+
 /// What a call of the client gives, whose errors are those of the client.
 pub type CallFuture<'a, T> = BoxedIn<'a, Result<T, Error>>;
 
-/// The calls of the client, each the method of its name in a `Box::pin`. `mysql_connector!` fills it.
-#[derive(Clone, Copy)]
-pub struct ClientCalls {
-    pub connect: for<'a> fn(&'a Client) -> BoxedIn<'a, Result<ClientConnection, ConnectError>>,
-    pub fetch_results: for<'a> fn(&'a mut ClientConnection, &'a str, &'a [Value]) -> CallFuture<'a, Vec<ResultSet>>,
-    pub run_text: for<'a> fn(&'a mut ClientConnection, &'a str) -> CallFuture<'a, Vec<ResultSet>>,
-    /// It owns the values, since the rows outlive the call that made them.
-    pub stream:
-        for<'a> fn(&'a mut ClientConnection, &'a str, Vec<Value>) -> CallFuture<'a, client::Results<'a, AnySocket>>,
-    pub next_row: for<'a, 'b> fn(&'a mut client::Results<'b, AnySocket>) -> CallFuture<'a, Option<Row>>,
-    pub ping: for<'a> fn(&'a mut ClientConnection) -> CallFuture<'a, ()>,
-    pub reset: for<'a> fn(&'a mut ClientConnection) -> CallFuture<'a, ()>,
-    pub close: fn(ClientConnection) -> Boxed<()>,
-}
+/// What a connect of the client gives.
+pub type ConnectFuture<'a> = BoxedIn<'a, Result<ClientConnection, ConnectError>>;
+
+/// What the end of a connection gives, which owns it.
+pub type CloseFuture = Boxed<()>;
 
 /// A connector that also makes the calls of the client. `mysql_connector!` declares one over the sockets of `beasync`,
-/// so a program implements it only for sockets of another kind, with the same calls.
+/// so a program implements it only for sockets of another kind.
+///
+/// Each function is the method of its name in a `Box::pin`, for every connector. One that hands its calls on to a
+/// declared connector is as good.
 pub trait MySqlConnector: Connector {
-    /// The calls, which are the same for every connector.
+    /// Opens a connection and logs in: `Box::pin(client.connect())`.
     #[unconfined]
-    fn calls() -> ClientCalls;
+    fn connect<'a>(client: &'a Client) -> ConnectFuture<'a>;
+
+    /// Runs a prepared statement with its values and gives every result of it, those of a procedure among them:
+    /// `Box::pin(connection.fetch_results(text, values))`.
+    #[unconfined]
+    fn fetch_results<'a>(
+        connection: &'a mut ClientConnection,
+        text: &'a str,
+        values: &'a [Value],
+    ) -> CallFuture<'a, Vec<ResultSet>>;
+
+    /// Runs a statement as it stands, which binds nothing: `Box::pin(connection.run_text(text))`.
+    #[unconfined]
+    fn run_text<'a>(connection: &'a mut ClientConnection, text: &'a str) -> CallFuture<'a, Vec<ResultSet>>;
+
+    /// Runs a prepared statement up to its first row. It owns the values, since the rows outlive the call that made
+    /// them: `Box::pin(async move { connection.stream(text, &values).await })`.
+    #[unconfined]
+    fn stream<'a>(
+        connection: &'a mut ClientConnection,
+        text: &'a str,
+        values: Vec<Value>,
+    ) -> CallFuture<'a, ClientResults<'a>>;
+
+    /// Reads the next row of the current result: `Box::pin(results.next_row())`.
+    #[unconfined]
+    fn next_row<'a, 'b>(results: &'a mut ClientResults<'b>) -> CallFuture<'a, Option<Row>>;
+
+    /// Goes on to the next result, past the rows that are left of the current one, and gives whether there is one:
+    /// `Box::pin(results.next_result())`.
+    #[unconfined]
+    fn next_result<'a, 'b>(results: &'a mut ClientResults<'b>) -> CallFuture<'a, bool>;
+
+    /// Asks the server whether it still stands, past the rest of an answer that was left:
+    /// `Box::pin(connection.ping())`.
+    #[unconfined]
+    fn ping<'a>(connection: &'a mut ClientConnection) -> CallFuture<'a, ()>;
+
+    /// Makes the session as new: `Box::pin(connection.reset())`.
+    #[unconfined]
+    fn reset<'a>(connection: &'a mut ClientConnection) -> CallFuture<'a, ()>;
+
+    /// Ends the connection in the way the server expects: `Box::pin(connection.close())`.
+    #[unconfined]
+    fn close(connection: ClientConnection) -> CloseFuture;
+}
+
+/// The calls of a connector as pointers, so that no type of this package has the connector as a parameter.
+#[derive(Clone, Copy)]
+pub(crate) struct ClientCalls {
+    pub(crate) connect: for<'a> fn(&'a Client) -> ConnectFuture<'a>,
+    pub(crate) fetch_results:
+        for<'a> fn(&'a mut ClientConnection, &'a str, &'a [Value]) -> CallFuture<'a, Vec<ResultSet>>,
+    pub(crate) run_text: for<'a> fn(&'a mut ClientConnection, &'a str) -> CallFuture<'a, Vec<ResultSet>>,
+    pub(crate) stream: for<'a> fn(&'a mut ClientConnection, &'a str, Vec<Value>) -> CallFuture<'a, ClientResults<'a>>,
+    pub(crate) next_row: for<'a, 'b> fn(&'a mut ClientResults<'b>) -> CallFuture<'a, Option<Row>>,
+    pub(crate) next_result: for<'a, 'b> fn(&'a mut ClientResults<'b>) -> CallFuture<'a, bool>,
+    pub(crate) ping: for<'a> fn(&'a mut ClientConnection) -> CallFuture<'a, ()>,
+    pub(crate) reset: for<'a> fn(&'a mut ClientConnection) -> CallFuture<'a, ()>,
+    pub(crate) close: fn(ClientConnection) -> CloseFuture,
+}
+
+impl ClientCalls {
+    #[unconfined]
+    pub(crate) fn of<C: MySqlConnector>() -> ClientCalls {
+        ClientCalls {
+            // `Connector` has a function of this name too.
+            connect: <C as MySqlConnector>::connect,
+            fetch_results: C::fetch_results,
+            run_text: C::run_text,
+            stream: C::stream,
+            next_row: C::next_row,
+            next_result: C::next_result,
+            ping: C::ping,
+            reset: C::reset,
+            close: C::close,
+        }
+    }
 }
 
 /// Declares the connector of a program for `MySqlConfig::connection`, over the socket that `sockets!` or
@@ -52,21 +126,53 @@ macro_rules! mysql_connector {
         $crate::beasync_connector!($connector, $stream);
 
         impl $crate::MySqlConnector for $connector {
-            fn calls() -> $crate::ClientCalls {
-                $crate::ClientCalls {
-                    connect: |client| ::std::boxed::Box::pin(client.connect()),
-                    fetch_results: |connection, text, values| {
-                        ::std::boxed::Box::pin(connection.fetch_results(text, values))
-                    },
-                    run_text: |connection, text| ::std::boxed::Box::pin(connection.run_text(text)),
-                    stream: |connection, text, values| {
-                        ::std::boxed::Box::pin(async move { connection.stream(text, &values).await })
-                    },
-                    next_row: |results| ::std::boxed::Box::pin(results.next_row()),
-                    ping: |connection| ::std::boxed::Box::pin(connection.ping()),
-                    reset: |connection| ::std::boxed::Box::pin(connection.reset()),
-                    close: |connection| ::std::boxed::Box::pin(connection.close()),
-                }
+            fn connect<'a>(client: &'a $crate::Client) -> $crate::ConnectFuture<'a> {
+                ::std::boxed::Box::pin(client.connect())
+            }
+
+            fn fetch_results<'a>(
+                connection: &'a mut $crate::ClientConnection,
+                text: &'a str,
+                values: &'a [$crate::rattlebell__mysql_async::Value],
+            ) -> $crate::CallFuture<'a, ::std::vec::Vec<$crate::rattlebell__mysql_async::ResultSet>> {
+                ::std::boxed::Box::pin(connection.fetch_results(text, values))
+            }
+
+            fn run_text<'a>(
+                connection: &'a mut $crate::ClientConnection,
+                text: &'a str,
+            ) -> $crate::CallFuture<'a, ::std::vec::Vec<$crate::rattlebell__mysql_async::ResultSet>> {
+                ::std::boxed::Box::pin(connection.run_text(text))
+            }
+
+            fn stream<'a>(
+                connection: &'a mut $crate::ClientConnection,
+                text: &'a str,
+                values: ::std::vec::Vec<$crate::rattlebell__mysql_async::Value>,
+            ) -> $crate::CallFuture<'a, $crate::ClientResults<'a>> {
+                ::std::boxed::Box::pin(async move { connection.stream(text, &values).await })
+            }
+
+            fn next_row<'a, 'b>(
+                results: &'a mut $crate::ClientResults<'b>,
+            ) -> $crate::CallFuture<'a, ::std::option::Option<$crate::rattlebell__mysql_async::Row>> {
+                ::std::boxed::Box::pin(results.next_row())
+            }
+
+            fn next_result<'a, 'b>(results: &'a mut $crate::ClientResults<'b>) -> $crate::CallFuture<'a, bool> {
+                ::std::boxed::Box::pin(results.next_result())
+            }
+
+            fn ping<'a>(connection: &'a mut $crate::ClientConnection) -> $crate::CallFuture<'a, ()> {
+                ::std::boxed::Box::pin(connection.ping())
+            }
+
+            fn reset<'a>(connection: &'a mut $crate::ClientConnection) -> $crate::CallFuture<'a, ()> {
+                ::std::boxed::Box::pin(connection.reset())
+            }
+
+            fn close(connection: $crate::ClientConnection) -> $crate::CloseFuture {
+                ::std::boxed::Box::pin(connection.close())
             }
         }
     };
