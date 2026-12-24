@@ -8,16 +8,17 @@ use std::time::Duration;
 
 use beasync::{Handle, JoinHandle};
 use rattlebell__datetime::DateTime;
-use rattlebell__rattlevel_app::{Caller, Log, Retry, Services, Started, Stopper, Stopping, StoreFuture};
+use rattlebell__rattlevel_app::{Caller, Log, Retry, Started, Stopper, Stopping, StoreFuture};
 use rattlebell__rattlevel_http::{Error, Result};
 use rattlebell__rattlevel_queue::{
-    Backoff, Claim, ClaimOrder, ClaimedJob, Dispatched, End, FailedJob, Job, JobId, JobOptions, Jobs, MemoryQueue,
-    NewJob, Outcome, Pushed, Queue, QueueSettings, QueueStore, TestClock, WorkOrder, Worker, WorkerSettings,
+    Backoff, Claim, ClaimOrder, ClaimedJob, Dispatch, Dispatched, End, FailedJob, Job, JobId, JobOptions, Jobs,
+    MemoryQueue, NewJob, Outcome, Pushed, Queue, QueueSettings, QueueStore, TestClock, WorkOrder, Worker,
+    WorkerSettings,
 };
 use rattlebell__serialize::{Deserialize, Serialize};
 
-use crate::rattlevel_queue::support::{start, AppQueues};
-use crate::support::{bare_application, service_of, start_with_caller, wait_for_ever, Gate, Output, Steps};
+use crate::rattlevel_queue::support::{start, worker_services, AppQueues};
+use crate::support::{bare_application, service_of, soon, start_with_caller, wait_for_ever, Gate, Output, Steps};
 
 /// A job that does what its text says. It has 5 attempts, 3 errors, and an hour.
 #[derive(Serialize, Deserialize)]
@@ -32,6 +33,11 @@ impl Job for Play {
         let pause = Backoff::steps(vec![Duration::from_secs(10), Duration::from_secs(20)]);
         JobOptions::new().attempts(5).errors(3).pause(pause).window(Duration::from_secs(3600))
     }
+}
+
+/// The dispatch of a `Play` that does what the text says.
+pub fn act(text: &str) -> Dispatch {
+    Dispatch::of(Play { act: text.to_string() })
 }
 
 /// A job that never ends within its deadline.
@@ -51,6 +57,12 @@ impl Job for Dawdle {
 pub struct Stage {
     pub steps: Steps,
     pub gate: Gate,
+}
+
+impl Stage {
+    pub fn new() -> Stage {
+        Stage { steps: Steps::new(), gate: Gate::new() }
+    }
 }
 
 pub async fn play(job: Play, stage: Stage, log: Log) -> Result<Outcome> {
@@ -140,10 +152,15 @@ impl Moody {
         self.book.lock().unwrap().extends
     }
 
-    /// The answer of the mood, where the store below gave `answer`.
-    async fn answer<T>(&self, mood: Option<Mood>, answer: Result<T>) -> Result<T> {
+    /// What the mood makes of the call to the store below, which does nothing until it is awaited.
+    async fn answer<T>(&self, mood: Option<Mood>, call: StoreFuture<'_, T>) -> Result<T> {
+        let gone = Error::internal("the store is gone");
+        if mood == Some(Mood::Fails) {
+            return Err(gone);
+        }
+        let answer = call.await;
         match mood {
-            Some(Mood::LosesAnswer) => return Err(Error::internal("the store is gone")),
+            Some(Mood::LosesAnswer) => return Err(gone),
             Some(Mood::Hangs) => pending::<()>().await,
             Some(Mood::Stops) => self.stopper.tell(),
             Some(Mood::MovesClock) => self.clock.move_by(Duration::from_secs(1800)),
@@ -165,12 +182,9 @@ impl QueueStore for Moody {
                 book.limits.push(order.limit);
                 book.claims.pop_front()
             };
-            if mood == Some(Mood::Fails) {
-                return Err(Error::internal("the store is gone"));
-            }
             let limit = if mood == Some(Mood::GivesOne) { 1 } else { order.limit };
             let order = ClaimOrder { limit, ..order.clone() };
-            self.answer(mood, self.memory.claim(&order, now).await).await
+            self.answer(mood, self.memory.claim(&order, now)).await
         })
     }
 
@@ -186,10 +200,7 @@ impl QueueStore for Moody {
                 book.ends.push(end.clone());
                 book.finishes.pop_front()
             };
-            if mood == Some(Mood::Fails) {
-                return Err(Error::internal("the store is gone"));
-            }
-            self.answer(mood, self.memory.finish(claim, end, now).await).await
+            self.answer(mood, self.memory.finish(claim, end, now)).await
         })
     }
 
@@ -223,7 +234,7 @@ pub struct Place {
 
 impl Place {
     pub async fn open(handle: &Handle, settings: WorkerSettings) -> Place {
-        let (output, steps, gate) = (Output::new(), Steps::new(), Gate::new());
+        let (output, stage) = (Output::new(), Stage::new());
         let clock = TestClock::at(start());
         let store = Moody {
             memory: MemoryQueue::new(),
@@ -233,22 +244,17 @@ impl Place {
         };
         let settled = QueueSettings::new(store.clone()).names::<AppQueues>().max_payload(1_000).clock(clock.clone());
         let queue = Queue::open(settled).unwrap();
-        let services = Services::new()
-            .value(settings)
-            .value(Stage { steps: steps.clone(), gate: gate.clone() })
-            .value(plays())
-            .value(queue.clone())
-            .single(Worker::open);
+        let services = worker_services(settings, plays(), queue.clone()).value(stage.clone());
         let application = bare_application(&output).services(services);
         let (started, caller) = start_with_caller(handle, application).await;
         let worker = service_of::<Worker>(&caller).await;
-        let handle = handle.clone();
+        let (handle, Stage { steps, gate }) = (handle.clone(), stage);
         Place { handle, output, steps, gate, store, clock, queue, worker, caller, _started: started }
     }
 
-    /// Dispatches the job that does this.
-    pub async fn dispatch(&self, act: &str) -> Dispatched {
-        self.queue.dispatch(Play { act: act.to_string() }).await.unwrap()
+    /// Dispatches the job that does what the text says.
+    pub async fn dispatch(&self, text: &str) -> Dispatched {
+        self.queue.dispatch(act(text)).await.unwrap()
     }
 
     /// Runs what is due, and gives how many attempts ended with a job that is done, that comes again, and that failed.
@@ -260,6 +266,12 @@ impl Place {
     /// Runs the worker until the stopper of the store tells it to stop.
     pub fn work(&self) -> JoinHandle<Result<()>> {
         self.handle.spawn(work(self.worker.clone(), WorkOrder::default(), self.store.stopper.stopping()))
+    }
+
+    /// Tells the worker to stop, and waits until its run is over, which has to go well.
+    pub async fn stop(&self, working: JoinHandle<Result<()>>) {
+        self.store.stopper.tell();
+        soon(&self.handle, "the stop", working).await.unwrap().unwrap();
     }
 
     /// The lines of the log that hold the text.

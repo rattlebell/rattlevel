@@ -11,8 +11,8 @@ grep -v ';$'
 `;
 
 // A test program that writes its one case for each client, and logs on which server its driver, its migrators, and its
-// workers run, and whether it was built before. The driver ends with DRIVER_STATUS, the migrator and the worker that die
-// with DYING_STATUS, and each other one with MIGRATOR_STATUS or WORKER_STATUS.
+// workers run, and whether it was built before. The migrator and the worker that die end with DYING_STATUS, and the task
+// that FAILING_TASK names fails.
 const runProgram = `#!/usr/bin/env bash
 set -eu
 case "$1 $2" in
@@ -27,21 +27,19 @@ case "$1 $2" in
   "tests postgres-driver")
     echo "driver $3 of $SERVER_CONTAINER, built: $IS_BUILT" >>"$COMMAND_LOG"
     echo "what the driver says" >&2
-    exit "\${DRIVER_STATUS:-0}"
+    [ "$2" != "\${FAILING_TASK:-}" ] || exit 132
     ;;
-  "tests postgres-migrator")
-    echo "migrator $4 at $3 of $SERVER_CONTAINER, built: $IS_BUILT" >>"$COMMAND_LOG"
+  "tests postgres-"*)
+    echo "\${2#postgres-} $4 at $3 of $SERVER_CONTAINER, built: $IS_BUILT" >>"$COMMAND_LOG"
     [ "$4" != dying ] || exit "\${DYING_STATUS:-3}"
-    exit "\${MIGRATOR_STATUS:-0}"
-    ;;
-  "tests postgres-worker")
-    echo "worker $4 at $3 of $SERVER_CONTAINER, built: $IS_BUILT" >>"$COMMAND_LOG"
-    [ "$4" != dying ] || exit "\${DYING_STATUS:-3}"
-    exit "\${WORKER_STATUS:-0}"
+    [ "$2" != "\${FAILING_TASK:-}" ] || exit 132
     ;;
   *) exit 1 ;;
 esac
 `;
+
+// What the pairs of processes on one database do.
+const pairRoles = ['migrator', 'worker'];
 
 // The check with this sqlite3, these cases, and the variables.
 const buildCheck = (environment) => ({
@@ -71,7 +69,7 @@ describe('check-databases.sh', () =>
       assert.deepEqual(readCommands('driver'), ['driver 172.17.0.2 of postgis.postgis-18-3.6, built: true']);
 
       // Two of a pair start at once, in either order.
-      for (const role of ['migrator', 'worker'])
+      for (const role of pairRoles)
       {
         const processes = readCommands(role);
         const process = (part) => `${role} ${part} at 172.17.0.2 of postgis.postgis-18-3.6, built: true`;
@@ -106,23 +104,21 @@ describe('check-databases.sh', () =>
       },
       {
         name: 'where the driver does not pass',
-        environment: { CONTAINERS: 'postgis.postgis-15-3.5', DRIVER_STATUS: '132' },
+        environment: { CONTAINERS: 'postgis.postgis-15-3.5', FAILING_TASK: 'postgres-driver' },
         text: /a database did not pass/u,
       },
-      {
-        name: 'where a process that migrates beside another one does not pass',
-        environment: { CONTAINERS: 'postgis.postgis-15-3.5', MIGRATOR_STATUS: '132' },
-        text: /postgis:15-3\.5: postgres-migrator twin and twin ended with 132 and 132, not with 0 and 0/u,
-      },
+      ...pairRoles.map((role) => ({
+        name: `where a ${role} beside another one does not pass`,
+        environment: { CONTAINERS: 'postgis.postgis-15-3.5', FAILING_TASK: `postgres-${role}` },
+        text: new RegExp(
+          String.raw`postgis:15-3\.5: postgres-${role} twin and twin ended with 132 and 132, not with 0 and 0`,
+          'u',
+        ),
+      })),
       {
         name: 'where the process that has to die in a migration ends well',
         environment: { CONTAINERS: 'postgis.postgis-15-3.5', DYING_STATUS: '0' },
         text: /postgis:15-3\.5: postgres-migrator dying and heir ended with 0 and 0, not with 3 and 0/u,
-      },
-      {
-        name: 'where a worker beside another one does not pass',
-        environment: { CONTAINERS: 'postgis.postgis-15-3.5', WORKER_STATUS: '132' },
-        text: /postgis:15-3\.5: postgres-worker twin and twin ended with 132 and 132, not with 0 and 0/u,
       },
     ],
     commandsBeforeEnd: ['inspect postgis.postgis-18-3.6', 'inspect mysql-9'],
