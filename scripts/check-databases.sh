@@ -1,12 +1,14 @@
 #!/usr/bin/env bash
-# Runs the statements of rattlevel_query on real databases, the same on a machine and in CI, with no argument: lets the
-# test program write each of its cases as a script for the client of a database, runs the scripts, and compares the rows
-# with the due ones. The databases are the service containers of .github/workflows/ci.yml, which are the oldest and the
-# newest version of each server that packages/rattlevel_query/README.md names, each in every mode in which it reads
-# quotes and backslashes another way, and the sqlite3 on the PATH.
+# Runs the statements of rattlevel_query on real databases, the same on a machine and in CI, with no argument, and
+# compares the rows with the due ones. The databases are the service containers of .github/workflows/ci.yml, which are
+# the oldest and the newest version of each server that packages/rattlevel_query/README.md names, each in every mode in
+# which it reads quotes and backslashes another way, and the sqlite3 on the PATH.
 #
-# Each server is asked through the client of its image. CI names its service containers in CONTAINERS, with a blank
-# between two; without them the script starts the images of ci.yml itself and removes them at the end. Exit 0 is a pass.
+# On PostgreSQL the test program runs them itself, over the driver of rattlevel_postgres, and the tests of that driver
+# behind them. For a database without a driver it writes each case as a script, and the client of the image runs that.
+#
+# CI names its service containers in CONTAINERS, with a blank between two; without them the script starts the images of
+# ci.yml itself and removes them at the end. Exit 0 is a pass.
 set -eu
 . "$(dirname "$0")/shared.sh"
 
@@ -34,25 +36,13 @@ run_client() {
   dialect=$1
   container=$2
   shift 2
-  case $dialect in
-    postgres)
-      docker exec --interactive --env PGOPTIONS=--client-min-messages=warning "$container" psql --host 127.0.0.1 \
-        --username postgres --no-psqlrc --quiet --no-align --tuples-only --field-separator "$(printf '\t')" "$@"
-      ;;
-    *)
-      docker exec --interactive --env MYSQL_PWD="$password" "$container" "$dialect" --host 127.0.0.1 --user root \
-        --force --batch --raw --skip-column-names --default-character-set utf8mb4 "$@"
-      ;;
-  esac
+  docker exec --interactive --env MYSQL_PWD="$password" "$container" "$dialect" --host 127.0.0.1 --user root \
+    --force --batch --raw --skip-column-names --default-character-set utf8mb4 "$@"
 }
 
 # The statements that put a session of a server into each of its modes, one on each line.
 list_modes() {
   case $1 in
-    postgres)
-      echo "set standard_conforming_strings = on;"
-      echo "set standard_conforming_strings = off;"
-      ;;
     mysql | mariadb)
       echo "set sql_mode = @@global.sql_mode;"
       echo "set sql_mode = concat(@@global.sql_mode, ',ANSI_QUOTES');"
@@ -79,13 +69,29 @@ compare() {
   echo "$label: $(grep -c '^== ' "$output") cases passed"
 }
 
+# Runs the test program on a server of PostgreSQL. It waits for the server, and makes the databases it needs.
+check_driver() {
+  container=$1
+  image=$2
+  # Not the loopback interface, to whose callers the image gives a session without a password. A container has an
+  # address in each of its networks, a line for each, of which the first serves.
+  addresses=$(docker inspect --format '{{range .NetworkSettings.Networks}}{{println .IPAddress}}{{end}}' "$container")
+  read -r address <<<"$addresses"
+  set -o pipefail
+  IS_BUILT=true SERVER_CONTAINER="$container" \
+    "$root/scripts/run-program.sh" tests postgres-driver "$address" 2>&1 | sed "s|^|$image: |"
+}
+
 check_server() {
   container=$1
   image=$(docker inspect --format '{{.Config.Image}}' "$container")
   case $image in
-    postgis/postgis:*) dialect=postgres ;;
-    *) dialect=${image%%:*} ;;
+    postgis/postgis:*)
+      check_driver "$container" "$image"
+      return
+      ;;
   esac
+  dialect=${image%%:*}
   modes=$(list_modes "$dialect") || {
     echo "$image: no database of rattlevel_query" >&2
     return 1
@@ -117,6 +123,7 @@ sqlite_version=$(sqlite3 -version | cut -d ' ' -f 1)
 containers=${CONTAINERS:-}
 [ -n "$containers" ] || [ -z "${CI:-}" ] || fail "CONTAINERS is empty in CI, where ci.yml has to fill it"
 
+# It builds the program too, which the servers of PostgreSQL then run at the same time.
 WRITABLE_FOLDER="$work" "$root/scripts/run-program.sh" tests database-scripts "$work"
 
 failed=0
@@ -151,5 +158,5 @@ for process in $running; do
   wait "$process" || failed=1
 done
 running=""
-[ "$failed" = 0 ] || fail "a database refuses a statement or answers other rows"
+[ "$failed" = 0 ] || fail "a database did not pass"
 echo "check-databases.sh: every database passed"
