@@ -1044,6 +1044,108 @@ async fn seed_posts(database: Database) -> Result<()> {
 - In a library a function that calls `parent`, `children`, `attached`, or `after_create` takes the mark `#[unconfined]`,
   since the factory it gives holds what will be written.
 
+## Search
+
+A `Search` finds the models of a text. A model says which of its columns are searched, and the application registers one
+`Search` as a service:
+
+```rust
+impl Searchable for Post {
+    fn index() -> &'static str {
+        "posts"
+    }
+
+    fn searched() -> Vec<Expr> {
+        (Post::title(), Post::body()).into_exprs()
+    }
+}
+
+let services = Services::new().value(databases).value(Search::new(DatabaseSearch::new())).scoped(Database::for_request);
+
+async fn search_posts(
+    Service(database): Service<Database>,
+    Service(search): Service<Search>,
+    Query(asked): Query<Asked>,
+) -> Result<Json<Vec<PostCard>>> {
+    let query = Post::query().filter(Post::state().eq(State::Published)).with(Post::author());
+    let posts = search.find(&database, query, &asked.text, 20).await?;
+    Ok(Json(posts.into_iter().map(PostCard::of).collect()))
+}
+```
+
+`find` gives the items of the query, the best first and 20 at most. **The query of the caller reads the rows, whatever
+an engine says**, so its filters and its scopes hold, and an index that names the row of another tenant shows nothing of
+it. Its orders and its limit do not count, since the engine says which row is better. Give it no offset, no groups, and
+no `distinct`.
+
+The text may come from a client as it is: no mark in it is an operator. Its words count up to the 16th, and as long as
+they have 256 characters together. The rest is cut, though never within a word. A text without a letter or a digit finds
+nothing, and neither does one whose first word is longer than that.
+
+### Over the database
+
+`DatabaseSearch` asks the database that holds the rows, in one statement. The table is the index, so nothing has to be
+kept in step.
+
+| Database | Finds a row with | Order | Index in the migration |
+| --- | --- | --- | --- |
+| PostgreSQL | every word | the better one first | `full_text(["title", "body"], SearchLanguage::simple())`, for its speed |
+| MySQL, MariaDB | one word at least | the better one first | the same, without which the search is an error |
+| SQLite | every word as a part of a column | by the key | none helps, since every row is looked at |
+
+- The index has exactly the columns of `searched`, in their order.
+- On PostgreSQL `DatabaseSearch::new().language(SearchLanguage::new("english")?)` takes the forms of a word as one. The
+  index names the same language.
+
+### Over an index beside the database
+
+A `SearchEngine` of your own speaks to a service that searches:
+
+| Method | Has to |
+| --- | --- |
+| `find(&lookup)` | give `Hits::Keys`, the keys of the rows for `text()`, the best first and `limit()` at most |
+| `put(&documents)` | take each document in place of the one with its `index()` and its `key()` |
+| `remove(index, &keys)` | take the documents out, where one that is not there is no error |
+
+A `Document` holds the columns of `searched` and the key, and no other column leaves the database. An `Encrypted` column
+goes as it is stored. An error of an engine goes into the log as it is, so it may name neither a value nor the text.
+Such an engine knows no filter and no scope, so of the rows it finds the query may leave some out, and `find` gives
+fewer than its limit.
+
+A listener on the event of the model keeps the index in step, with `events = PostEvent, after_commit` on the struct:
+
+```rust
+async fn index_posts(PostEvent(event): PostEvent, databases: Databases, search: Search) -> Result<()> {
+    let post = match event {
+        ModelEvent::Created(post) | ModelEvent::Restored(post) | ModelEvent::Deleted(post) => post,
+        ModelEvent::Updated { after, .. } => after,
+        ModelEvent::Creating(_) | ModelEvent::Updating { .. } | ModelEvent::Deleting(_) => return Ok(()),
+    };
+    search.put(&databases.database(), &post).await
+}
+
+Application::new(router).services(services).listeners(Listeners::new().on(index_posts))
+```
+
+| Call | Does |
+| --- | --- |
+| `put(&database, &post)` | reads the row again, and puts what is stored, or takes a row out that is gone or that a scope leaves out |
+| `remove(&database, &post)` | takes the row out, though it may still be stored |
+| `put_all(&database, Post::query())` | puts every row of the query, 500 at a time |
+
+- **Each waits for the outermost commit**, and a rollback drops it. `put` reads the row behind the commit, so one call
+  is right for every event, and a late one writes no old state. Two writes of one row at the same moment can still reach
+  the engine in the other order, since no lock spans the database and the index. The next `put` of the row mends that.
+- **A scope needs its value here too.** The `Database` of a listener carries none, so a model with a tenant takes
+  `databases.database().with(Tenant { id: post.tenant_id })`. Without it the call is an error, before the commit.
+- **Where the engine fails, the write stands** and the log has the error. `find` gives it to its caller.
+- **`put_all` fills an index**, and is for behind an `insert_all` or a write by a query, which no listener hears of.
+  Outside of a transaction the error of an engine ends it and goes to the caller, so that a command notices. Run it
+  again then. Within one it goes into the log. It takes no row out, so behind a deletion of many rows `remove` each.
+
+In a test `MemorySearch` is an index in memory. `documents("posts")` gives what it holds, and `refuse("no answer")` has
+every call fail from then on.
+
 ## In a test
 
 **With a database**, `in_test_transaction()` gives `Databases` whose every call runs in one transaction that is never
@@ -1260,11 +1362,17 @@ which have no comparison, a `KeyOrigin` can hold a `Value`, whose comparison is 
 have neither too. A `ModelEvent` holds assignments, so it has a `Debug` and no comparison. The event that the derive
 declares has no `Debug`, since it would show the row.
 
+Of the search, `Search` holds an engine and `MemorySearch` what it was told, so they are no values and have neither a
+comparison nor a `Debug`. A `Document` holds values of rows, so its comparison is only loose, and its `Debug` names the
+kind of each value alone. `Lookup` and `Hits` hold expressions, so they have no comparison. The `Debug` of a `Lookup`
+leaves its text out, which came from a client.
+
 ## Not here
 
 - No driver: each is a package of its own.
 - No relationship that loads at its first use, and none over several columns.
 - No key of a model over several columns.
+- No engine of a search that is a service of its own, and no queue before an index.
 - No commands of a console: a migrator and the seeders give values that such a command prints.
 - No HTML for the links of a list: `page_links` gives what a template shows.
 - No prepared statement that a program holds by hand: the driver keeps them.
