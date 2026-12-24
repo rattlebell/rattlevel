@@ -67,7 +67,9 @@ assert_eq!(raw.build(Dialect::Postgres).unwrap().text(), "votes * $1 > 10 and se
     `union_all`, `intersect`, `except`, `when(is_wanted, change)`, and
     `build(dialect) -> Result<Statement, BuildError>`;
   - `take_orders()` and `take_limit()`, which take out what stands in the query, for who wraps it;
-  - `count()`, `aggregate(..)`, and `exists()`, the queries of these answers;
+  - `count()`, `aggregate(..)`, and `exists()`, the queries of these answers. Where one has to read the query as a table,
+    as a limited one or a union with a condition around it, the table keeps the name of its first source without the
+    schema, so typed columns still name its rows;
   - `named(alias)`, the query as a `Source` of another, which `lateral()` lets see the tables before it;
   - `insert(rows)`, `insert_from(columns, query)`, `update(assignments)`, `increment`, `decrement`, `delete()`, and
     `truncate()`, which start the statements of the same names, each with a `build`;
@@ -198,7 +200,7 @@ repository runs every statement of the tests on the oldest and the newest of the
 | `returning` of an insert | MySQL; MariaDB beside `or_ignore` and `ignore`, where it answers the rows left out too |
 | `returning` of an update | MySQL, MariaDB |
 | `returning` of a delete | MySQL; MariaDB beside a join or an alias |
-| `returning` beside an alias of the changed table | SQLite, which knows the changed table alone there |
+| `returning` beside an alias of the changed table, or of a column of a joined one | SQLite, which knows the changed table alone there |
 | the key of an upsert, unless `or_any_unique()` says that any key may count | MySQL, MariaDB |
 | an outer join in an update or a delete, its order, and its limit | PostgreSQL, SQLite |
 | a join in a delete | SQLite |
@@ -222,9 +224,10 @@ What the databases do differently and this package does not hide:
 - A search finds rows with all words on PostgreSQL and with one on MySQL and MariaDB, which need a full text index
   over exactly the columns of the search.
 - PostgreSQL takes an expression with a bound value in the select list and in `group by` for two. Group by its alias.
-- MySQL and MariaDB take no two columns of one name in a query that another one reads as a table. `count()` and an
-  insert from a query rename such columns, but not the ones behind a `star()`, such as one over a join of two tables
-  with an `id`, nor those of a side of a union, whose names the rows show. Name the columns, with an `alias`.
+- MySQL and MariaDB take no two columns of one name in a query that another one reads as a table. `count()` leaves out
+  or renames such columns, and an insert from a query renames them, but not the ones behind a `star()`, such as one over
+  a join of two tables with an `id`, nor those of a side of a union, whose names the rows show. Name the columns, with
+  an `alias`.
 - A name longer than the database keeps is an `Err`: 63 bytes on PostgreSQL, 64 characters on MySQL and MariaDB.
 
 ### JSON
@@ -462,7 +465,8 @@ What the package that runs the statements and holds the models can rest on, and 
   names its columns apart with `alias`.
 - `IntoAssignments` turns a struct into a row of `insert` or the change of `update`. `Assignment::column()` and
   `value()` tell what it sets, so that a runner can look at a row before it writes it. The value is `None` where the
-  database computes it.
+  database computes it. `Value::is_stored_as(&other)` tells whether a column holds two values as one, such as an `Int`
+  and a `BigInt` of the same number, which `==` tells apart.
 - `#[database(rename = "..")]` stands on a field of a row, on a column of `table!`, and on a variant of a
   `DatabaseEnum`; `#[database(columns = ..)]` on a struct with `#[derive(IntoAssignments)]`, and `#[database(optional)]`
   on a field of it. Any other word there does not compile. The hidden macro `__database_words!` reads the attribute for
