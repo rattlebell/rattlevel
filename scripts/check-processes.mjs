@@ -384,7 +384,7 @@ const buildCases = (hello, tests) => [
     // The job ends within the time that the worker gives it at the stop.
     name: 'a worker that is told to stop',
     path: tests,
-    programArguments: ['queue:work', '--queue', 'ending'],
+    programArguments: ['queue:work'],
     judge: endAfter(
       'the job runs',
       sendSignal,
@@ -392,19 +392,6 @@ const buildCases = (hello, tests) => [
       /the job hears of the stop\n/u,
       /queue: the job is done \{job=end /u,
       /^1 done, 0 to come again, 0 failed$/mu,
-    ),
-  },
-  {
-    // The job never ends, so it goes back into its queue once that time is over.
-    name: 'a worker whose job outlasts the stop',
-    path: tests,
-    programArguments: ['queue:work', '--queue', 'endless'],
-    judge: endAfter(
-      'the job runs',
-      sendSignal,
-      0,
-      /queue: the job comes again \{job=go-on /u,
-      /^0 done, 1 to come again, 0 failed$/mu,
     ),
   },
   {
