@@ -178,6 +178,7 @@ pub fn failed(kind: FailureKind) -> Result<Answer, DriverError> {
 pub struct Held {
     gate: Gate,
     steps: Steps,
+    failure: Arc<Mutex<Option<DriverError>>>,
 }
 
 impl Held {
@@ -192,6 +193,12 @@ impl Held {
 
     pub fn release(&self) {
         self.gate.open(1);
+    }
+
+    /// Lets the call fail in place of the server.
+    pub fn fail(&self, kind: FailureKind) {
+        *self.failure.lock().unwrap() = Some(DriverError::new(kind));
+        self.release();
     }
 }
 
@@ -213,24 +220,28 @@ impl GatedDriver {
     }
 
     /// Holds the next such call: the texts of what runs, with a `; ` between them, or one of `connect`, `portion`,
-    /// `check`, `reset`, `cancel`, and `close`. Of several for one call each holds one, in their order.
+    /// `check`, `reset`, `cancel`, `close`, and `is gone`, which asks for the transaction. Of several for one call each
+    /// holds one, in their order.
     pub fn hold(&self, call: &str) -> Held {
-        let held = Held { gate: Gate::new(), steps: Steps::new() };
+        let held = Held { gate: Gate::new(), steps: Steps::new(), failure: Arc::new(Mutex::new(None)) };
         self.holds.held.lock().unwrap().push((call.to_string(), held.clone()));
         held
     }
 }
 
 impl Holds {
-    async fn pass(&self, call: &str) {
+    async fn pass(&self, call: &str) -> Result<(), DriverError> {
         let held = {
             let mut held = self.held.lock().unwrap();
             let index = held.iter().position(|(other, _)| other == call);
             index.map(|index| held.remove(index).1)
         };
-        if let Some(held) = held {
-            held.gate.pass(&held.steps).await.unwrap();
-        }
+        let Some(held) = held else {
+            return Ok(());
+        };
+        held.gate.pass(&held.steps).await.unwrap();
+        let failure = held.failure.lock().unwrap().take();
+        failure.map_or(Ok(()), Err)
     }
 }
 
@@ -241,7 +252,7 @@ impl Driver for GatedDriver {
 
     fn connect(&self) -> DriverFuture<'_, Box<dyn Connection>> {
         Box::pin(async move {
-            self.holds.pass("connect").await;
+            self.holds.pass("connect").await?;
             let (dialect, holds) = (self.dialect(), self.holds.clone());
             let connection: Box<dyn Connection> =
                 Box::new(GatedConnection { dialect, inner: self.inner.connect().await?, holds });
@@ -259,7 +270,7 @@ struct GatedConnection {
 impl Connection for GatedConnection {
     fn run<'a>(&'a mut self, statements: &'a [Statement]) -> DriverFuture<'a, Vec<Answer>> {
         Box::pin(async move {
-            self.holds.pass(&join_texts(statements)).await;
+            self.holds.pass(&join_texts(statements)).await?;
             self.inner.run(statements).await
         })
     }
@@ -270,15 +281,18 @@ impl Connection for GatedConnection {
         portion: usize,
     ) -> DriverFuture<'a, Box<dyn Portions + 'a>> {
         Box::pin(async move {
-            self.holds.pass(statement.text()).await;
+            self.holds.pass(statement.text()).await?;
             let inner = self.inner.stream(statement, portion).await?;
             let portions: Box<dyn Portions + 'a> = Box::new(GatedPortions { inner, holds: self.holds.clone() });
             Ok(portions)
         })
     }
 
-    fn is_transaction_gone(&self) -> bool {
-        self.inner.is_transaction_gone()
+    fn is_transaction_gone(&mut self) -> DriverFuture<'_, bool> {
+        Box::pin(async move {
+            self.holds.pass("is gone").await?;
+            self.inner.is_transaction_gone().await
+        })
     }
 
     fn canceller(&self) -> Option<Arc<dyn Canceller>> {
@@ -287,14 +301,14 @@ impl Connection for GatedConnection {
 
     fn check(&mut self) -> DriverFuture<'_, ()> {
         Box::pin(async move {
-            self.holds.pass("check").await;
+            self.holds.pass("check").await?;
             self.inner.check().await
         })
     }
 
     fn reset(&mut self) -> DriverFuture<'_, ()> {
         Box::pin(async move {
-            self.holds.pass("reset").await;
+            self.holds.pass("reset").await?;
             self.inner.reset().await
         })
     }
@@ -303,7 +317,7 @@ impl Connection for GatedConnection {
         let GatedConnection { inner, holds, .. } = *self;
         let closing = inner.close();
         Box::pin(async move {
-            holds.pass("close").await;
+            holds.pass("close").await?;
             closing.await
         })
     }
@@ -321,7 +335,7 @@ struct GatedPortions<'a> {
 impl Portions for GatedPortions<'_> {
     fn next(&mut self) -> DriverFuture<'_, Vec<Row>> {
         Box::pin(async move {
-            self.holds.pass("portion").await;
+            self.holds.pass("portion").await?;
             self.inner.next().await
         })
     }
@@ -335,7 +349,7 @@ struct GatedCanceller {
 impl Canceller for GatedCanceller {
     fn cancel(&self) -> DriverFuture<'_, ()> {
         Box::pin(async move {
-            self.holds.pass("cancel").await;
+            self.holds.pass("cancel").await?;
             self.inner.cancel().await
         })
     }
