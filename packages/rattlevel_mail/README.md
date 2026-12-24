@@ -196,7 +196,8 @@ let mailer = config.mail.mailers(&client, &log, templates).with("smtp", Smtp::ne
 
 `send` waits for the answer of the provider. Its error becomes a 500 by `?`, with a detail for the log that names the
 mailer, the type of the mail, and the `SendError`. That one also stands in the extensions of the error, and says by
-`retry` whether another try makes sense: `Later`, `After` a pause the provider named, or `Never`.
+`retry` whether another try makes sense: `Later`, `After` a pause the provider named, or `Never`. This `Retry` of
+`rattlevel_app` stands there too, for what reads the errors of every package alike.
 
 ```rust
 let email = mailer.compose(&Welcome { guest })?;

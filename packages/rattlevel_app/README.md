@@ -534,22 +534,26 @@ function promises. These bind all of it:
 A `Relay` carries texts from one process of an application to all of them, such as an event for the pages whose
 connections another process holds. `MemoryRelay` is the one for a single process: what it publishes, it receives, and
 `other_end` stands for another process in a test. One between processes, such as over the publish and subscribe of
-Redis, is a package of its own, which implements two functions:
+Redis, is a package of its own, which implements `publish` and `receive`. The docs of the trait hold what each promises.
+These bind both:
 
-- **`publish(text)`** hands the text to every process that listens, the own one among them. An `Err` says that nobody is
-  known to have got it.
-- **`receive()`** waits for the next text. Its one caller calls it again after each text, and after an `Err` too, with a
-  pause, and the relay then connects anew.
 - **A relay carries what may be missed.** A text arrives at most once, those of one publisher in their order, and one
   that is published while a process does not listen never reaches it. What must arrive belongs into a queue.
 - The rest is that of a store: a relay keeps applications apart that share a server, and no error of it holds a text.
 
 ## Another try
 
-`Retry` says whether to do again what failed: `Later`, `After` a pause that the service named, or `Never`. The error of
-each package that asks a service outside of the process gives one, such as the `SendError` of `rattlevel_mail`, so what
-decides on another try reads them all alike. `Retry::of_answer(status, retry_after)` is what the status of an answer
-over HTTP says, for a service of your own.
+`Retry` says whether to do again what failed: `Later`, `After` a pause that the service named, or `Never`. A package
+that asks a service outside of the process puts one into the extensions of the `Error` it gives an application, as
+`rattlevel_mail` does beside its `SendError`. So what decides on another try, such as the worker of a queue, reads them
+all alike, and finds none where nobody judged:
+
+```rust
+let retry = error.extensions().get::<Retry>().copied();
+```
+
+`Retry::of_answer(status, retry_after)` is what the status of an answer over HTTP says, for a service of your own, whose
+error takes it by `with_extension(retry)`.
 
 ## A test without a socket
 
@@ -582,7 +586,8 @@ started.stop().await?;
   so does `LockOwner`, which is a secret. `StartFault`, `StopFault`, and `RunError` have no comparison either, since
   they hold an `Error` of `rattlevel_http`, which has none, and `Context` has neither, since its clones share what is
   added to it. `ServiceKey` has no order, since the id of a type has none. The types that hold tasks, closures, a store,
-  or an output are no values, so they have neither. `FieldReader` is none either: it lives for one reading of an `Env`.
+  the end of a relay, or an output are no values, so they have neither. `FieldReader` is none either: it lives for one
+  reading of an `Env`.
 
 ## Not here
 
