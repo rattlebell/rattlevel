@@ -16,29 +16,33 @@ use crate::database::statements::{
     at, end as end_statement, free_key, held, held_alone, held_without_batch, lock_ending,
 };
 use crate::settle::{settle, Ending, Settled};
-use crate::store::{Claim, End, NewJob};
+use crate::store::{Claim, End, Ended, NewJob};
 
 /// Ends the job by one statement where that changes nothing but its row, as for most.
 #[unconfined]
-pub(crate) async fn finish(site: &Site, claim: Claim, end: &End, now: DateTime) -> Result<bool> {
+pub(crate) async fn finish(site: &Site, claim: Claim, end: &End, now: DateTime) -> Result<Option<Ended>> {
     let database = &site.database;
     let comes_again = matches!(end, End::Later { .. });
     let job = if comes_again { held_without_batch(claim) } else { held_alone(claim) };
     if database.run(&end_statement(job, end, None, now, database.dialect())?).await? > 0 {
-        return Ok(true);
+        return Ok(Some(Ended::AsTold));
     }
     site.whole(|database| finish_whole(database, claim, end, now)).await
 }
 
 #[unconfined]
-fn finish_whole<'a>(database: Database, claim: Claim, end: &'a End, now: DateTime) -> StoreFuture<'a, bool> {
+fn finish_whole<'a>(
+    database: Database,
+    claim: Claim,
+    end: &'a End,
+    now: DateTime,
+) -> StoreFuture<'a, Option<Ended>> {
     Box::pin(async move {
         let found = rows(&database, &lock_ending(held(claim), database.dialect())).await?;
-        let Some(row) = found.first() else {
-            return Ok(false);
-        };
-        end_row(&database, read_ending(row), end, now).await?;
-        Ok(true)
+        match found.first() {
+            Some(row) => Ok(Some(end_row(&database, read_ending(row), end, now).await?)),
+            None => Ok(None),
+        }
     })
 }
 
@@ -54,9 +58,9 @@ pub(crate) async fn fail_row(database: &Database, handle: Value, reason: String,
     Ok(())
 }
 
-/// Ends the job in the row, which the transaction has locked.
+/// Ends the job in the row, which the transaction has locked, and tells what became of it.
 #[unconfined]
-async fn end_row(database: &Database, row: EndingRow, end: &End, now: DateTime) -> Result<()> {
+async fn end_row(database: &Database, row: EndingRow, end: &End, now: DateTime) -> Result<Ended> {
     let EndingRow { handle, counts, frees_key, batch, weight, followers } = row;
     let dialect = database.dialect();
     let tally = match batch {
@@ -70,7 +74,7 @@ async fn end_row(database: &Database, row: EndingRow, end: &End, now: DateTime) 
         batch: batch.filter(|_| tally.is_some()),
         is_cancelled: tally.is_some_and(|tally| tally.is_cancelled),
     };
-    let Settled { end, kept, change, starts } = settle(ending, end, now);
+    let Settled { end, ended, kept, change, starts } = settle(ending, end, now);
     if frees_key && !matches!(end, End::Later { .. }) {
         database.run(&free_key(&handle, dialect)).await?;
     }
@@ -79,5 +83,5 @@ async fn end_row(database: &Database, row: EndingRow, end: &End, now: DateTime) 
     if let (Some(id), Some(tally), Some(change)) = (batch, tally, change) {
         batches::change(database, id, tally, change, now).await?;
     }
-    Ok(())
+    Ok(ended)
 }
