@@ -1,0 +1,195 @@
+#![dialect(Rust)]
+
+//! What happens in an application, and who hears of it.
+
+mod recorder;
+
+pub use recorder::EventRecorder;
+
+use std::any::{type_name, Any, TypeId};
+use std::sync::Arc;
+
+use rattlebell__rattlevel_http::{AsyncFunction, Boxed, Error, Result};
+
+use crate::log::Log;
+use crate::services::{Caller, LeadingArguments, ServiceKey};
+
+/// What the lines of the events have as their target.
+const EVENTS: &str = "events";
+
+/// Who hears which event, in one list for the whole application:
+///
+/// ```
+/// #[derive(Clone)]
+/// struct OrderPaid { order: u64 }
+///
+/// async fn reserve_goods(event: OrderPaid, stock: Stock) -> Result<()> { … }
+///
+/// async fn tell_accounting(event: OrderPaid, accounting: Accounting, log: Log) -> Result<()> { … }
+///
+/// Application::new(router).listeners(Listeners::new().on(reserve_goods).on_or_log(tell_accounting))
+/// ```
+///
+/// An event is a plain struct with a `Clone` and without type parameters, as a service is. A listener is an async
+/// function whose first argument is the event, and whose others are services, see `LeadingArguments`. It runs outside
+/// of any request, also where a request fires the event, so it can need no scoped service: what it has to know stands
+/// in the event.
+///
+/// The listeners of an event run one after the other, in the order of the list.
+///
+/// A listener with parameters is a closure that holds them, or a type that implements `AsyncFunction` for the tuple of
+/// its arguments:
+///
+/// ```
+/// struct TellChannel { channel: String }
+///
+/// impl AsyncFunction<(OrderPaid, Chat)> for TellChannel {
+///     type Output = Result<()>;
+///
+///     fn run_with(&self, (event, chat): (OrderPaid, Chat)) -> Boxed<Result<()>> {
+///         let channel = self.channel.clone();
+///         Box::pin(async move { chat.say(&channel, &format!("order {} is paid", event.order)).await })
+///     }
+/// }
+///
+/// Listeners::new().on(TellChannel { channel: "sales".to_string() })
+/// ```
+#[derive(Default)]
+pub struct Listeners {
+    list: Vec<Hearing>,
+}
+
+/// A listener with the event it hears.
+struct Hearing {
+    event: TypeId,
+    /// What a fault and the log call the listener.
+    name: String,
+    needs: Vec<ServiceKey>,
+    tell: Tell,
+    is_logged: bool,
+}
+
+/// Calls a listener with a clone of the event.
+type Tell = Box<dyn Fn(&Caller, &AnyEvent) -> Result<Boxed<Result<()>>> + Send + Sync>;
+
+type AnyEvent = dyn Any + Send + Sync;
+
+impl Listeners {
+    /// Nobody who hears anything.
+    pub fn new() -> Listeners {
+        Listeners::default()
+    }
+
+    /// Adds a listener that whoever fires the event depends on: an `Err` of it goes to the caller of `Events::fire`,
+    /// and no listener after it runs.
+    #[unconfined]
+    pub fn on<Event, Args, L>(self, listener: L) -> Listeners
+    where
+        Event: Any + Clone + Send + Sync,
+        Args: LeadingArguments<Event>,
+        L: AsyncFunction<Args, Output = Result<()>>,
+    {
+        self.add(listener, false)
+    }
+
+    /// Adds a listener that whoever fires the event does not depend on: an `Err` of it is logged, and the next listener
+    /// runs.
+    #[unconfined]
+    pub fn on_or_log<Event, Args, L>(self, listener: L) -> Listeners
+    where
+        Event: Any + Clone + Send + Sync,
+        Args: LeadingArguments<Event>,
+        L: AsyncFunction<Args, Output = Result<()>>,
+    {
+        self.add(listener, true)
+    }
+
+    /// Rattle tells no name of a function, so a listener is named by its place among those of its event.
+    #[unconfined]
+    fn add<Event, Args, L>(mut self, listener: L, is_logged: bool) -> Listeners
+    where
+        Event: Any + Clone + Send + Sync,
+        Args: LeadingArguments<Event>,
+        L: AsyncFunction<Args, Output = Result<()>>,
+    {
+        let event = TypeId::of::<Event>();
+        let before = self.list.iter().filter(|other| other.event == event).count();
+        let name = format!("listener {} of {}", before + 1, type_name::<Event>());
+        let tell: Tell = Box::new(move |caller, event| match event.downcast_ref::<Event>() {
+            Some(event) => caller.call(&listener, event.clone()),
+            None => Err(Error::internal("a listener was told an event of another type")),
+        });
+        self.list.push(Hearing { event, name, needs: Args::needs(), tell, is_logged });
+        self
+    }
+
+    /// The services that each listener needs, with its name for a fault.
+    pub(crate) fn needs(&self) -> impl Iterator<Item = (&str, &[ServiceKey])> {
+        self.list.iter().map(|hearing| (hearing.name.as_str(), hearing.needs.as_slice()))
+    }
+}
+
+/// Fires events, each of which the `Listeners` of the application hear. It is a service that the package gives:
+///
+/// ```
+/// async fn pay(Service(events): Service<Events>, Path(order): Path<u64>) -> Result<Status> {
+///     events.fire(OrderPaid { order }).await?;
+///     Ok(Status::NO_CONTENT)
+/// }
+/// ```
+#[derive(Clone)]
+pub struct Events {
+    caller: Caller,
+    listeners: Arc<Listeners>,
+    recorder: Option<EventRecorder>,
+}
+
+impl Events {
+    pub(crate) fn new(caller: Caller, listeners: Arc<Listeners>, recorder: Option<EventRecorder>) -> Events {
+        Events { caller, listeners, recorder }
+    }
+
+    /// Runs the listeners of the event, one after the other, and returns once the last has ended. The first `Err` of
+    /// one that was added by `on` ends it. An event that nobody hears is no fault.
+    ///
+    /// In a request, a listener that takes the `Log` gets the one of the request, and the same holds for what logs,
+    /// such as the `Background`. A caller that need not wait fires the event there:
+    ///
+    /// ```
+    /// background.run("tell of the order", async move { events.fire(OrderPaid { order }).await }).await;
+    /// ```
+    ///
+    /// It is an `Err` before the single services are built, as in a factory of one, whoever hears the event.
+    #[unconfined]
+    pub async fn fire<Event: Any + Clone + Send + Sync>(&self, event: Event) -> Result<()> {
+        self.caller.check()?;
+        match &self.recorder {
+            Some(recorder) => recorder.record(event),
+            None => self.tell(TypeId::of::<Event>(), &event).await,
+        }
+    }
+
+    #[unconfined]
+    async fn tell(&self, id: TypeId, event: &AnyEvent) -> Result<()> {
+        for hearing in self.listeners.list.iter().filter(|hearing| hearing.event == id) {
+            let outcome = match (hearing.tell)(&self.caller, event) {
+                Ok(telling) => telling.await,
+                Err(error) => Err(error),
+            };
+            if let Err(error) = outcome {
+                if !hearing.is_logged {
+                    return Err(error);
+                }
+                let log = self.caller.log().named(EVENTS).with("listener", hearing.name.as_str());
+                log.with_error(&error).error("a listener failed");
+            }
+        }
+        Ok(())
+    }
+
+    /// The same events with the listeners in the log of a request.
+    #[unconfined]
+    pub(crate) fn within(&self, log: &Log) -> Events {
+        Events { caller: self.caller.within(log), ..self.clone() }
+    }
+}

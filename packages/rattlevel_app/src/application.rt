@@ -16,9 +16,10 @@ use rattlebell__rattlevel_http::{impl_display, impl_fault, AsyncFunction, BuildF
 use rattlebell__tracing::EndedSpan;
 
 use crate::background::{Background, BackgroundWork};
+use crate::events::{EventRecorder, Events, Listeners};
 use crate::log::{describe_error, Log, Logger};
 use crate::server::serve_connections;
-use crate::services::{Container, Job, ServiceArguments, ServiceFault, Services};
+use crate::services::{Caller, Container, Job, ServiceArguments, ServiceFault, ServiceKey, Services};
 use crate::shutdown::Shutdown;
 use crate::sockets::AppListener;
 use crate::ticks::{Tick, Ticking};
@@ -51,6 +52,8 @@ pub struct Application {
     logger: Logger,
     steps: Vec<Step>,
     ticks: Vec<Tick>,
+    listeners: Listeners,
+    recorder: Option<EventRecorder>,
     on_span: Option<OnSpan>,
     settings: Settings,
 }
@@ -79,12 +82,14 @@ impl Application {
             logger: Logger::new(),
             steps: Vec::new(),
             ticks: Vec::new(),
+            listeners: Listeners::new(),
+            recorder: None,
             on_span: None,
             settings: Settings::default(),
         }
     }
 
-    /// What the handlers, the hooks, and the ticks need, in place of what an earlier call gave.
+    /// What the functions of the application need, in place of what an earlier call gave.
     #[unconfined]
     pub fn services(mut self, services: Services) -> Application {
         self.services = services;
@@ -144,6 +149,21 @@ impl Application {
         self
     }
 
+    /// Who hears the events that the service `Events` fires, in place of what an earlier call gave.
+    #[unconfined]
+    pub fn listeners(mut self, listeners: Listeners) -> Application {
+        self.listeners = listeners;
+        self
+    }
+
+    /// Records each event in place of telling its listeners, for a test of what fires it. The start checks the
+    /// listeners all the same.
+    #[unconfined]
+    pub fn record_events(mut self, recorder: &EventRecorder) -> Application {
+        self.recorder = Some(recorder.clone());
+        self
+    }
+
     /// Hands the span of each request to `take` once it is answered, such as to export it. `take` runs on the worker of
     /// the request, so it puts the span into a queue and sends nothing itself.
     #[unconfined]
@@ -164,14 +184,20 @@ impl Application {
     #[unconfined]
     pub async fn start(self, handle: &Handle) -> Result<Started, StartFault> {
         let log = self.logger.log();
-        let jobs: Vec<&Job> =
-            self.steps.iter().map(|step| &step.job).chain(self.ticks.iter().map(|tick| &tick.job)).collect();
+        let listeners = Arc::new(self.listeners);
+        let hooks_and_ticks = self.steps.iter().map(|step| &step.job).chain(self.ticks.iter().map(|tick| &tick.job));
+        let users: Vec<(&str, &[ServiceKey])> = hooks_and_ticks.map(Job::needs).chain(listeners.needs()).collect();
         let background = BackgroundWork::new(handle);
+        let caller = Caller::new(&log);
+        let events = Events::new(caller.clone(), listeners.clone(), self.recorder);
         let given = Services::new()
             .value(handle.clone())
             .given(log.clone(), |_, log| log.clone())
-            .given(background.service(&log), Background::within);
-        let (container, services) = self.services.plan(given, &jobs);
+            .given(background.service(&log), Background::within)
+            .given(caller.clone(), Caller::within)
+            .given(events, Events::within);
+        let (container, services) = self.services.plan(given, &users);
+        caller.belong_to(&container);
         let dispatcher = match self.router.state(container.clone()).build() {
             Ok(dispatcher) if services.is_empty() => dispatcher,
             Ok(_) => return Err(StartFault::Refused { services, routes: Vec::new() }),
@@ -326,7 +352,7 @@ impl Hooks {
             self.background.finish().await;
             if let Err(error) = step.job.run(&self.container).await {
                 let name = step.job.name();
-                self.log.with("hook", name).with("error", describe_error(&error)).error("a hook of the stop failed");
+                self.log.with("hook", name).with_error(&error).error("a hook of the stop failed");
                 if first_fault.is_ok() {
                     first_fault = Err(StopFault { step: name.to_string(), error });
                 }
