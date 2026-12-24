@@ -6,23 +6,66 @@
 use std::future::Future;
 
 use rattlebell__rattlevel_database::driver::{Answer, DriverError, FailureKind};
-use rattlebell__rattlevel_database::migrations::{Migration, MigrationError, Migrator, MovedMigration, Steps};
+use rattlebell__rattlevel_database::migrations::{
+    Migration, MigrationCommand, MigrationError, MigrationMove, Migrator, Steps,
+};
 use rattlebell__rattlevel_database::{Database, DatabaseSettings, FakeDriver};
-use rattlebell__rattlevel_query::schema::{alter, create, drop, id, integer, string, tables};
+use rattlebell__rattlevel_query::schema::{alter, columns, create, drop, id, integer, string, tables};
 use rattlebell__rattlevel_query::{set, table, Dialect, Value};
 
 use crate::rattlevel_database::support::{changed, failed, on_bench_of};
+
+/// Runs the command over the list, on a database whose record has the rows `ran`, or that has none. `expect` says what
+/// runs between the lock with the question for the record and the end.
+pub fn run_command(
+    dialect: Dialect,
+    command: MigrationCommand,
+    list: Vec<Migration>,
+    ran: Option<&[(&str, i64)]>,
+    expect: impl FnOnce(&mut Talk),
+) -> Result<Vec<MigrationMove>, MigrationError> {
+    run_command_in(Talk::new(dialect), command, list, ran, expect)
+}
+
+/// The same in a conversation that has begun.
+pub fn run_command_in(
+    mut talk: Talk,
+    command: MigrationCommand,
+    list: Vec<Migration>,
+    ran: Option<&[(&str, i64)]>,
+    expect: impl FnOnce(&mut Talk),
+) -> Result<Vec<MigrationMove>, MigrationError> {
+    talk.lock();
+    // What the record says does not matter where it goes.
+    if command != MigrationCommand::Fresh {
+        talk.present(ran);
+    }
+    expect(&mut talk);
+    talk.unlock();
+    talk.migrate(list, |migrator| async move { migrator.run(command).await })
+}
 
 /// A conversation with a server: each statement that is expected, in its order, with its answer.
 pub struct Talk {
     pub dialect: Dialect,
     pub driver: FakeDriver,
+    record: &'static str,
     expected: Vec<String>,
 }
 
 impl Talk {
     pub fn new(dialect: Dialect) -> Talk {
-        Talk { dialect, driver: FakeDriver::new(dialect), expected: Vec::new() }
+        Talk { dialect, driver: FakeDriver::new(dialect), record: "migrations", expected: Vec::new() }
+    }
+
+    /// The same with another name for the record.
+    pub fn with_record(self, record: &'static str) -> Talk {
+        Talk { record, ..self }
+    }
+
+    /// The name of the record as a statement has it.
+    fn quoted_record(&self) -> String {
+        format!("`{}`", self.record.replace('.', "`.`"))
     }
 
     fn reply(&mut self, text: &str, answer: Result<Answer, DriverError>) {
@@ -105,16 +148,35 @@ impl Talk {
         }]);
     }
 
-    /// Expects the question for the tables, whose text is that of `rattlevel_query`. Where the record is among them,
-    /// its rows are asked for too.
-    pub fn present(&mut self, names: &[&str], ran: &[(&str, i64)]) {
+    /// Expects the question for the columns of the record, whose text is that of `rattlevel_query`, and the one for its
+    /// rows where the database has it.
+    pub fn present(&mut self, ran: Option<&[(&str, i64)]>) {
+        let text = columns(self.record, self.dialect).unwrap().text().to_string();
+        let names = if ran.is_some() { vec!["migration", "batch"] } else { Vec::new() };
+        self.rows(&text, &["name"], names.iter().map(|name| vec![Value::Text(name.to_string())]).collect());
+        if let Some(ran) = ran {
+            let row = |(name, batch): &(&str, i64)| vec![Value::Text(name.to_string()), Value::BigInt(*batch)];
+            let text = format!("select `migration`, `batch` from {}", self.quoted_record());
+            self.rows(&text, &["migration", "batch"], ran.iter().map(row).collect());
+        }
+    }
+
+    /// Expects the record to be dropped by itself.
+    pub fn drop_record(&mut self) {
+        let drop = format!("drop table if exists {}", self.quoted_record());
+        if self.dialect == Dialect::Sqlite {
+            self.done(&["pragma foreign_keys = off", "begin immediate", &drop, "commit", "pragma foreign_keys = on"]);
+        } else {
+            self.begin();
+            self.done(&[&drop]);
+            self.commit();
+        }
+    }
+
+    /// Expects the question for all that the database holds, whose text is that of `rattlevel_query`.
+    pub fn objects(&mut self, names: &[&str]) {
         let text = tables(self.dialect).unwrap().text().to_string();
         self.rows(&text, &["name"], names.iter().map(|name| vec![Value::Text(name.to_string())]).collect());
-        if names.contains(&"migrations") {
-            let row = |(name, batch): &(&str, i64)| vec![Value::Text(name.to_string()), Value::BigInt(*batch)];
-            let text = "select `migration`, `batch` from `migrations`";
-            self.rows(text, &["migration", "batch"], ran.iter().map(row).collect());
-        }
     }
 
     /// Expects a table of SQLite to be read, which has the definition or is missing.
@@ -134,9 +196,10 @@ impl Talk {
             Dialect::Sqlite => ("", "integer"),
         };
         let text = format!(
-            "create table `migrations` (`migration` varchar(255){} not null, `batch` {} not null, \
-             primary key (`migration`))",
-            collation, number
+            "create table {} (`migration` varchar(255){} not null, `batch` {} not null, primary key (`migration`))",
+            self.quoted_record(),
+            collation,
+            number
         );
         self.begin();
         self.done(&[&text]);
@@ -162,11 +225,11 @@ impl Talk {
 
     /// Expects the row of a migration that ran.
     pub fn add_row(&mut self) {
-        self.done(&["insert into `migrations` (`migration`, `batch`) values (?, ?)"]);
+        self.done(&[&format!("insert into {} (`migration`, `batch`) values (?, ?)", self.quoted_record())]);
     }
 
     fn remove_row(&mut self) {
-        self.done(&["delete from `migrations` where `migration` = ?"]);
+        self.done(&[&format!("delete from {} where `migration` = ?", self.quoted_record())]);
     }
 
     /// Expects a migration to be taken back whose one step drops the table. SQLite does so without its foreign keys
@@ -241,7 +304,8 @@ impl Talk {
         F: Future<Output = T>,
         W: FnOnce(Migrator) -> F,
     {
-        self.connect(|database| work(Migrator::new(database, migrations).unwrap()))
+        let record = self.record;
+        self.connect(|database| work(Migrator::new(database, migrations).unwrap().table(record)))
     }
 
     /// The same with a `Database` in place of a migrator.
@@ -286,7 +350,7 @@ pub fn add_number(dialect: Dialect, column: &str) -> String {
 }
 
 /// The moves as text, such as `up users 1, up posts 1`.
-pub fn show(moved: &[MovedMigration]) -> String {
+pub fn show(moved: &[MigrationMove]) -> String {
     moved.iter().map(|moved| format!("{} {}", moved, moved.batch())).collect::<Vec<String>>().join(", ")
 }
 

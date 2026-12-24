@@ -173,8 +173,8 @@ each as a `Listing`, which is a response in JSON and a value to read:
   that order, see "Pagination" of [`rattlevel_query`][rattlevel_query].
 - The count and the rows are asked in one go on one connection.
 - **What a client sends wrong is a 400** that names the parameter and not its value: a `page` that is no number from 1
-  or lies beyond what a database counts, a parameter that stands twice, and a token that is none for these keys. A page
-  behind the last one is an empty list. What is wrong with the query itself is a 500.
+  or lies beyond what a database counts, a parameter that stands twice, a token that is none for these keys, and more
+  than 1000 parameters. A page behind the last one is an empty list. What is wrong with the query itself is a 500.
 - **`map`** turns each item into what the client may see. `page()` gives the `Page` with its items, its number, and its
   total, and `next_url`, `previous_url`, `url_of`, and `page_links` the links.
 - **The links repeat no parameter of the request but those that `keep` names**, so nothing that a client adds unasked
@@ -191,7 +191,7 @@ Each link is a path with its query and names no host, since the host of a reques
 needs none. For a mail or a feed, `Urls` of `rattlevel_http` puts the site in front that `Router::site` was given:
 
 ```rust
-let next = listing.next_url().map(|path| urls.absolute(&path)).transpose()?;
+let next = listing.next_url().map(|path| urls.absolute(path)).transpose()?;
 ```
 
 For work on all rows of a query there is `chunks`, which reads them by the same keys and needs no request.
@@ -222,9 +222,11 @@ input! {
   `id.value()`. A client that sends the key chooses there which row does not count.
 - `input!` takes a rule as a name with its arguments, so one with a call behind it stands in `holds(..)`.
 - **A list is one question** for all its items, and each that is refused has a fault at its place, such as `tags[2]`.
-  Put a `max_length` before it, which bounds the work.
-- Whether two values are the same is up to the database, by the collation of the column. A value that the database
-  cannot hold, such as a text with a zero byte on PostgreSQL, is in no row, and NULL passes both rules.
+  Put a `max_length` before it, which bounds the work. A list too long for one statement takes several, in one go.
+- Whether two values are the same is up to the database, by the collation of the column. NULL passes both rules.
+- A value that the database cannot hold, such as a text with a zero byte on PostgreSQL, is in no row, and a client that
+  sends one gets the answer of the rule. As a key of `except` or `except_in_path` it leaves out no row, and with one in
+  the condition of `filter` no row counts.
 - The faults have the names `unique` and `exists`, for `Messages`.
 - They ask the `Service<Database>` of the request, on its default connection. An application without that service does
   not start, and neither does one whose path lacks the parameter of `except_in_path`.
@@ -276,8 +278,9 @@ for moved in migrator.run(MigrationCommand::Run).await? {
 }
 ```
 
-- **The list is the order.** Nothing finds a migration by itself, and a name that is empty or stands there twice is a
-  fault of `Migrator::new`. A new one goes to the end. A name never changes once it ran anywhere.
+- **The list is the order.** Nothing finds a migration by itself, and a name that is empty, stands there twice, or has
+  more than 255 characters is a fault of `Migrator::new`, which gives all of them at once. A new one goes to the end. A
+  name never changes once it ran anywhere.
 - `up` and `down` only write down what is to happen: `change` takes a change of the schema, `run` a statement, and
   `work` an async function that reads before it writes. So a preview calls them too. `one_way` has no `down`.
 - Each command gives values, the migrations it moved with their direction and batch, and prints nothing.
@@ -289,28 +292,38 @@ for moved in migrator.run(MigrationCommand::Run).await? {
 | `RollBack(RollBack::LastBatch)`, `Steps(n)`, `Batch(n)` | takes back the last batch, the last `n`, or the batch `n` |
 | `Reset` | takes back all |
 | `Refresh` | takes back all and runs all |
-| `Fresh` | drops every table of the database, whoever made it, and runs all |
+| `Fresh` | drops all that the database holds, whoever made it, and runs all |
 
+- **`Fresh` drops** every table, view, sequence, type, routine, and event in the schema of the connection, on PostgreSQL
+  in every schema on the search path. The record goes first, so whatever stops the rest, none says that a migration ran
+  whose tables are gone. What stays is an extension with all that belongs to it, each schema itself, and what lies in
+  one that is not on the search path. A migration that makes something there has to clear it away itself first, such as
+  by `drop schema if exists audit cascade`.
 - `status()` says of each migration whether it ran and in which batch, is pending, is pending behind one that ran later,
   or ran and is not in the list. `preview(command)` gives the statements that a command would run. Both take no lock and
   only read, also on a database without a record.
 - On SQLite a preview has `PlannedStep::DependsOnTable` for a table that is built anew after a step that may have
   changed it, since the statements follow from the table as it is by then.
-- **The record** is the table `migrations` with the columns `migration` and `batch`, or the one of `Migrator::table`. A
-  name in it has at most 255 characters.
+- **The record** is the table `migrations` with the columns `migration` and `batch`, or the one of `Migrator::table`,
+  whose name can have a schema that is there already, such as `audit.migrations`. The database finds it by its own rule
+  for names: PostgreSQL takes the first `migrations` on the search path, so name the schema where each is migrated by
+  itself.
 - **A migration is a transaction with its row of the record**, so it ran or it did not. MySQL and MariaDB commit each
   change of the schema by itself: a migration that fails there leaves the steps before the failure and no row, so a
   small one is easier to mend. `outside_transaction()` is for a statement that runs in none, such as
   `create index concurrently`. Give such a migration one step.
 - **One process at a time migrates a database.** Another one waits, a minute or for `lock_wait`, and then fails with
-  `MigrationFault::LockTaken`. The lock belongs to the connection, so it goes with a process that dies. A pooler that
-  gives each transaction another connection, such as PgBouncer in that mode, breaks it: migrate past it.
+  `MigrationFault::LockTaken`. The lock belongs to the connection, so it goes with a process that dies, and a command
+  that is dropped resets its connection. On a `Database` of `hold` that is the one of the caller, whose later calls are
+  `DatabaseError::Ended` then. A pooler that gives each transaction another connection, such as PgBouncer in that mode,
+  breaks the lock: migrate past it.
 - On SQLite the lock is on a file beside the database, `<database>-migration-lock`, which only migrators open. It stays
   and holds nothing. The folder has to be writable, as SQLite needs it anyway.
 - On SQLite a migration that drops a table or builds one anew runs with the foreign keys off, and the whole schema is
   checked at its end. A row that pointed nowhere before is a `BrokenForeignKey` there too.
-- `MigrationError` has what went wrong, `fault()`, and what had run before it, `moved()`, which stays. A command that
-  meets a migration without a way back, or one that ran and is not in the list, is refused before it changes anything.
+- `MigrationError` has what went wrong, `fault()`, and what had run before it, `moved()`, which stays. What fails in a
+  migration is a `MigrationFault::Failed` with its name and the `StepFault`. A command that meets a migration without a
+  way back, or one that ran and is not in the list, is refused before it changes anything.
 - The statements have no deadline.
 - `run` refuses a `Database` in a transaction by `DatabaseError::InTransaction`, the one of `in_test_transaction` too,
   since the lock and the transactions of the migrations stand outside of any.
@@ -423,9 +436,9 @@ connections, tasks, or closures, so they are no values and have no comparison an
 `FakeCall` hold floats, so their comparison is only loose. A `Debug` of these three shows no value of a statement or a
 row. `Migrator`, `Migration`, `Steps`, `Seeder`, and `Seeders` hold connections or functions, so they are no values
 either, and neither is a `RowRule` of the module `rules`, which holds closures. The `Debug` of `ListRequest`, `Listing`,
-and `PageLink` shows no item and nothing that a client sent. `MigrationError`, `MigrationFault`, and `SeedError` can
-hold an `Error` of `rattlevel_http`, which has no comparison, so they have none, and their `Debug` shows the text of
-their `Display`.
+and `PageLink` shows no item and nothing that a client sent. `MigrationError`, `MigrationFault`, `StepFault`, and
+`SeedError` can hold an `Error` of `rattlevel_http`, which has no comparison, so they have none, and their `Debug`
+shows the text of their `Display`.
 
 ## Not here
 

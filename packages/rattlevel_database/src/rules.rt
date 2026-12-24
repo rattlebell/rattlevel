@@ -30,8 +30,8 @@ use rattlebell__rattlevel_http::{
     AsyncRule, Error, Extract, FaultKind, InputFault, Request, Result as HttpResult, RouteFacts,
 };
 use rattlebell__rattlevel_query::{
-    exists as exists_row, select, table, value, BuildError, Expr, FromValue, IntoName, Name, Operand, Query, RowError,
-    Selected, Statement, ToValue, Value,
+    exists as exists_row, select, table, value, BuildError, Dialect, Expr, FromValue, IntoName, Name, Operand, Query,
+    RowError, Selected, Statement, ToValue, Value,
 };
 use rattlebell__serialize::Deserialize;
 
@@ -39,7 +39,8 @@ use crate::database::Database;
 use crate::error::DatabaseError;
 use crate::registry::Access;
 
-/// The most values that one statement asks for, since a database bounds the columns of a row.
+/// The most values that one statement asks for, since a database bounds the columns of a row. Its bound of the
+/// parameters can leave room for fewer.
 const MAX_PER_STATEMENT: usize = 500;
 
 /// No row has the value in the column yet, such as `unique(Users::email())`. The names do as well as a typed column:
@@ -76,41 +77,49 @@ pub fn unknown() -> FaultKind {
 /// A rule about the rows of a table that have the value in a column. `unique` and `exists` make it.
 pub struct RowRule<T> {
     column: Expr<T>,
-    /// The rows of the table that count, or `None` where the column names no table.
-    rows: Option<Query>,
+    /// The table of the column, or `None` where its name has none.
+    table: Option<Name>,
     is_unique: bool,
-    from_path: Vec<KeyInPath>,
+    /// What keeps a row of the table from counting.
+    conditions: Vec<RowCondition>,
 }
 
-/// A key in the path of the request, whose row does not count.
-struct KeyInPath {
-    parameter: &'static str,
-    /// The condition that a row is another one, by the text of the parameter. `None` where no row has such a key.
-    is_other: Box<dyn Fn(&str) -> Option<Expr<bool>> + Send + Sync>,
+/// Which rows of the table count.
+enum RowCondition {
+    /// Those that meet the condition.
+    Meeting(Expr<bool>),
+    /// All but the one with a key: those that meet the condition that a row is another one.
+    Other(Expr<bool>),
+    /// The same with a key in the path of the request.
+    OtherByPath {
+        parameter: &'static str,
+        /// The condition by the text of the parameter. `None` where no row has such a key.
+        is_other: Box<dyn Fn(&str) -> Option<Expr<bool>> + Send + Sync>,
+    },
 }
 
 impl<T> RowRule<T> {
     fn new(column: Expr<T>, is_unique: bool) -> RowRule<T> {
-        let rows = column.as_column().ok().and_then(table_of).map(table);
-        RowRule { column, rows, is_unique, from_path: Vec::new() }
+        let table = column.as_column().ok().and_then(table_of);
+        RowRule { column, table, is_unique, conditions: Vec::new() }
     }
 
-    /// Counts only the rows that meet the condition too, as `Query::filter` does.
+    /// Counts only the rows that meet the condition too, as `Query::filter` does. A value in it that the database
+    /// cannot hold is in no row, so none counts then.
     pub fn filter(mut self, condition: impl Operand<bool>) -> RowRule<T> {
-        self.rows = self.rows.map(|rows| rows.filter(condition));
+        self.conditions.push(RowCondition::Meeting(condition.into_expr()));
         self
     }
 
     /// Leaves out the row with the key, such as the one that is edited, which may keep its value. `None` leaves out
-    /// none, so the key can be the value of another field, as in the example of `holds`.
+    /// none, and neither does a key that the database cannot hold. So the key can be the value of another field, as in
+    /// the example of `holds`.
     ///
     /// A client that sends the key chooses which row does not count. Where the key stands in the path, take
     /// `except_in_path`.
-    pub fn except<K, V: Operand<K>>(self, column: Expr<K>, key: Option<V>) -> RowRule<T> {
-        match key {
-            Some(key) => self.filter(column.ne(key)),
-            None => self,
-        }
+    pub fn except<K, V: Operand<K>>(mut self, column: Expr<K>, key: Option<V>) -> RowRule<T> {
+        self.conditions.extend(key.map(|key| RowCondition::Other(column.ne(key))));
+        self
     }
 
     /// Leaves out the row whose key is the parameter of the path, as `/users/{id}` names the row that is edited:
@@ -121,33 +130,60 @@ impl<T> RowRule<T> {
         K: Deserialize + Operand<K> + Send + Sync + 'static,
     {
         let is_other = move |text: &str| read_text::<K>(text).ok().map(|key| column.clone().ne(key));
-        self.from_path.push(KeyInPath { parameter, is_other: Box::new(is_other) });
+        self.conditions.push(RowCondition::OtherByPath { parameter, is_other: Box::new(is_other) });
         self
     }
 
     fn check_facts(&self, facts: &mut RouteFacts<'_>) -> Vec<String> {
         let mut faults = Vec::new();
         faults.extend(<Service<Database> as Extract>::check(facts).err());
-        if self.rows.is_none() {
+        if self.table.is_none() {
             faults.push(NO_TABLE.to_string());
         }
-        for key in &self.from_path {
-            if !facts.parameters().iter().any(|own| own == key.parameter) {
-                faults.push(format!("the path has no parameter {:?}, whose row a rule leaves out", key.parameter));
+        for condition in &self.conditions {
+            let RowCondition::OtherByPath { parameter, .. } = condition else {
+                continue;
+            };
+            if !facts.parameters().iter().any(|own| own == parameter) {
+                faults.push(format!("the path has no parameter {:?}, whose row a rule leaves out", parameter));
             }
         }
         faults
     }
 
-    /// The rows that count for the request.
-    fn rows_for(&self, request: &Request) -> HttpResult<Query> {
-        let mut rows = self.rows.clone().ok_or_else(|| Error::internal(NO_TABLE))?;
-        for key in &self.from_path {
-            if let Some(is_other) = request.param(key.parameter).and_then(|text| (key.is_other)(text)) {
-                rows = rows.filter(is_other);
+    /// The rows that count for the request, or `None` where none can.
+    fn rows_for(&self, request: &Request, dialect: Dialect) -> HttpResult<Option<Query>> {
+        let mut rows = table(self.table.clone().ok_or_else(|| Error::internal(NO_TABLE))?);
+        for condition in &self.conditions {
+            let (condition, has_key) = match condition {
+                RowCondition::Meeting(condition) => (Some(condition.clone()), false),
+                RowCondition::Other(is_other) => (Some(is_other.clone()), true),
+                RowCondition::OtherByPath { parameter, is_other } => {
+                    (request.param(parameter).and_then(|text| is_other(text)), true)
+                }
+            };
+            let Some(condition) = condition else {
+                continue;
+            };
+            let narrowed = rows.clone().filter(condition);
+            if is_fit(narrowed.build(dialect))? {
+                rows = narrowed;
+            } else if !has_key {
+                return Ok(None);
             }
         }
-        Ok(rows)
+        Ok(Some(rows))
+    }
+
+    /// Whether the value passes, where that is known without a question, and else `None`.
+    fn pass_unasked(&self, item: &impl ToValue, dialect: Dialect) -> Result<Option<bool>, DatabaseError> {
+        let item = item.to_value()?;
+        if matches!(item, Value::Null) {
+            // It refers to nothing, and a unique index takes it any number of times.
+            return Ok(Some(true));
+        }
+        // No row has a value that the database cannot hold.
+        Ok(if is_fit(select(value(item)).build(dialect))? { None } else { Some(self.is_unique) })
     }
 
     /// Whether each of the values passes.
@@ -156,19 +192,19 @@ impl<T> RowRule<T> {
     where
         V: ToValue + Operand<T> + Clone,
     {
-        let rows = self.rows_for(request)?;
         let Service(database) = Service::<Database>::extract(request).await?;
+        let rows = self.rows_for(request, database.dialect())?;
         // Whether a value passes, or `None` where the database has to say so.
         let mut known: Vec<Option<bool>> = Vec::new();
         let mut questions = Vec::new();
         for item in values {
-            known.push(match find_fit(item, &database)? {
-                Fit::Null => Some(true),
-                Fit::Unfit => Some(self.is_unique),
-                Fit::Fits => {
+            known.push(match (self.pass_unasked(item, database.dialect())?, &rows) {
+                (None, Some(rows)) => {
                     questions.push(exists_row(rows.clone().filter(self.column.clone().eq(item.clone()))));
                     None
                 }
+                (None, None) => Some(self.is_unique),
+                (passes, _) => passes,
             });
         }
         let mut found = database.ask_each(questions).await?.into_iter();
@@ -190,41 +226,37 @@ fn table_of(column: &Name) -> Option<Name> {
     Some(rest.iter().fold([first.as_str()].into_name(), |name, part| name.with_column(part)))
 }
 
-/// What can be asked of a value.
-enum Fit {
-    Fits,
-    /// It is NULL, which refers to nothing and which a unique index takes any number of times.
-    Null,
-    /// The database holds no such value, such as a text with a zero byte. So no row has it, and a client that sends one
-    /// gets no 500.
-    Unfit,
-}
-
-fn find_fit(item: &impl ToValue, database: &Database) -> Result<Fit, DatabaseError> {
-    let item = item.to_value()?;
-    if matches!(item, Value::Null) {
-        return Ok(Fit::Null);
-    }
-    match select(value(item)).build(database.dialect()) {
-        Ok(_) => Ok(Fit::Fits),
-        Err(BuildError::UnfitValue { .. }) => Ok(Fit::Unfit),
+/// Whether the database can hold each value of what was built. A text with a zero byte is none for PostgreSQL. A client
+/// can send such a value, so it is an answer here and no error.
+fn is_fit(built: Result<Statement, BuildError>) -> Result<bool, DatabaseError> {
+    match built {
+        Ok(_) => Ok(true),
+        Err(BuildError::UnfitValue { .. }) => Ok(false),
         Err(error) => Err(error.into()),
     }
 }
 
+/// How many questions of this one's form go into a statement: as many as its parameters leave room for, since each
+/// repeats those of the condition of the rule.
+fn count_per_statement(question: &Expr<bool>, dialect: Dialect) -> Result<usize, BuildError> {
+    let parameters = select(question.clone()).build(dialect)?.parameters().len();
+    Ok((dialect.max_parameters() / parameters.max(1)).clamp(1, MAX_PER_STATEMENT))
+}
+
 impl Database {
-    /// The answers to the questions, all in one go.
+    /// The answers to the questions, which have one form, all in one go.
     #[unconfined]
     async fn ask_each(&self, questions: Vec<Expr<bool>>) -> Result<Vec<bool>, DatabaseError> {
-        if questions.is_empty() {
+        let Some(first) = questions.first() else {
             return Ok(Vec::new());
-        }
+        };
+        let count = count_per_statement(first, self.dialect())?;
         let build = |questions: &[Expr<bool>]| {
             let numbered = questions.iter().cloned().enumerate();
             let columns = numbered.map(|(index, question)| question.alias(format!("answer_{}", index)));
             select(columns.collect::<Vec<Selected>>()).build(self.dialect())
         };
-        let statements = questions.chunks(MAX_PER_STATEMENT).map(build).collect::<Result<Vec<Statement>, _>>()?;
+        let statements = questions.chunks(count).map(build).collect::<Result<Vec<Statement>, _>>()?;
         let answers = self.answers(Access::Write, &statements).await?;
         let rows = answers.iter().flat_map(|answer| answer.rows());
         let mut found = Vec::new();
