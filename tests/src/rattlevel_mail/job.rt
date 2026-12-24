@@ -2,6 +2,7 @@
 //! mailer, or the store is not as it should be.
 
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::Duration;
 
 use beasync::Handle;
@@ -20,14 +21,14 @@ use super::resend::{fault, resend};
 use super::support::{json_of, sample_json};
 use crate::database_tests::open_willing;
 use crate::lawful::holds_laws;
-use crate::queue_tests::{open_at_once, open_worker, queued_id, start, worker_services, Bench};
-use crate::stores::queues::job;
+use crate::queue_tests::{open_at_once, open_worker, queued_id, start, work_off, worker_services, written_job, Bench};
 use crate::support::{bare_application, hour, refuse, service_of, start_with_caller, with_runtime, Output};
 
 pub fn run() {
     sent_by_a_worker();
     with_a_transaction();
     again_with_the_same_id();
+    short_named_pauses();
     attempts();
     refused_for_good();
     unreadable();
@@ -70,8 +71,7 @@ impl Office {
 
     /// Runs what is due, and gives how many attempts ended with a mail that is sent, that comes again, and that failed.
     async fn work(&self) -> (u64, u64, u64) {
-        let worked = self.worker.run_until_empty().await.unwrap();
-        (worked.done(), worked.again(), worked.failed())
+        work_off(&self.worker).await
     }
 
     /// The jobs that failed. Neither they nor the log show the text.
@@ -166,6 +166,34 @@ fn again_with_the_same_id() {
     });
 }
 
+/// A provider that is away for a minute and names a pause of a second each time does not use up the attempts of a mail.
+fn short_named_pauses() {
+    with_runtime(|handle| async move {
+        for status in [503, 429] {
+            let is_away = Arc::new(AtomicBool::new(true));
+            let told = is_away.clone();
+            let fake = Fake::new(move |_| match told.load(Ordering::Relaxed) {
+                true => fault(status, "slow_down").with_header("retry-after", "1"),
+                false => Reply::new(200),
+            });
+            let mailer = build(mailers(resend(client(&handle, &fake))));
+            let office = Office::open(&handle, mailer.clone()).await;
+            office.queue().dispatch(mailer.job(&note("marmalade")).unwrap()).await.unwrap();
+
+            let mut worked = (0, 0, 0);
+            for second in 0..=120 {
+                is_away.store(second < 60, Ordering::Relaxed);
+                let (done, again, failed) = office.work().await;
+                worked = (worked.0 + done, worked.1 + again, worked.2 + failed);
+                office.bench.clock.move_by(Duration::from_secs(1));
+            }
+            // The pauses of the queue are 10, 20, and 40 seconds, so it is asked at 0, 10, 30, and 70.
+            assert_eq!(worked, (1, 3, 0), "{}", status);
+            assert_eq!(fake.sent().len(), 4, "{}", status);
+        }
+    });
+}
+
 /// A provider that is away for hours gets the mail all the same, and one that never comes back ends it.
 fn attempts() {
     with_runtime(|handle| async move {
@@ -209,22 +237,6 @@ fn refused_for_good() {
     });
 }
 
-/// Pushes jobs of this package past the dispatch, as somebody who writes into the store does.
-async fn push_payloads(office: &Office, payloads: Vec<String>) {
-    let jobs: Vec<NewJob> = (1..)
-        .zip(payloads)
-        .map(|(number, payload)| NewJob {
-            name: SendMail::NAME.to_string(),
-            queue: "default".to_string(),
-            payload,
-            due_at: start(),
-            dispatched_at: start(),
-            ..job(number)
-        })
-        .collect();
-    office.bench.store.push(&jobs, start()).await.unwrap();
-}
-
 /// None is tried twice, none holds up the mail behind it, and what it holds is shown nowhere, also where it stands in
 /// the place of a name.
 fn unreadable() {
@@ -249,7 +261,8 @@ fn unreadable() {
             // The one that holds.
             stored("null", &[]),
         ];
-        push_payloads(&office, payloads).await;
+        let jobs = (1..).zip(payloads).map(|(number, payload)| written_job(number, SendMail::NAME, payload));
+        office.bench.store.push(&jobs.collect::<Vec<NewJob>>(), start()).await.unwrap();
         assert_eq!(office.work().await, (1, 0, 9));
         assert_eq!(office.failed_without(&PERSONAL).await.len(), 9);
         assert_eq!(outbox.sent().count(), 1);
