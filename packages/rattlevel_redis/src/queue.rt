@@ -2,11 +2,11 @@
 
 //! The store of a queue in Redis.
 
+mod pushes;
 mod scripts;
 mod texts;
 mod wakes;
 
-use std::borrow::Cow;
 use std::time::Duration;
 
 use beasync::time::sleep;
@@ -14,15 +14,18 @@ use beasync::{race, Handle};
 use rattlebell__datetime::DateTime;
 use rattlebell__rattlevel_app::{Retry, StoreFuture};
 use rattlebell__rattlevel_http::{BoxedIn, Result};
-use rattlebell__rattlevel_queue::{Claim, ClaimOrder, ClaimedJob, End, FailedJob, JobId, NewJob, Pushed, QueueStore};
+use rattlebell__rattlevel_queue::{
+    BatchId, BatchState, Claim, ClaimOrder, ClaimedJob, End, Ended, FailedJob, JobId, Push, Pushed, QueueStore,
+};
 use rattlebell__redis::commands::{blpop, Wait};
 use rattlebell__redis_async::{FromReply, Request};
 
 use crate::policy::LastingRedis;
+use crate::queue::pushes::{texts_of_push, PushAnswer};
 use crate::queue::scripts::{queue_of_wake_key, wake_key, Scripts, START};
 use crate::queue::texts::{
-    limit_of, read_claimed, text_below, text_of_time, texts_of_end, texts_of_job, texts_of_order, FailedPage, Taken,
-    MAX_JOBS,
+    limit_of, read_claimed, text_below, text_of_time, texts_of_end, texts_of_order, EndedJob, FailedPage, StoredBatch,
+    Taken, MAX_JOBS,
 };
 use crate::queue::wakes::{Wake, Wakes};
 use crate::redis::{Redis, MAX_ANSWER_BYTES};
@@ -70,11 +73,12 @@ const MAX_PAUSE_SECONDS: u64 = 1;
 /// Every queue behind one prefix in one database is in one store. So applications that share a database need a prefix
 /// each.
 ///
-/// One push takes some 124,000 jobs at most, and 64 MiB of them together. A larger one is an `Err` with `Retry::Never`
-/// and writes nothing. The same holds for a `retry` or a `forget` of more than a million ids, and for a push with a job
-/// whose payload has more than 32 MiB, whatever the settings of the queue allow: such a job is an `Err` at its
-/// dispatch. One that somebody else wrote there fails as too large. A claim gives fewer jobs than it was asked for
-/// where their payloads together could have more than 32 MiB, and a thousand at most.
+/// One push takes some 90,000 jobs at most, or 200,000 that follow one, and 64 MiB of all together. A larger one is an
+/// `Err` with `Retry::Never` and writes nothing. The same holds for a `retry` or a `forget` of more than a million ids,
+/// and for a push with a job whose payload has more than 32 MiB, whatever the settings of the queue allow: such a job
+/// is an `Err` at its dispatch, also where it follows another one. One that somebody else wrote there fails as too
+/// large. A claim gives fewer jobs than it was asked for where their payloads together could have more than 32 MiB, and
+/// a thousand at most.
 ///
 /// The server holds the payloads as they are, so it is as private as the jobs.
 #[derive(Clone)]
@@ -145,7 +149,7 @@ impl RedisQueue {
             return Ok(Vec::new());
         }
         loop {
-            let Taken { looked, jobs } = self.claim_once(order, now).await?;
+            let Taken { found, jobs } = self.claim_once(order, now).await?;
             let mut claimed = Vec::new();
             let mut failure = None;
             for fields in jobs {
@@ -155,7 +159,7 @@ impl RedisQueue {
                     Err(broken) => failure = self.finish(broken.claim, &broken.end, now).await.err().or(failure),
                 }
             }
-            if !claimed.is_empty() || looked == 0 {
+            if !claimed.is_empty() || found == 0 {
                 return Ok(claimed);
             }
             if let Some(error) = failure {
@@ -188,23 +192,28 @@ impl RedisQueue {
 }
 
 impl QueueStore for RedisQueue {
-    /// It goes out again after a lost answer. A job that a worker took and ended in between is then there once more.
+    /// It goes out again after a lost answer. A job that a worker took and ended in between is then there once more,
+    /// unless the push opens a batch, which says that all of it was done. Where it adds to a batch that is over since
+    /// then, it is an `Err` though its jobs ran.
     #[unconfined]
-    fn push<'a>(&'a self, jobs: &'a [NewJob], now: DateTime) -> StoreFuture<'a, Vec<Pushed>> {
+    fn push<'a>(&'a self, push: &'a Push, now: DateTime) -> StoreFuture<'a, Vec<Pushed>> {
         Box::pin(async move {
-            if jobs.is_empty() {
+            if push.jobs.is_empty() && push.opens.is_none() {
                 return Ok(Vec::new());
             }
+            let arguments = texts_of_push(push, now);
             // No claim could give its payload out, so it would only ever fail.
-            if jobs.iter().any(|job| job.payload.len() > MAX_ANSWER_BYTES) {
+            if arguments.iter().any(|text| text.len() > MAX_ANSWER_BYTES) {
                 let reason = format!("a job with a payload of more than {} bytes is not written", MAX_ANSWER_BYTES);
                 return Err(self.redis.explain(Retry::Never, reason));
             }
-            let mut arguments = vec![Cow::Owned(text_of_time(now).into_bytes())];
-            arguments.extend(jobs.iter().flat_map(texts_of_job));
-            let pushed: Vec<bool> = self.ask(&self.scripts.push, &arguments).await?;
-            let told = |is_written| if is_written { Pushed::Written } else { Pushed::KeyHeld };
-            Ok(pushed.into_iter().map(told).collect())
+            match self.ask(&self.scripts.push, &arguments).await? {
+                PushAnswer::Refused(reason) => Err(self.redis.explain(Retry::Never, reason)),
+                PushAnswer::Told(pushed) => {
+                    let told = |is_written| if is_written { Pushed::Written } else { Pushed::KeyHeld };
+                    Ok(pushed.into_iter().map(told).collect())
+                }
+            }
         })
     }
 
@@ -224,8 +233,11 @@ impl QueueStore for RedisQueue {
     /// It never goes out twice by itself: the second one would find no claim, and say that the job belongs to another
     /// worker. The worker, which asks again after an `Err`, knows how to read that.
     #[unconfined]
-    fn finish<'a>(&'a self, claim: Claim, end: &'a End, now: DateTime) -> StoreFuture<'a, bool> {
-        Box::pin(async move { self.ask(&self.scripts.finish, &texts_of_end(claim, end, now)).await })
+    fn finish<'a>(&'a self, claim: Claim, end: &'a End, now: DateTime) -> StoreFuture<'a, Option<Ended>> {
+        Box::pin(async move {
+            let ended: Option<EndedJob> = self.ask(&self.scripts.finish, &texts_of_end(claim, end, now)).await?;
+            Ok(ended.map(|EndedJob(ended)| ended))
+        })
     }
 
     /// It reads up to 1,000 jobs in one step. Between two steps, one that is run again or forgotten can be missed.
@@ -268,6 +280,37 @@ impl QueueStore for RedisQueue {
             }
             let arguments: Vec<String> = ids.iter().map(JobId::to_string).collect();
             self.ask(&self.scripts.forget, &arguments).await
+        })
+    }
+
+    #[unconfined]
+    fn batch<'a>(&'a self, id: BatchId) -> StoreFuture<'a, Option<BatchState>> {
+        Box::pin(async move {
+            let batch: Option<StoredBatch> = self.ask(&self.scripts.batch, &[id.to_string()]).await?;
+            Ok(batch.map(|StoredBatch(state)| state))
+        })
+    }
+
+    /// It never goes out twice: the second one would find the batch cancelled, and say that it was not open.
+    #[unconfined]
+    fn cancel_batch<'a>(&'a self, id: BatchId, now: DateTime) -> StoreFuture<'a, bool> {
+        Box::pin(async move { self.ask(&self.scripts.cancel, &[id.to_string(), text_of_time(now)]).await })
+    }
+
+    /// It deletes up to 1,000 batches in one step, none of which goes out twice, since the second one would not count
+    /// those of the first.
+    #[unconfined]
+    fn prune_batches<'a>(&'a self, before: DateTime) -> StoreFuture<'a, u64> {
+        Box::pin(async move {
+            let arguments = [text_of_time(before), MAX_JOBS.to_string()];
+            let mut count = 0u64;
+            loop {
+                let pruned: u64 = self.ask(&self.scripts.prune, &arguments).await?;
+                count = count.saturating_add(pruned);
+                if pruned < u64::from(MAX_JOBS) {
+                    return Ok(count);
+                }
+            }
         })
     }
 

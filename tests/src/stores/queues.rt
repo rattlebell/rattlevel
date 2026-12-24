@@ -1,6 +1,7 @@
 //! What `QueueStore` promises, held through the store itself, what callers that meet at one store find there, and the
 //! values that a test asks a store with. A store takes the time as an argument, so no case waits for one.
 
+pub mod batch_races;
 mod batches;
 mod chains;
 
@@ -22,9 +23,6 @@ use rattlebell__serialize::{Deserialize, Serialize};
 use crate::support::{
     bare_application, cut, hour, service_of, soon, start_with_caller, until, wait_for_ever, Output, Steps,
 };
-
-/// How many callers meet at once in the races.
-const RACERS: u8 = 8;
 
 /// How many jobs two workers share, far more than both take at once.
 const SHARED_JOBS: u64 = 50;
@@ -119,8 +117,7 @@ pub fn new_batch(number: u8) -> NewBatch {
 }
 
 /// So many jobs of `mail`, whose ids sort in their order.
-pub fn numbered_jobs(count: u128) -> Vec<NewJob> {
-    let numbered = |number: u128| JobId::from_uuid(Uuid::from_bytes(number.to_be_bytes()));
+pub fn numbered_jobs(count: u32) -> Vec<NewJob> {
     (0..count).map(|number| NewJob { id: numbered(number), ..job(1) }).collect()
 }
 
@@ -136,6 +133,11 @@ pub fn order(number: u8) -> ClaimOrder {
 
 pub fn ids_of(claimed: &[ClaimedJob]) -> Vec<JobId> {
     claimed.iter().map(|job| job.claim.id).collect()
+}
+
+/// The names of the jobs, with a blank between them.
+pub fn names_of(jobs: &[ClaimedJob]) -> String {
+    jobs.iter().map(|job| job.name.as_str()).collect::<Vec<&str>>().join(" ")
 }
 
 /// Claims by the order and ends each job as `end` says, until a claim finds none, and gives the jobs in their order.
@@ -585,26 +587,27 @@ async fn woken(bench: &Bench) {
     assert_eq!(bench.wake(1, 66).await, Woken::IsGone);
 }
 
-/// Holds the store to what callers find that meet at one key or one queue. Nobody else uses its queue `mail`, and
-/// afterwards it holds nothing of the cases but keys that are held for a time.
-pub async fn hold_queue_races(store: &Arc<dyn QueueStore>) {
+/// Holds the store to what workers find that meet at one key, one queue, or one batch. Nobody else uses its queue
+/// `mail`, and afterwards it holds nothing of the cases but keys that are held for a time.
+pub async fn hold_queue_races(store: &Store) {
     one_key_at_once(store).await;
     ended_key_at_once(store).await;
     many_keys_at_once(store).await;
     each_job_once(store).await;
+    batch_races::hold(store).await;
 }
 
-pub async fn push_one(store: &Arc<dyn QueueStore>, job: NewJob, seconds: i64) -> Pushed {
+pub async fn push_one(store: &Store, job: NewJob, seconds: i64) -> Pushed {
     store.push(&push_of([job]), at(seconds)).await.unwrap()[0]
 }
 
 /// Claims the jobs of `mail` that are due at the start, ten at most.
-pub async fn claim_all(store: &Arc<dyn QueueStore>) -> Vec<ClaimedJob> {
+pub async fn claim_all(store: &Store) -> Vec<ClaimedJob> {
     store.claim(&order(9), at(0)).await.unwrap()
 }
 
 /// The same, and ends them. It tells how many they were.
-pub async fn end_all(store: &Arc<dyn QueueStore>) -> usize {
+pub async fn end_all(store: &Store) -> usize {
     let claimed = claim_all(store).await;
     for job in &claimed {
         assert!(store.finish(job.claim, &End::Done, at(0)).await.unwrap().is_some());
@@ -612,21 +615,21 @@ pub async fn end_all(store: &Arc<dyn QueueStore>) -> usize {
     claimed.len()
 }
 
-/// Pushes a job of each racer with the key, all at once, and tells how many were written.
-async fn push_at_once(store: &Arc<dyn QueueStore>, key: &str, life: KeyLife, first: u8, seconds: i64) -> usize {
-    let jobs = (first..first + RACERS).map(|number| unique_job(number, key, life));
+/// Pushes a job of each worker with the key, all at once, and tells how many were written.
+async fn push_at_once(store: &Store, key: &str, life: KeyLife, first: u8, seconds: i64) -> usize {
+    let jobs = (first..first + WORKERS).map(|number| unique_job(number, key, life));
     let pushed = join_all(jobs.map(|job| push_one(store, job, seconds)).collect::<Vec<_>>()).await;
     pushed.iter().filter(|pushed| **pushed == Pushed::Written).count()
 }
 
-async fn one_key_at_once(store: &Arc<dyn QueueStore>) {
+async fn one_key_at_once(store: &Store) {
     for _ in 0..10 {
         assert_eq!(push_at_once(store, "one", KeyLife::UntilOver, 1, 0).await, 1);
         assert_eq!(end_all(store).await, 1);
     }
 }
 
-async fn ended_key_at_once(store: &Arc<dyn QueueStore>) {
+async fn ended_key_at_once(store: &Store) {
     for round in 0..10 {
         let life = KeyLife::Until(at(10 * round + 10));
         // The key of the round before ends at this time.
@@ -635,45 +638,38 @@ async fn ended_key_at_once(store: &Arc<dyn QueueStore>) {
     }
 }
 
-/// Each racer pushes the same keys in another order.
-async fn many_keys_at_once(store: &Arc<dyn QueueStore>) {
-    let written = join_all((0..RACERS).map(|racer| push_all_keys(store, racer)).collect::<Vec<_>>()).await;
-    assert_eq!(written.iter().sum::<usize>(), usize::from(RACERS));
-    assert_eq!(end_all(store).await, usize::from(RACERS));
+/// Each worker pushes the same keys in another order.
+async fn many_keys_at_once(store: &Store) {
+    let written = join_all((0..WORKERS).map(|worker| push_all_keys(store, worker)).collect::<Vec<_>>()).await;
+    assert_eq!(written.iter().sum::<usize>(), usize::from(WORKERS));
+    assert_eq!(end_all(store).await, usize::from(WORKERS));
 }
 
-async fn push_all_keys(store: &Arc<dyn QueueStore>, racer: u8) -> usize {
-    let key = |place: u8| ((place + racer) % RACERS).to_string();
-    let numbered = |place: u8| unique_job(1 + RACERS * racer + place, &key(place), KeyLife::UntilOver);
-    let jobs: Vec<NewJob> = (0..RACERS).map(numbered).collect();
+async fn push_all_keys(store: &Store, worker: u8) -> usize {
+    let key = |place: u8| ((place + worker) % WORKERS).to_string();
+    let keyed = |place: u8| unique_job(1 + WORKERS * worker + place, &key(place), KeyLife::UntilOver);
+    let jobs: Vec<NewJob> = (0..WORKERS).map(keyed).collect();
     let pushed = store.push(&push_of(jobs), at(0)).await.unwrap();
     pushed.iter().filter(|pushed| **pushed == Pushed::Written).count()
 }
 
-/// Racers that claim at once never get the same job, and leave none.
-async fn each_job_once(store: &Arc<dyn QueueStore>) {
+/// Workers that claim at once never get the same job, and leave none.
+async fn each_job_once(store: &Store) {
     let jobs: Vec<NewJob> = (1..=200).map(job).collect();
     store.push(&push_of(jobs.clone()), at(0)).await.unwrap();
-    let mut ids = join_all((0..RACERS).map(|racer| claim_until_none(store, racer)).collect::<Vec<_>>()).await.concat();
-    // A racer may stop while another one still has jobs, but none is left behind.
+    let mut ids = join_all((0..WORKERS).map(|worker| work(store, worker)).collect::<Vec<_>>()).await.concat();
+    // A worker may stop while another one still has jobs, but none is left behind.
     ids.sort();
     assert_eq!(ids, jobs.iter().map(|job| job.id).collect::<Vec<_>>());
 }
 
-/// Claims and ends jobs until a claim finds none, and tells which.
-async fn claim_until_none(store: &Arc<dyn QueueStore>, racer: u8) -> Vec<JobId> {
-    let mut ids: Vec<JobId> = Vec::new();
-    loop {
-        let claimed = store.claim(&order(racer), at(0)).await.unwrap();
-        if claimed.is_empty() {
-            return ids;
-        }
-        for job in claimed {
-            assert_eq!(job.claim.token, token(racer));
-            ids.push(job.claim.id);
-            assert!(store.finish(job.claim, &End::Done, at(0)).await.unwrap().is_some());
-        }
-    }
+/// Works off what is due as the worker does whose token has the number, and tells which jobs it had.
+async fn work(store: &Store, worker: u8) -> Vec<JobId> {
+    let end = |job: &ClaimedJob| {
+        assert_eq!(job.claim.token, token(worker));
+        End::Done
+    };
+    ids_of(&work_off(store, &order(worker), end).await)
 }
 
 /// A worker with what it is opened from. A test adds the services that the handlers of its jobs take.
@@ -685,7 +681,7 @@ pub fn worker_services(settings: WorkerSettings, jobs: Jobs, queue: Queue) -> Se
 pub async fn start_worker(handle: &Handle, services: Services) -> (Started, Worker) {
     let application = bare_application(&Output::new()).services(services);
     let (started, caller) = start_with_caller(handle, application).await;
-    (started, service_of(&caller).await)
+    (started, service_of(&caller))
 }
 
 /// A job of which each of two workers wants to run some.

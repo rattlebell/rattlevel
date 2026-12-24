@@ -594,9 +594,10 @@ Jobs::new().on(send_invoice).join(rattlevel_mail::jobs()).join(shop_search::jobs
   from it in the two cases of `Ended` alone. Each write names the token of the claim, and changes nothing where the job
   belongs to another one by then.
 - **The end of a job is one step with all that it brings**: its key is free, what follows starts, and its batch counts
-  it. A store in a server of its own does that there, such as by a script that reads `Followers`, which are JSON of a
-  bounded size.
-- `hold_queue_store` in `tests/src/stores` of this repository holds a store to all of it.
+  it. A store in a server of its own does that there, as the scripts of `RedisQueue` do, for which each follower is an
+  element of a list and not a part of one text.
+- `hold_queue_store` in `tests/src/stores` of this repository holds a store to all of it, and `hold_queue_races` holds
+  one on a server to what callers find that meet there.
 - `within` gives the same store in the transaction of a `Database`, for one that lives there. Any other leaves it out.
 - `wait` is a pause unless a store knows better. `RedisQueue` wakes a worker by a list, to which a push of a due job
   adds an element.
