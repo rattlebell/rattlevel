@@ -5,7 +5,6 @@
 //! `kinds!` declares the kinds. `belongs_to_kind` goes from a row to its parent, and `has_many_as` and `has_one_as` go
 //! from a parent of one kind to its rows, as a plain `Relation`.
 
-use std::collections::BTreeMap;
 use std::marker::PhantomData;
 
 use rattlebell__rattlevel_http::{BoxedIn, Result as HttpResult};
@@ -15,8 +14,7 @@ use crate::database::Database;
 use crate::models::key::ModelKey;
 use crate::models::load::Related;
 use crate::models::model::Model;
-use crate::models::relation::keys::{read_key, ParentKeys};
-use crate::models::relation::{has_many, has_one, HasMany, HasOne};
+use crate::models::relation::{belongs_to, has_many, has_one, HasMany, HasOne};
 use crate::models::table_row::{check_column, Held, TableRow};
 
 /// The enum of the names of some kinds, which `kinds!` declares beside the enum of their models. A column of its type
@@ -51,6 +49,7 @@ pub trait HasKind<K: KindName>: Model {
 
 /// The row of one of several models that a row of `P` belongs to. `belongs_to_kind` makes it, and `ModelQuery::with`
 /// and `load` take it as they take a relationship. Each parent gets an `Option` of the enum of the models.
+#[derive(Clone)]
 pub struct BelongsToKind<P, K> {
     kind: Expr,
     key: Expr,
@@ -102,16 +101,10 @@ pub fn has_one_as<P: HasKind<K>, C: TableRow, K: KindName>(kind: Expr<K>, key: E
     has_one(key).given(kind, P::kind())
 }
 
-impl<P, K> Clone for BelongsToKind<P, K> {
-    fn clone(&self) -> BelongsToKind<P, K> {
-        BelongsToKind { kind: self.kind.clone(), key: self.key.clone(), types: PhantomData }
-    }
-}
-
 impl<P: TableRow, K: KindName> BelongsToKind<P, K> {
-    fn wanted(&self, parents: &[P]) -> HttpResult<Wanted> {
+    /// The name of the kind that each of the parents holds, `None` for NULL.
+    fn names_of(&self, parents: &[P]) -> HttpResult<Vec<Option<&'static str>>> {
         check_column::<P>(&self.kind)?;
-        check_column::<P>(&self.key)?;
         let mut names = Vec::new();
         for parent in parents {
             let name = match Held::of(parent, &self.kind).to_value()? {
@@ -120,7 +113,7 @@ impl<P: TableRow, K: KindName> BelongsToKind<P, K> {
             };
             names.push(name);
         }
-        Ok(Wanted { names, keys: ParentKeys::of(parents, &self.key, read_key::<K::Key>)? })
+        Ok(names)
     }
 }
 
@@ -134,24 +127,11 @@ impl<P: TableRow, K: KindName> Related<P> for BelongsToKind<P, K> {
         parents: &'a [P],
     ) -> BoxedIn<'a, HttpResult<Vec<Option<K::Models>>>> {
         Box::pin(async move {
-            let wanted = self.wanted(parents)?;
+            let names = self.names_of(parents)?;
             let mut loaded = vec![None; parents.len()];
-            <K::List as LoadKinds<K>>::load(database, &wanted, &mut loaded).await?;
+            <K::List as LoadKinds<K>>::load(database, &self.key, parents, &names, &mut loaded).await?;
             Ok(loaded)
         })
-    }
-}
-
-/// What some rows belong to: the name of the kind and the key that each of them holds, in their order.
-#[doc(hidden)]
-pub struct Wanted {
-    names: Vec<Option<&'static str>>,
-    keys: ParentKeys,
-}
-
-impl Wanted {
-    fn keys_of(&self, kind: &str) -> ParentKeys {
-        self.keys.only(self.names.iter().map(|name| *name == Some(kind)))
     }
 }
 
@@ -159,11 +139,14 @@ impl Wanted {
 /// list alone.
 #[doc(hidden)]
 pub trait LoadKinds<K: KindName>: 'static {
-    /// Puts each row that is found into the places of those who want it.
+    /// Puts the row that each of the parents belongs to into its place in `loaded`. The column `key` of a parent holds
+    /// the key, and `names` the name of its kind.
     #[unconfined]
-    fn load<'a>(
+    fn load<'a, P: TableRow>(
         database: &'a Database,
-        wanted: &'a Wanted,
+        key: &'a Expr,
+        parents: &'a [P],
+        names: &'a [Option<&'static str>],
         loaded: &'a mut [Option<K::Models>],
     ) -> BoxedIn<'a, HttpResult<()>>;
 }
@@ -180,9 +163,11 @@ pub struct NextKind<M, Rest> {
 
 impl<K: KindName> LoadKinds<K> for NoKind {
     #[unconfined]
-    fn load<'a>(
+    fn load<'a, P: TableRow>(
         _database: &'a Database,
-        _wanted: &'a Wanted,
+        _key: &'a Expr,
+        _parents: &'a [P],
+        _names: &'a [Option<&'static str>],
         _loaded: &'a mut [Option<K::Models>],
     ) -> BoxedIn<'a, HttpResult<()>> {
         Box::pin(async move { Ok(()) })
@@ -191,27 +176,31 @@ impl<K: KindName> LoadKinds<K> for NoKind {
 
 impl<K: KindName, M: HasKind<K>, Rest: LoadKinds<K>> LoadKinds<K> for NextKind<M, Rest> {
     #[unconfined]
-    fn load<'a>(
+    fn load<'a, P: TableRow>(
         database: &'a Database,
-        wanted: &'a Wanted,
+        key: &'a Expr,
+        parents: &'a [P],
+        names: &'a [Option<&'static str>],
         loaded: &'a mut [Option<K::Models>],
     ) -> BoxedIn<'a, HttpResult<()>> {
         Box::pin(async move {
-            let of_kind = wanted.keys_of(M::kind().text());
-            let mut keys = Vec::new();
-            for key in of_kind.distinct() {
-                keys.push(<M::Key as FromValue>::from_value(&key)?);
-            }
-            let mut found = BTreeMap::new();
-            for row in M::find_many(database, keys).await? {
-                found.insert(read_key::<K::Key>(&row.key_of_kind().to_value()?)?, row.into_models());
-            }
-            for (place, models) in loaded.iter_mut().zip(of_kind.deal(&found)) {
-                if let Some(models) = models {
-                    *place = Some(models.clone());
+            let kind = M::kind().text();
+            let mut places = Vec::new();
+            let mut of_kind = Vec::new();
+            for (place, (parent, name)) in parents.iter().zip(names).enumerate() {
+                if *name == Some(kind) {
+                    places.push(place);
+                    of_kind.push(parent.clone());
                 }
             }
-            Rest::load(database, wanted, loaded).await
+            let owner = belongs_to::<P, M>(key.clone().as_type());
+            let rows = owner.load_for(database, &of_kind).await?;
+            for (place, row) in places.into_iter().zip(rows) {
+                if let Some(place) = loaded.get_mut(place) {
+                    *place = row.map(<M as HasKind<K>>::into_models);
+                }
+            }
+            Rest::load(database, key, parents, names, loaded).await
         })
     }
 }

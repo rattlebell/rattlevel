@@ -573,13 +573,18 @@ A column whose type is not that of the key it stands for does not compile.
 
 - **Whatever narrows a relationship adds to it**: `filter`, `order_by`, `limit`, `without`, `with_deleted`, and `with`
   for what is related to the related rows. `Post::comments().order_by(Comment::id().desc()).limit(3)` gives each post
-  its three last comments, and not three over all posts.
+  its three last comments, and not three over all posts. Of two limits the smaller one holds.
 - The scopes of the related model hold, and those of a table between. So a deleted comment is left out, and so are the
   comments of a deleted post on the way from a user.
-- `load(&database, posts, Post::comments())` does the same for rows that are there already, such as those of a portion.
-  A query with `with` has no `chunks`, so load for each portion.
-- **`Post::comments().of(&post)` is the query for one parent**, with every call that a query of a model has.
-  `Post::comments().create(&database, &post, Comment::text().set("Well said"))` writes a row with the key of the parent.
+- `load(&database, posts, Post::comments())` does the same for rows that are there already.
+- **`Post::comments().of(&post)` is the query for one parent**, with every call that a query of a model has. That of a
+  `has_one` with an order is the query of the first row alone, for `update` and `delete` too, which PostgreSQL and
+  SQLite refuse with an order.
+- `Post::comments().create(&database, &post, Comment::text().set("Well said"))` writes a row with the key of the parent.
+  Only a relationship whose related rows hold that key has `create`. So `belongs_to` and `many_to_many` have none, and
+  neither has one by `through`, whose types are `HasManyThrough` and `HasOneThrough`.
+- Rows, numbers, and limits go to the parent whose key has the same bytes. `of` and `exists` leave the comparison of a
+  text to the server and the collation of its column, so that an index can serve.
 - A query in a loop stays possible, since `of(&post).all(&database)` is one. But it is there to be read.
 
 **Numbers in place of rows.** `count()` loads how many related rows there are, and `aggregate` a sum, a minimum, or
@@ -587,7 +592,7 @@ another aggregate over them, which is `None` where there are none:
 
 ```rust
 let comments = Post::comments();
-let numbers = (comments.count(), comments.aggregate(Comment::votes().sum()));
+let numbers = (comments.clone().count(), comments.aggregate(Comment::votes().sum()));
 let posts = Post::query().with(numbers).all(&database).await?;
 ```
 
@@ -739,7 +744,8 @@ A route without the parameter, two models of a `FoundIn` with one parameter, and
 
 ### Pages of models
 
-`paginate`, `simple_paginate`, `cursor_paginate`, and `chunks` stand on the query of a model too. `map` turns each model
+`paginate`, `simple_paginate`, `cursor_paginate`, and `chunks` stand on the query of a model too, and each gives the
+rows with what `with` loads. `chunks` gives a `ModelChunks`, which loads once for each portion. `map` turns each model
 into what the client gets, without which a `Listing` of models is no response:
 
 ```rust
@@ -1007,25 +1013,25 @@ of a migrator waits by it, and its `reset` detaches what was attached.
   caller. Where a model of it has a scope that asks for a value, its README names the value that an application gives
   `with`.
 
-`Database`, `Databases`, the settings, `Transaction`, `RowStream`, `Chunks`, `RawConnection`, and `FakeDriver` hold
-connections, tasks, or closures, so they are no values and have no comparison and no `Debug`. `Answer`, `Asked`, and
-`FakeCall` hold floats, so their comparison is only loose. A `Debug` of these three shows no value of a statement or a
-row. `Migrator`, `Migration`, `Steps`, `Seeder`, and `Seeders` hold connections or functions, so they are no values
-either, and neither is a `RowRule` of the module `rules`, which holds closures. The `Debug` of `ListRequest`, `Listing`,
-and `PageLink` shows no item and nothing that a client sent. `MigrationError`, `MigrationFault`, `StepFault`, and
-`SeedError` can hold an `Error` of `rattlevel_http`, which has no comparison, so they have none, and their `Debug`
-shows the text of their `Display`.
+`Database`, `Databases`, the settings, `Transaction`, `RowStream`, `Chunks`, `ModelChunks`, `RawConnection`, and
+`FakeDriver` hold connections, tasks, or closures, so they are no values and have no comparison and no `Debug`.
+`Answer`, `Asked`, and `FakeCall` hold floats, so their comparison is only loose. A `Debug` of these three shows no
+value of a statement or a row. `Migrator`, `Migration`, `Steps`, `Seeder`, and `Seeders` hold connections or functions,
+so they are no values either, and neither is a `RowRule` of the module `rules`, which holds closures. The `Debug` of
+`ListRequest`, `Listing`, and `PageLink` shows no item and nothing that a client sent. `MigrationError`,
+`MigrationFault`, `StepFault`, and `SeedError` can hold an `Error` of `rattlevel_http`, which has no comparison, so they
+have none, and their `Debug` shows the text of their `Display`.
 
 Of the models, `Encrypted` has no comparison, since two texts of one value differ, and its `Debug` shows nothing of it.
 `Carried` holds values of any type, so it has neither a comparison nor a `Debug`. A `ModelQuery` is a statement under
 construction, an `Edit` is a row under change, and a `Found` or a `FoundIn` is an argument of a handler, so they are no
 values and have neither. The same holds for what a relationship is made of: `Relation` and `BelongsToKind`, the marks
-`Many`, `One`, `Owner`, `Required`, and `Linked`, `Through`, `NumberOf`, `Condition`, `KnownOrNot`, and the `Ahead` of a
-query that loads. An enum of `kinds!` has what the application derives for it. `NotDeleted` only names a scope,
-and `NoKind` and `NextKind` are the list of models that `kinds!` writes, so none of them has a value. Neither have the
-four types that a model written by hand names: a `ScopeEntry` holds a function, `Stamps` hold expressions, which have no
-comparison, a `KeyOrigin` can hold a `Value`, whose comparison is only loose, and the key of a row, and a `Moment` holds
-the random bytes of a key.
+`Many`, `One`, `Indirect`, `Owner`, `Required`, and `Linked`, `Through`, `NumberOf`, `Condition`, `KnownOrNot`, and the
+`Ahead` of a query that loads. An enum of `kinds!` has what the application derives for it. `NotDeleted` only names a
+scope, and `NoKind` and `NextKind` are the list of models that `kinds!` writes, so none of them has a value. Neither
+have the four types that a model written by hand names: a `ScopeEntry` holds a function, `Stamps` hold expressions,
+which have no comparison, a `KeyOrigin` can hold a `Value`, whose comparison is only loose, and the key of a row, and a
+`Moment` holds the random bytes of a key.
 
 ## Not here
 
