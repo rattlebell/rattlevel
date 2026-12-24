@@ -20,4 +20,4 @@ What changed for a user of `rattlebell__rattlevel_app` in each release, the newe
 - add a relay between processes, and say when another try makes sense (#44)
 - let a service write spans (#36)
 - write of an error of a client its status alone, whichever part of an application logs it (#43)
-- add pauses that grow between tries, run work under a lock, and let a call bring a value and a log of its own (#54)
+- add pauses that grow between tries, run work under a lock, and let a call bring a value and a log of its own (#55)
