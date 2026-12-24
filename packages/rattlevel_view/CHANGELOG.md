@@ -6,4 +6,4 @@ What changed for a user of `rattlebell__rattlevel_view` in each release, the new
 
 ### Features
 
-- add the package rattlebell__rattlevel_view (#13)
+- add the package rattlebell__rattlevel_view (#23)
