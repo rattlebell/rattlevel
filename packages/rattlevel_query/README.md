@@ -87,7 +87,7 @@ assert_eq!(raw.build(Dialect::Postgres).unwrap().text(), "votes * $1 > 10 and se
     `is_not_in`, `is_in_query`, `is_not_in_query`, `exists(query)`. Conditions join with `&`, `|`, and `!`, or as
     lists with `all` and `any`.
   - `like(Pattern)`, `contains`, `starts_with`, `ends_with`, `lower`, `upper`, `trim`, `length`, `concat`,
-    `coalesce`, `abs`, and `+`, `-`, `*`, `/`, `%`.
+    `coalesce`, `abs`, and `+`, `-`, `*`, `/`, `%`. `bytes` gives the bytes of a text, which no collation compares.
   - `date`, `year`, `month`, `day`, `weekday` of a date, `time`, `hour`, `minute`, `second` of a time, and all of
     them of an instant.
   - `json()`, then `at(key or index)` as often as needed, and `as_text`, `as_integer`, `as_number`, `as_bool`,
