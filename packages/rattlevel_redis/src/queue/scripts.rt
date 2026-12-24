@@ -6,8 +6,11 @@
 //! depends on what a job holds. Behind the start stand:
 //!
 //! - `job:<id>`, a hash: the `queue`, `name`, `payload`, `dispatched_at`, `attempts`, and `errors` of the job, the
-//!   `token` of the claim it belongs to, the `key` that its end frees, the `error` of its last attempt, and the
-//!   `failed_at` of a failed one.
+//!   `token` of the claim it belongs to, the `key` that its end frees, its `batch`, the `error` of its last attempt,
+//!   and the `failed_at` of a failed one.
+//! - `next:<id>` and `if_failed:<id>`, lists: the rest of the chain of a job, and what starts once it has failed. Each
+//!   follower is five elements: its id, name, queue, payload, and start, which is a time, or a pause with `+` in front.
+//!   So a chain goes from one job to the next by a new name, whatever its size.
 //! - `due:<queue>`, a sorted set: the ids of its jobs by the time at which they are due.
 //! - `failed`, a sorted set: the ids of the failed jobs, all with one score, so that they stand in their order.
 //! - `keys`, a hash: which job holds a key.
@@ -15,6 +18,13 @@
 //!   none.
 //! - `wake:<queue>`, a list with one element at most, by which a job that is due wakes a worker. No claim takes it,
 //!   since one judges by a time from before it ran, and so can miss a job that the element tells of.
+//! - `batch:<batch>`, a hash: the `name` of the batch, its counts `total`, `open`, and `failed`, `allows_failures`, and
+//!   `is_cancelled`.
+//! - `batch_then:<batch>`, `batch_failed:<batch>`, and `batch_end:<batch>`, lists: what follows it and has not started
+//!   yet, as behind a job.
+//! - `batch_waiting:<batch>`, a set: the ids of its jobs that nobody has and that were given a later time. A cancel
+//!   makes those due, and need not look at the others.
+//! - `batches_ended`, a sorted set: the ids of the batches that are over by the time of their end.
 //!
 //! A time is a count of microseconds since 1970. A score is exact up to 2^53 of them, in the year 2255, and a later one
 //! is rounded by less than a millisecond.
@@ -26,9 +36,13 @@
 //! **An error ends a script where it stands**, and what it wrote stays. Somebody else may have written what a script
 //! reads, so each looks at the form of a value before it computes with it, and a job enters its new place before it
 //! leaves the old one, so that it is never in none. A push writes the hash of a job last, since that alone says that
-//! the job is there: one that is sent again after such an error meets the error again, and never takes half a job for
-//! a whole one.
+//! the job is there, and the one of a batch behind all of its jobs: one that is sent again after such an error meets
+//! the error again, and never takes half a job for a whole one. A batch that was there before counts the jobs of a push
+//! at its end, so it does not have those that such an error left.
 
+mod batches;
+
+use crate::queue::scripts::batches::{BATCH, BATCHES, CANCEL, PRUNE};
 use crate::step::Step;
 
 /// What the names of all keys of a store start with. The braces are a hash tag, which puts them all into one slot of a
@@ -37,9 +51,10 @@ pub(super) const START: &str = "{queue}:";
 
 /// What each script begins with.
 ///
-/// `read` gives `false` for a field that is longer than it may be, and an empty text for one that is missing. `put`
-/// removes the id first, for a server that is full. A key that is held until its job is over is held by nobody once the
-/// job is gone, as after somebody deleted it.
+/// `read` gives `false` for a field that is longer than it may be, and an empty text for one that is missing.
+/// `score_in` gives when a queue has the job due, or `false` where it does not have it. `put` removes the id first, for
+/// a server that is full. A key that is held until its job is over is held by nobody once the job is gone, as after
+/// somebody deleted it.
 const SHARED: &[u8] = b"local start = KEYS[1] \
     local failed, keys, key_ends = start .. 'failed', start .. 'keys', start .. 'key_ends' \
     local hex = '[0-9a-f]' \
@@ -49,9 +64,13 @@ const SHARED: &[u8] = b"local start = KEYS[1] \
     local function is_job(id) \
         return id:find(id_form) ~= nil and redis.call('TYPE', job_of(id)).ok == 'hash' \
     end \
-    local function read(id, field, most) \
-        if redis.call('HSTRLEN', job_of(id), field) > (most or 1024) then return false end \
-        return redis.call('HGET', job_of(id), field) or '' \
+    local function read(hash, field, most) \
+        if redis.call('HSTRLEN', hash, field) > (most or 1024) then return false end \
+        return redis.call('HGET', hash, field) or '' \
+    end \
+    local function score_in(queue, id) \
+        local score = redis.pcall('ZSCORE', due_in(queue), id) \
+        return type(score) == 'string' and tonumber(score) \
     end \
     local function put(id, queue, due_at) \
         redis.call('ZREM', due_in(queue), id) \
@@ -64,6 +83,7 @@ const SHARED: &[u8] = b"local start = KEYS[1] \
     local function wake_if_due(queue, due_at, now) \
         if tonumber(due_at) <= tonumber(now) then wake(queue) end \
     end \
+    local function is_holder(key, id) return key and redis.call('HGET', keys, key) == id end \
     local function holder_of(key, now) \
         local ends_at, id = redis.call('ZSCORE', key_ends, key), redis.call('HGET', keys, key) \
         if ends_at and tonumber(ends_at) <= tonumber(now) then return false end \
@@ -76,67 +96,115 @@ const SHARED: &[u8] = b"local start = KEYS[1] \
         if ends_at ~= '' then redis.call('ZADD', key_ends, ends_at, key) end \
     end ";
 
-/// Its arguments are the time, and for each job those of `texts_of_job`. It tells of each whether it was written.
+/// Its arguments are those of `texts_of_push`. It gives why a batch takes no job, and then has written nothing, or
+/// tells of each job whether it was written.
 ///
 /// A job that holds its key but is not there is done, and does not come to life again. An id that stands among the
 /// failed ones without a job leaves them, or `forget` would delete the new one.
-const PUSH: &[u8] = b"local now, pushed = ARGV[1], {} \
-    for first = 2, #ARGV, 8 do \
-        local id, title, queue, payload, due_at, dispatched_at, key, key_ends_at = unpack(ARGV, first, first + 7) \
-        local holder = false \
-        if redis.call('EXISTS', job_of(id)) == 0 then \
-            holder = key ~= '' and holder_of(key, now) \
-            if not holder then \
-                redis.call('ZADD', due_in(queue), due_at, id) \
-                redis.call('ZREM', failed, id) \
-                if key ~= '' then take_key(key, id, key_ends_at) end \
-                if key ~= '' and key_ends_at == '' then redis.call('HSET', job_of(id), 'key', key) end \
-                redis.call('HSET', job_of(id), 'queue', queue, 'name', title, 'payload', payload, \
-                    'dispatched_at', dispatched_at, 'attempts', 0, 'errors', 0) \
-                wake_if_due(queue, due_at, now) \
-            end \
-        end \
-        pushed[#pushed + 1] = (not holder or holder == id) and 1 or 0 \
+const PUSH: &[u8] = b"local at = 1 \
+    local function take(count) \
+        at = at + count \
+        return unpack(ARGV, at - count, at - 1) \
     end \
-    return pushed";
+    local function append(list, count) \
+        for _ = 1, count do redis.call('RPUSH', list, take(5)) end \
+    end \
+    local now, opened, count_jobs, count_named = take(4) \
+    local pushed, added = {}, {} \
+    local ended_before = opened ~= '' and redis.call('ZSCORE', batches_ended, opened) \
+    if opened ~= '' and redis.call('EXISTS', batch_of(opened)) == 1 then \
+        for place = 1, count_jobs do pushed[place] = 1 end \
+        return {false, pushed} \
+    end \
+    for _ = 1, count_named do \
+        local batch = take(1) \
+        local tally = tally_of(batch) \
+        local refusal = not tally and 'is not there' or tally.is_cancelled and 'is cancelled' \
+            or tally.is_ended and 'has ended' \
+        if refusal then return {'the batch ' .. batch .. ' takes no more jobs: it ' .. refusal, pushed} end \
+    end \
+    for place = 1, count_jobs do \
+        local id, title, queue, payload, due_at, dispatched_at, key, key_ends_at, batch, count_next, count_failed = \
+            take(11) \
+        local is_there = redis.call('EXISTS', job_of(id)) == 1 \
+        local holder = not is_there and key ~= '' and holder_of(key, now) \
+        if is_there or holder then \
+            at = at + 5 * (count_next + count_failed) \
+        else \
+            write_job({id = id, name = title, queue = queue, payload = payload, due_at = due_at, \
+                dispatched_at = dispatched_at, key = key ~= '' and key, key_ends_at = key_ends_at, \
+                batch = batch ~= '' and batch}, now) \
+            append(next_of(id), count_next) \
+            append(if_failed_of(id), count_failed) \
+            if batch ~= '' then added[batch] = (added[batch] or 0) + 1 + count_next end \
+        end \
+        pushed[place] = (not holder or holder == id) and 1 or 0 \
+    end \
+    if opened ~= '' then \
+        local title, allows_failures, count_then, count_failed, count_end = take(5) \
+        redis.call('HSET', batch_of(opened), 'name', title, 'allows_failures', allows_failures, 'is_cancelled', 0, \
+            'total', 0, 'open', 0, 'failed', 0) \
+        if ended_before then redis.call('ZREM', batches_ended, opened) end \
+        redis.call('UNLINK', then_of(opened), failure_of(opened), end_of(opened)) \
+        append(then_of(opened), count_then) \
+        append(failure_of(opened), count_failed) \
+        append(end_of(opened), count_end) \
+        added[opened] = added[opened] or 0 \
+    end \
+    for batch, weight in pairs(added) do change_batch(batch, weight, weight, 0, now) end \
+    return {false, pushed}";
 
 /// Its arguments are those of `texts_of_order`, and behind them other queues whose wake-up its worker took. It first
 /// removes keys whose time is over, the oldest first and as many as a claim can take jobs, so that they never pile up
-/// while a worker looks. Then it gives how many ids it looked at, and the fields of each job among them in the order of
-/// `read_claimed`.
+/// while a worker looks. Then it gives how many ids its last look found, and the fields of each job that it took in the
+/// order of `read_claimed`.
 ///
 /// An id without a job goes, and so does one whose job stands in another queue. A job that stands nowhere else belongs
-/// to this queue from now on.
+/// to this queue from now on. A job of a cancelled batch leaves the store. Where a look found none but such ids, it
+/// looks again, up to so many of them, since they can stand before others, and the end of a batch starts further jobs.
 ///
 /// Where it takes as many jobs as it may, its worker has no seat left for the other queues, so it wakes another worker
 /// for them. Only a claim that took a job does so, so two workers never hand a wake-up to and fro without work.
-const CLAIM: &[u8] = b"local queue, now, limit, lease_end, token, max_payload, max_keys = unpack(ARGV, 1, 7) \
-    for _, key in ipairs(redis.call('ZRANGEBYSCORE', key_ends, '-inf', now, 'LIMIT', 0, max_keys)) do \
+const CLAIM: &[u8] = b"local queue, now, limit, lease_end, token, max_payload, most = unpack(ARGV, 1, 7) \
+    for _, key in ipairs(redis.call('ZRANGEBYSCORE', key_ends, '-inf', now, 'LIMIT', 0, most)) do \
         redis.call('HDEL', keys, key) \
         redis.call('ZREM', key_ends, key) \
     end \
     local function is_elsewhere(id) \
         local own = redis.call('HGET', job_of(id), 'queue') \
-        return own and own ~= queue and type(redis.pcall('ZSCORE', due_in(own), id)) == 'string' \
+        return own and own ~= queue and score_in(own, id) \
     end \
-    local ids = redis.call('ZRANGEBYSCORE', due_in(queue), '-inf', now, 'LIMIT', 0, limit + 1) \
-    local leaves_some = #ids > tonumber(limit) \
-    if leaves_some then table.remove(ids) end \
-    local claimed = {} \
-    for _, id in ipairs(ids) do \
-        if is_job(id) and not is_elsewhere(id) then \
-            local attempts = read(id, 'attempts') \
-            claimed[#claimed + 1] = {id, read(id, 'name'), attempts, read(id, 'errors'), read(id, 'dispatched_at'), \
-                read(id, 'payload', tonumber(max_payload))} \
-            put(id, queue, lease_end) \
-            redis.call('HSET', job_of(id), 'token', token, 'queue', queue) \
-            if attempts and attempts:find('^%d+$') then \
-                redis.call('HSET', job_of(id), 'attempts', math.min(attempts + 1, 4294967295)) \
-            end \
-        else \
-            redis.call('ZREM', due_in(queue), id) \
+    local claimed, looked, ids, leaves_some = {}, 0 \
+    local function claim(id, job) \
+        local attempts = read(job, 'attempts') \
+        claimed[#claimed + 1] = {id, read(job, 'name'), attempts, read(job, 'errors'), read(job, 'dispatched_at'), \
+            read(job, 'batch'), read(job, 'payload', tonumber(max_payload))} \
+        put(id, queue, lease_end) \
+        redis.call('HSET', job, 'token', token, 'queue', queue) \
+        if attempts and attempts:find('^%d+$') then \
+            redis.call('HSET', job, 'attempts', math.min(attempts + 1, 4294967295)) \
         end \
     end \
+    repeat \
+        ids = redis.call('ZRANGEBYSCORE', due_in(queue), '-inf', now, 'LIMIT', 0, limit + 1) \
+        leaves_some = #ids > tonumber(limit) \
+        if leaves_some then table.remove(ids) end \
+        looked = looked + #ids \
+        for _, id in ipairs(ids) do \
+            if is_job(id) and not is_elsewhere(id) then \
+                local batch = redis.call('HGET', job_of(id), 'batch') \
+                local tally = batch and tally_of(batch) \
+                if tally and tally.is_cancelled then \
+                    drop_job(id, queue, batch, now) \
+                else \
+                    if tally then redis.call('SREM', waiting_of(batch), id) end \
+                    claim(id, job_of(id)) \
+                end \
+            else \
+                redis.call('ZREM', due_in(queue), id) \
+            end \
+        end \
+    until #ids == 0 or #claimed > 0 or looked >= tonumber(most) \
     if leaves_some then wake(queue) end \
     if #claimed == tonumber(limit) then \
         for place = 8, #ARGV do wake(ARGV[place]) end \
@@ -150,29 +218,60 @@ const EXTEND: &[u8] = b"local id, token, lease_end = unpack(ARGV) \
     put(id, queue, lease_end) \
     return 1";
 
-/// Ends the claim while the job belongs to the token, by the arguments of `texts_of_end`.
+/// Ends the claim while the job belongs to the token, by the arguments of `texts_of_end`. It gives what `EndedJob`
+/// reads, or nothing where the job belongs to another one.
+///
+/// The next job of a chain is written before the one that is done leaves, and takes the lists of that one by a new
+/// name. Where its id is there already, its weight leaves the batch.
 const FINISH: &[u8] = b"local id, token, now, how, due_at, attempts, errors, reason = unpack(ARGV) \
-    local job = job_of(id) \
-    local owner, queue, key = unpack(redis.call('HMGET', job, 'token', 'queue', 'key')) \
-    if owner ~= token or not queue then return 0 end \
-    local frees_key = how ~= 'later' and key and redis.call('HGET', keys, key) == id \
-    if how == 'done' then \
-        redis.call('ZREM', due_in(queue), id) \
-        redis.call('UNLINK', job) \
-    else \
-        redis.call('HDEL', job, 'token') \
-        if how == 'later' then \
-            put(id, queue, due_at) \
-            wake_if_due(queue, due_at, now) \
-        else \
-            redis.call('ZADD', failed, 0, id) \
-            redis.call('ZREM', due_in(queue), id) \
-            redis.call('HSET', job, 'failed_at', now) \
-        end \
-        redis.call('HSET', job, 'attempts', attempts, 'errors', errors, 'error', reason) \
+    local job, told = job_of(id), {'as told', ''} \
+    local owner, queue, key, batch = unpack(redis.call('HMGET', job, 'token', 'queue', 'key', 'batch')) \
+    if owner ~= token or not queue then return false end \
+    local tally = batch and tally_of(batch) \
+    if not tally then batch = nil end \
+    local is_cancelled, frees_key = tally and tally.is_cancelled, how ~= 'later' and is_holder(key, id) \
+    redis.call('HDEL', job, 'token') \
+    if how == 'later' and is_cancelled then \
+        drop_job(id, queue, batch, now) \
+        return {'dropped', ''} \
     end \
-    if frees_key then redis.call('HDEL', keys, key) end \
-    return 1";
+    if how == 'later' then \
+        put(id, queue, due_at) \
+        redis.call('HSET', job, 'attempts', attempts, 'errors', errors, 'error', reason) \
+        if batch then wait_in(batch, id, due_at, now) end \
+        wake_if_due(queue, due_at, now) \
+        return told \
+    end \
+    local weight, followers = weight_of(id), how == 'done' and followers_of(next_of(id), 4) \
+    if how == 'done' and not followers then \
+        how, reason = 'failed', 'it is done, but what follows it cannot be read: it is no list of jobs' \
+        attempts, errors = redis.call('HGET', job, 'attempts') or 0, redis.call('HGET', job, 'errors') or 0 \
+        told = {'failed', reason} \
+    end \
+    if how == 'done' then \
+        local first, left_out = followers[1], 0 \
+        if first and start_job(first, is_cancelled and now or due_time_of(first, now), batch, now) then \
+            redis.call('LPOP', next_of(id), 5) \
+            for _, name_of in ipairs({next_of, if_failed_of}) do \
+                local list = name_of(id) \
+                if redis.call('EXISTS', list) == 1 then redis.call('RENAME', list, name_of(first.id)) end \
+            end \
+        elseif first then \
+            left_out = weight - 1 \
+        end \
+        redis.call('ZREM', due_in(queue), id) \
+        redis.call('UNLINK', job, next_of(id), if_failed_of(id)) \
+        if frees_key then redis.call('HDEL', keys, key) end \
+        if batch then change_batch(batch, -left_out, -1 - left_out, 0, now) end \
+    else \
+        redis.call('ZADD', failed, 0, id) \
+        redis.call('ZREM', due_in(queue), id) \
+        redis.call('HSET', job, 'failed_at', now, 'attempts', attempts, 'errors', errors, 'error', reason) \
+        if frees_key then redis.call('HDEL', keys, key) end \
+        start_all(if_failed_of(id), now) \
+        if batch then change_batch(batch, 0, -weight, weight, now) end \
+    end \
+    return told";
 
 /// Gives the last id it looked at where more can stand behind it, and the fields of each job in the order of
 /// `read_failed`, only the start of a long error among them.
@@ -185,29 +284,36 @@ const FAILED: &[u8] = b"local below, limit = unpack(ARGV) \
     if #ids == tonumber(limit) then last = ids[#ids]:sub(1, 64) end \
     for _, id in ipairs(ids) do \
         if is_job(id) then \
-            local reason = redis.call('HGET', job_of(id), 'error') or '' \
-            page[#page + 1] = {id, read(id, 'name'), read(id, 'attempts'), read(id, 'errors'), \
-                read(id, 'dispatched_at'), read(id, 'queue'), read(id, 'failed_at'), reason:sub(1, 8192)} \
+            local job = job_of(id) \
+            local reason = redis.call('HGET', job, 'error') or '' \
+            page[#page + 1] = {id, read(job, 'name'), read(job, 'attempts'), read(job, 'errors'), \
+                read(job, 'dispatched_at'), read(job, 'queue'), read(job, 'failed_at'), reason:sub(1, 8192)} \
         elseif id:find(id_form) then \
             page[#page + 1] = {id, false, false, false, false, false, false, false} \
         end \
     end \
     return {last, page}";
 
-/// Its arguments are the time and the ids. It gives how many are due again.
+/// Its arguments are the time and the ids. It gives how many are due again. One whose batch is cancelled or gone leaves
+/// that.
 const RETRY: &[u8] = b"local now, count = ARGV[1], 0 \
     for place = 2, #ARGV do \
         local id = ARGV[place] \
         if redis.call('ZSCORE', failed, id) and is_job(id) then \
             local job = job_of(id) \
-            local queue, key = unpack(redis.call('HMGET', job, 'queue', 'key')) \
-            local holder = key and holder_of(key, now) \
+            local queue, key, batch = unpack(redis.call('HMGET', job, 'queue', 'key', 'batch')) \
+            local holder, tally = key and holder_of(key, now), batch and tally_of(batch) \
             if queue and (not holder or holder == id) then \
                 put(id, queue, now) \
                 redis.call('ZREM', failed, id) \
                 if key then take_key(key, id, '') end \
                 redis.call('HDEL', job, 'error', 'failed_at') \
                 redis.call('HSET', job, 'attempts', 0, 'errors', 0, 'dispatched_at', now) \
+                if tally and not tally.is_cancelled then \
+                    change_batch(batch, 0, weight_of(id), -weight_of(id), now) \
+                elseif batch then \
+                    redis.call('HDEL', job, 'batch') \
+                end \
                 wake(queue) \
                 count = count + 1 \
             end \
@@ -219,7 +325,7 @@ const RETRY: &[u8] = b"local now, count = ARGV[1], 0 \
 const FORGET: &[u8] = b"local count = 0 \
     for _, id in ipairs(ARGV) do \
         if redis.call('ZREM', failed, id) == 1 then \
-            redis.call('UNLINK', job_of(id)) \
+            redis.call('UNLINK', job_of(id), next_of(id), if_failed_of(id)) \
             count = count + 1 \
         end \
     end \
@@ -235,18 +341,24 @@ pub(super) struct Scripts {
     pub failed: Step,
     pub retry: Step,
     pub forget: Step,
+    pub batch: Step,
+    pub cancel: Step,
+    pub prune: Step,
 }
 
 impl Scripts {
     pub fn new() -> Scripts {
         Scripts {
-            push: Step::new("EVALSHA push", &[SHARED, PUSH]).repeatable(),
-            claim: Step::new("EVALSHA claim", &[SHARED, CLAIM]),
+            push: Step::new("EVALSHA push", &[SHARED, BATCHES, PUSH]).repeatable(),
+            claim: Step::new("EVALSHA claim", &[SHARED, BATCHES, CLAIM]),
             extend: Step::new("EVALSHA extend", &[SHARED, EXTEND]).repeatable(),
-            finish: Step::new("EVALSHA finish", &[SHARED, FINISH]),
+            finish: Step::new("EVALSHA finish", &[SHARED, BATCHES, FINISH]),
             failed: Step::new("EVALSHA failed", &[SHARED, FAILED]).repeatable(),
-            retry: Step::new("EVALSHA retry", &[SHARED, RETRY]),
-            forget: Step::new("EVALSHA forget", &[SHARED, FORGET]),
+            retry: Step::new("EVALSHA retry", &[SHARED, BATCHES, RETRY]),
+            forget: Step::new("EVALSHA forget", &[SHARED, BATCHES, FORGET]),
+            batch: Step::new("EVALSHA batch", &[SHARED, BATCHES, BATCH]).repeatable(),
+            cancel: Step::new("EVALSHA cancel", &[SHARED, BATCHES, CANCEL]),
+            prune: Step::new("EVALSHA prune", &[SHARED, BATCHES, PRUNE]),
         }
     }
 }

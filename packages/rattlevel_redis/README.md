@@ -255,8 +255,9 @@ async fn open_queue(redis: LastingRedis) -> Result<Queue> {
 ```
 
 - **A job is in the store or it is not.** Each dispatch, each claim, and each end is one step of the server, so nothing
-  that dies in between leaves half of it. What the server itself loses, "The stores whose keys have to last" says: its
-  jobs go with it.
+  that dies in between leaves half of it. The end of a job starts the next one of its chain and counts in its batch
+  within that step. What the server itself loses, "The stores whose keys have to last" says: its jobs, their chains, and
+  the counts of their batches go with it.
 - **A job that has to stand or fall with a transaction of the database needs the `DatabaseQueue`**, since Redis takes no
   part in that transaction. Over a `RedisQueue`, `queue.with(&database)` sends the job after the commit, and a process
   that ends in between loses it.
@@ -271,15 +272,22 @@ async fn open_queue(redis: LastingRedis) -> Result<Queue> {
   dispatch wakes it.
 - Whether a job is due is judged by the clock of the worker, and a dispatch for now says so by the clock of its own
   process. So the machines keep their clocks in step. Behind a clock that is late, a job waits for the next look.
-- A server that is full refuses each dispatch, and the workers still run and end what is there.
-- One `dispatch_all` takes 64 MiB and 1,000,000 values at most, which are some 120,000 small jobs, and one job has
-  32 MiB at most, also where `QueueSettings::max_payload` allows more. A larger one is an `Err` that says so, and none
-  of its jobs is there.
+- A server that is full refuses each dispatch, and the workers still run and end what is there, and start what follows.
+- One dispatch takes 64 MiB and 1,000,000 values at most, which are some 90,000 small jobs, or 200,000 that follow
+  another one, and one job has 32 MiB at most, also where `QueueSettings::max_payload` allows more. A larger one is an
+  `Err` that says so, and none of its jobs is there.
+- **A large step holds up the others**, since the server runs one at a time. A dispatch takes it some 40 microseconds
+  for each job, and `cancel_batch` some 20 for each one that waits for a later time. So dispatch 100,000 jobs in
+  portions of some thousand, and those of a batch by `add_to_batch`. A chain takes the same time for each of its jobs,
+  however long it is.
 - All queues of one connection of `rattlevel_queue` stand behind the prefix. A second one, by
   `QueueSettings::connection`, needs a prefix or a database of its own.
-- `{queue}:job:<id>` holds a job with its payload, `{queue}:due:<queue>` the ids of a queue by the time they are due,
-  and `{queue}:failed` those of the failed ones. `{queue}:keys` and `{queue}:key_ends` hold the unique keys, as digests,
-  and `{queue}:wake:<queue>` wakes a worker. So the server is as private as the jobs are.
+- `{queue}:job:<id>` holds a job with its payload, `{queue}:next:<id>` and `{queue}:if_failed:<id>` the jobs that follow
+  it with theirs, `{queue}:due:<queue>` the ids of a queue by the time they are due, and `{queue}:failed` those of the
+  failed ones. `{queue}:keys` and `{queue}:key_ends` hold the unique keys, as digests, and `{queue}:wake:<queue>` wakes
+  a worker. `{queue}:batch:<id>` holds the name and the counts of a batch, the names that begin with `{queue}:batch_`
+  what follows it and which of its jobs wait for a later time, and `{queue}:batches_ended` when each one ended. So the
+  server is as private as the jobs are.
 
 ## The relay
 
@@ -401,6 +409,7 @@ Each command writes a span to `Application::on_span`, where there is one:
   | the locks              | `SET`, `EVALSHA extend`, `EVALSHA unlock`                                                |
   | the sessions           | `HGETALL`, `EVALSHA save`, `EVALSHA remove`, `EVALSHA list`, `EVALSHA remove_ended`      |
   | the queue, by a caller | `EVALSHA push`, `EVALSHA failed`, `EVALSHA retry`, `EVALSHA forget`                      |
+  | the batches of a queue | `EVALSHA batch`, `EVALSHA cancel`, `EVALSHA prune`                                       |
   | the queue, by a worker | `EVALSHA claim`, `EVALSHA extend`, `EVALSHA finish`, and `BLPOP` for as long as it waits |
   | the relay              | `CLIENT INFO`, `SUBSCRIBE`, `PUBLISH`                                                    |
 - Its target is `redis` and its kind that of a client. `db.system.name` is `redis`, also for Valkey, and
