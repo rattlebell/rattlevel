@@ -192,6 +192,30 @@ let mailer = config.mail.mailers(&client, &log, templates).with("smtp", Smtp::ne
 - The credentials of a role are kept and renewed before they end. Of a machine only version 2 of the metadata service is
   asked.
 
+## Ways to send
+
+Each of the three composes and checks the mail at the call, so what does not hold is the error of the request:
+
+```rust
+mailer.send(&Welcome { guest }).await?;
+mailer.send_in_background(&background, &Welcome { guest }).await?;
+queue.dispatch(mailer.job(&Welcome { guest })?).await?;
+```
+
+|                                     | `send`                  | `send_in_background` | `job`, through a queue                  |
+| ----------------------------------- | ----------------------- | -------------------- | --------------------------------------- |
+| The request waits for               | the provider            | nothing              | the store of the queue                  |
+| Where the provider is down          | an error of the request | a line in the log    | another attempt                         |
+| Where the process dies              | the mail may be lost    | the mail may be lost | another attempt                         |
+| Where a transaction is rolled back  | the mail is out         | the mail is out      | no mail, by `queue.with(&database)`     |
+| Until it is sent, the mail stands   | in memory               | in memory            | **in the store, for all who read that** |
+
+- **A mail that has to arrive goes through a queue**, and so does one that belongs to a transaction.
+- **A mail with a secret does not**, such as one with a link that resets a password: "What stands in the store" says why
+  and what to do in its place.
+- `send_in_background` hands the send to the `Background` of `rattlevel_app`, which logs its error and which the stop of
+  the application waits for. Nothing tries that mail again.
+
 ## Errors and another try
 
 `send` waits for the answer of the provider. Its error becomes a 500 by `?`, with a detail for the log that names the
@@ -207,34 +231,106 @@ if let Err(error) = mailer.deliver(&email).await {
 ```
 
 - **Another try is another `deliver` of the same `Email`.** A second `send` is another mail with another id, unless the
-  message names its own by `id`.
-- `resend` takes the id of the mail as its idempotency key, so for 24 hours a second try sends no second mail. SES has
-  no such key: after an `Unanswered` the mail may come twice.
-- **`send_in_background` answers a request before the provider did.** It checks the mail first, so what does not hold is
-  still the error of the request. Then it hands the send to the `Background` of `rattlevel_app`, which logs its error
-  and which the stop of the application waits for. Nothing tries that mail again, and a crash loses it: one that has to
-  arrive belongs into a queue.
-
-  ```rust
-  mailer.send_in_background(&background, &Welcome { guest }).await?;
-  ```
-
+  message names its own by `id`. Whether a provider that has the mail already sends it once more says the table under
+  "A queue", whose worker makes these tries by itself.
+- `deliver` gives the bare `SendError`, of which a `?` keeps the text alone. `error.retry().into_error(detail, error)`
+  makes the error that `send` gives, with both in its extensions.
 - `Receipt::id` is the id the provider gave the mail. Both providers write a `Message-ID` of their own.
 - **No key, no address, and no body stands in an error or a `Debug`.** The message of a provider is left out, since it
   can name an address: its status and its code stand there.
 
 ## A queue
 
-An `Email` is a value that serializes with its attachments, and reading it back checks it again. So a job carries it:
-the request composes, the job delivers, and `SendError::retry` says whether the job runs again. A job that composes
-itself names the `id` of the message, such as `order-shipped-4711`, so that it stays one mail when the job runs twice.
-
-`deliver` gives the bare `SendError`, of which a `?` keeps the text alone. So a job makes its error by `into_error`, as
-`send` does, and the worker of the queue finds the `Retry` in its extensions:
+A mail goes through the queue of [`rattlevel_queue`](../rattlevel_queue/README.md) as the job `SendMail`. The package
+brings its handler, which the application adds to its jobs once. It takes the service `Mailer`, and the start tells
+where there is none:
 
 ```rust
-mailer.deliver(&email).await.map_err(|error| error.retry().into_error(&error.to_string(), error))?;
+Jobs::new().on(send_invoice).join(rattlevel_mail::jobs())
 ```
+
+`Mailer::job` composes the mail and gives its job, which a queue takes as any other, with all that a `Dispatch` says:
+
+```rust
+queue.dispatch(mailer.job(&Welcome { guest })?).await?;
+
+let reminder = Dispatch::of(mailer.job(&Reminder { guest })?).on_queue(Emails).after(Duration::from_secs(3600));
+queue.with(&database).dispatch(reminder.unique(format!("reminder-{}", guest.id))).await?;
+```
+
+- **All mails share their unique keys**, since a key counts for the name of a job and each mail is a
+  `rattlevel-mail.send`. So a key names the kind of the mail too, as `reminder-` does here.
+- **The mail is that of the call**, with its text and its date. One that goes out in a week may tell what no longer
+  holds. For such a one the application writes a job that holds an id, and composes and sends in its handler. It names
+  the `id` of the message, such as `reminder-4711`, so that each attempt is the same mail.
+- **An error decides about the next attempt.** A mail that the provider refuses for good, such as one to an address that
+  it does not take, is a failed job at once. Where the provider is down, the mail comes again after the pause that the
+  provider named, or else after ten seconds, doubling up to an hour. It fails after 12 attempts, which are three and a
+  half hours without a named pause. An attempt may take ten minutes.
+- **A mail of the default mailer goes by the default one of the worker**, so a change of `MAIL_MAILER` holds for the
+  mails that wait too. A mail of `mailer.via("ses")?.job(..)` goes by `ses`: keep that one defined until its mails are
+  gone, since a mail whose mailer nothing defines is a failed job.
+- Nobody gets the `Receipt` of a queued mail.
+
+**A job of the application holds a `SendMail`** where the handler of the package does not fit: for other attempts,
+another deadline, or the mailer of a second `Mailers`, which the service `Mailer` does not know:
+
+```rust
+#[derive(Serialize, Deserialize)]
+struct SendNews {
+    mail: SendMail,
+}
+
+impl Job for SendNews {
+    const NAME: &'static str = "send-news";
+
+    fn options() -> JobOptions {
+        JobOptions::new().queue(News).attempts(3).deadline(Duration::from_secs(300))
+    }
+}
+
+async fn send_news(job: SendNews, news: NewsMailer) -> Result<()> {
+    job.mail.send(&news.0).await?;
+    Ok(())
+}
+
+queue.dispatch(SendNews { mail: news.0.job(&Issue { number })? }).await?;
+```
+
+### The same mail twice
+
+A job runs at least once: where a worker dies behind the answer of the provider, or the answer is lost, the mail is sent
+again. Each attempt sends it under the same id, which `resend` gives the provider as its idempotency key:
+
+| Transport       | A second attempt at a mail that the provider has already                                  |
+| --------------- | ----------------------------------------------------------------------------------------- |
+| `resend`        | sends nothing, for 24 hours after the first one                                           |
+| `ses`           | sends the mail again, since SES has no such key                                           |
+| `failover`      | sends it again where another mailer takes it, which knows nothing of the key of the first |
+| one of your own | sends nothing where it gives `Email::id` to a provider that has such a key                |
+
+An attempt can come later than these 24 hours: after a pause of up to a day that a provider named, behind a worker that
+was down, or by `queue:retry`. So can a mail come twice whose first attempt went by a mailer that is no longer the
+default one.
+
+### What stands in the store
+
+**A queued mail stands in the store as readable JSON**, with its recipients, its text, and its attachments, and whoever
+reads the store or a backup of it reads the mail. Nothing encrypts it.
+
+- **A mail with a secret does not go through the queue**, such as one with a link that resets a password. Send it by
+  `send`, or dispatch a job of the application that holds the id of the guest, and draw the secret and compose the mail
+  in its handler. That one names no `id` then, since each attempt is another mail.
+- **It is gone once the mail is sent. A failed job keeps the whole mail** until somebody forgets it: `queue:failed`
+  shows its id and its error, `queue:retry` sends it again, and `queue:forget --before 2026-12-23` deletes the old
+  ones. None goes by itself, so run that command now and then.
+- No error, no line of the log, and no `Debug` shows any of it but the type of the `Mailable`. What somebody else wrote
+  into the store is checked as a mail that is composed, and one that does not hold is a failed job.
+- **A mail is as large as the queue lets a job be**, which is a mebibyte unless `QueueSettings::max_payload` says
+  another limit. Base64 makes a third more of each file, so some 750 KB of attachments fit, far less than the 25 MiB
+  that a mail may have. A larger one is an `Err` of the dispatch, at the call. Raise the limit as far as the store
+  reads, which `rattlevel_postgres` does up to 16 MiB, or have a job of the application hold the name of the file and
+  read it in its handler.
 
 ## A transport of your own
 
@@ -256,7 +352,8 @@ impl Transport for Smtp {
 - `to_bytes` writes RFC 5322 with MIME, and no `Bcc`: whom a hidden copy goes to stands in the envelope alone. The dots
   at the start of a line are for the transport to double.
 - What it alone reads is a `TransportOption`, which a message takes by `with` and the transport reads by
-  `Email::option`. It serializes with the mail, so its `NAME` stays the same.
+  `Email::option`. It serializes with the mail, so its `NAME` stays the same. That one has up to 64 letters, digits,
+  `.`, `_`, and `-`.
 - It has a deadline of its own, logs nothing, and tells by its `SendError` whether another try makes sense.
 
 ## A test without a provider
@@ -273,6 +370,17 @@ assert_eq!(sent.with_text("Look around").count(), 1);
 
 `refuse` lets every later send fail with an error of your choice.
 
+A queued mail stands in the `MemoryQueue` of the test, which `SentEmails::queued` asks the same questions. A worker
+sends it to the outbox by `run_until_empty`, and over an `AtOnceQueue` each dispatch does so by itself:
+
+```rust
+let queued = SentEmails::queued(store.dispatched::<SendMail>());
+assert_eq!(queued.of::<Welcome>().to("ada@example.com").count(), 1);
+
+assert_eq!(worker.run_until_empty().await?.done(), 1);
+assert_eq!(outbox.sent().of::<Welcome>().count(), 1);
+```
+
 ## What an application has to know
 
 - **A panic ends the process**, with every request in it. A `Mailable` runs within the request that sends it, and so does
@@ -283,8 +391,8 @@ assert_eq!(sent.with_text("Look around").count(), 1);
   other transport can send, so a failover to another provider does not help it.
 - `Attachment::read` takes a path the application chose. One that a request brought leads to any file of the machine.
 - What an upload holds nobody compared with its name.
-- The `Debug` of an `Address`, an `Attachment`, a `Message`, and an `Email` shows nothing personal, so a test compares
-  values and prints none. `AwsCredentials`, `ContainerEndpoint`, and `MailConfig` hold secrets, so they have no
+- The `Debug` of an `Address`, an `Attachment`, a `Message`, an `Email`, and a `SendMail` shows nothing personal, so a
+  test compares values and prints none. `AwsCredentials`, `ContainerEndpoint`, and `MailConfig` hold secrets, so they have no
   comparison, and the first two have no `Debug` either. The types that hold a client, a log, a transport, or parsed
   templates, such as `Mailer`, `Outbox`, and `MailTemplates`, are no values, so they have neither.
 
@@ -294,7 +402,7 @@ assert_eq!(sent.with_text("Look around").count(), 1);
 - No attachment from an address on the network, since a URL that came with a request would reach what lies within.
 - No address beyond ASCII and no conversion to `xn--`, since no published package holds it.
 - No DKIM signature: both providers sign.
-- No mail at a later time, and no queue: the queue of the framework carries an `Email` once it is there.
+- No encryption of a queued mail, whose text the store shows.
 
 ## License
 
