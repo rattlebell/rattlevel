@@ -155,9 +155,9 @@ leaves a crate undecided, and so fails, at forms that `bell build` takes. `rattl
   and hold it by a test.
 - **A library that names a socket future of `beasync`**, the one of `TcpStream::read`, `write`, and what calls them, and
   of `TcpListener::accept`. The log says "the MIR of" the crate "fails its type check". A program that names the same
-  future is accepted. So a package that needs sockets is generic over the traits `Listener` and `Socket` of
-  `http_async`, and a macro writes the types into the program. The cause is a public `async fn` that hands a closure of
-  its own to a private generic `async fn`, so no public `async fn` of a package here does that.
+  future is accepted. So a package that needs sockets is generic over the traits `Listener`, `Connector`, and `Socket`
+  of `net_async`, and a macro writes the types into the program. The cause is a public `async fn` that hands a closure
+  of its own to a private generic `async fn`, so no public `async fn` of a package here does that.
 - **An `async fn` in an impl whose parameter has an `Fn` bound**, such as a trait of handlers implemented for every
   function: "proofs don't support this bound on a function that is `async` yet". Write a plain `fn` that gives a
   `Pin<Box<dyn Future<Output = _> + Send>>` and boxes an `async` block.
