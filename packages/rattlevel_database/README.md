@@ -136,7 +136,8 @@ transaction.commit().await?;
   outer one refuses every call by `InnerTransactionOpen`, since what ran there would come and go with the inner one. A
   savepoint has no isolation level and is never only read, so options within a transaction are `NestedOptions`.
 - `retry_transaction` calls the closure anew after a deadlock and a serialization failure, up to so many attempts, with
-  a pause that doubles from 10 ms. Any other error ends it. What the closure does beside the database happens again.
+  a pause that doubles from 10 ms. Any other error ends it. What the closure does beside the database happens again. On
+  a held connection that ended with an attempt there is no other, and the error is that of the attempt.
 - **`after_commit(future)`** runs the future once the outermost transaction is committed, and drops it where that one,
   or the savepoint it was given in, rolls back. For a job, an event, or a mail that must not tell of what is taken back.
   It runs once the connection is on its way to the pool, and at once outside of a transaction. Of several each runs
@@ -148,7 +149,9 @@ transaction.commit().await?;
 - **A call that is cut in a transaction ends it**, by a deadline too, since nobody knows what became of it. Each further
   call is `Ended`, and nothing is kept.
 - MySQL and MariaDB end a transaction by themselves at each change of the schema and at a deadlock. The transaction is
-  over then, and a further statement in it is `Ended`, in place of one that would run alone.
+  over then, and a further statement in it is `Ended`, in place of one that would run alone. Where the driver cannot say
+  whether they did, a statement that went well is `TransactionUnclear`, and the transaction has ended with it. One that
+  failed gives its own error.
 
 ## Lists of pages
 
@@ -813,9 +816,7 @@ wrong. Their docs say what each method owes. What they rest on:
 - **A driver begins and ends no transaction by itself.** This package writes each step as a `Statement`, `begin` as
   `savepoint`, and the driver runs it as any other. It answers one question alone, `is_transaction_gone`: whether the
   server ended the transaction that began last by itself, at whichever statement since. Each driver has to answer it,
-  since a wrong `false` lets the statements behind such an end stand for good. It is asked behind each call in a
-  transaction and nowhere else, within the deadline of the caller. A driver that knows answers at once, and one that
-  does not asks its server. An error or no answer in time ends the transaction, since nobody knows what is open.
+  since a wrong `false` lets the statements behind such an end stand for good.
 - **`TransactionEffect::of` reads what the text of a statement does to a transaction**, for a driver whose client does
   not say whether one is open, which its `reset` may have to know. `FakeDriver` follows its transactions by the same, so
   a test meets the state that a server is in.
@@ -827,9 +828,7 @@ wrong. Their docs say what each method owes. What they rest on:
 - **A driver has no deadline and no pool.** This package holds the deadline of a call, drops its future, and has
   `canceller` cancel what still runs. `reset` has to be right after that, and after a cut at any place.
 - **A stream that is dropped leaves the rest of its answer** to the call behind it: `reset` on the way to a pool, and
-  `check` in a held session, whose transaction goes on. Both take that rest first, however it ended, and have 100 ms
-  for it before `canceller` ends it and they run again. An error in the rest reaches nobody, so where it ended the
-  transaction, `is_transaction_gone` says so behind the `check`.
+  `check` in a held session, whose transaction goes on.
 - **A `DriverError` has no way in for the words of a server**, which repeat values: its `detail` is a `&'static str`.
   The server gives its code, the name of a constraint, and the position in the text. By the name of the constraint an
   application answers an insert that lost as the rule `unique` does, so give it wherever the server has it.
@@ -851,10 +850,13 @@ lock of a migrator waits by it, and its `reset` detaches what was attached.
 
 - **A connection comes back as new or not at all.** After each use it is reset, in a task of its own and not in the time
   of the request: nobody can tell from a statement whether it left something in the session, such as a setting that
-  holds a tenant. A call that was cut and a stream that was left get 100 ms to end, then a cancel. What takes more than
-  5 seconds is closed.
-- **A held session goes on behind a stream that was left**, and its next call waits until the rest of the answer has
-  ended, by the same cancel and within the same 5 seconds. Beyond them the session has ended.
+  holds a tenant. A call that was cut and a stream that did not come to its end get 100 ms to end, then a cancel. What
+  takes more than 5 seconds is closed.
+- **A held session goes on behind a stream that did not come to its end**, whether its reader left between two portions,
+  its reader left while the server worked on one, or a portion failed. Its next call waits until the rest of the answer
+  has ended, by the same cancel and within the same 5 seconds. Beyond them the session has ended, and so it has behind a
+  portion that outlasted its deadline. On PostgreSQL a cancel and a portion that failed at the server fail the
+  transaction, as each statement that fails does, so all that is left to it is its rollback.
 - An idle connection is checked before it is lent once it lay idle for more than a second.
 - **A stream and a `raw` connection have a held connection for themselves.** Every other call on it is
   `ConnectionBusy` at once, in place of a wait for each other without end.
