@@ -2,47 +2,159 @@
 
 //! The store of a cache in Redis.
 
+use std::sync::Arc;
+use std::time::Duration;
+
 use rattlebell__rattlevel_app::{CacheStore, Held, KeyPrefix, StoreFuture, StoreKey, TimeToLive};
+use rattlebell__redis_async::commands::{scan, script, set_with, unlink, Expiry, ScanOptions, SetOptions};
+use rattlebell__redis_async::{FromReply, Reply, ReplyError, Request, Script};
 
 use crate::redis::Redis;
 
+/// Gives the text and the time it has left, or nothing where there is no key or it has no end.
+const READ: &[u8] = b"local left = redis.call('PTTL', KEYS[1]) \
+    if left < 0 then return false end \
+    return {redis.call('GET', KEYS[1]), left}";
+
+/// Adds to the number, or starts anew where there is no key or it has no end. The sum is given as the text that the key
+/// holds, since a number of a script loses digits above 2^53.
+const COUNT: &[u8] = b"local left = redis.call('PTTL', KEYS[1]) \
+    if left < 0 then \
+    redis.call('SET', KEYS[1], ARGV[1], 'PX', ARGV[2]) \
+    return {ARGV[1], tonumber(ARGV[2])} \
+    end \
+    redis.call('INCRBY', KEYS[1], ARGV[1]) \
+    return {redis.call('GET', KEYS[1]), left}";
+
+/// About how many keys the server looks at for one page of a `clear`.
+const SCAN_COUNT: u64 = 1000;
+
 /// The store of a cache in Redis, which all processes of an application share. A clone is the same store.
+///
+/// ```
+/// async fn open_cache(redis: Redis, background: Background) -> Result<Cache> {
+///     Ok(Cache::new(RedisStore::new(redis), background))
+/// }
+/// ```
+///
+/// Two stores behind one prefix in one database are one store. So applications that share a database need a prefix
+/// each, none of which is the start of another one.
+///
+/// Each entry has an end. A key without one is none of the store: `read` finds nothing there, and a counter starts anew
+/// over it. `clear` looks at every key of the database, a page at a time, so its time grows with all that the database
+/// holds, while others go on between two pages.
+///
+/// A server that throws out keys once it is full can take any entry. A counter then starts a new window, so a store
+/// that guards something belongs on a server whose `maxmemory-policy` is `noeviction`.
 #[derive(Clone)]
 pub struct RedisStore {
     redis: Redis,
+    scripts: Arc<Scripts>,
+}
+
+/// The scripts with their digests, which are made once.
+struct Scripts {
+    read: Script,
+    count: Script,
 }
 
 impl RedisStore {
     /// A store behind the prefix of the connection.
     #[unconfined]
     pub fn new(redis: Redis) -> RedisStore {
-        RedisStore { redis }
+        RedisStore { redis, scripts: Arc::new(Scripts { read: script(READ), count: script(COUNT) }) }
     }
 }
 
 impl CacheStore for RedisStore {
     #[unconfined]
     fn read<'a>(&'a self, key: &'a StoreKey) -> StoreFuture<'a, Option<Held<String>>> {
-        Box::pin(async move { todo!() })
+        Box::pin(async move {
+            let key = self.redis.key(key.as_str());
+            let request = Request::<Option<Timed<String>>>::of_script(&self.scripts.read, &[&key], &[]).repeatable();
+            Ok(self.redis.ask("EVALSHA read", request).await?.map(Timed::into_held))
+        })
     }
 
     #[unconfined]
     fn write<'a>(&'a self, key: &'a StoreKey, text: &'a str, life: TimeToLive) -> StoreFuture<'a, ()> {
-        Box::pin(async move { todo!() })
+        Box::pin(async move {
+            let key = self.redis.key(key.as_str());
+            let options = SetOptions::default().expire(Expiry::Milliseconds(life.as_millis()));
+            // It never goes out twice: the second one could take the place of a later value.
+            self.redis.ask("SET", set_with(&key, text.as_bytes(), &options)).await?;
+            Ok(())
+        })
     }
 
     #[unconfined]
     fn remove<'a>(&'a self, key: &'a StoreKey) -> StoreFuture<'a, bool> {
-        Box::pin(async move { todo!() })
+        Box::pin(async move {
+            let key = self.redis.key(key.as_str());
+            Ok(self.redis.ask("UNLINK", unlink(&[&key])).await? > 0)
+        })
     }
 
     #[unconfined]
     fn clear<'a>(&'a self, prefix: &'a KeyPrefix) -> StoreFuture<'a, ()> {
-        Box::pin(async move { todo!() })
+        Box::pin(async move {
+            let prefix = self.redis.key(prefix.as_str());
+            let options = ScanOptions::default().matching(&pattern_around(&prefix)).with_count(SCAN_COUNT);
+            let mut cursor = 0;
+            loop {
+                let page = self.redis.ask("SCAN", scan(cursor, &options).repeatable()).await?;
+                let keys: Vec<&[u8]> =
+                    page.items.iter().map(Vec::as_slice).filter(|key| key.starts_with(&prefix)).collect();
+                if !keys.is_empty() {
+                    self.redis.ask("UNLINK", unlink(&keys)).await?;
+                }
+                cursor = page.cursor;
+                if cursor == 0 {
+                    return Ok(());
+                }
+            }
+        })
     }
 
     #[unconfined]
     fn count<'a>(&'a self, key: &'a StoreKey, by: i64, life: TimeToLive) -> StoreFuture<'a, Held<i64>> {
-        Box::pin(async move { todo!() })
+        Box::pin(async move {
+            let key = self.redis.key(key.as_str());
+            let (by, life) = (by.to_string(), life.as_millis().to_string());
+            let arguments = [by.as_bytes(), life.as_bytes()];
+            let request = Request::<Timed<i64>>::of_script(&self.scripts.count, &[&key], &arguments);
+            Ok(self.redis.ask("EVALSHA count", request).await?.into_held())
+        })
+    }
+}
+
+/// A pattern of Redis that takes every key with the prefix, and more where the prefix holds a sign of a pattern: it
+/// ends before the first one, so nothing has to be escaped.
+fn pattern_around(prefix: &[u8]) -> Vec<u8> {
+    let plain = prefix.iter().copied().take_while(|byte| !matches!(byte, b'*' | b'?' | b'[' | b'\\'));
+    plain.chain([b'*']).collect()
+}
+
+/// What a script answers of a key: its value and the milliseconds it has left.
+struct Timed<T> {
+    value: T,
+    left_millis: u64,
+}
+
+impl<T> Timed<T> {
+    fn into_held(self) -> Held<T> {
+        Held::new(self.value, Duration::from_millis(self.left_millis))
+    }
+}
+
+impl<T: FromReply> FromReply for Timed<T> {
+    fn from_reply(reply: Reply) -> Result<Timed<T>, ReplyError> {
+        let mut items = reply.into_items()?.into_iter();
+        match (items.next(), items.next(), items.next()) {
+            (Some(value), Some(left), None) => {
+                Ok(Timed { value: T::from_reply(value)?, left_millis: u64::from_reply(left)? })
+            }
+            _ => Err(ReplyError::Unexpected { expected: "a value and its time" }),
+        }
     }
 }

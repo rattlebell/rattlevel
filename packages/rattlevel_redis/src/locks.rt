@@ -2,45 +2,106 @@
 
 //! The store of locks in Redis.
 
+use std::sync::Arc;
+
 use rattlebell__rattlevel_app::{LockOwner, LockStore, StoreFuture, StoreKey, TimeToLive};
+use rattlebell__redis_async::commands::{script, set_with, Expiry, SetOptions};
+use rattlebell__redis_async::{Command, Error, Request, Script};
 
 use crate::fault::RedisFault;
+use crate::policy::{read_policy, KEEPS_ALL};
 use crate::redis::Redis;
 
+/// Gives the lock a new end if the owner still has it.
+const EXTEND: &[u8] = b"if redis.call('GET', KEYS[1]) == ARGV[1] then \
+    return redis.call('PEXPIRE', KEYS[1], ARGV[2]) else return 0 end";
+
+/// Deletes the lock if the owner still has it.
+const UNLOCK: &[u8] = b"if redis.call('GET', KEYS[1]) == ARGV[1] then \
+    return redis.call('DEL', KEYS[1]) else return 0 end";
+
 /// The store of locks in Redis, which all processes of an application share. A clone is the same store.
+///
+/// ```
+/// async fn open_locks(redis: Redis, handle: Handle) -> Result<Locks> {
+///     Ok(Locks::new(RedisLocks::open(redis).await?, handle))
+/// }
+/// ```
+///
+/// A lock lives on one server. **A failover to a replica that did not get it yet loses it, and so can a restart**, and
+/// somebody else may take it while its owner still works. Where that must not happen, have the place that is written to
+/// refuse the older of two writers.
+///
+/// An `Err` of the taking leaves open whether the server has set the lock. If it has, nobody holds it, and it stays
+/// taken until its time ends. So give a lock no longer than its work needs, and extend it.
 #[derive(Clone)]
 pub struct RedisLocks {
     redis: Redis,
+    scripts: Arc<Scripts>,
+}
+
+/// The scripts with their digests, which are made once.
+struct Scripts {
+    extend: Script,
+    unlock: Script,
 }
 
 impl RedisLocks {
     /// A store behind the prefix of the connection, whose server throws out no key once it is full. It is asked once,
-    /// here.
+    /// here: any `maxmemory-policy` but `noeviction` is an `Err`, also where the server has no limit of its memory yet.
     #[unconfined]
     pub async fn open(redis: Redis) -> Result<RedisLocks, RedisFault> {
-        todo!()
+        let request = Request::<String>::new(Command::new("INFO").arg(b"memory")).repeatable();
+        let info = redis.traced("INFO memory", redis.client().run(request)).await;
+        let policy = match &info {
+            Ok(info) => read_policy(info).map_err(Error::Answer),
+            Err(error) => Err(error.clone()),
+        };
+        let name = redis.name().to_string();
+        match policy {
+            Ok(KEEPS_ALL) => Ok(RedisLocks::unchecked(redis)),
+            Ok(policy) => Err(RedisFault::Evicts { name, policy: policy.to_string() }),
+            Err(error) => Err(RedisFault::Untold { name, error }),
+        }
     }
 
-    /// The same store on a server that nobody asks whether it throws out keys.
+    /// The same store on a server that nobody asks whether it throws out keys, such as one that refuses `INFO`. The
+    /// application then answers for it that it does not.
     #[unconfined]
     pub fn unchecked(redis: Redis) -> RedisLocks {
-        RedisLocks { redis }
+        RedisLocks { redis, scripts: Arc::new(Scripts { extend: script(EXTEND), unlock: script(UNLOCK) }) }
     }
 }
 
 impl LockStore for RedisLocks {
     #[unconfined]
     fn lock<'a>(&'a self, key: &'a StoreKey, owner: &'a LockOwner, life: TimeToLive) -> StoreFuture<'a, bool> {
-        Box::pin(async move { todo!() })
+        Box::pin(async move {
+            let key = self.redis.key(key.as_str());
+            let options = SetOptions::default().if_absent().expire(Expiry::Milliseconds(life.as_millis()));
+            // It never goes out twice: the second one would find the lock of the first, and say that it is taken.
+            self.redis.ask("SET", set_with(&key, owner.as_str().as_bytes(), &options)).await
+        })
     }
 
     #[unconfined]
     fn extend<'a>(&'a self, key: &'a StoreKey, owner: &'a LockOwner, life: TimeToLive) -> StoreFuture<'a, bool> {
-        Box::pin(async move { todo!() })
+        Box::pin(async move {
+            let key = self.redis.key(key.as_str());
+            let life = life.as_millis().to_string();
+            let arguments = [owner.as_str().as_bytes(), life.as_bytes()];
+            let request = Request::<bool>::of_script(&self.scripts.extend, &[&key], &arguments).repeatable();
+            self.redis.ask("EVALSHA extend", request).await
+        })
     }
 
     #[unconfined]
     fn unlock<'a>(&'a self, key: &'a StoreKey, owner: &'a LockOwner) -> StoreFuture<'a, bool> {
-        Box::pin(async move { todo!() })
+        Box::pin(async move {
+            let key = self.redis.key(key.as_str());
+            let request = Request::<bool>::of_script(&self.scripts.unlock, &[&key], &[owner.as_str().as_bytes()]);
+            // It never goes out twice: the second one would find no lock, and say that the owner had lost it.
+            self.redis.ask("EVALSHA unlock", request).await
+        })
     }
 }
