@@ -299,7 +299,10 @@ assert_eq!(change.build(Dialect::Sqlite), Err(BuildError::NeedsPresentTable));
   `on_delete` and `on_update`. Each has a name by itself, of the table, the columns, and the kind, such as
   `users_email_unique`, or the one of `named`. A name longer than the database keeps is an `Err` and not cut.
 - `tables(dialect)`, `columns(table, dialect)`, `indexes(table, dialect)`, and `foreign_keys(table, dialect)` are the
-  statements that read the present schema. `ColumnRow`, `IndexRow`, and `ForeignKeyRow` read their rows.
+  statements that read the present schema. `ColumnRow`, `IndexRow`, and `ForeignKeyRow` read their rows. `tables` leaves
+  out what an extension of PostgreSQL keeps for itself, and what a virtual table of SQLite stands on.
+- `drop_tables(tables, dialect)` is the `Plan` that removes them all, whatever points from one to another. On
+  PostgreSQL the views over them go too.
 
 ### Columns
 
@@ -386,11 +389,17 @@ What the package that runs the statements and holds the models can rest on, and 
   so that reading it as another type is an `Err`. SQLite has five types of values and no more: they are `Null`,
   `BigInt`, `Double`, `Text`, and `Bytes`, whatever type the column declares.
 - `Query::count()` and `exists()` answer one row with one column, `count` and `exists`.
+- `Statement::is_locking()` tells whether a query locks rows, also by a query within it. A replica refuses such a
+  statement. What raw SQL does, nobody can tell.
 - A `Plan` runs on one connection: the statements of `before()`; in one transaction those of `statements()` and of
   `checks()`, where a row in the answer of a check is a fault that rolls the transaction back; and at the end, also
-  after a failure, those of `after()`. Only SQLite has any besides `statements()`. They switch its foreign keys off
-  for the change, which no transaction does, and leave them on, so a runner that wants them off sets them again. The
-  check reads the whole schema, so it also answers a row that pointed nowhere before the change.
+  after a failure, those of `after()`. PostgreSQL has `statements()` alone. A plan of SQLite that builds a table anew or
+  drops one, and `drop_tables` on MySQL and MariaDB too, switch the foreign keys off for the change and leave them on,
+  so a runner that wants them off sets them again. SQLite does that in no transaction. Its check reads the whole
+  schema, so it also answers a row that pointed nowhere before the change.
+- A runner that puts several changes into one transaction asks each by `Change::switches_foreign_keys(dialect)` before it
+  begins, and has the statements by `switch_foreign_keys(dialect, is_on)`. `Feature::SchemaInTransaction` is lacking
+  where a change of the schema commits the transaction it stands in.
 - Call `build(dialect)` of a `Change` first. On `BuildError::NeedsPresentTable`, run the statement
   `present_table(change.table())` on the same connection, read its rows with `PresentTable::from_rows`, and call
   `build_with(&present)`. Where several processes change a schema, lock it before that read: a change between the
