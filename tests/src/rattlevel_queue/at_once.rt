@@ -1,0 +1,175 @@
+//! `AtOnceQueue`: each job runs within its dispatch, once, and its error is that of the dispatch.
+
+use std::time::Duration;
+
+use beasync::{join, Handle};
+use rattlebell__rattlevel_app::{Caller, Log, Services, Started};
+use rattlebell__rattlevel_http::{Error, Result, Status};
+use rattlebell__rattlevel_queue::{AtOnceQueue, Dispatch, Dispatched, Job, JobOptions, Jobs, Queue, QueueSettings};
+use rattlebell__serialize::{Deserialize, Serialize};
+
+use crate::rattlevel_queue::support::Greet;
+use crate::rattlevel_queue::workplace::{play, plays, Dawdle, Play, Stage};
+use crate::support::{
+    bare_application, cut, hour, service_of, soon, start_with_caller, until, with_runtime, Gate, Output, Steps,
+};
+
+pub fn run() {
+    in_the_order_of_a_push();
+    errors();
+    keys();
+    cut_dispatch();
+    jobs_of_jobs();
+    side_by_side();
+}
+
+/// A job that dispatches others.
+#[derive(Serialize, Deserialize)]
+struct Lead {}
+
+impl Job for Lead {
+    const NAME: &'static str = "lead";
+
+    fn options() -> JobOptions {
+        JobOptions::new()
+    }
+}
+
+async fn lead(_: Lead, queue: Queue, stage: Stage) -> Result<()> {
+    stage.steps.add("lead");
+    queue.dispatch_all(acts(&["first", "second"])).await?;
+    stage.steps.add("led");
+    Ok(())
+}
+
+/// A job whose error is that of a client, with a status and an extension.
+#[derive(Serialize, Deserialize)]
+struct Refuse {}
+
+impl Job for Refuse {
+    const NAME: &'static str = "refuse";
+}
+
+async fn refuse(_: Refuse) -> Result<()> {
+    Err(Error::new(Status::NOT_FOUND, "no such guest").with_extension(7u32))
+}
+
+struct Place {
+    output: Output,
+    stage: Stage,
+    queue: Queue,
+    _started: Started,
+}
+
+async fn open_queue(jobs: Jobs, caller: Caller, handle: Handle, log: Log) -> Result<Queue> {
+    Ok(Queue::open(QueueSettings::new(AtOnceQueue::new(jobs, caller, handle, log)))?)
+}
+
+async fn open(handle: &Handle) -> Place {
+    let (output, stage) = (Output::new(), Stage { steps: Steps::new(), gate: Gate::new() });
+    let jobs = plays().on(lead).on(refuse);
+    let services = Services::new().value(stage.clone()).value(jobs).single(open_queue);
+    let (started, caller) = start_with_caller(handle, bare_application(&output).services(services)).await;
+    Place { output, stage, queue: service_of(&caller).await, _started: started }
+}
+
+fn act(text: &str) -> Dispatch {
+    Dispatch::of(Play { act: text.to_string() })
+}
+
+fn acts(texts: &[&str]) -> Vec<Dispatch> {
+    texts.iter().map(|text| act(text)).collect()
+}
+
+/// Also one that is due later.
+fn in_the_order_of_a_push() {
+    with_runtime(|handle| async move {
+        let place = open(&handle).await;
+        let jobs = vec![act("one").after(hour()), act("two"), act("three")];
+        let dispatched = place.queue.dispatch_all(jobs).await.unwrap();
+        assert!(dispatched.len() == 3 && dispatched.iter().all(|one| matches!(one, Dispatched::Queued(_))));
+        assert_eq!(place.stage.steps.take(), ["one", "two", "three"]);
+        let lines = place.output.lines();
+        assert_eq!(lines.len(), 3);
+        assert!(lines.iter().all(|line| line.starts_with("INFO  queue: the job is done {job=play ")), "{:?}", lines);
+    });
+}
+
+/// The error of the handler comes as it is, the first one of a push, and the jobs behind it run.
+fn errors() {
+    with_runtime(|handle| async move {
+        let place = open(&handle).await;
+        let jobs = vec![act("one"), Dispatch::of(Refuse {}), act("fail"), act("two")];
+        let error = place.queue.dispatch_all(jobs).await.unwrap_err();
+        assert_eq!((error.status(), error.extensions().get::<u32>()), (Status::NOT_FOUND, Some(&7)));
+        assert_eq!(place.stage.steps.take(), ["one", "two"]);
+
+        let cases = [
+            (act("fail"), "the mail server is away"),
+            (act("again 1"), "the job \"play\" asks for another attempt, and a queue that runs each job at once"),
+            (act("not-now 1"), "the job \"play\" asks for another attempt, and a queue that runs each job at once"),
+            (Dispatch::of(Dawdle {}), "the job \"dawdle\" was not done within its deadline"),
+            (Dispatch::of(Greet { guest: 1 }), "the job \"greet\" has no handler here"),
+        ];
+        for (dispatch, reason) in cases {
+            let error = place.queue.dispatch(dispatch).await.unwrap_err();
+            assert!(error.log_text().starts_with(reason), "{}", error.log_text());
+        }
+        assert_eq!(place.output.lines().iter().filter(|line| line.contains("queue: the job failed")).count(), 7);
+        assert!(place.queue.failed(None, 10).await.unwrap().is_empty());
+    });
+}
+
+/// A key is held while its job runs, and as long as it says, and free behind a job that failed.
+fn keys() {
+    with_runtime(|handle| async move {
+        let place = open(&handle).await;
+        let queue = &place.queue;
+        let twins = queue.dispatch_all(vec![act("one").unique("a"), act("two").unique("a")]).await.unwrap();
+        assert!(matches!(twins[..], [Dispatched::Queued(_), Dispatched::AlreadyThere]));
+        assert!(queue.dispatch(act("fail").unique("a")).await.is_err());
+        assert!(matches!(queue.dispatch(act("three").unique("a")).await.unwrap(), Dispatched::Queued(_)));
+        queue.dispatch(act("four").unique_for("b", hour())).await.unwrap();
+        let second = queue.dispatch(act("five").unique_for("b", hour())).await.unwrap();
+        assert_eq!(second, Dispatched::AlreadyThere);
+        assert_eq!(place.stage.steps.text(), "one three four");
+    });
+}
+
+/// It takes its jobs with it, those behind the one that runs too, and their keys are free.
+fn cut_dispatch() {
+    with_runtime(|handle| async move {
+        let place = open(&handle).await;
+        let steps = place.stage.steps.clone();
+        let jobs = vec![act("hang").unique("a"), act("behind").unique("b")];
+        cut(place.queue.dispatch_all(jobs), until(&handle, "the begin", || steps.count() == 1)).await;
+        assert_eq!(steps.take(), ["begin", "dropped"]);
+        place.queue.dispatch_all(vec![act("one").unique("a"), act("two").unique("b")]).await.unwrap();
+        assert_eq!(steps.take(), ["one", "two"]);
+    });
+}
+
+fn jobs_of_jobs() {
+    with_runtime(|handle| async move {
+        let place = open(&handle).await;
+        place.queue.dispatch(Lead {}).await.unwrap();
+        assert_eq!(place.stage.steps.text(), "lead first second led");
+    });
+}
+
+/// Two pushes at once run their own jobs alone, and neither waits for the other.
+fn side_by_side() {
+    with_runtime(|handle| async move {
+        let place = open(&handle).await;
+        let (steps, gate) = (&place.stage.steps, &place.stage.gate);
+        let beside = async {
+            until(&handle, "the begin", || steps.count() == 1).await;
+            place.queue.dispatch(act("beside")).await.unwrap();
+            assert_eq!(steps.text(), "begin beside");
+            gate.open(1);
+        };
+        let pushes = join(place.queue.dispatch_all(acts(&["gate", "behind"])), beside);
+        soon(&handle, "both pushes", pushes).await.0.unwrap();
+        assert_eq!(steps.text(), "begin beside end behind");
+    });
+}

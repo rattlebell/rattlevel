@@ -1,0 +1,267 @@
+//! What the tests of the worker share: a worker in an application at work, whose jobs do what their text says, over a
+//! store that fails where a test tells it to.
+
+use std::collections::VecDeque;
+use std::future::pending;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use beasync::{Handle, JoinHandle};
+use rattlebell__datetime::DateTime;
+use rattlebell__rattlevel_app::{Caller, Log, Retry, Services, Started, Stopper, Stopping, StoreFuture};
+use rattlebell__rattlevel_http::{Error, Result};
+use rattlebell__rattlevel_queue::{
+    Backoff, Claim, ClaimOrder, ClaimedJob, Dispatched, End, FailedJob, Job, JobId, JobOptions, Jobs, MemoryQueue,
+    NewJob, Outcome, Pushed, Queue, QueueSettings, QueueStore, TestClock, WorkOrder, Worker, WorkerSettings,
+};
+use rattlebell__serialize::{Deserialize, Serialize};
+
+use crate::rattlevel_queue::support::{start, AppQueues};
+use crate::support::{bare_application, service_of, start_with_caller, wait_for_ever, Gate, Output, Steps};
+
+/// A job that does what its text says. It has 5 attempts, 3 errors, and an hour.
+#[derive(Serialize, Deserialize)]
+pub struct Play {
+    pub act: String,
+}
+
+impl Job for Play {
+    const NAME: &'static str = "play";
+
+    fn options() -> JobOptions {
+        let pause = Backoff::steps(vec![Duration::from_secs(10), Duration::from_secs(20)]);
+        JobOptions::new().attempts(5).errors(3).pause(pause).window(Duration::from_secs(3600))
+    }
+}
+
+/// A job that never ends within its deadline.
+#[derive(Serialize, Deserialize)]
+pub struct Dawdle {}
+
+impl Job for Dawdle {
+    const NAME: &'static str = "dawdle";
+
+    fn options() -> JobOptions {
+        JobOptions::new().deadline(Duration::from_millis(20))
+    }
+}
+
+/// What the handlers of a place share.
+#[derive(Clone)]
+pub struct Stage {
+    pub steps: Steps,
+    pub gate: Gate,
+}
+
+pub async fn play(job: Play, stage: Stage, log: Log) -> Result<Outcome> {
+    let (act, count) = job.act.split_once(' ').unwrap_or((&job.act, "0"));
+    let pause = Duration::from_secs(count.parse().unwrap_or(0));
+    let away = "the mail server is away";
+    match act {
+        "again" => return Ok(Outcome::Again(pause)),
+        "not-now" => return Ok(Outcome::NotNow(pause)),
+        "fail" => return Err(Error::internal(away)),
+        "fail-after" => return Err(Error::internal(away).with_extension(Retry::After(pause))),
+        "fail-for-good" => return Err(Error::internal(away).with_extension(Retry::Never)),
+        "fail-at-length" => return Err(Error::internal(&format!("a{}", "é".repeat(3_000)))),
+        "gate" => stage.gate.pass(&stage.steps).await?,
+        "hang" => wait_for_ever(&stage.steps, "dropped").await,
+        "log" => log.info("a line of the handler"),
+        other => stage.steps.add(other),
+    }
+    Ok(Outcome::Done)
+}
+
+async fn dawdle(_: Dawdle, stage: Stage) -> Result<()> {
+    wait_for_ever(&stage.steps, "dropped").await;
+    Ok(())
+}
+
+pub fn plays() -> Jobs {
+    Jobs::new().on(play).on(dawdle)
+}
+
+/// What a store does with one call in place of what it should.
+#[derive(Clone, Copy, PartialEq)]
+pub enum Mood {
+    /// It does it, for a call before one of another mood.
+    Works,
+    /// It does nothing and gives an error.
+    Fails,
+    /// It does it and gives an error.
+    LosesAnswer,
+    /// It does it and never answers.
+    Hangs,
+    /// It does it, and the stop is told before it answers.
+    Stops,
+    /// It does it, and the clock of the queue is half an hour later before it answers.
+    MovesClock,
+    /// It gives one job at most, however many it is asked for.
+    GivesOne,
+}
+
+/// A `MemoryQueue` with moods, one for each of the next calls, and well behind them. It writes down what it is asked.
+#[derive(Clone)]
+pub struct Moody {
+    pub memory: MemoryQueue,
+    pub stopper: Arc<Stopper>,
+    clock: TestClock,
+    book: Arc<Mutex<Book>>,
+}
+
+#[derive(Default)]
+struct Book {
+    claims: VecDeque<Mood>,
+    finishes: VecDeque<Mood>,
+    /// How many jobs each claim asked for.
+    limits: Vec<u32>,
+    ends: Vec<End>,
+    extends: usize,
+}
+
+impl Moody {
+    pub fn claims(&self, moods: &[Mood]) {
+        self.book.lock().unwrap().claims.extend(moods.iter().copied());
+    }
+
+    pub fn finishes(&self, moods: &[Mood]) {
+        self.book.lock().unwrap().finishes.extend(moods.iter().copied());
+    }
+
+    pub fn limits(&self) -> Vec<u32> {
+        self.book.lock().unwrap().limits.clone()
+    }
+
+    pub fn ends(&self) -> Vec<End> {
+        self.book.lock().unwrap().ends.clone()
+    }
+
+    pub fn extends(&self) -> usize {
+        self.book.lock().unwrap().extends
+    }
+
+    /// The answer of the mood, where the store below gave `answer`.
+    async fn answer<T>(&self, mood: Option<Mood>, answer: Result<T>) -> Result<T> {
+        match mood {
+            Some(Mood::LosesAnswer) => return Err(Error::internal("the store is gone")),
+            Some(Mood::Hangs) => pending::<()>().await,
+            Some(Mood::Stops) => self.stopper.tell(),
+            Some(Mood::MovesClock) => self.clock.move_by(Duration::from_secs(1800)),
+            Some(Mood::Works | Mood::Fails | Mood::GivesOne) | None => {}
+        }
+        answer
+    }
+}
+
+impl QueueStore for Moody {
+    fn push<'a>(&'a self, jobs: &'a [NewJob], now: DateTime) -> StoreFuture<'a, Vec<Pushed>> {
+        self.memory.push(jobs, now)
+    }
+
+    fn claim<'a>(&'a self, order: &'a ClaimOrder, now: DateTime) -> StoreFuture<'a, Vec<ClaimedJob>> {
+        Box::pin(async move {
+            let mood = {
+                let mut book = self.book.lock().unwrap();
+                book.limits.push(order.limit);
+                book.claims.pop_front()
+            };
+            if mood == Some(Mood::Fails) {
+                return Err(Error::internal("the store is gone"));
+            }
+            let limit = if mood == Some(Mood::GivesOne) { 1 } else { order.limit };
+            let order = ClaimOrder { limit, ..order.clone() };
+            self.answer(mood, self.memory.claim(&order, now).await).await
+        })
+    }
+
+    fn extend<'a>(&'a self, claim: Claim, lease_end: DateTime) -> StoreFuture<'a, bool> {
+        self.book.lock().unwrap().extends += 1;
+        self.memory.extend(claim, lease_end)
+    }
+
+    fn finish<'a>(&'a self, claim: Claim, end: &'a End, now: DateTime) -> StoreFuture<'a, bool> {
+        Box::pin(async move {
+            let mood = {
+                let mut book = self.book.lock().unwrap();
+                book.ends.push(end.clone());
+                book.finishes.pop_front()
+            };
+            if mood == Some(Mood::Fails) {
+                return Err(Error::internal("the store is gone"));
+            }
+            self.answer(mood, self.memory.finish(claim, end, now).await).await
+        })
+    }
+
+    fn failed<'a>(&'a self, before: Option<JobId>, limit: u32) -> StoreFuture<'a, Vec<FailedJob>> {
+        self.memory.failed(before, limit)
+    }
+
+    fn retry<'a>(&'a self, ids: &'a [JobId], now: DateTime) -> StoreFuture<'a, u64> {
+        self.memory.retry(ids, now)
+    }
+
+    fn forget<'a>(&'a self, ids: &'a [JobId]) -> StoreFuture<'a, u64> {
+        self.memory.forget(ids)
+    }
+}
+
+/// A worker in an application at work, whose queue has a clock that stands still.
+pub struct Place {
+    pub handle: Handle,
+    pub output: Output,
+    pub steps: Steps,
+    pub gate: Gate,
+    pub store: Moody,
+    pub clock: TestClock,
+    pub queue: Queue,
+    pub worker: Worker,
+    pub caller: Caller,
+    /// The application, which ends with the place.
+    _started: Started,
+}
+
+impl Place {
+    pub async fn open(handle: &Handle, settings: WorkerSettings) -> Place {
+        let (output, steps, gate) = (Output::new(), Steps::new(), Gate::new());
+        let clock = TestClock::at(start());
+        let store = Moody {
+            memory: MemoryQueue::new(),
+            stopper: Arc::new(Stopper::new()),
+            clock: clock.clone(),
+            book: Arc::new(Mutex::new(Book::default())),
+        };
+        let settled = QueueSettings::new(store.clone()).names::<AppQueues>().max_payload(1_000).clock(clock.clone());
+        let queue = Queue::open(settled).unwrap();
+        let services = Services::new()
+            .value(settings)
+            .value(Stage { steps: steps.clone(), gate: gate.clone() })
+            .value(plays())
+            .value(queue.clone())
+            .single(Worker::open);
+        let application = bare_application(&output).services(services);
+        let (started, caller) = start_with_caller(handle, application).await;
+        let worker = service_of::<Worker>(&caller).await;
+        let handle = handle.clone();
+        Place { handle, output, steps, gate, store, clock, queue, worker, caller, _started: started }
+    }
+
+    /// Dispatches the job that does this.
+    pub async fn dispatch(&self, act: &str) -> Dispatched {
+        self.queue.dispatch(Play { act: act.to_string() }).await.unwrap()
+    }
+
+    /// Runs the worker until the stopper of the store tells it to stop.
+    pub fn work(&self) -> JoinHandle<Result<()>> {
+        self.handle.spawn(work(self.worker.clone(), WorkOrder::default(), self.store.stopper.stopping()))
+    }
+
+    /// The lines of the log that hold the text.
+    pub fn lines_with(&self, text: &str) -> Vec<String> {
+        self.output.lines().into_iter().filter(|line| line.contains(text)).collect()
+    }
+}
+
+pub async fn work(worker: Worker, order: WorkOrder, stopping: Stopping) -> Result<()> {
+    worker.run(&order, &stopping).await
+}
