@@ -92,9 +92,10 @@ hold applies to it here. What a package takes from the registry is held, which r
 | `scripts/run-program.sh`          | the part of that check which builds and runs the test program and each example         |
 | `scripts/check-refused.mjs`       | the part of that check which builds the programs of `tests/refused`                    |
 | `scripts/check-databases.sh`      | the statements of `rattlevel_query` on real databases, on a machine and in CI alike    |
-| `scripts/check-verified-build.sh` | the verified build of every package and every program, the same on a machine and in CI |
+| `scripts/check-verified-build.sh` | the verified build of each package, its tests, and each example, on a machine as in CI |
 | `scripts/check-modules.mjs`       | the check that refuses a circle of modules in a package, with its test                |
 | `scripts/check-processes.mjs`     | the check of how a process with an application starts, and ends by a signal           |
+| `scripts/shared.sh`               | what every shell script starts with: the folder of the repository, and how it fails    |
 | `scripts/release`                 | the changelog and the title check of a pull request, with their tests                  |
 | `package.json`                    | pins the bell that builds, tests, and publishes, on every machine and in CI            |
 | `.tool-versions`                  | pins Node.js and pnpm                                                                  |

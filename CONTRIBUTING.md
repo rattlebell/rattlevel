@@ -131,11 +131,8 @@ These have no counterpart in `rattlebell/io`, whose packages stand alone. Here o
 ## The verified build
 
 CI holds every package, the tests of each package, and each example to `bell check`, the verified build of bell.
-"Checking it on your machine" in the README says how to run it.
-
-It takes the test program a package at a time, since the proofs of one crate are held in memory all at once. So what the
-tests of several packages share stands in a module of `tests/src/` that has not the name of a package, and such a module
-uses none that has.
+"Checking it on your machine" in the README says how to run it, and the doc of `tests/src/main.rt` what the check of one
+package at a time asks of the test program.
 
 A library that is accepted can still leave each program that uses it without a verdict, since the build follows a
 program into every function it can reach. So a new form counts as accepted only once a program that calls it is.

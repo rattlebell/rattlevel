@@ -3,20 +3,13 @@
 # CI. A program that writes files gets the folder it writes them into as WRITABLE_FOLDER too. The exit status is the one
 # of the program.
 set -eu
-
-# Without the CDPATH of the caller, under which cd may find another folder and print it.
-root=$(CDPATH= cd -- "$(dirname "$0")/.." && pwd)
+. "$(dirname "$0")/shared.sh"
 bell="$root/node_modules/.bin/bell"
 
 # The distroless image bell builds in: COMPILER_CONTAINER_IMAGE in apps/cli/src/toolchain/container.ts of
 # rattlebell/rattlebell at the bell version package.json pins. No command of bell prints it, so the check below
 # holds it to the copy in node_modules of that bell.
 runner_image="gcr.io/distroless/static-debian13@sha256:7f8dc7b7524fd10b4b855490a1837aacb4fb0be153f80e181c56902210f6a94f"
-
-fail() {
-  echo "run-program.sh: $1" >&2
-  exit 1
-}
 
 [ "$#" -gt 0 ] || fail "usage: scripts/run-program.sh <folder> [<argument> ...]"
 [ -x "$bell" ] || fail "no bell at node_modules/.bin/bell: run pnpm install --frozen-lockfile"
