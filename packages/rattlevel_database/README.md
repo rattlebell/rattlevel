@@ -195,8 +195,8 @@ wrong. Their docs say what each method owes. What they rest on:
 
 - **A driver knows no transaction.** This package writes each step as a `Statement`, `begin` as `savepoint`, and the
   driver runs it as any other. It answers one question alone, `is_transaction_gone`: whether the server ended the
-  open transaction by itself. Each driver has to answer it, since a wrong `false` lets the statements behind such an
-  end stand for good.
+  transaction that began last by itself, at whichever statement since. Each driver has to answer it, since a wrong
+  `false` lets the statements behind such an end stand for good.
 - **A driver prepares and keeps statements beneath `run`**, within a bound of its own, so nothing above it asks for
   that.
 - **A driver has no deadline and no pool.** This package holds the deadline of a call, drops its future, and has

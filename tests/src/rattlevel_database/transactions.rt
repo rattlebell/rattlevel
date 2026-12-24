@@ -13,8 +13,8 @@ use rattlebell__rattlevel_query::{table, Dialect};
 
 use crate::lawful::holds_laws;
 use crate::rattlevel_database::support::{
-    calls, changed, failed, ids, on_bench, on_bench_with, on_bench_with_reports, raw, two_connections, Bench,
-    Reports, DIALECTS,
+    calls, changed, failed, ids, on_bench, on_bench_with, on_bench_with_reports, raw, run_beneath, two_connections,
+    Bench, Reports, DIALECTS,
 };
 
 const LEVELS: [IsolationLevel; 3] =
@@ -33,6 +33,7 @@ pub fn run() {
     further_attempts();
     no_further_attempt();
     ended_by_mysql();
+    ended_at_a_step();
     failed_on_postgres();
     cut_calls();
     outer_dropped_beside_the_inner();
@@ -401,6 +402,17 @@ fn ended_by_mysql() {
         change(&bench, &held, "c").await;
         assert_eq!(bench.fake.texts()[2..], ["create table a (id int)", "c"]);
     });
+    // Nor where a raw connection told of it behind a statement that came after.
+    on_bench(Dialect::MySql, |bench| async move {
+        let transaction = begin(&bench.database()).await;
+        let mut connection = transaction.raw().await.unwrap();
+        for text in ["create table a (id int)", "a"] {
+            bench.fake.reply(changed(0));
+            run_beneath(&mut connection, text).await.unwrap();
+        }
+        assert_eq!(connection.finish().await, Ok(()));
+        assert_eq!(transaction.run(&raw("b")).await, Err(DatabaseError::Ended));
+    });
     // The others change their schema within it.
     for dialect in [Dialect::Postgres, Dialect::Sqlite] {
         on_bench(dialect, |bench| async move {
@@ -408,6 +420,39 @@ fn ended_by_mysql() {
             change(&bench, &transaction, "create table a (id int)").await;
             change(&bench, &transaction, "a").await;
             transaction.commit().await.unwrap();
+        });
+    }
+}
+
+/// The server can end a transaction at a step of this package too.
+fn ended_at_a_step() {
+    let deadlock = || failed(FailureKind::Deadlock);
+    for dialect in [Dialect::MySql, Dialect::MariaDb] {
+        on_bench(dialect, |bench| async move {
+            let held = bench.database().hold().await.unwrap();
+            let outer = begin(&held).await;
+            bench.fake.reply_to("savepoint rattlevel_2", deadlock());
+            assert_eq!(outer.begin().await.err().and_then(|error| error.kind()), Some(FailureKind::Deadlock));
+            assert_eq!(outer.run(&raw("a")).await, Err(DatabaseError::Ended));
+            drop(outer);
+            let transaction = begin(&held).await;
+            bench.fake.reply_to("commit", deadlock());
+            let error = transaction.commit().await.unwrap_err();
+            assert_eq!(error.kind(), Some(FailureKind::Deadlock));
+            // The connection goes on, and owes the rollback of neither.
+            change(&bench, &held, "b").await;
+            let begin = "start transaction";
+            assert_eq!(bench.fake.texts(), [begin, "savepoint rattlevel_2", begin, "commit", "b"]);
+        });
+        // Work that got over the error of the savepoint is worth another attempt too.
+        on_bench(dialect, |bench| async move {
+            bench.fake.reply_to("savepoint rattlevel_2", deadlock());
+            let work = |database: Database| async move {
+                let _ = database.begin().await;
+                Ok(())
+            };
+            bench.database().retry_transaction(TransactionOptions::new(), 2, work).await.unwrap();
+            assert_eq!(begins_of(&bench), 2);
         });
     }
 }
