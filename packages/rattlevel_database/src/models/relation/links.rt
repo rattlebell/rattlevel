@@ -1,0 +1,385 @@
+#![dialect(Rust)]
+
+//! Writes the links of many to many: the rows of the table between, and never one of the related model.
+//!
+//! Every call is one function over two sets of keys, those that are linked and those that the caller names. `Plan` is
+//! what follows from the two, and asks nothing. `LinksOfParent` reads the first set, and runs the plan.
+
+use std::collections::BTreeMap;
+use std::lang::rust::native::{Eq, Hash, Ord, PartialEq, PartialOrd};
+use std::marker::PhantomData;
+
+use rattlebell__rattlevel_http::{Error, Result as HttpResult};
+use rattlebell__rattlevel_query::{Assignment, Expr, Feature, IntoAssignments, Query, Row, RowLock, ToValue, Value};
+
+use crate::database::{found_or_404, Database};
+use crate::models::key::ModelKey;
+use crate::models::model::bulk::insert_rows;
+use crate::models::model::change::{differing, with_key};
+use crate::models::model::Model;
+use crate::models::query::ModelQuery;
+use crate::models::relation::cardinality::Linked;
+use crate::models::relation::keys::read_key;
+use crate::models::relation::Relation;
+use crate::models::table_row::{Held, TableRow};
+use crate::models::written::assignment_to;
+use crate::to_statement::split_keys;
+
+/// What a call did to the links of a parent, by the keys of the related rows.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Synced<K> {
+    attached: Vec<K>,
+    detached: Vec<K>,
+    updated: Vec<K>,
+}
+
+impl<K> Synced<K> {
+    /// The keys that are linked now and were not before, in the order in which the caller named them.
+    pub fn attached(&self) -> &[K] {
+        &self.attached
+    }
+
+    /// The keys that were linked and are not any more.
+    pub fn detached(&self) -> &[K] {
+        &self.detached
+    }
+
+    /// The keys whose link was there and got other values.
+    pub fn updated(&self) -> &[K] {
+        &self.updated
+    }
+}
+
+/// Each call runs in a transaction that locks the row of the parent, so that two calls at once link no pair twice. A
+/// parent that is gone is a 404. SQLite has no such lock, and lets one transaction write at a time.
+///
+/// Within a transaction of the caller on MySQL and MariaDB the links are those of its first read, as every row is
+/// there. A pair that another one linked since then is what the unique index refuses.
+///
+/// The scopes of `T` hold, and those of `C` do not: a link to a deleted row is a link still. A key that is named twice
+/// counts once.
+///
+/// A relationship with a `filter` or a `limit` is an error in every call, since it does not show all links.
+impl<P: Model, C: Model, T: TableRow, L> Relation<P, C, Linked<T>, L> {
+    /// Links the parent to the rows of the keys, and leaves the links that are there as they are:
+    ///
+    /// ```
+    /// Post::tags().attach(&database, &post, [rattle.id, web.id]).await?;
+    /// ```
+    ///
+    /// The keys are not looked up, and a foreign key of the table refuses one that no row has. So keys from a request
+    /// go through `Tag::find_many` first, where a scope of the tags has to hold for them.
+    ///
+    /// A unique index over both columns belongs on the table all the same, since not every write goes through here. It
+    /// counts a link that is deleted softly too, unless it leaves those out.
+    #[unconfined]
+    pub async fn attach(
+        &self,
+        database: &Database,
+        parent: &P,
+        keys: impl IntoIterator<Item = C::Key> + Send,
+    ) -> HttpResult<Synced<C::Key>> {
+        let (synced, _) = self.links_of(parent)?.change(database, LinkChange::Attach, bare(keys)).await?;
+        Ok(synced)
+    }
+
+    /// The same with values for other columns of the link, which a link that is there gets too:
+    ///
+    /// ```
+    /// Post::tags().attach_with(&database, &post, [(rattle.id, PostTag::position().set(1))]).await?;
+    /// ```
+    ///
+    /// All links name the same columns, as the rows of `insert_all` do. Of a key that is named twice the last one wins.
+    #[unconfined]
+    pub async fn attach_with<A: IntoAssignments>(
+        &self,
+        database: &Database,
+        parent: &P,
+        links: impl IntoIterator<Item = (C::Key, A)> + Send,
+    ) -> HttpResult<Synced<C::Key>> {
+        let (synced, _) = self.links_of(parent)?.change(database, LinkChange::Attach, with_columns(links)).await?;
+        Ok(synced)
+    }
+
+    /// Takes the links to the rows of the keys away, and gives how many went. The rows themselves stay, and so does a
+    /// link in its table where `T` has the mark `deleted`. To take every link away is `sync` without a key.
+    #[unconfined]
+    pub async fn detach(
+        &self,
+        database: &Database,
+        parent: &P,
+        keys: impl IntoIterator<Item = C::Key> + Send,
+    ) -> HttpResult<u64> {
+        let (_, count) = self.links_of(parent)?.change(database, LinkChange::Detach, bare(keys)).await?;
+        Ok(count)
+    }
+
+    /// Takes the link to each of the rows away that has one, and links the others.
+    #[unconfined]
+    pub async fn toggle(
+        &self,
+        database: &Database,
+        parent: &P,
+        keys: impl IntoIterator<Item = C::Key> + Send,
+    ) -> HttpResult<Synced<C::Key>> {
+        let (synced, _) = self.links_of(parent)?.change(database, LinkChange::Toggle, bare(keys)).await?;
+        Ok(synced)
+    }
+
+    /// Links the parent to the rows of the keys and to no other. Without a key no link is left.
+    ///
+    /// ```
+    /// let synced = Post::tags().sync(&database, &post, [rattle.id, web.id]).await?;
+    /// ```
+    ///
+    /// The keys are not looked up, so those from a request go through `Tag::find_many` first, as for `attach`, and the
+    /// unique index belongs on the table here too.
+    #[unconfined]
+    pub async fn sync(
+        &self,
+        database: &Database,
+        parent: &P,
+        keys: impl IntoIterator<Item = C::Key> + Send,
+    ) -> HttpResult<Synced<C::Key>> {
+        let (synced, _) = self.links_of(parent)?.change(database, LinkChange::Sync, bare(keys)).await?;
+        Ok(synced)
+    }
+
+    /// The same with values for other columns of the link, as `attach_with` takes them.
+    #[unconfined]
+    pub async fn sync_with<A: IntoAssignments>(
+        &self,
+        database: &Database,
+        parent: &P,
+        links: impl IntoIterator<Item = (C::Key, A)> + Send,
+    ) -> HttpResult<Synced<C::Key>> {
+        let (synced, _) = self.links_of(parent)?.change(database, LinkChange::Sync, with_columns(links)).await?;
+        Ok(synced)
+    }
+
+    fn links_of(&self, parent: &P) -> HttpResult<LinksOfParent<T>> {
+        if self.is_narrowed {
+            return Err(Error::internal("a relationship with a condition or a limit writes no links"));
+        }
+        let key = Held::of(parent, &self.near).to_value()?;
+        Ok(LinksOfParent {
+            parent: with_key::<P>(key.clone()).select(P::key_column()),
+            far: self.far.clone(),
+            key,
+            other: self.cardinality.other().clone(),
+            link: PhantomData,
+        })
+    }
+}
+
+/// What a call does with the links that are there and the keys it was given.
+#[derive(Clone, Copy)]
+enum LinkChange {
+    /// Links what is not linked.
+    Attach,
+    /// Unlinks what is linked.
+    Detach,
+    /// Does either.
+    Toggle,
+    /// Links what is not linked, and unlinks what the caller does not name.
+    Sync,
+}
+
+/// A link that the caller names.
+struct Wanted<K> {
+    key: K,
+    /// The key as the text by which maps find it.
+    text: String,
+    /// The key as a statement binds it.
+    value: Value,
+    columns: Vec<Assignment>,
+}
+
+/// The links that are there, by the text of the key. A table without a unique index may hold several for one.
+type Present<K, T> = BTreeMap<String, (K, Vec<T>)>;
+
+/// What is to be written.
+struct Plan<K> {
+    attached: Vec<Wanted<K>>,
+    detached: Vec<K>,
+    updated: Vec<Wanted<K>>,
+}
+
+impl<K: ModelKey> Plan<K> {
+    /// The difference between the links that are `present` and those that are `wanted`, as the change asks for it.
+    fn of<T: TableRow>(change: LinkChange, present: Present<K, T>, wanted: Vec<Wanted<K>>) -> Plan<K> {
+        let mut present = present;
+        let mut plan = Plan { attached: Vec::new(), detached: Vec::new(), updated: Vec::new() };
+        for link in wanted {
+            match (present.remove(&link.text), change) {
+                (None, LinkChange::Detach) => {}
+                (None, _) => plan.attached.push(link),
+                (Some((key, _)), LinkChange::Detach | LinkChange::Toggle) => plan.detached.push(key),
+                (Some((_, rows)), LinkChange::Attach | LinkChange::Sync) => {
+                    if rows.iter().any(|row| !differing(row, link.columns.clone()).is_empty()) {
+                        plan.updated.push(link);
+                    }
+                }
+            }
+        }
+        if matches!(change, LinkChange::Sync) {
+            plan.detached.extend(present.into_values().map(|(key, _)| key));
+        }
+        plan
+    }
+}
+
+/// The links of one parent, which its key alone finds, with the scopes of `T`.
+struct LinksOfParent<T> {
+    /// The query of the row of the parent.
+    parent: Query,
+    /// The column of `T` that holds the key of the parent, and that key.
+    far: Expr,
+    key: Value,
+    /// The column of `T` that holds the key of the related row.
+    other: Expr,
+    link: PhantomData<fn() -> T>,
+}
+
+impl<T: TableRow> LinksOfParent<T> {
+    /// Changes the links, all or none, and gives what it did and how many links went.
+    #[unconfined]
+    async fn change<K: ModelKey>(
+        &self,
+        database: &Database,
+        change: LinkChange,
+        links: Vec<(K, Vec<Assignment>)>,
+    ) -> HttpResult<(Synced<K>, u64)> {
+        let wanted = self.once_each(links)?;
+        if wanted.is_empty() && !matches!(change, LinkChange::Sync) {
+            return Ok((Synced { attached: Vec::new(), detached: Vec::new(), updated: Vec::new() }, 0));
+        }
+        // A scope of `T` whose value the database does not carry is told before any statement.
+        self.query().to_query(database)?;
+        let transaction = database.begin().await?;
+        let outcome = self.change_within(&transaction, change, wanted).await;
+        transaction.end_by(outcome).await
+    }
+
+    /// The same in the transaction of `database`.
+    #[unconfined]
+    async fn change_within<K: ModelKey>(
+        &self,
+        database: &Database,
+        change: LinkChange,
+        wanted: Vec<Wanted<K>>,
+    ) -> HttpResult<(Synced<K>, u64)> {
+        // SQLite has no such lock, and needs none: its transaction is the only one that writes.
+        let has_locks = database.dialect().supports(Feature::RowLock);
+        let parent = self.parent.clone().when(has_locks, |query| query.lock(RowLock::for_update()));
+        let row: Option<Row> = database.first(&parent).await?;
+        found_or_404(row)?;
+        let present = self.read(database, change, &wanted).await?;
+        let plan = Plan::of(change, present, wanted);
+        // Links go first and new ones come last, so that a value which a unique index allows once is free by then.
+        let count = self.remove(database, &plan.detached).await?;
+        let mut updated = Vec::new();
+        for link in plan.updated {
+            self.to(&[link.value]).update(database, link.columns).await?;
+            updated.push(link.key);
+        }
+        let mut attached = Vec::new();
+        let mut rows = Vec::new();
+        for link in plan.attached {
+            let mut row = vec![self.far.clone().set(self.key.clone()), self.other.clone().set(link.value)];
+            row.extend(link.columns);
+            rows.push(row);
+            attached.push(link.key);
+        }
+        insert_rows::<T>(database, rows).await?;
+        Ok((Synced { attached, detached: plan.detached, updated }, count))
+    }
+
+    /// The links that the change has to know: for `Sync` every one, else those of the keys that are wanted.
+    ///
+    /// The lock of the parent stands for them all. One of their own would lock the gap on MySQL where there is no link
+    /// yet, and two transactions that each link a new parent would wait for one another.
+    #[unconfined]
+    async fn read<K: ModelKey>(
+        &self,
+        database: &Database,
+        change: LinkChange,
+        wanted: &[Wanted<K>],
+    ) -> HttpResult<Present<K, T>> {
+        let mut rows: Vec<T> = Vec::new();
+        if matches!(change, LinkChange::Sync) {
+            rows = self.query().all(database).await?;
+        } else {
+            let values: Vec<Value> = wanted.iter().map(|link| link.value.clone()).collect();
+            for part in split_keys(&values, &self.query().to_query(database)?, database.dialect())? {
+                rows.extend(self.to(part).all(database).await?);
+            }
+        }
+        let mut present: Present<K, T> = BTreeMap::new();
+        for row in rows {
+            let value = Held::of(&row, &self.other).to_value()?;
+            // A row without a key links the parent to nothing.
+            if matches!(value, Value::Null) {
+                continue;
+            }
+            let links = present.entry(read_key::<K>(&value)?).or_insert((K::from_value(&value)?, Vec::new()));
+            links.1.push(row);
+        }
+        Ok(present)
+    }
+
+    /// Deletes the links to the keys, and gives how many there were.
+    #[unconfined]
+    async fn remove<K: ModelKey>(&self, database: &Database, keys: &[K]) -> HttpResult<u64> {
+        let mut values = Vec::new();
+        for key in keys {
+            values.push(key.to_value()?);
+        }
+        let mut count: u64 = 0;
+        for part in split_keys(&values, &self.query().deletion(database)?, database.dialect())? {
+            count = count.saturating_add(self.to(part).delete(database).await?);
+        }
+        Ok(count)
+    }
+
+    /// The query of every link.
+    fn query(&self) -> ModelQuery<T> {
+        ModelQuery::new().filter(self.far.clone().eq(self.key.clone()))
+    }
+
+    /// The query of the links to the keys.
+    fn to(&self, keys: &[Value]) -> ModelQuery<T> {
+        self.query().filter(self.other.clone().is_in(keys.iter().cloned()))
+    }
+
+    /// Each key once, with the columns that were named last. Columns that name one of the two keys are an error, since
+    /// they would move a link to another row.
+    fn once_each<K: ModelKey>(&self, links: Vec<(K, Vec<Assignment>)>) -> HttpResult<Vec<Wanted<K>>> {
+        let mut places: BTreeMap<String, usize> = BTreeMap::new();
+        let mut wanted: Vec<Wanted<K>> = Vec::new();
+        for (key, columns) in links {
+            if [&self.far, &self.other].into_iter().any(|column| assignment_to(&columns, column).is_some()) {
+                return Err(Error::internal("the columns of a link name a key, which the call itself writes"));
+            }
+            let value = key.to_value()?;
+            let text = read_key::<K>(&value)?;
+            let link = Wanted { key, text: text.clone(), value, columns };
+            match places.get(&text).and_then(|place| wanted.get_mut(*place)) {
+                Some(earlier) => *earlier = link,
+                None => {
+                    places.insert(text, wanted.len());
+                    wanted.push(link);
+                }
+            }
+        }
+        Ok(wanted)
+    }
+}
+
+fn bare<K>(keys: impl IntoIterator<Item = K>) -> Vec<(K, Vec<Assignment>)> {
+    keys.into_iter().map(|key| (key, Vec::new())).collect()
+}
+
+fn with_columns<K, A: IntoAssignments>(links: impl IntoIterator<Item = (K, A)>) -> Vec<(K, Vec<Assignment>)> {
+    links.into_iter().map(|(key, columns)| (key, columns.into_assignments())).collect()
+}
