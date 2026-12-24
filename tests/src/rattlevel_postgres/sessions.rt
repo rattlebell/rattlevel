@@ -1,0 +1,148 @@
+//! The sessions of a pool: their settings, what is gone after each use, a server that ends them, and streams.
+
+use rattlebell__rattlevel_database::Database;
+use rattlebell__rattlevel_postgres::{connection_of, PostgresConfig};
+use rattlebell__rattlevel_query::{table, Keyset};
+
+use crate::rattlevel_postgres::server::{ask, one_connection, raw, run as run_text, Bench, Server};
+
+rattlebell__rattlevel_query::table! {
+    struct Numbers("numbers") { id: i64 }
+}
+
+pub fn run(server: &Server) {
+    settings(server);
+    readers(server);
+    server.on(PostgresConfig::new(server.login()).limits(one_connection()), |bench| async move {
+        comes_back_as_new(&bench).await;
+        ended_by_the_server(&bench).await;
+        streams(&bench).await;
+        chunks(&bench).await;
+    });
+}
+
+fn settings(server: &Server) {
+    let ask_for = "select concat_ws('|', current_setting('TimeZone'), current_setting('search_path'), \
+        current_setting('application_name'))";
+    server.test(|bench| async move {
+        assert_eq!(bench.ask(ask_for).await, "UTC|\"$user\", public|rattlevel tests");
+    });
+    let mut login = server.login();
+    let own = [("timezone", "Europe/Berlin"), ("search_path", "shop, public"), ("application_name", "till")];
+    login.parameters = own.map(|(name, text)| (name.to_string(), text.to_string())).to_vec();
+    server.on(PostgresConfig::new(login).limits(one_connection()), |bench| async move {
+        // A reset goes back to them.
+        for _ in 0..2 {
+            assert_eq!(bench.ask(ask_for).await, "Europe/Berlin|shop, public|till");
+            bench.run("set search_path to other").await;
+        }
+    });
+}
+
+/// A read goes to the server that is only read, and to the writer once something was written.
+fn readers(server: &Server) {
+    let mut writer = server.login();
+    writer.parameters = vec![("application_name".to_string(), "writer".to_string())];
+    let name = "select current_setting('application_name') as name";
+    let host = writer.host.clone();
+    server.on(PostgresConfig::new(writer).reader(host, 5432), |bench| async move {
+        // Both are this server, so what tells them apart is how many connections there are.
+        let database = bench.database();
+        run_text(&database, "create table if not exists read_here (id integer)").await;
+        let count = "select count(*)::text from pg_stat_activity where application_name = 'writer'";
+        assert_eq!(bench.ask(count).await, "1");
+        let _: Option<i32> = bench.database().value(&table("read_here")).await.unwrap();
+        assert_eq!(bench.ask(count).await, "2");
+        assert_eq!(bench.ask(name).await, "writer");
+    });
+}
+
+/// Nothing that one use leaves in the session reaches the next.
+async fn comes_back_as_new(bench: &Bench) {
+    let process = "select pg_backend_pid()::text";
+    let first = bench.ask(process).await;
+    let held = bench.database().hold().await.unwrap();
+    // The tenant that a function of a select sets is one that no word of the statement tells of.
+    let _: Option<String> = held.value(&raw("select set_config('app.tenant', 'a', false)")).await.unwrap();
+    for text in [
+        "set statement_timeout to '5s'",
+        "set role pg_read_all_data",
+        "create temporary table mine (id integer)",
+        "listen news",
+        "declare mine cursor with hold for select 1",
+        "prepare mine as select 1",
+    ] {
+        run_text(&held, text).await;
+    }
+    run_text(&held, "select pg_advisory_lock(7)").await;
+    drop(held);
+    assert_eq!(bench.ask(process).await, first);
+    let left = "select concat_ws('|', current_setting('app.tenant', true), current_setting('statement_timeout'), \
+        current_user, to_regclass('pg_temp.mine')::text, (select count(*) from pg_listening_channels()), \
+        (select count(*) from pg_cursors where name = 'mine'), \
+        (select count(*) from pg_locks where locktype = 'advisory'))";
+    assert_eq!(bench.ask(left).await, "|0|postgres|0|0|0");
+}
+
+/// A connection that the server ended while it lay idle fails no call.
+async fn ended_by_the_server(bench: &Bench) {
+    let process: i32 = bench.database().value(&raw("select pg_backend_pid()")).await.unwrap().unwrap();
+    let mut raw_connection = bench.database().raw().await.unwrap();
+    let client = connection_of(&mut raw_connection).unwrap();
+    // It ends itself, since the pool has no other one.
+    let _ = client.execute("select pg_terminate_backend(pg_backend_pid())", &[]).await;
+    raw_connection.finish();
+    let next: i32 = bench.database().value(&raw("select pg_backend_pid()")).await.unwrap().unwrap();
+    assert_ne!(process, next);
+}
+
+async fn streams(bench: &Bench) {
+    let database = bench.database();
+    let numbers = raw("select n from generate_series(1, 100000) as n");
+    let mut rows = database.rows::<(i32,)>(&numbers).await.unwrap();
+    let mut sum = 0i64;
+    while let Some((number,)) = rows.next().await.unwrap() {
+        sum += i64::from(number);
+    }
+    assert_eq!(sum, 5_000_050_000);
+    drop(rows);
+    // One that is left early gives the one connection of the pool back.
+    let mut rows = database.rows::<(i32,)>(&numbers).await.unwrap();
+    assert_eq!(rows.next().await.unwrap(), Some((1,)));
+    drop(rows);
+    assert_eq!(bench.ask("select 'fine'").await, "fine");
+    // An error between two rows comes behind those before it.
+    let mut rows = database.rows::<(i32,)>(&raw("select 10 / (2000 - n) from generate_series(1, 3000) as n")).await.unwrap();
+    let mut count = 0;
+    let error = loop {
+        match rows.next().await {
+            Ok(Some(_)) => count += 1,
+            Ok(None) => panic!("nobody divides by zero"),
+            Err(error) => break error,
+        }
+    };
+    assert!(count >= 1000 && error.to_string().contains("22012"), "{} {}", count, error);
+    in_a_transaction(&database).await;
+}
+
+async fn in_a_transaction(database: &Database) {
+    let transaction = database.begin().await.unwrap();
+    run_text(&transaction, "create table numbers as select n::bigint as id from generate_series(1, 2500) as n").await;
+    let mut rows = transaction.rows::<(i64,)>(&table("numbers")).await.unwrap();
+    assert!(rows.next().await.unwrap().is_some());
+    drop(rows);
+    transaction.commit().await.unwrap();
+    assert_eq!(ask(database, "select count(*)::text from numbers").await, "2500");
+}
+
+/// The rows change while they are read in portions.
+async fn chunks(bench: &Bench) {
+    let database = bench.database();
+    let mut chunks = database.chunks::<(i64,)>(table("numbers"), &Keyset::new().ascending(Numbers::id()), 1000);
+    let mut sizes = Vec::new();
+    while let Some(portion) = chunks.next().await.unwrap() {
+        sizes.push(portion.len());
+        database.run(&raw(&format!("delete from numbers where id <= {}", portion[portion.len() - 1].0))).await.unwrap();
+    }
+    assert_eq!(sizes, [1000, 1000, 500]);
+}
