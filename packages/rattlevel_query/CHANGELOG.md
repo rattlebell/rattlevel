@@ -8,5 +8,4 @@ What changed for a user of `rattlebell__rattlevel_query` in each release, the ne
 
 - add the package rattlebell__rattlevel_query (#5)
 - add the schema builder (#13)
-- tell what the runner of a statement asks (#26)
-- read and drop everything in a schema (#36)
+- tell what the runner of a statement asks, and drop everything in a schema (#26)
