@@ -1,1 +1,103 @@
-pub fn run() {}
+//! A failover: whom it asks, what it logs, and what it says where all fail.
+
+use std::time::Duration;
+
+use beasync::block_on;
+use rattlebell__rattlevel_mail::{Mailer, Mailers, Outbox, Retry, SendError};
+
+use super::mailer::note;
+use super::support::{address, email};
+use crate::support::Output;
+
+pub fn run() {
+    first_takes_it();
+    goes_on_after_every_error();
+    order();
+    all_fail();
+}
+
+/// A failover over `a`, `b`, and `c` in this order, which are defined in another one.
+fn failover(output: &Output, outboxes: &[Outbox; 3]) -> Mailer {
+    let [a, b, c] = outboxes;
+    Mailers::new("all")
+        .with_failover("all", &["a", "b", "c"])
+        .with("c", c.clone())
+        .with("a", a.clone())
+        .with("b", b.clone())
+        .from(address("shop@example.com"))
+        .build(&output.logger().log())
+        .unwrap()
+}
+
+fn outboxes() -> [Outbox; 3] {
+    [Outbox::new(), Outbox::new(), Outbox::new()]
+}
+
+fn unreached() -> SendError {
+    SendError::Unreached { detail: "no route".to_string() }
+}
+
+fn first_takes_it() {
+    let (output, outboxes) = (Output::new(), outboxes());
+    block_on(failover(&output, &outboxes).send(&note("a"))).unwrap();
+    assert_eq!(outboxes.each_ref().map(|outbox| outbox.sent().count()), [1, 0, 0]);
+    assert_eq!(output.text(), "");
+}
+
+fn goes_on_after_every_error() {
+    let errors = [
+        unreached(),
+        SendError::Unsupported { reason: "a template of another".to_string() },
+        SendError::Unanswered { detail: "timed out".to_string() },
+        SendError::Refused { status: 403, code: None, retry: Retry::Never },
+        SendError::NoCredentials { detail: "no role".to_string() },
+    ];
+    for error in errors {
+        let (output, outboxes) = (Output::new(), outboxes());
+        outboxes[0].refuse(error.clone());
+        let email = email(&[]);
+        block_on(failover(&output, &outboxes).deliver(&email)).unwrap();
+        // The next one gets the same mail.
+        assert_eq!(outboxes[1].sent().emails(), [email]);
+        assert!(outboxes[2].sent().is_empty());
+        assert_eq!(output.lines(), [format!("WARN  mail: the mailer `a` is passed over for `b`: {}", error)]);
+    }
+}
+
+fn order() {
+    let (output, outboxes) = (Output::new(), outboxes());
+    outboxes[0].refuse(unreached());
+    outboxes[1].refuse(unreached());
+    block_on(failover(&output, &outboxes).send(&note("a"))).unwrap();
+    assert_eq!(outboxes[2].sent().count(), 1);
+    let expected = [
+        "WARN  mail: the mailer `a` is passed over for `b`: the provider of the mail was not reached: no route",
+        "WARN  mail: the mailer `b` is passed over for `c`: the provider of the mail was not reached: no route",
+    ];
+    assert_eq!(output.lines(), expected);
+}
+
+/// The error names all of them. The last one is in no line of the log, since no later one was asked.
+fn all_fail() {
+    let (output, outboxes) = (Output::new(), outboxes());
+    let minute = Retry::After(Duration::from_secs(60));
+    let refused = |retry: Retry| SendError::Refused { status: 429, code: None, retry };
+    let errors = [refused(Retry::Never), refused(minute), refused(Retry::Never)];
+    for (outbox, error) in outboxes.iter().zip(&errors) {
+        outbox.refuse(error.clone());
+    }
+    let mailer = failover(&output, &outboxes);
+    let error = block_on(mailer.deliver(&email(&[]))).err().unwrap();
+    let named = ["a", "b", "c"].iter().zip(errors).map(|(name, error)| (name.to_string(), error));
+    assert_eq!(error, SendError::AllFailed { errors: named.collect() });
+    assert_eq!(error.retry(), minute);
+    assert_eq!(output.lines().len(), 2);
+
+    let error = block_on(mailer.send(&note("marmalade"))).err().unwrap();
+    let detail = error.detail().unwrap();
+    assert!(detail.starts_with("the mailer `all` did not send the mail "), "{}", detail);
+    let refusal = "the provider refused the mail with status 429";
+    let expected = format!("no mailer sent the mail: a: {}; b: {}; c: {}", refusal, refusal, refusal);
+    assert!(detail.ends_with(&expected), "{}", detail);
+    assert!(!output.text().contains("marmalade") && !output.text().contains("example.com"));
+}
