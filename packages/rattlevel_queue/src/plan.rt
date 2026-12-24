@@ -1,0 +1,81 @@
+#![dialect(Rust)]
+
+//! Which entries of a schedule are due, over values alone.
+
+use std::time::Duration;
+
+use rattlebell__cron::Schedule as Cron;
+use rattlebell__datetime::DateTime;
+use rattlebell__rattlevel_http::Faults;
+use rattlebell__timezone::TimeZone;
+
+use crate::clock::{between, later};
+use crate::fault::QueueFault;
+use crate::names::check_stored_names;
+use crate::schedule::{Act, Entry, Schedule};
+
+/// How far a clock may go back before that counts as another time. A clock that is kept right by the network goes back
+/// by less.
+const MAX_SKEW_SECS: u64 = 60;
+
+/// An entry whose times are read.
+pub(crate) struct Planned {
+    pub entry: Entry,
+    pub cron: Cron,
+    pub zone: TimeZone,
+}
+
+impl Schedule {
+    /// Its entries with the moments they are due at, or every fault of them.
+    #[unconfined]
+    pub(crate) fn plan(self) -> Result<Vec<Planned>, Faults<QueueFault>> {
+        let names: Vec<&'static str> = self.entries.iter().map(|entry| entry.name).collect();
+        let mut faults: Vec<QueueFault> =
+            check_stored_names("schedule entry", &names).into_iter().map(QueueFault::Name).collect();
+        let mut plan = Vec::new();
+        for entry in self.entries {
+            if entry.is_without_overlap && matches!(&entry.act, Act::Dispatch(_)) {
+                faults.push(QueueFault::OverlapOfDispatch { entry: entry.name });
+            }
+            let zone = entry.zone.clone().unwrap_or_else(|| self.zone.clone());
+            match entry.times.read() {
+                Ok(cron) => plan.push(Planned { entry, cron, zone }),
+                Err(fault) => {
+                    let times = entry.times.text().to_string();
+                    faults.push(QueueFault::Times { entry: entry.name, times, fault });
+                }
+            }
+        }
+        Faults::check(faults)?;
+        Ok(plan)
+    }
+}
+
+impl Planned {
+    /// The first time after this one.
+    pub(crate) fn next_after(&self, time: DateTime) -> Option<DateTime> {
+        self.cron.next_after(time, &self.zone)
+    }
+
+    /// The last of its times behind `since` and up to `now`.
+    pub(crate) fn last_due(&self, since: DateTime, now: DateTime) -> Option<DateTime> {
+        // Its times are whole seconds, so the one of this very second is before the next one.
+        let second = DateTime::from_unix(now.unix_seconds(), 0).unwrap_or(now);
+        let last = self.cron.previous_before(later(second, Duration::from_secs(1)), &self.zone)?;
+        (since < last).then_some(last)
+    }
+}
+
+/// How long nothing is due after the time, or `None` where nothing is any more.
+pub(crate) fn rest_until_next(plan: &[Planned], looked: DateTime, now: DateTime) -> Option<Duration> {
+    let next = plan.iter().filter_map(|planned| planned.next_after(looked)).min()?;
+    Some(between(now, next))
+}
+
+/// Up to when the entries have been looked at, behind a look at the time `now`.
+///
+/// A clock that went back a little brings no time twice. One that was set back by more is right about the time, and
+/// waiting for the old one would hold everything up for as long.
+pub(crate) fn looked_until(looked: DateTime, now: DateTime) -> DateTime {
+    if between(now, looked) > Duration::from_secs(MAX_SKEW_SECS) { now } else { looked.max(now) }
+}
