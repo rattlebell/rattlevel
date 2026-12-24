@@ -15,14 +15,14 @@ name is `rattlebell__<folder>`. They build on the packages of
 An application installs one package, `rattlevel`, which gives on what the core packages hold under one prelude. Behind
 it stand six packages, released together under one version:
 
-| Core package                                            | What it holds                                                     |
-| ------------------------------------------------------- | ----------------------------------------------------------------- |
-| [`rattlevel_http`](packages/rattlevel_http/README.md)   | routing, middleware, validation, responses                        |
-| [`rattlevel_app`](packages/rattlevel_app/README.md)     | application, configuration, services, log, cache, events, console |
-| [`rattlevel_query`](packages/rattlevel_query/README.md) | statements and schema for each dialect                            |
-| `rattlevel_database`                                    | connections, transactions, migrations, models                     |
-| `rattlevel_auth`                                        | session, CSRF, authentication, authorization, hashing, encryption |
-| `rattlevel_queue`                                       | jobs, schedule, workflows                                         |
+| Core package                                                  | What it holds                                                     |
+| ------------------------------------------------------------- | ----------------------------------------------------------------- |
+| [`rattlevel_http`](packages/rattlevel_http/README.md)         | routing, middleware, validation, responses                        |
+| [`rattlevel_app`](packages/rattlevel_app/README.md)           | application, configuration, services, log, cache, events, console |
+| [`rattlevel_query`](packages/rattlevel_query/README.md)       | statements and schema for each dialect                            |
+| [`rattlevel_database`](packages/rattlevel_database/README.md) | connections, transactions, migrations, models                     |
+| `rattlevel_auth`                                              | session, CSRF, authentication, authorization, hashing, encryption |
+| `rattlevel_queue`                                             | jobs, schedule, workflows                                         |
 
 What an application can do without is a package of its own, which it adds:
 
