@@ -112,7 +112,7 @@ assert_eq!(raw.build(Dialect::Postgres).unwrap().text(), "votes * $1 > 10 and se
 - The module `schema`: see "The schema".
 - `Date`, `Time`, `Decimal`, `Uuid`, `Ulid`, and `Json<T>`, the values neither std nor `@rattlebell/datetime` and
   `@rattlebell/timezone` have. `Uuid` and `Ulid` go into a document as their text, and `parse` reads it. The package
-  makes no random one.
+  makes no random one: `Uuid::version_4` and `Uuid::version_7` make one from the bytes you bring.
 - `BuildError`, `PageError`, `RowError`, `ValueError`, `DecimalError`, `UuidError`, `UlidError`, and
   `schema::PresentTableError`, each a `std::error::Error`. They name tables, columns, features, and types, never a
   value, so their texts may stand in a log.
