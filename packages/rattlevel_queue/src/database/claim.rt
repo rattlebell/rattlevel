@@ -1,0 +1,78 @@
+#![dialect(Rust)]
+
+//! The claim of due jobs.
+
+use rattlebell__datetime::DateTime;
+use rattlebell__rattlevel_app::StoreFuture;
+use rattlebell__rattlevel_database::Database;
+use rattlebell__rattlevel_http::Result;
+
+use crate::database::rows::{read_claimed, BrokenRow};
+use crate::database::site::{rows, Site};
+use crate::database::statements::{fail_row, find_due, has_due, lease};
+use crate::id::JobId;
+use crate::store::{ClaimOrder, ClaimedJob};
+
+/// The most jobs of one claim.
+const MAX_JOBS: u32 = 1_000;
+
+/// How many bytes the payloads of one claim have together at most, unless a single one may have more. A driver takes no
+/// answer of any size, and one that is too large would be so again at the next claim.
+const MAX_BYTES: u32 = 33_554_432;
+
+/// What a look at the due rows gave.
+struct Taken {
+    jobs: Vec<ClaimedJob>,
+    /// How many rows were no job, and have failed by now.
+    broken: usize,
+}
+
+/// Gives the worker of the order the first jobs that are due.
+///
+/// Most claims find none. So it asks for one without a transaction first, by one statement that locks nothing.
+#[unconfined]
+pub(crate) async fn claim(site: &Site, order: &ClaimOrder, now: DateTime) -> Result<Vec<ClaimedJob>> {
+    let limit = limit_of(order);
+    if limit == 0 {
+        return Ok(Vec::new());
+    }
+    let is_due = has_due(order, now).build(site.database.dialect())?;
+    while site.database.value::<bool>(&is_due).await? == Some(true) {
+        let taken = site.whole(|database| take(database, order, limit, now)).await?;
+        // Rows that are no job may stand before those that are, and would look like an empty queue.
+        if !taken.jobs.is_empty() || taken.broken == 0 {
+            return Ok(taken.jobs);
+        }
+    }
+    Ok(Vec::new())
+}
+
+/// How many jobs one claim takes, such that their payloads fit into the answer.
+fn limit_of(order: &ClaimOrder) -> u32 {
+    let fitting = MAX_BYTES.checked_div(order.max_payload).unwrap_or(MAX_JOBS);
+    order.limit.min(fitting.clamp(1, MAX_JOBS))
+}
+
+#[unconfined]
+fn take<'a>(database: Database, order: &'a ClaimOrder, limit: u32, now: DateTime) -> StoreFuture<'a, Taken> {
+    Box::pin(async move {
+        let dialect = database.dialect();
+        let mut taken = Taken { jobs: Vec::new(), broken: 0 };
+        for row in rows(&database, &find_due(order, u64::from(limit), now, dialect)).await? {
+            match read_claimed(&row, order) {
+                Ok(job) => taken.jobs.push(job),
+                Err(BrokenRow { handle, reason }) => {
+                    let (failed, freed) = fail_row(&handle, &reason, now, dialect);
+                    database.run(&failed).await?;
+                    database.run(&freed).await?;
+                    taken.broken = taken.broken.saturating_add(1);
+                }
+            }
+        }
+        if !taken.jobs.is_empty() {
+            let ids: Vec<JobId> = taken.jobs.iter().map(|job| job.claim.id).collect();
+            database.run(&lease(&ids, order)).await?;
+        }
+        Ok(taken)
+    })
+}
