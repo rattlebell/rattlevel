@@ -49,6 +49,11 @@ for dir in "$root"/packages/*/; do
   # refuses the call without its mod line.
   grep -Fqx "    $name::run();" "$root/tests/src/main.rt" ||
     fail "packages/$name: tests/src/main.rt does not call $name::run(); on a line of its own"
+  # The verified build of the tests of one package leaves out each line that names another, so it would prove a line
+  # that names two for neither.
+  ! grep -Fw "$name" "$root/tests/src/main.rt" |
+    grep -Fw -f <(ls "$root/packages" | grep -Fvx "$name") ||
+    fail "packages/$name: the line above of tests/src/main.rt names another package too, so give each a line of its own"
 done
 
 step="hold each package to the dependencies CONTRIBUTING.md allows"
