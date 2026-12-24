@@ -140,6 +140,9 @@ of one application that shall not see each other.
 - **No prefix may be the start of another's.** `shop` is the start of `shop2`, and a `clear` of the first cache takes
   the entries of the second. End each one with `:`, as `shop:` and `shop2:`.
 - The stores put it before their keys. For every other command `redis.key("recent")` does so, and for a channel too.
+- **The stores take the names that start with `value:`, `tag:`, `count:`, `lock:`, `record:`, and `record_of:`, and the
+  name `record_end`.** An application and a package that builds on this one pick a start of their own for each other
+  key. One written as `redis.key("value:x")` is gone at the next `clear`.
 - A prefix may hold any text. One with `*`, `?`, `[`, or `\` makes a `clear` read more keys than it has to, and it
   removes none of them.
 
@@ -159,6 +162,8 @@ async fn open_limiter(redis: Redis, background: Background) -> Result<RateLimite
 - `clear` looks at every key of the database, about a thousand at a time. Others go on between two pages, but it takes
   its time in a large database. `forget_tag` writes one key.
 - A write that got no answer is not sent again, since it could take the place of a later value. It is an `Err`.
+- **A value of more than 32 MiB of JSON is an `Err`**, and `get_or_make` logs it and still gives the value. An
+  application that lowers the limit of an answer by `with_replies` keeps its values below that one.
 
 ### A server that is full
 
