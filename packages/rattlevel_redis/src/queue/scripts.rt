@@ -29,8 +29,7 @@
 //! the job is there: one that is sent again after such an error meets the error again, and never takes half a job for
 //! a whole one.
 
-use rattlebell__redis_async::commands::script;
-use rattlebell__redis_async::Script;
+use crate::step::Step;
 
 /// What the names of all keys of a store start with. The braces are a hash tag, which puts them all into one slot of a
 /// cluster, since a script takes the keys of one slot alone.
@@ -77,7 +76,7 @@ const SHARED: &[u8] = b"local start = KEYS[1] \
         if ends_at ~= '' then redis.call('ZADD', key_ends, ends_at, key) end \
     end ";
 
-/// Its arguments are the time, and for each job those that `JobTexts` gives. It tells of each whether it was written.
+/// Its arguments are the time, and for each job those of `texts_of_job`. It tells of each whether it was written.
 ///
 /// A job that holds its key but is not there is done, and does not come to life again. An id that stands among the
 /// failed ones without a job leaves them, or `forget` would delete the new one.
@@ -101,14 +100,18 @@ const PUSH: &[u8] = b"local now, pushed = ARGV[1], {} \
     end \
     return pushed";
 
-/// It first removes keys whose time is over, the oldest first and as many as it can take jobs, so that they never pile
-/// up while a worker looks. Then it gives how many ids it looked at, and the fields of each job among them in the order
-/// of `ClaimedFields`.
+/// Its arguments are those of `texts_of_order`, and behind them other queues whose wake-up its worker took. It first
+/// removes keys whose time is over, the oldest first and as many as a claim can take jobs, so that they never pile up
+/// while a worker looks. Then it gives how many ids it looked at, and the fields of each job among them in the order of
+/// `read_claimed`.
 ///
 /// An id without a job goes, and so does one whose job stands in another queue. A job that stands nowhere else belongs
 /// to this queue from now on.
-const CLAIM: &[u8] = b"local queue, now, limit, lease_end, token, max_payload = unpack(ARGV) \
-    for _, key in ipairs(redis.call('ZRANGEBYSCORE', key_ends, '-inf', now, 'LIMIT', 0, 1000)) do \
+///
+/// Where it takes as many jobs as it may, its worker has no seat left for the other queues, so it wakes another worker
+/// for them. Only a claim that took a job does so, so two workers never hand a wake-up to and fro without work.
+const CLAIM: &[u8] = b"local queue, now, limit, lease_end, token, max_payload, max_keys = unpack(ARGV, 1, 7) \
+    for _, key in ipairs(redis.call('ZRANGEBYSCORE', key_ends, '-inf', now, 'LIMIT', 0, max_keys)) do \
         redis.call('HDEL', keys, key) \
         redis.call('ZREM', key_ends, key) \
     end \
@@ -135,6 +138,9 @@ const CLAIM: &[u8] = b"local queue, now, limit, lease_end, token, max_payload = 
         end \
     end \
     if leaves_some then wake(queue) end \
+    if #claimed == tonumber(limit) then \
+        for place = 8, #ARGV do wake(ARGV[place]) end \
+    end \
     return {#ids, claimed}";
 
 /// Puts the end of the lease off while the job belongs to the token.
@@ -169,7 +175,7 @@ const FINISH: &[u8] = b"local id, token, now, how, due_at, attempts, errors, rea
     return 1";
 
 /// Gives the last id it looked at where more can stand behind it, and the fields of each job in the order of
-/// `FailedFields`, only the start of a long error among them.
+/// `read_failed`, only the start of a long error among them.
 ///
 /// Of a text that is longer than any id the start is enough: the next page passes over all that begin with it, and none
 /// of them is an id. An id without a job stands in the list, so that somebody can forget it.
@@ -219,29 +225,28 @@ const FORGET: &[u8] = b"local count = 0 \
     end \
     return count";
 
-/// The scripts of a store, made once.
+/// The scripts of a store, made once. Why one never goes out twice stands at the function of the store that runs it.
 #[derive(Clone)]
 pub(super) struct Scripts {
-    pub push: Script,
-    pub claim: Script,
-    pub extend: Script,
-    pub finish: Script,
-    pub failed: Script,
-    pub retry: Script,
-    pub forget: Script,
+    pub push: Step,
+    pub claim: Step,
+    pub extend: Step,
+    pub finish: Step,
+    pub failed: Step,
+    pub retry: Step,
+    pub forget: Step,
 }
 
 impl Scripts {
     pub fn new() -> Scripts {
-        let of = |body: &[u8]| script(&[SHARED, body].concat());
         Scripts {
-            push: of(PUSH),
-            claim: of(CLAIM),
-            extend: of(EXTEND),
-            finish: of(FINISH),
-            failed: of(FAILED),
-            retry: of(RETRY),
-            forget: of(FORGET),
+            push: Step::new("EVALSHA push", &[SHARED, PUSH]).repeatable(),
+            claim: Step::new("EVALSHA claim", &[SHARED, CLAIM]),
+            extend: Step::new("EVALSHA extend", &[SHARED, EXTEND]).repeatable(),
+            finish: Step::new("EVALSHA finish", &[SHARED, FINISH]),
+            failed: Step::new("EVALSHA failed", &[SHARED, FAILED]).repeatable(),
+            retry: Step::new("EVALSHA retry", &[SHARED, RETRY]),
+            forget: Step::new("EVALSHA forget", &[SHARED, FORGET]),
         }
     }
 }

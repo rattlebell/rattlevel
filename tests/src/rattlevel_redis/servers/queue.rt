@@ -4,13 +4,13 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use beasync::{join, join_all};
+use beasync::{join, join_all, Handle};
 use rattlebell__datetime::{parse_rfc3339, DateTime};
 use rattlebell__rattlevel_app::{Retry, Stopper};
 use rattlebell__rattlevel_http::{Error, Result};
 use rattlebell__rattlevel_queue::{
-    ClaimOrder, ClaimedJob, Counts, End, FailedJob, Job, JobId, JobKey, Jobs, KeyLife, NewJob, Pushed, Queue,
-    QueueSettings, QueueStore, UniqueKey, WorkOrder, Worker, WorkerSettings,
+    queue_names, ClaimOrder, ClaimedJob, Counts, Dispatch, End, FailedJob, Job, JobId, JobKey, Jobs, KeyLife, NewJob,
+    Pushed, Queue, QueueSettings, QueueStore, TestClock, UniqueKey, WorkOrder, WorkerSettings,
 };
 use rattlebell__rattlevel_redis::rattlebell__redis_async::commands::llen;
 use rattlebell__rattlevel_redis::rattlebell__redis_async::{Command, Request};
@@ -21,11 +21,9 @@ use crate::rattlevel_redis::servers::{check_error, check_spans, config, lasting,
 use crate::stores::hold_queue_store;
 use crate::stores::queues::{
     at, claim_all, counts, end_all, hold_queue_races, hold_queue_workers, id, ids_of, job, numbered_jobs, order,
-    push_one, unique_job, worker_services,
+    push_one, start_worker, unique_job, worker_services,
 };
-use crate::support::{
-    bare_application, hour, service_of, soon, start_with_caller, until, until_async, Output, Steps,
-};
+use crate::support::{hour, soon, until, until_async, Steps};
 
 const MEBIBYTE: usize = 1024 * 1024;
 
@@ -33,6 +31,7 @@ pub fn run() {
     with_server(promises);
     with_server(many_jobs);
     with_server(large_payloads);
+    with_server(too_long);
     with_server(too_large);
     with_server(full);
     with_server(ended_keys);
@@ -51,6 +50,8 @@ pub fn run() {
     with_server(cut_claim);
     with_server(cut_end);
     with_server(worker_wakes);
+    with_server(handed_on);
+    with_server(workers_hand_on);
 }
 
 /// A store, and the names of its keys for who looks at them or writes there beside it.
@@ -150,15 +151,27 @@ async fn large_payloads(bench: Bench) {
             shelf.end(job, &End::Done).await;
         }
     }
-    // Both together are more than one push takes.
-    shelf.push(&[sized(4, 32 * MEBIBYTE)]).await;
-    shelf.push(&[sized(5, 32 * MEBIBYTE + 1)]).await;
+    shelf.push(&[sized(4, 32 * MEBIBYTE), sized(5, 1)]).await;
+    // No push takes one that is longer, so somebody else writes it.
+    let longer = "x".repeat(32 * MEBIBYTE + 1);
+    let command = Command::new("HSET").arg(shelf.job_key(5).as_bytes()).arg(b"payload").arg(longer.as_bytes());
+    bench.admin.run(Request::<u64>::new(command)).await.unwrap();
     let any = ClaimOrder { max_payload: u32::MAX, ..order };
     for length in [Some(32 * MEBIBYTE), None] {
         let claimed = shelf.store.claim(&any, at(0)).await.unwrap();
         assert_eq!(claimed.iter().map(|job| job.payload.as_ref().map(String::len)).collect::<Vec<_>>(), [length]);
         shelf.end(&claimed[0], &End::Done).await;
     }
+}
+
+/// A job that no claim could give out is refused, and those beside it with it.
+async fn too_long(bench: Bench) {
+    let shelf = Shelf::open(&bench, "queue-long:").await;
+    let mut payload = "secret".repeat(32 * MEBIBYTE / 6 + 1);
+    payload.truncate(32 * MEBIBYTE + 1);
+    let refused = shelf.store.push(&[NewJob { payload, ..job(1) }, job(2)], at(0)).await.unwrap_err();
+    check_error(&refused, Retry::Never, &["secret", "queue-long", "mail"]);
+    assert!(claim_all(&shelf.store).await.is_empty());
 }
 
 /// A step that the server would end the connection for is an `Err`, changes nothing, and says what to do.
@@ -592,9 +605,7 @@ async fn connections_of(bench: &Bench) -> Vec<String> {
 async fn cut_push(bench: Bench) {
     let shelf = Shelf::open(&bench, "queue-cut-push:").await;
     let jobs = [unique_job(1, "cut", KeyLife::UntilOver)];
-    bench.hold_back().await;
-    let pushing = join(shelf.store.push(&jobs, at(0)), bench.cut_the_held_call());
-    let (pushed, _) = soon(&bench.handle, "the push", pushing).await;
+    let pushed = bench.cut_during("the push", shelf.store.push(&jobs, at(0))).await;
     assert_eq!(pushed.unwrap(), [Pushed::Written]);
     assert_eq!(ids_of(&claim_all(&shelf.store).await), [id(1)]);
 }
@@ -603,10 +614,7 @@ async fn cut_push(bench: Bench) {
 async fn cut_claim(bench: Bench) {
     let shelf = Shelf::open(&bench, "queue-cut-claim:").await;
     shelf.push(&[job(1)]).await;
-    bench.hold_back().await;
-    let asked = order(1);
-    let claiming = join(shelf.store.claim(&asked, at(0)), bench.cut_the_held_call());
-    let (claimed, _) = soon(&bench.handle, "the claim", claiming).await;
+    let claimed = bench.cut_during("the claim", shelf.store.claim(&order(1), at(0))).await;
     check_error(&claimed.unwrap_err(), Retry::Later, &["mail", "queue-cut"]);
     let is_there = || async { shelf.store.failed(None, 1).await.is_ok() };
     until_async(&bench.handle, "the next connection", is_there).await;
@@ -620,14 +628,10 @@ async fn cut_end(bench: Bench) {
     let shelf = Shelf::open(&bench, "queue-cut-end:").await;
     shelf.push(&[job(1)]).await;
     let claim = claim_all(&shelf.store).await[0].claim;
-    bench.hold_back().await;
-    let extending = join(shelf.store.extend(claim, at(90)), bench.cut_the_held_call());
-    let (is_held, _) = soon(&bench.handle, "the extension", extending).await;
+    let is_held = bench.cut_during("the extension", shelf.store.extend(claim, at(90))).await;
     assert!(is_held.unwrap());
 
-    bench.hold_back().await;
-    let ending = join(shelf.store.finish(claim, &End::Done, at(0)), bench.cut_the_held_call());
-    let (is_ended, _) = soon(&bench.handle, "the end", ending).await;
+    let is_ended = bench.cut_during("the end", shelf.store.finish(claim, &End::Done, at(0))).await;
     check_error(&is_ended.unwrap_err(), Retry::Later, &["mail", "queue-cut", &id(1).to_string()]);
     let is_ended = || async { shelf.store.finish(claim, &End::Done, at(0)).await.is_ok() };
     until_async(&bench.handle, "the end that is asked for again", is_ended).await;
@@ -654,9 +658,7 @@ async fn worker_wakes(bench: Bench) {
     let queue = Queue::open(QueueSettings::new(RedisQueue::new(lasting(&shelf.redis).await))).unwrap();
     let (steps, settings) = (Steps::new(), WorkerSettings::new().look_every(hour()));
     let services = worker_services(settings, Jobs::new().on(note), queue.clone()).value(steps.clone());
-    let application = bare_application(&Output::new()).services(services);
-    let (started, caller) = start_with_caller(&bench.handle, application).await;
-    let worker: Worker = service_of(&caller).await;
+    let (started, worker) = start_worker(&bench.handle, services).await;
     let (stopper, order) = (Stopper::new(), WorkOrder::default());
     let stopping = stopper.stopping();
     let dispatching = async {
@@ -670,4 +672,102 @@ async fn worker_wakes(bench: Bench) {
     let (worked, _) = soon(&bench.handle, "the stop", join(worker.run(&order, &stopping), dispatching)).await;
     worked.unwrap();
     started.stop().await.unwrap();
+}
+
+/// Waits at the shelf for a job of `urgent` or `mail`, for an hour, which a push of the job to `mail` ends.
+async fn wake_by(bench: &Bench, shelf: &Shelf, job: NewJob) {
+    let names = [String::from("urgent"), String::from("mail")];
+    let pushing = async {
+        bench.wait_for_a_held_call().await;
+        shelf.push(&[job]).await;
+    };
+    soon(&bench.handle, "the push", join(shelf.store.wait(&bench.handle, &names, hour()), pushing)).await;
+}
+
+/// What woke a worker for one queue goes on to another worker where the first one has no seat left for that queue. The
+/// jobs that come due at the second one come by themselves, so they wake nobody.
+async fn handed_on(bench: Bench) {
+    let shelves = [Shelf::open(&bench, "queue-handed:").await, Shelf::open(&bench, "queue-handed:").await];
+    let [first, second] = &shelves;
+    let later = |number: u8, queue: &str| NewJob { queue: queue.to_string(), due_at: at(1), ..job(number) };
+    let urgent = |limit: u32| ClaimOrder { limit, ..of_queue("urgent") };
+    let wake = format!("EXISTS {}", first.key("wake:mail"));
+
+    first.push(&[later(1, "urgent")]).await;
+    wake_by(&bench, first, job(2)).await;
+    assert_eq!(ids_of(&first.store.claim(&urgent(1), at(1)).await.unwrap()), [id(1)]);
+    let names = [String::from("urgent"), String::from("mail")];
+    soon(&bench.handle, "the job of mail", second.store.wait(&bench.handle, &names, hour())).await;
+    assert_eq!(ids_of(&claim_all(&second.store).await), [id(2)]);
+
+    // A worker with a seat left goes on to the other queue itself.
+    first.push(&[later(3, "urgent")]).await;
+    wake_by(&bench, first, job(4)).await;
+    assert_eq!(ids_of(&first.store.claim(&urgent(2), at(1)).await.unwrap()), [id(3)]);
+    assert_eq!(bench.send::<u64>(&wake).await, 0);
+    assert_eq!(ids_of(&claim_all(&first.store).await), [id(4)]);
+
+    // One that came to the queue has nothing to hand on, whatever comes due there afterwards.
+    wake_by(&bench, first, job(5)).await;
+    assert_eq!(ids_of(&claim_all(&first.store).await), [id(5)]);
+    first.push(&[later(6, "urgent"), later(7, "mail")]).await;
+    assert_eq!(ids_of(&first.store.claim(&urgent(1), at(1)).await.unwrap()), [id(6)]);
+    assert_eq!(bench.send::<u64>(&wake).await, 0);
+}
+
+queue_names! {
+    names TwoQueues {
+        Urgent = "urgent";
+        Mail = "mail";
+    }
+}
+
+/// A job that ends only once a `Note` ran.
+#[derive(Serialize, Deserialize)]
+struct Follow {}
+
+impl Job for Follow {
+    const NAME: &'static str = "follow";
+}
+
+async fn follow(_: Follow, handle: Handle, steps: Steps) -> Result<()> {
+    until(&handle, "the job of the other worker", || steps.text() == "ran").await;
+    steps.add("followed");
+    Ok(())
+}
+
+/// Two workers with one seat each wait when a job of `urgent` comes due by itself. The dispatch to `mail` wakes one of
+/// them, which takes the job of `urgent`, so the other one has to run that of `mail`.
+async fn workers_hand_on(bench: Bench) {
+    let (clock, steps) = (TestClock::at(at(0)), Steps::new());
+    let (mut queues, mut workers) = (Vec::new(), Vec::new());
+    for _ in 0..2 {
+        let shelf = Shelf::open(&bench, "queue-two-workers:").await;
+        let store = RedisQueue::new(lasting(&shelf.redis).await);
+        let queue = Queue::open(QueueSettings::new(store).names::<TwoQueues>().clock(clock.clone())).unwrap();
+        let settings = WorkerSettings::new().jobs_at_once(1).look_every(hour());
+        let services = worker_services(settings, Jobs::new().on(note).on(follow), queue.clone());
+        workers.push(start_worker(&bench.handle, services.value(steps.clone())).await);
+        queues.push(queue);
+    }
+    let pause = Duration::from_secs(1);
+    queues[0].dispatch(Dispatch::of(Follow {}).on_queue(Urgent).after(pause)).await.unwrap();
+
+    let (stopper, order) = (Stopper::new(), WorkOrder::default().queue(Urgent).queue(Mail));
+    let stopping = stopper.stopping();
+    let dispatching = async {
+        bench.wait_for_held_calls(2).await;
+        clock.move_by(pause);
+        queues[0].dispatch(Dispatch::of(Note {}).on_queue(Mail)).await.unwrap();
+        until(&bench.handle, "both jobs", || steps.count() == 2).await;
+        stopper.tell();
+    };
+    let working = join(workers[0].1.run(&order, &stopping), workers[1].1.run(&order, &stopping));
+    let ((worked, other_worked), _) = soon(&bench.handle, "the stop", join(working, dispatching)).await;
+    worked.unwrap();
+    other_worked.unwrap();
+    assert_eq!(steps.text(), "ran followed");
+    for (started, _) in workers {
+        started.stop().await.unwrap();
+    }
 }
