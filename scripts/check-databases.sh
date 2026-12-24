@@ -6,8 +6,8 @@
 # the sqlite3 on the PATH.
 #
 # On PostgreSQL the test program runs them itself, over the driver of rattlevel_postgres, and the tests of that driver
-# behind them. Then two processes of it at a time migrate one database. For a database without a driver it writes each
-# case as a script, and the client of the image runs that.
+# behind them. Then two processes of it at a time migrate one database, and two at a time share the jobs of one queue.
+# For a database without a driver it writes each case as a script, and the client of the image runs that.
 #
 # scripts/servers.sh says where the servers come from. Exit 0 is a pass.
 set -eu
@@ -61,19 +61,21 @@ run_tests() {
   IS_BUILT=true SERVER_CONTAINER="$container" "$root/scripts/run-program.sh" tests "$@" 2>&1 | sed "s|^|$image: |"
 }
 
-# Runs two processes that migrate one database at once, each by its part, and compares the status with which each ends
+# Runs two processes of the task on one database at once, each by its part, and compares the status with which each ends
 # with the one due.
-migrate_at_once() {
-  run_tests postgres-migrator "$address" "$1" &
+run_at_once() {
+  task=$1
+  shift
+  run_tests "$task" "$address" "$1" &
   first=$!
-  run_tests postgres-migrator "$address" "$3" &
+  run_tests "$task" "$address" "$3" &
   second=$!
   first_status=0
   second_status=0
   wait "$first" || first_status=$?
   wait "$second" || second_status=$?
   [ "$first_status $second_status" = "$2 $4" ] || {
-    echo "$image: the processes $1 and $3 ended with $first_status and $second_status, not with $2 and $4" >&2
+    echo "$image: $task $1 and $3 ended with $first_status and $second_status, not with $2 and $4" >&2
     return 1
   }
 }
@@ -88,9 +90,11 @@ check_driver() {
   read -r address <<<"$addresses"
   set -o pipefail
   run_tests postgres-driver "$address"
-  migrate_at_once twin 0 twin 0
-  # The first one ends itself in the middle of a migration, with the status that tells it from a failed test.
-  migrate_at_once dying 3 heir 0
+  # The dying one ends itself in the middle of a migration or a job, with the status that tells it from a failed test.
+  for task in postgres-migrator postgres-worker; do
+    run_at_once "$task" twin 0 twin 0
+    run_at_once "$task" dying 3 heir 0
+  done
 }
 
 ask_for_one() {
