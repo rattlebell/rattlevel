@@ -9,8 +9,10 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use rattlebell__rattlevel_query::{Dialect, Feature, Row, Statement};
 
-use crate::driver::{Answer, Canceller, Connection, Driver, DriverError, DriverFuture, FailureKind, Portions};
-use crate::step::{ends_at_deadlock, fails_whole, ReadStep, StepKind};
+use crate::driver::{
+    Answer, Canceller, Connection, Driver, DriverError, DriverFuture, FailureKind, Portions, TransactionEffect,
+};
+use crate::step::{ends_at_deadlock, fails_whole, is_step};
 
 /// A driver without a server, for a test of code over a `Database`. A clone names the same one, so a test keeps one and
 /// gives the other to its `ConnectionSettings`.
@@ -26,7 +28,8 @@ use crate::step::{ends_at_deadlock, fails_whole, ReadStep, StepKind};
 /// for which none is left is an error, so a test hears of one it did not expect.
 ///
 /// It does as a server does with a transaction. On PostgreSQL a statement that failed fails each one after it until the
-/// rollback, and on MySQL a change of the schema and a deadlock end the transaction.
+/// rollback, and on MySQL a change of the schema and a deadlock end the transaction. It reads the steps by
+/// `TransactionEffect::of`, and takes one that this cannot tell, such as one behind a comment, for no step.
 #[derive(Clone)]
 pub struct FakeDriver {
     dialect: Dialect,
@@ -201,9 +204,8 @@ impl FakeConnection {
     fn run_all(&mut self, statements: &[Statement]) -> Result<Vec<Answer>, DriverError> {
         self.begin_call(FakeCall::Run(statements.to_vec()), statements)?;
         // By the last of them, since what goes before a step belongs to it.
-        let last = statements.last().and_then(|statement| ReadStep::of(statement.text()));
-        let is_step = last.is_some_and(|step| step.is_own);
-        statements.iter().map(|statement| self.answer(statement, is_step)).collect()
+        let ends_in_step = statements.last().is_some_and(|statement| is_step(statement.text()));
+        statements.iter().map(|statement| self.answer(statement, ends_in_step)).collect()
     }
 
     /// Keeps the call, or fails with its first statement where `fail_next` asked for it.
@@ -215,26 +217,27 @@ impl FakeConnection {
         outcome
     }
 
-    fn answer(&mut self, statement: &Statement, is_step: bool) -> Reply {
+    fn answer(&mut self, statement: &Statement, belongs_to_step: bool) -> Reply {
         let text = statement.text();
-        let is_rollback = ReadStep::of(text).is_some_and(|step| step.kind.rolls_back());
+        let effect = TransactionEffect::of(text);
+        let is_rollback = matches!(effect, Some(TransactionEffect::RollBack { .. } | TransactionEffect::RollBackTo));
         if self.phase == Phase::Failed && !is_rollback {
             return Err(DriverError::new(FailureKind::TransactionFailed));
         }
-        let reply = self.driver.take_reply(text, is_step);
+        let reply = self.driver.take_reply(text, belongs_to_step);
         self.follow(text, reply.as_ref().err());
         reply
     }
 
     /// Goes where the server goes with the statement.
     fn follow(&mut self, text: &str, error: Option<&DriverError>) {
-        let (dialect, kind) = (self.driver.dialect, ReadStep::of(text).map(|step| step.kind));
+        let dialect = self.driver.dialect;
         let ends_it = match error {
             Some(error) => ends_at_deadlock(dialect) && error.kind() == FailureKind::Deadlock,
             None => !dialect.supports(Feature::SchemaInTransaction) && changes_schema(text),
         };
-        self.phase = match (kind, self.phase) {
-            (Some(StepKind::Begin), _) => {
+        self.phase = match (TransactionEffect::of(text), self.phase) {
+            (Some(TransactionEffect::Begin), _) => {
                 self.is_gone = false;
                 if error.is_none() { Phase::Open } else { Phase::Idle }
             }
@@ -244,9 +247,12 @@ impl FakeConnection {
                 self.is_gone = true;
                 Phase::Idle
             }
-            (Some(StepKind::Commit | StepKind::RollBack), _) => Phase::Idle,
+            // One that fails ends the transaction too, and begins no other.
+            (Some(TransactionEffect::Commit { is_chained } | TransactionEffect::RollBack { is_chained }), _) => {
+                if is_chained && error.is_none() { Phase::Open } else { Phase::Idle }
+            }
             _ if error.is_some() && fails_whole(dialect) => Phase::Failed,
-            (Some(StepKind::RollBackTo), _) => Phase::Open,
+            (Some(TransactionEffect::RollBackTo), _) => Phase::Open,
             (_, phase) => phase,
         };
     }
