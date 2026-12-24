@@ -1,0 +1,84 @@
+#![dialect(Rust)]
+
+//! What an application broadcasts its events with.
+
+use std::any::Any;
+use std::sync::Arc;
+
+use rattlebell__rattlevel_http::{Error, Result};
+
+use crate::broadcast_event::Broadcast;
+use crate::error::BroadcastError;
+use crate::message::Message;
+use crate::transport::Transport;
+
+/// What an application broadcasts its events with, over one `Transport`. A clone is the same one, so it is a service:
+///
+/// ```
+/// async fn open_broadcaster(sockets: Sockets) -> Result<Broadcaster> {
+///     Ok(Broadcaster::new(sockets))
+/// }
+/// ```
+#[derive(Clone)]
+pub struct Broadcaster {
+    transport: Arc<dyn Transport>,
+}
+
+impl Broadcaster {
+    /// The one that sends over the transport.
+    #[unconfined]
+    pub fn new(transport: impl Transport) -> Broadcaster {
+        Broadcaster { transport: Arc::new(transport) }
+    }
+
+    /// The message of the event, checked and ready to be sent, by this process or by another one, or `None` for an event
+    /// that is not due. A queue or a transaction keeps it and gives it to `deliver` later.
+    ///
+    /// Where the event does not hold, the detail of the error names it and says why, and nothing of what it tells.
+    pub fn compose<E: Broadcast>(event: &E) -> Result<Option<Message>> {
+        if !event.is_due() {
+            return Ok(None);
+        }
+        match Message::new(E::NAME, event.channels()?, event.payload()) {
+            Ok(message) => Ok(Some(message.leaving_out(event.left_out()))),
+            Err(fault) => Err(Error::internal(&format!("the event {} cannot be broadcast: {}", E::NAME, fault))),
+        }
+    }
+
+    /// Sends a message. It can be tried again with the same one, which `BroadcastError::retry` judges.
+    #[unconfined]
+    pub async fn deliver(&self, message: &Message) -> Result<(), BroadcastError> {
+        self.transport.send(message).await
+    }
+
+    /// Sends the event to the pages that are open, unless it is not due.
+    ///
+    /// ```
+    /// broadcaster.send(&OrderPaid { order, page }).await?;
+    /// ```
+    ///
+    /// Where the transport fails, the detail of the error names the event and the `BroadcastError`, which also stands in
+    /// the extensions of the error, as its `Retry` does: `error.extensions().get::<BroadcastError>()`.
+    #[unconfined]
+    pub async fn send<E: Broadcast>(&self, event: &E) -> Result<()> {
+        let Some(message) = Broadcaster::compose(event)? else {
+            return Ok(());
+        };
+        self.deliver(&message).await.map_err(|error| {
+            let detail = format!("the event {} was not broadcast: {}", E::NAME, error);
+            Error::internal(&detail).with_extension(error.retry()).with_extension(error)
+        })
+    }
+}
+
+/// The listener that broadcasts an event, by the `Broadcaster` among the services:
+///
+/// ```
+/// Listeners::new().on(reserve_goods).on_or_log(broadcast::<OrderPaid>)
+/// ```
+///
+/// Added by `on`, an event that did not go out fails whoever fired it. Added by `on_or_log`, it is a line in the log.
+#[unconfined]
+pub async fn broadcast<E: Broadcast + Any + Clone + Send + Sync>(event: E, broadcaster: Broadcaster) -> Result<()> {
+    broadcaster.send(&event).await
+}
