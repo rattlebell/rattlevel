@@ -232,8 +232,9 @@ A test needs no built frontend: `Vite::dev_server` reads nothing.
 
 ## What a package with sessions does for a page
 
-- It puts `FieldErrors` and `Flash` into the extensions of the request, and both kinds of pages show them. This package
-  reads them there and keeps nothing over a request itself.
+- It puts `FieldErrors` and `Flash` into the extensions of the request, and both kinds of pages show them from there.
+  The errors of a refused form are those that `InputErrors::texts` gives in the extensions of its response. This package
+  keeps nothing over a request itself.
 - Its middleware stands around `HandleInertia`, so that a redirect which that one turns still has the cookie.
 - It keeps the flash data for one more request where a response is a 409 with `x-inertia-location` or
   `x-inertia-redirect`, since no page has shown them.
