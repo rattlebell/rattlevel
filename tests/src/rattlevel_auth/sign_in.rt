@@ -2,26 +2,25 @@
 
 use std::time::Duration;
 
-use rattlebell__rattlevel_app::Services;
+use rattlebell__rattlevel_app::{Service, Services};
 use rattlebell__rattlevel_auth::{
-    Account, Auth, Credentials, Guard, PasswordCheck, Passwords, Sessions, SignInFailure, SignInLimits, Users,
+    Account, Auth, Credentials, Guard, Params, Passwords, Session, Sessions, SignInFailure, Stamp, Users,
 };
-use rattlebell__rattlevel_http::{Error, Method, Request, Result, Routes};
+use rattlebell__rattlevel_http::{Error, Path, Result, Routes};
 
-use super::shop::{enter, enter_to_stay, hash, pages, sign_in_pages, way_of, Customer, Customers, Shop};
+use super::shop::{enter, enter_to_stay, hash_in, pages, sign_in_pages, way_of, Customer, Customers, Note, Shop};
 use super::shop::{ADA, BOB, PASSWORD};
-use super::support::{changes_of, is_success, on_site, Browser};
-use crate::support::{application, refuse, with_runtime, Output};
-
-const SESSION: &str = "__Host-session";
-
-const REMEMBER: &str = "__Host-remember_customers";
+use super::support::{assert_tells, changes_of, is_success, on_site, start_fault, take, Browser, REMEMBER, SESSION};
+use crate::support::{application, with_runtime};
 
 pub fn run() {
     signs_in_and_out();
     refusals_are_alike();
     without_a_hash();
     what_a_guest_leaves();
+    full_sessions();
+    longest_owners();
+    changes_of_mind();
     older_hashes();
     older_hashes_that_stay();
     signs_out_others();
@@ -119,20 +118,132 @@ fn what_a_guest_leaves() {
     });
 }
 
+/// Puts the longest note that the session has room for, where `bound` is what all of it may take, and gives its length.
+async fn fill(session: Session, Path(bound): Path<usize>) -> String {
+    let length = (0..bound).rev().find(|length| session.put(Note, &"a".repeat(*length)).is_ok());
+    length.unwrap().to_string()
+}
+
+/// What a visitor put into the session takes no room from the sign in, and all of it stays.
+fn full_sessions() {
+    for (sessions, bound) in [(Sessions::in_records(), 65_536), (Sessions::in_cookie(), 2_048)] {
+        let shop = Shop::new();
+        let application = shop.application(|routes| {
+            routes.middleware(sessions).middleware(<Guard<Customers>>::by_session());
+            sign_in_pages(routes);
+            routes.get("/fill/{bound}", fill);
+        });
+        on_site(application, |site| async move {
+            let (browser, remembered) = (site.browser(), site.browser());
+            let length = browser.read(&format!("/fill/{}", bound)).await;
+            assert_eq!(remembered.read(&format!("/fill/{}", bound)).await, length);
+            enter_to_stay(&browser, ADA).await;
+            assert_eq!(browser.read("/me").await, ADA);
+            assert_eq!(browser.read("/note").await.len().to_string(), length);
+            // So it is with a sign in by the cookie that remembers.
+            let before = browser.cookie(REMEMBER).unwrap();
+            remembered.set_cookie(REMEMBER, &before);
+            assert_eq!(remembered.read("/me").await, ADA);
+            assert!(remembered.cookie(REMEMBER).unwrap() != before);
+            assert_eq!(remembered.read("/note").await.len().to_string(), length);
+        });
+    }
+}
+
+/// One user under the longest name and with the longest id, of which JSON writes each character as two.
+#[derive(Clone)]
+struct Patron;
+
+impl Account for Patron {
+    const NAME: &'static str = "patrons_of_the_longest_name_here";
+
+    fn id(&self) -> String {
+        "\"".repeat(200)
+    }
+
+    fn credentials(&self) -> Credentials {
+        Credentials::new(None, Stamp::new(&"a".repeat(43)))
+    }
+}
+
+impl Users for Patron {
+    type User = Patron;
+
+    async fn find(&self, id: &str) -> Result<Option<Patron>> {
+        Ok(Some(Patron).filter(|patron| patron.id() == id))
+    }
+
+    async fn find_by_name(&self, _name: &str) -> Result<Option<Patron>> {
+        Ok(None)
+    }
+
+    async fn replace_credentials(&self, _id: &str, _old: &Credentials, _new: &Credentials) -> Result<bool> {
+        Ok(false)
+    }
+}
+
+/// A session in a cookie with the most values still is one that a browser keeps, whoever signs in.
+fn longest_owners() {
+    let shop = Shop::new();
+    let routes = application(&shop.output, |routes| {
+        routes.middleware(Sessions::in_cookie()).middleware(<Guard<Patron>>::by_session());
+        routes.get("/fill/{bound}", fill);
+        routes.post("/sign-in", |auth: Auth<Patron>| async move { auth.sign_in(&Patron).await });
+    });
+    on_site(routes.services(shop.services().value(Patron)), |site| async move {
+        let browser = site.browser();
+        browser.read("/fill/2048").await;
+        assert!(is_success(&browser.post("/sign-in", &[]).await));
+        let length = SESSION.len() + browser.cookie(SESSION).unwrap().len();
+        assert!((3_500..=4_096).contains(&length), "{}", length);
+    });
+}
+
+/// Lets Ada stay signed in, and does the opposite in the same request.
+async fn change_mind(
+    auth: Auth<Customers>,
+    Service(customers): Service<Customers>,
+    Path(what): Path<String>,
+) -> Result<()> {
+    auth.sign_in(&customers.get(ADA)).await?;
+    auth.remember().await?;
+    match what.as_str() {
+        "leave" => auth.sign_out().await,
+        mail => auth.sign_in(&customers.get(mail)).await,
+    }
+}
+
+fn changes_of_mind() {
+    let shop = Shop::new();
+    let application = shop.application(|routes| {
+        pages(routes);
+        routes.post("/mind/{what}", change_mind);
+    });
+    on_site(application, |site| async move {
+        for (what, user, sessions) in [("leave", "guest", 0), (BOB, BOB, 1)] {
+            let browser = site.browser();
+            assert!(is_success(&browser.post(&format!("/mind/{}", what), &[]).await));
+            assert_eq!((browser.read("/me").await.as_str(), browser.cookie(REMEMBER)), (user, None));
+            assert_eq!(shop.spy.count_of("session").await, sessions);
+            assert_eq!(shop.spy.count_of("remember").await, 0);
+        }
+    });
+}
+
 /// The hash of the password with fewer passes over less memory than the shop takes now.
 const OLDER: &str = "$argon2id$v=19$m=8,t=1,p=1$";
 
-/// Gives Ada a hash with older parameters, and gives that hash.
+/// Gives Ada a hash with older parameters, and gives the text of it.
 fn age_hash(shop: &Shop) -> String {
     let older = with_runtime(|handle| async move {
-        let params = rattlebell__rattlevel_auth::Params::new(8, 1, 1).unwrap();
-        Passwords::with_params(&handle, params).hash(PASSWORD).await.unwrap()
+        Passwords::with_params(&handle, Params::new(8, 1, 1).unwrap()).hash(PASSWORD).await.unwrap()
     });
-    assert!(older.starts_with(OLDER), "{}", older);
+    let text = older.as_str().to_string();
+    assert!(text.starts_with(OLDER), "{}", text);
     let ada = shop.customers.get(ADA);
-    let credentials = Credentials::new(Some(older.clone()), ada.credentials().stamp().clone());
+    let credentials = Credentials::new(Some(older), ada.credentials().stamp().clone());
     shop.customers.put(Customer { credentials, ..ada });
-    older
+    text
 }
 
 fn older_hashes() {
@@ -142,15 +253,15 @@ fn older_hashes() {
         let (first, second) = (site.browser(), site.browser());
         let stamp = shop.customers.get(ADA).credentials.stamp().clone();
         assert_eq!(refusal_of(&first, ADA, "a wrong password").await.0, 422);
-        assert_eq!(shop.customers.get(ADA).credentials.password_hash(), Some(older.as_str()));
+        assert_eq!(hash_in(&shop.customers.get(ADA).credentials), Some(older.as_str()));
         enter(&first, ADA).await;
         // The hash is another one and the stamp is not, so nobody is signed out by it.
         let anew = shop.customers.get(ADA).credentials;
-        assert!(anew.password_hash().unwrap().starts_with("$argon2id$v=19$m=16,t=1,p=1$"));
+        assert!(hash_in(&anew).unwrap().starts_with("$argon2id$v=19$m=16,t=1,p=1$"));
         assert_eq!(anew.stamp(), &stamp);
         assert_eq!(first.read("/me").await, ADA);
         enter(&second, ADA).await;
-        assert_eq!(shop.customers.get(ADA).credentials.password_hash(), anew.password_hash());
+        assert_eq!(hash_in(&shop.customers.get(ADA).credentials), hash_in(&anew));
     });
 }
 
@@ -165,7 +276,7 @@ fn older_hashes_that_stay() {
         assert!(shop.warnings().is_empty(), "{}", shop.output.text());
         shop.customers.break_writes(true);
         enter(&browser, ADA).await;
-        assert_eq!(shop.customers.get(ADA).credentials.password_hash(), Some(older.as_str()));
+        assert_eq!(hash_in(&shop.customers.get(ADA).credentials), Some(older.as_str()));
         let warnings = shop.warnings();
         assert_eq!(warnings.len(), 1);
         assert!(warnings[0].contains("a hash of a password with older parameters stays as it is"), "{}", warnings[0]);
@@ -188,7 +299,8 @@ fn signs_out_others() {
         assert_eq!((reply.text().unwrap(), changes_of(&reply).len()), ("guest", 0));
         assert_eq!(there.get("/orders").await.status().code(), 401);
         assert_eq!(bob.read("/me").await, BOB);
-        assert_eq!((shop.spy.count_of("session").await, shop.spy.count_of("remember").await), (2, 0));
+        // The record of its session stays until its end.
+        assert_eq!((shop.spy.count_of("session").await, shop.spy.count_of("remember").await), (3, 0));
         // The password is the same.
         enter(&there, ADA).await;
         assert_eq!((here.read("/me").await, there.read("/me").await), (ADA.to_string(), ADA.to_string()));
@@ -208,7 +320,7 @@ fn changes_the_password() {
         // What was proven stays so.
         assert_eq!(here.read("/identity").await, "customers:7 Some(Session) true");
         let after = shop.customers.get(ADA).credentials;
-        assert!(after.stamp() != before.stamp() && after.password_hash() != before.password_hash());
+        assert!(after.stamp() != before.stamp() && hash_in(&after) != hash_in(&before));
         let wrong = refusal_of(&there, ADA, PASSWORD).await;
         assert_eq!(wrong.0, 422);
         assert_eq!(way_of(&there.post("/sign-in", &[("mail", ADA), ("password", "another one")]).await), "/me");
@@ -267,7 +379,7 @@ fn refused_passwords_change_nothing() {
         let before = shop.customers.get(ADA).credentials;
         assert_eq!(browser.post("/password", &[("password", &long)]).await.status().code(), 422);
         let after = shop.customers.get(ADA).credentials;
-        assert!(after.stamp() == before.stamp() && after.password_hash() == before.password_hash());
+        assert!(after.stamp() == before.stamp() && hash_in(&after) == hash_in(&before));
         assert_eq!(browser.read("/me").await, ADA);
     });
 }
@@ -360,19 +472,11 @@ fn in_a_cookie() {
     });
 }
 
-async fn use_auth(_auth: Auth<Customers>) {}
-
+/// All that is missing at once.
 fn faults_at_the_start() {
-    let bare = |routes: &mut Routes| {
-        routes.get("/", use_auth);
-    };
-    let fault = refuse(application(&Output::new(), bare)).to_string();
-    assert!(fault.contains("Sessions"), "{}", fault);
-    let behind_sessions = |routes: &mut Routes| {
-        routes.middleware(Sessions::in_cookie());
-        routes.get("/", use_auth);
-    };
-    let services = Services::new().value(super::encryption::new_keys());
-    let fault = refuse(application(&Output::new(), behind_sessions).services(services)).to_string();
-    assert!(fault.contains("Customers"), "{}", fault);
+    let fault = start_fault(Services::new(), |routes: &mut Routes| {
+        routes.get("/", take::<Auth<Customers>>);
+    });
+    let texts = ["no `Sessions` before it gives a session", "Customers", "Records", "Passwords", "RateLimiter"];
+    assert_tells(&fault, &texts);
 }

@@ -7,6 +7,7 @@
 
 use std::str::FromStr;
 
+use rattlebell__rattlevel_app::StoreFuture;
 use rattlebell__rattlevel_auth::{Owner, Record, RecordId, RecordKind, RecordStore, UnixMillis};
 use rattlebell__rattlevel_http::Result;
 use rattlebell__redis::commands::hgetall;
@@ -133,69 +134,79 @@ impl RedisRecords {
 
 impl RecordStore for RedisRecords {
     #[unconfined]
-    async fn find(&self, id: RecordId) -> Result<Option<Record>> {
-        let key = self.redis.key([RECORD, &id.to_string()].concat());
-        let found: Found = self.redis.ask("HGETALL", Request::new(hgetall(&key)).repeatable()).await?;
-        Ok(found.into_record(id))
+    fn find(&self, id: RecordId) -> StoreFuture<'_, Option<Record>> {
+        Box::pin(async move {
+            let key = self.redis.key([RECORD, &id.to_string()].concat());
+            let found: Found = self.redis.ask("HGETALL", Request::new(hgetall(&key)).repeatable()).await?;
+            Ok(found.into_record(id))
+        })
     }
 
     /// It never goes out twice: the second one would find the version of the first, and say that another write came
     /// first.
     #[unconfined]
-    async fn save(&self, record: Record) -> Result<bool> {
-        let Some(before) = record.version().checked_sub(1) else { return Ok(false) };
-        let arguments = [
-            &*record.id().to_string(),
-            &*before.to_string(),
-            &*record.version().to_string(),
-            record.kind().as_str(),
-            record.owner().map_or("", Owner::as_str),
-            &*record.ends_at().as_u64().to_string(),
-            record.data(),
-        ];
-        self.redis.ask("EVALSHA save", self.request(&self.save, &arguments)).await
+    fn save(&self, record: Record) -> StoreFuture<'_, bool> {
+        Box::pin(async move {
+            let Some(before) = record.version().checked_sub(1) else { return Ok(false) };
+            let arguments = [
+                &*record.id().to_string(),
+                &*before.to_string(),
+                &*record.version().to_string(),
+                record.kind().as_str(),
+                record.owner().map_or("", Owner::as_str),
+                &*record.ends_at().as_u64().to_string(),
+                record.data(),
+            ];
+            self.redis.ask("EVALSHA save", self.request(&self.save, &arguments)).await
+        })
     }
 
     /// It never goes out twice: the second one would find no record, and say that there was none.
     #[unconfined]
-    async fn remove(&self, id: RecordId, version: u64) -> Result<bool> {
-        let request = self.request(&self.remove, &[&id.to_string(), &version.to_string()]);
-        self.redis.ask("EVALSHA remove", request).await
+    fn remove(&self, id: RecordId, version: u64) -> StoreFuture<'_, bool> {
+        Box::pin(async move {
+            let request = self.request(&self.remove, &[&id.to_string(), &version.to_string()]);
+            self.redis.ask("EVALSHA remove", request).await
+        })
     }
 
     /// Up to 100 records are read in one step, so one that gets a new id meanwhile is there under the old one or the
     /// new one. An owner with more is read in several, between which such a record can be missed.
     #[unconfined]
-    async fn list(&self, kind: RecordKind, owner: Owner) -> Result<Vec<Record>> {
-        let count = LIST_COUNT.to_string();
-        let mut records = Vec::new();
-        let mut after = "-".to_string();
-        loop {
-            let request = self.request(&self.list, &[kind.as_str(), owner.as_str(), &after, &count]);
-            let page: Vec<(Id, Found)> = self.redis.ask("EVALSHA list", request.repeatable()).await?;
-            let is_last = page.len() < LIST_COUNT;
-            if let Some((Id(id), _)) = page.last() {
-                after = format!("({}", id);
+    fn list<'a>(&'a self, kind: &'a RecordKind, owner: &'a Owner) -> StoreFuture<'a, Vec<Record>> {
+        Box::pin(async move {
+            let count = LIST_COUNT.to_string();
+            let mut records = Vec::new();
+            let mut after = "-".to_string();
+            loop {
+                let request = self.request(&self.list, &[kind.as_str(), owner.as_str(), &after, &count]);
+                let page: Vec<(Id, Found)> = self.redis.ask("EVALSHA list", request.repeatable()).await?;
+                let is_last = page.len() < LIST_COUNT;
+                if let Some((Id(id), _)) = page.last() {
+                    after = format!("({}", id);
+                }
+                records.extend(page.into_iter().filter_map(|(Id(id), found)| found.into_record(id)));
+                if is_last {
+                    return Ok(records);
+                }
             }
-            records.extend(page.into_iter().filter_map(|(Id(id), found)| found.into_record(id)));
-            if is_last {
-                return Ok(records);
-            }
-        }
+        })
     }
 
     #[unconfined]
-    async fn remove_ended(&self, now: UnixMillis) -> Result<u64> {
-        let (now, count) = (now.as_u64().to_string(), ENDED_COUNT.to_string());
-        let mut sum: u64 = 0;
-        loop {
-            let request = self.request(&self.remove_ended, &[&now, &count]);
-            let removed: u64 = self.redis.ask("EVALSHA remove_ended", request).await?;
-            sum = sum.saturating_add(removed);
-            if removed < ENDED_COUNT {
-                return Ok(sum);
+    fn remove_ended(&self, now: UnixMillis) -> StoreFuture<'_, u64> {
+        Box::pin(async move {
+            let (now, count) = (now.as_u64().to_string(), ENDED_COUNT.to_string());
+            let mut sum: u64 = 0;
+            loop {
+                let request = self.request(&self.remove_ended, &[&now, &count]);
+                let removed: u64 = self.redis.ask("EVALSHA remove_ended", request).await?;
+                sum = sum.saturating_add(removed);
+                if removed < ENDED_COUNT {
+                    return Ok(sum);
+                }
             }
-        }
+        })
     }
 }
 
