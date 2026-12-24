@@ -6,4 +6,4 @@ What changed for a user of `rattlebell__rattlevel_auth` in each release, the new
 
 ### Features
 
-- add the package rattlebell__rattlevel_auth
+- add the package rattlebell__rattlevel_auth (#19)
