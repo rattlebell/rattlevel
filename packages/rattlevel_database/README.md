@@ -1085,7 +1085,8 @@ nothing, and neither does one whose first word is longer than that.
 ### Over the database
 
 `DatabaseSearch` asks the database that holds the rows, in one statement. The table is the index, so nothing has to be
-kept in step.
+kept in step. `put`, `remove`, and `put_all` cost nothing over it: they tell the errors of the call and ask the database
+nothing. So an application can keep the listener below when it changes the engine.
 
 | Database | Finds a row with | Order | Index in the migration |
 | --- | --- | --- | --- |
@@ -1099,13 +1100,17 @@ kept in step.
 
 ### Over an index beside the database
 
-A `SearchEngine` of your own speaks to a service that searches:
+A `SearchEngine` of your own speaks to a service that searches, and the `SearchIndex` that it gives is told of the rows.
+One type can be both:
 
-| Method | Has to |
-| --- | --- |
-| `find(&lookup)` | give `Hits::Keys`, the keys of the rows for `text()`, the best first and `limit()` at most |
-| `put(&documents)` | take each document in place of the one with its `index()` and its `key()` |
-| `remove(index, &keys)` | take the documents out, where one that is not there is no error |
+| Trait | Method | Has to |
+| --- | --- | --- |
+| `SearchEngine` | `find(&lookup)` | give `Hits::Keys`, the keys of the rows for `text()`, the best first and `limit()` at most |
+| `SearchEngine` | `index()` | give the `SearchIndex` that it keeps, or `None` where it searches the tables themselves |
+| `SearchIndex` | `put(&documents)` | take each document in place of the one with its `index()` and its `key()` |
+| `SearchIndex` | `remove(index, &keys)` | take the documents out, where one that is not there is no error |
+
+In a library each `index()` takes the mark `#[unconfined]`, as the other methods do.
 
 A `Document` holds the columns of `searched` and the key, and no other column leaves the database. An `Encrypted` column
 goes as it is stored. An error of an engine goes into the log as it is, so it may name neither a value nor the text.
@@ -1116,12 +1121,18 @@ A listener on the event of the model keeps the index in step, with `events = Pos
 
 ```rust
 async fn index_posts(PostEvent(event): PostEvent, databases: Databases, search: Search) -> Result<()> {
+    let database = databases.database();
     let post = match event {
         ModelEvent::Created(post) | ModelEvent::Restored(post) | ModelEvent::Deleted(post) => post,
-        ModelEvent::Updated { after, .. } => after,
+        ModelEvent::Updated { before, after } => {
+            if before.key() != after.key() {
+                search.remove(&database, &before).await?;
+            }
+            after
+        }
         ModelEvent::Creating(_) | ModelEvent::Updating { .. } | ModelEvent::Deleting(_) => return Ok(()),
     };
-    search.put(&databases.database(), &post).await
+    search.put(&database, &post).await
 }
 
 Application::new(router).services(services).listeners(Listeners::new().on(index_posts))
@@ -1134,8 +1145,10 @@ Application::new(router).services(services).listeners(Listeners::new().on(index_
 | `put_all(&database, Post::query())` | puts every row of the query, 500 at a time |
 
 - **Each waits for the outermost commit**, and a rollback drops it. `put` reads the row behind the commit, so one call
-  is right for every event, and a late one writes no old state. Two writes of one row at the same moment can still reach
-  the engine in the other order, since no lock spans the database and the index. The next `put` of the row mends that.
+  is right for every event, and a late one writes no old state. A change of the key alone needs `remove` with the row
+  before it too, else the document of the old key stays in the index. Two writes of one row at the same moment can still
+  reach the engine in the other order, since no lock spans the database and the index. The next `put` of the row mends
+  that.
 - **A scope needs its value here too.** The `Database` of a listener carries none, so a model with a tenant takes
   `databases.database().with(Tenant { id: post.tenant_id })`. Without it the call is an error, before the commit.
 - **Where the engine fails, the write stands** and the log has the error. `find` gives it to its caller.
