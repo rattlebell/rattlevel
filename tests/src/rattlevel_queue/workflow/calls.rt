@@ -1,0 +1,245 @@
+//! What the store of the runs asks of its database, and what it does with the answers: rows that are no runs, runs past
+//! their limits, other connections, transactions, and deadlocks.
+
+use rattlebell__rattlevel_app::Retry;
+use rattlebell__rattlevel_database::driver::{Answer, DriverError};
+use rattlebell__rattlevel_database::{Databases, FailureKind, FakeDriver};
+use rattlebell__rattlevel_http::Result;
+use rattlebell__rattlevel_query::{Dialect, PostgresParameter, Value};
+use rattlebell__rattlevel_queue::{DatabaseRuns, OpenTurn, WorkflowStore};
+
+use crate::database_tests::{changed, connection, open, with_reports, Reports, DIALECTS};
+use crate::rattlevel_queue::database::support::{count_of, on_store, parameters_of};
+use crate::rattlevel_queue::workflow::support::{ended_rows, load, no_row, run_row, signal_row, step_row, text};
+use crate::stores::queues::{at, id};
+use crate::stores::runs::{new_run, over, signal, turn};
+use crate::support::{with_runtime, Output};
+
+type Reply = Result<Answer, DriverError>;
+
+pub fn run() {
+    broken_runs();
+    broken_steps();
+    broken_signals();
+    past_the_limits();
+    bounded_pages();
+    turns_without_a_number();
+    on_another_connection();
+    within_a_transaction();
+    after_a_deadlock();
+    prunes_until_none_is_left();
+}
+
+fn answering(replies: Vec<Reply>) -> FakeDriver {
+    let fake = FakeDriver::new(Dialect::Postgres);
+    replies.into_iter().for_each(|reply| fake.reply(reply));
+    fake
+}
+
+fn open_turn(fake: &FakeDriver) -> Result<OpenTurn> {
+    on_store(fake, |_, databases| async move { DatabaseRuns::new(databases).open_turn(&new_run(1)).await })
+}
+
+/// The text of an error that no other try would mend.
+fn final_text<T>(outcome: Result<T>) -> String {
+    let Err(error) = outcome else {
+        panic!("the call goes well");
+    };
+    assert!(error.extensions().get::<Retry>() == Some(&Retry::Never), "{}", error.log_text());
+    error.log_text().to_string()
+}
+
+/// Whatever stands in a column, the error names the run and shows nothing of the value.
+fn broken_runs() {
+    let named = format!("the run {} of the workflow \"check-out\" cannot be read: ", id(1));
+    let unnamed = format!("the run {} cannot be read: ", id(1));
+    let cases = [
+        (vec![("id", text("secret"))], "a run cannot be read: ", "\"id\": a text does not fit a UUID"),
+        (vec![("name", Value::Null)], &unnamed, "\"name\": expected a text, found NULL"),
+        (vec![("version", Value::BigInt(-1))], &named, "\"version\": an integer does not fit a u32"),
+        (vec![("turn", Value::BigInt(1 << 32))], &named, "\"turn\": an integer does not fit a u32"),
+        (vec![("state", text("secret"))], &named, "\"state\": a text does not fit the state of a run"),
+        (vec![("state", Value::Null)], &named, "\"state\": expected a text, found NULL"),
+        (vec![("state", text("failing"))], &named, "\"error\": expected a text, found NULL"),
+        (vec![("state", text("failed"))], &named, "\"error\": expected a text, found NULL"),
+        (vec![("state", text("done"))], &named, "\"output\": expected a text, found NULL"),
+        (vec![("state", text("cancelled"))], &named, "\"ended_at\": expected an instant, found NULL"),
+        (vec![("started_at", text("secret"))], &named, "\"started_at\": a text does not fit an instant"),
+    ];
+    for (changes, start, reason) in cases {
+        let due = format!("{}the column {}", start, reason);
+        assert_eq!(final_text(open_turn(&answering(vec![run_row(&changes)]))), due);
+        let fake = answering(vec![run_row(&changes), run_row(&changes)]);
+        on_store(&fake, |_, databases| async move {
+            let store = DatabaseRuns::new(databases);
+            assert_eq!(final_text(store.find(id(1)).await), due);
+            assert_eq!(final_text(store.list(None, 5).await), due);
+        });
+    }
+}
+
+/// The replies to a turn that begins with one step and one signal.
+fn turn_with(step: Reply, signal: Reply) -> Vec<Reply> {
+    vec![run_row(&[]), changed(1), load(1, Some(1)), load(1, Some(1)), step, signal]
+}
+
+fn broken_steps() {
+    let named = format!("the step \"pay\" of the run {} cannot be read: ", id(1));
+    let unnamed = format!("a step of the run {} cannot be read: ", id(1));
+    let cases = [
+        (vec![("name", Value::Null)], &unnamed, "\"name\": expected a text, found NULL"),
+        (vec![("attempts", Value::BigInt(-1))], &named, "\"attempts\": an integer does not fit a u32"),
+        (vec![("errors", text("secret"))], &named, "\"errors\": expected a u32, found a text"),
+        (vec![("state", text("secret"))], &named, "\"state\": a text does not fit the state of a step"),
+        // One that is too large comes as NULL.
+        (vec![("result", Value::Null)], &named, "\"result\": expected a text, found NULL"),
+        (vec![("state", text("failed"))], &named, "\"error\": expected a text, found NULL"),
+        (vec![("state", text("waits"))], &named, "\"waits_since\": expected an instant, found NULL"),
+        // It would wait for ever if this passed for a step without an end.
+        (
+            vec![("state", text("waits_until")), ("waits_since", Value::Timestamp(at(0)))],
+            &named,
+            "\"waits_until\": expected an instant, found NULL",
+        ),
+    ];
+    for (changes, start, reason) in cases {
+        let fake = answering(turn_with(step_row(&changes), signal_row(&[])));
+        assert_eq!(final_text(open_turn(&fake)), format!("{}the column {}", start, reason));
+        // The number of the turn goes back with it.
+        assert_eq!((count_of(&fake, "rollback"), count_of(&fake, "commit")), (1, 1), "{}", reason);
+    }
+}
+
+fn broken_signals() {
+    let named = format!("the signal \"approved\" of the run {} cannot be read: ", id(1));
+    let unnamed = format!("a signal of the run {} cannot be read: ", id(1));
+    let cases = [
+        (("name", Value::Bytes(vec![1])), &unnamed, "\"name\": expected a text, found bytes"),
+        (("value", Value::Null), &named, "\"value\": expected a text, found NULL"),
+        (("sent_at", text("secret")), &named, "\"sent_at\": a text does not fit an instant"),
+    ];
+    for (change, start, reason) in cases {
+        let fake = answering(turn_with(step_row(&[]), signal_row(&[change])));
+        assert_eq!(final_text(open_turn(&fake)), format!("{}the column {}", start, reason));
+    }
+}
+
+/// A run that somebody filled past its limits is told before its rows are fetched, and a write that would do it is
+/// taken back.
+fn past_the_limits() {
+    let most = 32 << 20;
+    let cases = [
+        (load(1_001, None), load(0, None), "may have 1000 steps, and no more"),
+        (load(0, None), load(1_001, Some(1)), "may have 1000 signals, and no more"),
+        (load(9, Some(most)), load(9, Some(1)), "may have 33554432 bytes of results, errors, and signals"),
+        (load(1, Some(i64::MAX)), load(1, Some(i64::MAX)), "may have 33554432 bytes of results, errors, and signals"),
+    ];
+    for (steps, signals, rule) in cases {
+        let fake = answering(vec![run_row(&[]), changed(1), steps.clone(), signals.clone()]);
+        let error = final_text(open_turn(&fake));
+        assert!(error.starts_with(&format!("the run {} ", id(1))) && error.contains(rule), "{}", error);
+        assert_eq!((count_of(&fake, "\"result\" end"), count_of(&fake, "rollback")), (0, 1));
+
+        let fake = answering(vec![run_row(&[]), changed(1), steps, signals]);
+        let outcome = on_store(&fake, |_, databases| async move {
+            DatabaseRuns::new(databases).signal(id(1), &signal("approved", "1", 0)).await
+        });
+        assert!(final_text(outcome).contains(rule));
+        assert_eq!(count_of(&fake, "rollback"), 1);
+    }
+    // The step itself is one more than the others that the database counts.
+    let fake = answering(vec![run_row(&[]), load(1_000, None), load(0, None)]);
+    let outcome = on_store(&fake, |_, databases| async move {
+        DatabaseRuns::new(databases).keep_step(turn(1, 4), &over("pay", "1")).await
+    });
+    assert!(final_text(outcome).contains("may have 1000 steps"));
+    assert_eq!(count_of(&fake, "insert into"), 0);
+}
+
+/// The outputs of a page fit into one answer, and a page of none asks nothing.
+fn bounded_pages() {
+    for (limit, due) in [(5, 5), (32, 32), (u32::MAX, 32)] {
+        let fake = answering(vec![no_row()]);
+        on_store(&fake, |_, databases| async move {
+            assert_eq!(DatabaseRuns::new(databases).list(None, limit).await.unwrap(), []);
+        });
+        assert!(parameters_of(&fake, "limit")[0].last() == Some(&PostgresParameter::Int8(due)), "{}", limit);
+    }
+    let fake = answering(Vec::new());
+    on_store(&fake, |_, databases| async move {
+        assert_eq!(DatabaseRuns::new(databases).list(None, 0).await.unwrap(), []);
+    });
+    assert_eq!(fake.texts().len(), 0);
+}
+
+fn turns_without_a_number() {
+    let fake = answering(vec![run_row(&[("turn", Value::BigInt(i64::from(u32::MAX)))])]);
+    let error = open_turn(&fake).unwrap_err();
+    assert_eq!(error.log_text(), "a run has no number for another turn");
+    // Where the transaction around the call began before another one wrote the run.
+    let error = open_turn(&answering(vec![no_row(), changed(0), no_row()])).unwrap_err();
+    assert_eq!(error.log_text(), "another transaction wrote the run, and this one cannot see it yet");
+}
+
+fn on_another_connection() {
+    let (main, reports) = (FakeDriver::new(Dialect::Postgres), FakeDriver::new(Dialect::Postgres));
+    reports.reply(changed(1));
+    with_runtime(|handle| {
+        let settings = with_reports(connection(main.clone()), connection(reports.clone()));
+        let databases = open(&handle, &Output::new(), settings);
+        async move { ask_each_connection(&databases).await }
+    });
+    assert_eq!((main.texts().len(), reports.texts().len()), (0, 1));
+}
+
+async fn ask_each_connection(databases: &Databases) {
+    let database = databases.database();
+    let on_reports = database.on(Reports).unwrap();
+    let store = DatabaseRuns::new(databases.clone());
+    assert!(store.within(&database).is_some() && store.within(&on_reports).is_none());
+    let store = store.on(Reports);
+    assert!(store.within(&database).is_none() && store.within(&on_reports).is_some());
+    store.begin(&new_run(1)).await.unwrap();
+}
+
+/// A step is a savepoint of the transaction, which goes on where the step fails.
+fn within_a_transaction() {
+    let fake = answering(vec![run_row(&[("version", Value::Null)]), changed(1)]);
+    on_store(&fake, |_, databases| async move {
+        let transaction = databases.database().begin().await.unwrap();
+        let within = DatabaseRuns::new(databases).within(&transaction).unwrap();
+        assert!(within.signal(id(1), &signal("approved", "1", 0)).await.is_err());
+        within.begin(&new_run(2)).await.unwrap();
+        transaction.commit().await.unwrap();
+    });
+    let texts = fake.texts();
+    let steps: Vec<&str> = texts.iter().map(String::as_str).filter(|text| !text.contains("workflow_")).collect();
+    let back = ["rollback to savepoint rattlevel_2", "release savepoint rattlevel_2"];
+    assert_eq!(steps, ["begin", "savepoint rattlevel_2", back[0], back[1], "select 1", "commit"]);
+}
+
+fn after_a_deadlock() {
+    for dialect in DIALECTS {
+        let fake = FakeDriver::new(dialect);
+        let deadlock = Err(DriverError::new(FailureKind::Deadlock));
+        [run_row(&[]), deadlock, run_row(&[]), changed(1)].into_iter().for_each(|reply| fake.reply(reply));
+        [load(0, None), load(1, Some(1))].into_iter().for_each(|reply| fake.reply(reply));
+        on_store(&fake, |_, databases| async move {
+            let store = DatabaseRuns::new(databases);
+            assert!(store.signal(id(1), &signal("approved", "1", 0)).await.unwrap());
+        });
+        assert_eq!(count_of(&fake, "insert into"), 2, "{}", dialect);
+    }
+}
+
+/// The ended runs go some at a time, until fewer are left than go at once.
+fn prunes_until_none_is_left() {
+    let round = |count: usize| vec![ended_rows(count), changed(7), changed(0), changed(count as u64)];
+    let fake = answering([round(100), round(3)].concat());
+    let count = on_store(&fake, |_, databases| async move { DatabaseRuns::new(databases).prune(at(9)).await.unwrap() });
+    assert_eq!((count, count_of(&fake, "delete from \"workflow_runs\"")), (103, 2));
+
+    let fake = answering([round(100), vec![no_row()]].concat());
+    let count = on_store(&fake, |_, databases| async move { DatabaseRuns::new(databases).prune(at(9)).await.unwrap() });
+    assert_eq!((count, count_of(&fake, "delete from")), (100, 3));
+}
