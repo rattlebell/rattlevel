@@ -5,12 +5,13 @@ use std::sync::Arc;
 
 use beasync::{join, join_all};
 use rattlebell__rattlevel_database::migrations::{Migration, MigrationCommand, Migrator};
-use rattlebell__rattlevel_database::{Database, Transaction};
+use rattlebell__rattlevel_database::{Database, Databases, Transaction};
 use rattlebell__rattlevel_query::{col, set, table, Uuid};
-use rattlebell__rattlevel_queue::{migrations, ClaimOrder, ClaimedJob, End, JobId, KeyLife, NewJob, Pushed, QueueStore};
+use rattlebell__rattlevel_queue::{
+    migrations, ClaimOrder, ClaimedJob, DatabaseQueue, End, JobId, KeyLife, NewJob, Pushed, QueueStore,
+};
 
-use crate::database_tests::DatabaseTests;
-use crate::rattlevel_queue::database::support::nowhere;
+use crate::database_tests::{DatabaseTests, TestRun};
 use crate::rattlevel_queue::shared::create_worker_tables;
 use crate::rattlevel_queue::support::count;
 use crate::rattlevel_queue::DATABASE;
@@ -25,7 +26,7 @@ pub fn database_tests() -> DatabaseTests {
     DatabaseTests {
         database: DATABASE,
         fill: |database| Box::pin(fill(database)),
-        run: |database| Box::pin(run_all(database)),
+        run: TestRun::OverPool(|databases| Box::pin(run_all(databases))),
     }
 }
 
@@ -37,11 +38,13 @@ async fn fill(database: Database) {
     assert_eq!(migrator.run(MigrationCommand::Run).await.unwrap().len(), 0);
 }
 
-async fn run_all(database: Database) -> String {
-    let store = store_on(&database);
+/// The store is the one of a worker, which begins each transaction at the level that it needs.
+async fn run_all(databases: Databases) -> String {
+    let database = databases.database();
+    let store: Arc<dyn QueueStore> = Arc::new(DatabaseQueue::new(databases));
     hold_queue_store(store.clone()).await;
     let transaction = database.begin().await.unwrap();
-    hold_queue_store(store_on(&transaction)).await;
+    hold_queue_store(store.within(&transaction).unwrap()).await;
     transaction.roll_back().await.unwrap();
 
     one_key_at_once(&store).await;
@@ -59,11 +62,6 @@ async fn run_all(database: Database) -> String {
     database.run(&table("job_keys").delete()).await.unwrap();
     assert_eq!(count(&database, "jobs").await, 0);
     String::from("the store of the queue holds what it promises")
-}
-
-/// The store whose calls run on the database.
-fn store_on(database: &Database) -> Arc<dyn QueueStore> {
-    nowhere().within(database).unwrap()
 }
 
 async fn push_one(store: &Arc<dyn QueueStore>, job: NewJob, seconds: i64) -> Pushed {
@@ -128,8 +126,8 @@ async fn end_transaction(transaction: Transaction, commits: bool) {
 async fn key_of_an_open_transaction(database: &Database, store: &Arc<dyn QueueStore>) {
     for (commits, due) in [(true, Pushed::KeyHeld), (false, Pushed::Written)] {
         let transaction = database.begin().await.unwrap();
-        let first = push_one(&store_on(&transaction), unique_job(1, "open", KeyLife::UntilOver), 0).await;
-        assert_eq!(first, Pushed::Written);
+        let within = store.within(&transaction).unwrap();
+        assert_eq!(push_one(&within, unique_job(1, "open", KeyLife::UntilOver), 0).await, Pushed::Written);
         let push = push_one(store, unique_job(2, "open", KeyLife::UntilOver), 0);
         let (second, ()) = join(push, end_transaction(transaction, commits)).await;
         assert_eq!(second, due);
@@ -141,7 +139,8 @@ async fn key_freed_in_an_open_transaction(database: &Database, store: &Arc<dyn Q
     push_one(store, unique_job(1, "freed", KeyLife::UntilOver), 0).await;
     assert_eq!(claim_all(store).await.len(), 1);
     let transaction = database.begin().await.unwrap();
-    assert!(store_on(&transaction).finish(claim(1), &End::Done, at(0)).await.unwrap());
+    let within = store.within(&transaction).unwrap();
+    assert!(within.finish(claim(1), &End::Done, at(0)).await.unwrap());
     let push = push_one(store, unique_job(2, "freed", KeyLife::UntilOver), 0);
     let (second, ()) = join(push, end_transaction(transaction, true)).await;
     assert_eq!(second, Pushed::Written);
@@ -152,7 +151,7 @@ async fn key_freed_in_an_open_transaction(database: &Database, store: &Arc<dyn Q
 async fn goes_on_after_a_held_key(database: &Database, store: &Arc<dyn QueueStore>) {
     push_one(store, unique_job(1, "held", KeyLife::UntilOver), 0).await;
     let transaction = database.begin().await.unwrap();
-    let within = store_on(&transaction);
+    let within = store.within(&transaction).unwrap();
     assert_eq!(push_one(&within, unique_job(2, "held", KeyLife::UntilOver), 0).await, Pushed::KeyHeld);
     assert_eq!(push_one(&within, job(3), 0).await, Pushed::Written);
     transaction.commit().await.unwrap();
