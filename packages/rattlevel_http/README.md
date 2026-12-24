@@ -147,19 +147,17 @@ becomes a 500, but for the 101 of the next section.
 
 ### Taking a connection over
 
-A handler that gives an `Upgrade<AnySocket>` of `http_async` answers with a 101, and from then on the connection is its
-own. A package for the other protocol makes the upgrade, such as [`websocket_async`][websocket_async]:
+A handler that gives an `Answer<AnySocket>` of `http_async` with an upgrade answers with a 101, and from then on the
+connection is its own. A package for the other protocol makes the upgrade, such as [`websocket_async`][websocket_async]:
 
 ```rust
-async fn join(Service(handle): Service<Handle>, parts: RequestParts) -> Result<Response> {
+async fn join(Service(handle): Service<Handle>, parts: RequestParts) -> Answer<AnySocket> {
     let policy = Policy { origins: Origins::Only(vec!["https://example.com".to_string()]), ..Policy::default() };
-    match accept(&handle, &parts.to_wire(), &policy, talk) {
-        Ok(Answer::Upgrade(upgrade)) => Ok(upgrade.into_response()),
-        Ok(Answer::Reply(_)) => Err(Error::internal("the handshake gave no upgrade")),
-        Err(refusal) => Err(Error::of(refusal.response().status)),
-    }
+    accept(&handle, &parts.to_wire(), &policy, talk).unwrap_or_else(|refusal| Answer::Reply(refusal.response()))
 }
 ```
+
+An `Answer::Reply` is such a refusal: the client gets its status and its headers, and the page of any other error.
 
 `Service` is that of `rattlevel_app`, whose server runs each connection over an `AnySocket`, a socket of any type. A
 server of your own does the same, since `Response::into_wire` gives the answer for one. It costs a boxed future for each
@@ -168,7 +166,9 @@ read and each write.
 - Every middleware runs as for another request, before the connection changes hands: a login, a limit, and the log,
   which sees the 101. One that gives the response another status or another body takes the upgrade back.
 - The client gets the headers that the upgrade was made with, and none that a middleware adds, such as a cookie.
-- A client that did not offer the protocol gets a 500 from the server.
+- A client that offered no upgrade gets a 500, which the log sees. One that offered another protocol than the handler
+  speaks gets an empty 500 from the server, which the log does not see, so a handler judges the offer first, as `accept`
+  does.
 
 ## Validation
 
@@ -398,10 +398,10 @@ impl Middleware for OpenVisit {
 - `Origin` is the origin of a site, as the header `origin` names one, and `Origin::is_site_of` says whether it is the
   site that a request was sent to. `PageOrigins` is a list of them, never empty, whose pages may do what those of
   another site may not. It is read from a text with commas too, so an application writes it once, as a field of its
-  configuration, for all that ask for such a list.
+  configuration, for all that ask for such a list. `fields::CommaList` reads any other such list.
 - A package that matches names of its own, such as those of channels, puts their parameters into the request by
   `RequestParts::set_parameters`, where `Path` reads them as it reads those of a path. At the start it asks the
-  extractors by `RouteFacts::with_parameters`.
+  extractors within `RouteFacts::with_parameters`.
 
 ### The middleware of this package
 
