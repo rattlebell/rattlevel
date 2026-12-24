@@ -191,6 +191,7 @@ async fn refresh(rates: Rates, handle: Handle, stopping: Stopping) -> Result<()>
   left.
 - What does not listen has the end it had before: a connection is cut at `deadlines.stop`, and work in the `Background`
   holds the stop up until a second signal.
+- A tick that takes it can cut a long run short. Its next run is then the last one, after the last request.
 - `Stopping` only hears. In the test of a function that takes one, a `Stopper` tells it: `stopper.stopping()` is the
   argument, and `stopper.tell()` the stop.
 
