@@ -159,9 +159,19 @@ a day of 0, and a `time` that is negative or longer than a day.
 - An upsert counts as the server does: 1 for a row that was added, 2 for one that changed, and 0 for one that stayed.
 - `replace` counts a row that it put in the place of another one twice.
 
-**The key of `insert_for_key`** is that of a column with `auto_increment`, of several rows the first one's. A negative
-key that a row brings along is `None` on MySQL, which answers it like one beyond an `i64`. MariaDB gives it by
-`returning`.
+**The key of `insert_for_key`** is that of a column with `auto_increment`, of several rows the first one's. MariaDB
+gives it by `returning`, and MySQL in its answer, which holds less:
+
+- It is for a key that the server makes. Where the rows bring their own, take it from them: of several such rows MySQL
+  answers the last one's, also of one that a conflict left out. A negative one is `None` there, since MySQL answers it
+  like one beyond an `i64`.
+- An upsert that leaves its row as it was is `None` on MySQL.
+
+**The rows of a statement come as they are read** by `rows`, but those of a `show` and of whatever else goes to the
+server as a text, such as a `check table`: they are in memory as a whole, within what the client takes for one answer.
+
+**`show warnings`** gives those of the statement before it on the same connection, so take both on one of `hold`.
+MySQL refuses `select @@warning_count` by `1295`: ask `show count(*) warnings` in its place.
 
 ## Transactions
 
@@ -175,6 +185,7 @@ is `DatabaseError::Ended`.
 - A unique key that is there twice fails its statement alone, and so does a lock that was not free in time. The
   transaction goes on, other than on PostgreSQL.
 - `create temporary table` leaves the transaction open.
+- A `call` can commit, and so can a block `begin not atomic` of MariaDB, so the driver asks behind each of them.
 
 **`repeatable read` is the default**, where PostgreSQL has `read committed`: a query sees the rows as the first one of
 the transaction found them. An update of a row that another one changed since sees it as it is now, but on MariaDB from
