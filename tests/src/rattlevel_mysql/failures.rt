@@ -37,7 +37,11 @@ pub fn failures(kind: ServerKind) -> ServerFailures {
 }
 
 pub fn run(server: &TestServer, kind: ServerKind) {
-    on_one_connection(server, |bench| async move { limit_of_the_server(&bench, kind).await });
+    on_one_connection(server, |bench| async move {
+        limit_of_the_server(&bench, kind).await;
+        failure_behind_the_rows(&bench).await;
+        rows_behind_a_change(&bench).await;
+    });
     statement_too_large(server, kind);
     other_server(server, kind);
 }
@@ -54,6 +58,36 @@ async fn limit_of_the_server(bench: &Bench, kind: ServerKind) {
     let ended = read(held.run(&raw(SLEEP)).await);
     assert_eq!(describe(&ended), (FailureKind::Cancelled, Some(code), None));
     assert_eq!(bench.number_of(&held).await, number);
+}
+
+/// A procedure goes on behind its first query, so the end of the rows is not yet the end of the statement.
+async fn failure_behind_the_rows(bench: &Bench) {
+    bench.run("create table known (id integer primary key)").await;
+    bench.run("insert into known values (1)").await;
+    bench.run("create procedure again() begin select 1 as one; insert into known values (1); end").await;
+    let database = bench.database();
+    let due = (FailureKind::UniqueViolation, Some("1062"), Some("PRIMARY"));
+    assert_eq!(describe(&read(database.all::<(i64,)>(&raw("call again()")).await)), due);
+    let mut rows = database.rows::<(i64,)>(&raw("call again()")).await.unwrap();
+    assert_eq!(rows.next().await, Ok(Some((1,))));
+    let behind = rows.next().await;
+    assert!(behind.is_err(), "the failure behind the rows is lost: {:?}", behind);
+    assert_eq!(describe(&read(behind)), due);
+    drop(rows);
+    assert_eq!(database.count(&table("known")).await, Ok(1));
+}
+
+/// A change that stands before the query of a procedure hides no row of it.
+async fn rows_behind_a_change(bench: &Bench) {
+    bench.run("create procedure grow() begin insert into known select max(id) + 1 from known; \
+        select id from known order by id; end").await;
+    let database = bench.database();
+    assert_eq!(database.all::<(i32,)>(&raw("call grow()")).await, Ok(vec![(1,), (2,)]));
+    let mut rows = database.rows::<(i32,)>(&raw("call grow()")).await.unwrap();
+    for id in 1..=3 {
+        assert_eq!(rows.next().await, Ok(Some((id,))));
+    }
+    assert_eq!(rows.next().await, Ok(None));
 }
 
 /// The server never reads a statement above its `max_allowed_packet`, and ends the connection for it, with the
