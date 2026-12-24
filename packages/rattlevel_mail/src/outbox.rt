@@ -2,39 +2,138 @@
 
 //! The transport of a test, which keeps what was sent.
 
-use rattlebell__rattlevel_http::BoxedIn;
+use std::any::Any;
+use std::lang::rust::native::{Eq, Hash, Ord, PartialEq, PartialOrd};
+use std::sync::{Arc, Mutex};
 
-use crate::email::Email;
+use rattlebell__rattlevel_http::{BoxedIn, Html};
+
+use crate::address::Address;
+use crate::email::{Email, EmailBody};
 use crate::error::SendError;
 use crate::transport::{Receipt, Transport};
 
 /// The transport of a test: it sends nothing, and keeps every mail for the checks of the test. A clone is the same one.
+///
+/// ```
+/// let outbox = Outbox::new();
+/// let mailer = Mailers::new("test").with("test", outbox.clone()).from(sender).build(&log)?;
+/// …
+/// assert_eq!(outbox.sent().of::<OrderShipped>().to("ada@example.com").count(), 1);
+/// ```
 #[derive(Clone)]
-pub struct Outbox {}
+pub struct Outbox {
+    state: Arc<Mutex<State>>,
+}
+
+struct State {
+    emails: Vec<Email>,
+    refusal: Option<SendError>,
+}
 
 impl Outbox {
-    /// An empty one.
+    /// An empty one, which takes every mail.
     pub fn new() -> Outbox {
-        Outbox {}
+        Outbox { state: Arc::new(Mutex::new(State { emails: Vec::new(), refusal: None })) }
+    }
+
+    /// The mails it took so far.
+    #[unconfined]
+    pub fn sent(&self) -> SentEmails {
+        let emails = self.state.lock().map(|state| state.emails.clone()).unwrap_or_default();
+        SentEmails { emails }
+    }
+
+    /// From now on every send gives this error, and its mail is not kept.
+    #[unconfined]
+    pub fn refuse(&self, error: SendError) {
+        if let Ok(mut state) = self.state.lock() {
+            state.refusal = Some(error);
+        }
+    }
+
+    #[unconfined]
+    fn take(&self, email: &Email) -> Result<Receipt, SendError> {
+        let Ok(mut state) = self.state.lock() else {
+            return Err(SendError::Unsupported { reason: "the lock of the outbox is broken".to_string() });
+        };
+        if let Some(error) = &state.refusal {
+            return Err(error.clone());
+        }
+        state.emails.push(email.clone());
+        Ok(Receipt::new(Some(email.id().to_string())))
     }
 }
 
 impl Transport for Outbox {
     #[unconfined]
     fn send<'a>(&'a self, email: &'a Email) -> BoxedIn<'a, Result<Receipt, SendError>> {
-        Box::pin(async move { Ok(Receipt::new(Some(email.id().to_string()))) })
+        Box::pin(async move { self.take(email) })
     }
 }
 
-/// Mails that an `Outbox` kept, in the order they were sent.
-#[derive(Debug, Clone)]
+/// Mails that an `Outbox` kept, in the order they were sent. Each function that narrows them gives those that are left,
+/// so a check says in one line what it looks for.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct SentEmails {
     emails: Vec<Email>,
 }
 
 impl SentEmails {
-    /// The mails.
+    /// Those that the `Mailable` of the type made.
+    pub fn of<M: Any>(self) -> SentEmails {
+        self.keep(|email| email.is_of::<M>())
+    }
+
+    /// Those that go to the address, as a recipient or as one of a copy, hidden or not. Names do not count, and the
+    /// domain counts in any case. A text that is no address keeps none.
+    pub fn to(self, email: &str) -> SentEmails {
+        let wanted = Address::parse(email).ok();
+        self.keep(|email| {
+            let is_wanted = |address: &Address| wanted.as_ref().is_some_and(|wanted| wanted.email() == address.email());
+            email.recipients().into_iter().any(is_wanted)
+        })
+    }
+
+    /// Those with exactly this subject.
+    pub fn with_subject(self, subject: &str) -> SentEmails {
+        self.keep(|email| email.subject() == subject)
+    }
+
+    /// Those whose HTML holds this part, as it stands there: a `&` is `&amp;`.
+    pub fn with_html(self, part: &str) -> SentEmails {
+        self.keep(|email| {
+            matches!(email.body(), EmailBody::Written { html: Some(Html(html)), .. } if html.contains(part))
+        })
+    }
+
+    /// Those whose text holds this part, also where the text was made from the HTML.
+    pub fn with_text(self, part: &str) -> SentEmails {
+        self.keep(|email| matches!(email.body(), EmailBody::Written { text, .. } if text.contains(part)))
+    }
+
+    /// Those with an attachment of exactly this name.
+    pub fn with_attachment(self, name: &str) -> SentEmails {
+        self.keep(|email| email.attachments().iter().any(|attachment| attachment.name() == name))
+    }
+
+    /// How many there are.
+    pub fn count(&self) -> usize {
+        self.emails.len()
+    }
+
+    /// Whether there is none.
+    pub fn is_empty(&self) -> bool {
+        self.emails.is_empty()
+    }
+
+    /// The mails themselves.
     pub fn emails(&self) -> &[Email] {
         &self.emails
+    }
+
+    fn keep(mut self, is_wanted: impl Fn(&Email) -> bool) -> SentEmails {
+        self.emails.retain(is_wanted);
+        self
     }
 }
