@@ -6,4 +6,4 @@ What changed for a user of `rattlebell__rattlevel_postgres` in each release, the
 
 ### Features
 
-- add the package rattlebell__rattlevel_postgres (#0)
+- add the package rattlebell__rattlevel_postgres (#49)
