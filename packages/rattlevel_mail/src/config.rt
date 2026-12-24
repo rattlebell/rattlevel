@@ -2,5 +2,302 @@
 
 //! The mailers as the environment describes them.
 
-/// The mailers as the environment describes them.
-pub struct MailConfig {}
+use std::fmt;
+
+use rattlebell__http_client_async::Client;
+use rattlebell__rattlevel_app::{ConfigErrors, Env, Environment, FromEnv, Log, Secret, VariableFault};
+use rattlebell__rattlevel_http::Faults;
+use rattlebell__serialize::{Deserialize, ErrorKind};
+
+use crate::address::Address;
+use crate::aws::credentials::{AwsCredentials, AwsCredentialsSource, ContainerEndpoint};
+use crate::log_transport::LogTransport;
+use crate::mailer_fault::MailerFault;
+use crate::mailers::{plain_brand, Mailers};
+use crate::resend::Resend;
+use crate::ses::Ses;
+use crate::templates::{Brand, MailTemplates};
+
+const MAILER: &str = "MAIL_MAILER";
+const FAILOVER: &str = "MAIL_FAILOVER";
+const RESEND_KEY: &str = "RESEND_API_KEY";
+const REGION: &str = "AWS_REGION";
+const ACCESS_KEY_ID: &str = "AWS_ACCESS_KEY_ID";
+const SECRET_ACCESS_KEY: &str = "AWS_SECRET_ACCESS_KEY";
+const RELATIVE_URI: &str = "AWS_CONTAINER_CREDENTIALS_RELATIVE_URI";
+const FULL_URI: &str = "AWS_CONTAINER_CREDENTIALS_FULL_URI";
+
+/// The host that a container of ECS asks under a relative path.
+const CONTAINER_HOST: &str = "http://169.254.170.2";
+
+/// The mailers as the environment describes them, a section of `config!`:
+///
+/// ```
+/// config! {
+///     pub struct AppConfig {
+///         pub mail: MailConfig,
+///     }
+/// }
+///
+/// let templates = MailTemplates::new(config.mail.brand(), &[])?;
+/// let mailer = config.mail.mailers(&client, &log, templates).build(&log)?;
+/// ```
+///
+/// - `APP_ENV`: the `Environment`. Not set, it is production.
+/// - `MAIL_MAILER`: the default mailer, `resend`, `ses`, `failover`, `log`, or a name that the application adds by
+///   `Mailers::with`. Not set, it is `log`. Production has no `log`, so there it is needed.
+/// - `MAIL_FROM`: the sender where a message names none, as `Name <mail@example.com>`. It is needed.
+/// - `MAIL_FAILOVER`: the mailers of `failover` in their order, with commas between.
+/// - `RESEND_API_KEY`: defines the mailer `resend`.
+/// - `AWS_REGION`, else `AWS_DEFAULT_REGION`: defines the mailer `ses`.
+/// - `SES_CONFIGURATION_SET`: goes along with each mail of `ses`.
+/// - `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY`, which stand together, and `AWS_SESSION_TOKEN`: fixed credentials
+///   of `ses`.
+/// - `AWS_CONTAINER_CREDENTIALS_RELATIVE_URI`, else `AWS_CONTAINER_CREDENTIALS_FULL_URI` with
+///   `AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE`, else with `AWS_CONTAINER_AUTHORIZATION_TOKEN`: the role of a container,
+///   whose variables AWS sets itself. Without them and without fixed credentials `ses` takes the role of the machine.
+/// - `APP_NAME`, `APP_URL`, `MAIL_LOGO_URL`: the `Brand`. Without a name it has that of the sender.
+///
+/// Its `Debug` shows no key and no address.
+#[derive(Clone)]
+pub struct MailConfig {
+    environment: Environment,
+    mailer: String,
+    sender: Address,
+    /// The names in their order, none where there is no failover.
+    failover: Vec<String>,
+    resend_key: Option<Secret<String>>,
+    ses: Option<SesConfig>,
+    brand: Brand,
+}
+
+#[derive(Clone)]
+struct SesConfig {
+    region: String,
+    configuration_set: Option<String>,
+    credentials: CredentialsConfig,
+}
+
+#[derive(Clone)]
+enum CredentialsConfig {
+    Fixed(AwsCredentials),
+    Container(ContainerEndpoint),
+    Machine,
+}
+
+impl MailConfig {
+    /// The mailers that the variables define, to which the application can add its own before `Mailers::build`.
+    #[unconfined]
+    pub fn mailers(&self, client: &Client, log: &Log, templates: MailTemplates) -> Mailers {
+        let mut mailers = Mailers::new(&self.mailer).from(self.sender.clone()).templates(templates);
+        if let Some(key) = &self.resend_key {
+            mailers = mailers.with("resend", Resend::new(client.clone(), key.clone()));
+        }
+        if let Some(ses) = &self.ses {
+            mailers = mailers.with_outcome("ses", ses.transport(client));
+        }
+        if let Ok(transport) = LogTransport::new(log.clone(), self.environment) {
+            mailers = mailers.with("log", transport);
+        }
+        if !self.failover.is_empty() {
+            let names: Vec<&str> = self.failover.iter().map(String::as_str).collect();
+            mailers = mailers.with_failover("failover", &names);
+        }
+        mailers
+    }
+
+    /// Whose mails they are, for `MailTemplates::new`.
+    pub fn brand(&self) -> Brand {
+        self.brand.clone()
+    }
+}
+
+impl SesConfig {
+    #[unconfined]
+    fn transport(&self, client: &Client) -> Result<Ses, MailerFault> {
+        let credentials = match &self.credentials {
+            CredentialsConfig::Fixed(credentials) => AwsCredentialsSource::fixed(credentials.clone()),
+            CredentialsConfig::Container(endpoint) => {
+                AwsCredentialsSource::of_container(client.clone(), endpoint.clone())
+            }
+            CredentialsConfig::Machine => AwsCredentialsSource::of_machine(client.clone()),
+        };
+        let ses = Ses::new(client.clone(), &self.region, credentials)?;
+        Ok(match &self.configuration_set {
+            Some(name) => ses.with_configuration_set(name),
+            None => ses,
+        })
+    }
+}
+
+/// Shows the environment and the names of the mailers, and nothing of what they are set up with.
+impl fmt::Debug for MailConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("MailConfig")
+            .field("environment", &self.environment)
+            .field("mailer", &self.mailer)
+            .field("failover", &self.failover)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Reads every variable first and judges them together afterwards, so that all faults come at once.
+impl FromEnv for MailConfig {
+    fn from_env(env: &Env) -> Result<MailConfig, ConfigErrors> {
+        let mut reader = Reader { env, faults: Vec::new() };
+        let environment = reader.keep(Environment::from_env(env));
+        let mailer: Option<String> = reader.read(MAILER);
+        let sender = reader.keep(env.read::<Address>("MAIL_FROM"));
+        let failover = reader.read_failover();
+        let resend_key = reader.read(RESEND_KEY);
+        let ses = reader.read_ses();
+        let brand = reader.read_brand(sender.as_ref());
+
+        let is_production = environment == Some(Environment::Production);
+        if mailer.is_none() && is_production {
+            reader.miss(MAILER);
+        }
+        let chosen = mailer.iter().map(|name| (MAILER, name));
+        for (key, name) in chosen.chain(failover.iter().map(|name| (FAILOVER, name))) {
+            match name.as_str() {
+                "resend" if resend_key.is_none() => reader.miss(RESEND_KEY),
+                "ses" if ses.is_none() => reader.miss(REGION),
+                "failover" if failover.is_empty() => reader.miss(FAILOVER),
+                "log" if is_production => reader.refuse(key, &MailerFault::LogInProduction.to_string()),
+                _ => {}
+            }
+        }
+        let mailer = mailer.unwrap_or_else(|| "log".to_string());
+
+        Faults::check(reader.faults)?;
+        // Each of both is there, or it has a fault.
+        let (Some(environment), Some(sender)) = (environment, sender) else {
+            return Err(VariableFault::Missing { key: "MAIL_FROM".to_string() }.into());
+        };
+        Ok(MailConfig { environment, mailer, sender, failover, resend_key, ses, brand })
+    }
+}
+
+/// Reads the variables and keeps what is wrong with them.
+struct Reader<'a> {
+    env: &'a Env,
+    faults: Vec<VariableFault>,
+}
+
+impl Reader<'_> {
+    /// The value of the variable, or `None` where it is not set or has a fault.
+    fn read<T: Deserialize>(&mut self, key: &str) -> Option<T> {
+        self.keep(self.env.read::<Option<T>>(key)).flatten()
+    }
+
+    /// The value, or `None` where its faults are kept.
+    fn keep<T>(&mut self, outcome: Result<T, impl Into<ConfigErrors>>) -> Option<T> {
+        match outcome {
+            Ok(value) => Some(value),
+            Err(fault) => {
+                let errors: ConfigErrors = fault.into();
+                self.faults.extend_from_slice(errors.faults());
+                None
+            }
+        }
+    }
+
+    /// Keeps that the variable is missing, unless it has a fault already, which then says why it has no value.
+    fn miss(&mut self, key: &str) {
+        if !self.faults.iter().any(|fault| fault.key() == key) {
+            self.faults.push(VariableFault::Missing { key: key.to_string() });
+        }
+    }
+
+    /// Keeps that the value does not do, once for each reason.
+    fn refuse(&mut self, key: &str, reason: &str) {
+        let reason = ErrorKind::Custom(reason.to_string());
+        let fault = VariableFault::Misfit { key: key.to_string(), reason };
+        if !self.faults.contains(&fault) {
+            self.faults.push(fault);
+        }
+    }
+
+    fn read_failover(&mut self) -> Vec<String> {
+        let Some(text) = self.read::<String>(FAILOVER) else {
+            return Vec::new();
+        };
+        let names: Vec<String> = text.split(',').map(|name| name.trim().to_string()).collect();
+        if names.iter().any(|name| name.is_empty()) {
+            self.refuse(FAILOVER, "a name between the commas is empty");
+        }
+        names
+    }
+
+    /// What `ses` is set up with, or `None` without a region. Half a pair of keys is a fault without one too, since it
+    /// is a mistake whoever reads the pair.
+    fn read_ses(&mut self) -> Option<SesConfig> {
+        let region = self.read(REGION).or_else(|| self.read("AWS_DEFAULT_REGION"));
+        let configuration_set = self.read("SES_CONFIGURATION_SET");
+        let fixed = self.read_fixed_credentials();
+        let region = region?;
+        let credentials = match fixed {
+            Some(credentials) => CredentialsConfig::Fixed(credentials),
+            None => self.read_container().map_or(CredentialsConfig::Machine, CredentialsConfig::Container),
+        };
+        Some(SesConfig { region, configuration_set, credentials })
+    }
+
+    fn read_fixed_credentials(&mut self) -> Option<AwsCredentials> {
+        let id: Option<Secret<String>> = self.read(ACCESS_KEY_ID);
+        let secret: Option<Secret<String>> = self.read(SECRET_ACCESS_KEY);
+        let token = self.read("AWS_SESSION_TOKEN");
+        match (id, secret) {
+            (Some(id), Some(secret)) => {
+                let credentials = AwsCredentials::new(id.expose(), secret);
+                return Some(match token {
+                    Some(token) => credentials.with_token(token),
+                    None => credentials,
+                });
+            }
+            (Some(_), None) => self.miss(SECRET_ACCESS_KEY),
+            (None, Some(_)) => self.miss(ACCESS_KEY_ID),
+            (None, None) => {}
+        }
+        None
+    }
+
+    /// Where a container asks for its role, or `None` outside of one. The order of the variables is that of the tools
+    /// of AWS.
+    fn read_container(&mut self) -> Option<ContainerEndpoint> {
+        if let Some(path) = self.read::<String>(RELATIVE_URI) {
+            return self.keep_endpoint(RELATIVE_URI, &[CONTAINER_HOST, &path].concat());
+        }
+        let url: String = self.read(FULL_URI)?;
+        let endpoint = self.keep_endpoint(FULL_URI, &url);
+        let file: Option<String> = self.read("AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE");
+        let token = self.read("AWS_CONTAINER_AUTHORIZATION_TOKEN");
+        endpoint.map(|endpoint| match (file, token) {
+            (Some(file), _) => endpoint.with_token_file(file),
+            (None, Some(token)) => endpoint.with_token(token),
+            (None, None) => endpoint,
+        })
+    }
+
+    fn keep_endpoint(&mut self, key: &str, url: &str) -> Option<ContainerEndpoint> {
+        let endpoint = ContainerEndpoint::new(url);
+        if endpoint.is_none() {
+            self.refuse(key, "no URL of a host that AWS gives credentials from");
+        }
+        endpoint
+    }
+
+    fn read_brand(&mut self, sender: Option<&Address>) -> Brand {
+        let name: Option<String> = self.read("APP_NAME");
+        let url: Option<String> = self.read("APP_URL");
+        let logo_url: Option<String> = self.read("MAIL_LOGO_URL");
+        let mut brand = name.map_or_else(|| plain_brand(sender), |name| Brand::new(&name));
+        if let Some(url) = url {
+            brand = brand.with_url(&url);
+        }
+        if let Some(logo_url) = logo_url {
+            brand = brand.with_logo_url(&logo_url);
+        }
+        brand
+    }
+}
