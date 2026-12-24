@@ -33,12 +33,14 @@ fi
 build="$program/.rattlebell/build"
 name=$(node -p 'require(process.argv[1]).name' "$program/rattlebell.json")
 # The program is one for x86-64 Linux, so elsewhere it runs in a container, and so it does everywhere in the network of a
-# server. Without a server it reaches no host but the loopback interface, which stands without a network too.
+# server. Without a server it reaches no host but the loopback interface, which stands without a network too. Either way
+# it runs in its own folder, where it finds the files beside it.
 if [ -z "${SERVER_CONTAINER:-}" ] && [ "$(uname -s)" = Linux ] && [ "$(uname -m)" = x86_64 ]; then
   "$build/$name" "$@"
 else
   network=${SERVER_CONTAINER:+container:$SERVER_CONTAINER}
-  docker run --rm --platform linux/amd64 --network "${network:-none}" --volume "$build:/build:ro" \
+  docker run --rm --platform linux/amd64 --network "${network:-none}" \
+    --volume "$program:/program:ro" --workdir /program \
     ${WRITABLE_FOLDER:+--user "$(id -u):$(id -g)" --volume "$WRITABLE_FOLDER:$WRITABLE_FOLDER"} \
-    "$runner_image" "/build/$name" "$@"
+    "$runner_image" "/program/.rattlebell/build/$name" "$@"
 fi
