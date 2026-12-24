@@ -2,42 +2,89 @@
 
 //! The lines that somebody types as answers.
 
+use std::collections::VecDeque;
 use std::io::{BufRead, Read};
 use std::sync::{Arc, Mutex};
 
+use beasync::sync::oneshot;
 use beasync::Handle;
 use rattlebell__rattlevel_http::{Error, Result};
 
 /// The longest answer that is read, a line of 64 kibibytes.
 const ANSWER_MAX_BYTES: usize = 65_536;
 
-/// Where the answers come from. A clone reads on where another stopped.
+/// Where the answers come from. A clone is the same place.
 #[derive(Clone)]
 pub(crate) struct Answers {
-    lines: Arc<Mutex<Box<dyn BufRead + Send>>>,
+    desk: Arc<Mutex<Desk>>,
 }
+
+/// The questions that wait for a line, and the lines.
+struct Desk {
+    /// The first of them gets the next line. One whose receiver is gone was given up.
+    questions: VecDeque<oneshot::Sender<Result<Option<String>>>>,
+    /// None while a thread waits for a line, so there is one such thread at most.
+    lines: Option<Lines>,
+}
+
+type Lines = Box<dyn BufRead + Send>;
 
 impl Answers {
     #[unconfined]
     pub(crate) fn from(lines: impl BufRead + Send + 'static) -> Answers {
-        Answers { lines: Arc::new(Mutex::new(Box::new(lines))) }
+        Answers { desk: Arc::new(Mutex::new(Desk { questions: VecDeque::new(), lines: Some(Box::new(lines)) })) }
+    }
+
+    /// The next line without its end, or `None` where no more come.
+    ///
+    /// A thread of its own waits for it, since nothing tells when somebody types. It waits on where this call is
+    /// dropped, and then gives the line to the next question, or drops it where none is open, so that a late answer
+    /// never answers another question. It holds up no end of the process.
+    #[unconfined]
+    pub(crate) async fn read(&self, handle: &Handle) -> Result<Option<String>> {
+        let (question, answer) = oneshot::channel();
+        if let Some(lines) = self.queue(question) {
+            let desk = self.desk.clone();
+            handle.spawn_blocking(move || answer_questions(&desk, lines));
+        }
+        // A channel that closed is a thread that never ran, since the runtime ends.
+        answer.await.unwrap_or(Ok(None))
+    }
+
+    /// Adds the question, and gives the lines where no thread reads them yet.
+    #[unconfined]
+    fn queue(&self, question: oneshot::Sender<Result<Option<String>>>) -> Option<Lines> {
+        let mut desk = self.desk.lock().ok()?;
+        desk.questions.push_back(question);
+        desk.lines.take()
     }
 }
 
-/// The next line without its end, or `None` where no more come. It waits on a thread of its own, since nothing tells
-/// when somebody types. That thread waits on where this call is dropped, and holds up no end of the process.
+/// Gives each question a line, until none waits.
 #[unconfined]
-pub(crate) async fn read_answer(handle: Handle, answers: Answers) -> Result<Option<String>> {
-    handle.spawn_blocking(move || read_line(&answers)).await?
+fn answer_questions(desk: &Mutex<Desk>, mut lines: Lines) {
+    loop {
+        let mut line = read_line(&mut *lines);
+        let Ok(mut desk) = desk.lock() else {
+            return;
+        };
+        while let Some(question) = desk.questions.pop_front() {
+            match question.send(line) {
+                Ok(()) => break,
+                Err(refused) => line = refused,
+            }
+        }
+        if desk.questions.is_empty() {
+            desk.lines = Some(lines);
+            return;
+        }
+    }
 }
 
 #[unconfined]
-fn read_line(answers: &Answers) -> Result<Option<String>> {
-    let Ok(mut lines) = answers.lines.lock() else {
-        return Ok(None);
-    };
+fn read_line(lines: &mut (dyn BufRead + Send)) -> Result<Option<String>> {
     let mut bytes = Vec::new();
-    let read = (&mut *lines).take(ANSWER_MAX_BYTES as u64 + 1).read_until(b'\n', &mut bytes)?;
+    let read = lines.take(ANSWER_MAX_BYTES as u64 + 1).read_until(b'\n', &mut bytes)?;
     if read == 0 {
         return Ok(None);
     }
