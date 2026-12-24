@@ -1,0 +1,93 @@
+#![dialect(Rust)]
+
+//! How often somebody may do something: attempts that are counted in a cache, and refused above a limit.
+
+mod middleware;
+mod standing;
+
+pub use middleware::RateLimit;
+pub use standing::{Limit, Standing};
+
+use rattlebell__rattlevel_http::Result;
+
+use crate::cache::{Cache, Counters};
+
+/// Counts attempts against limits, for a handler and for the middleware `RateLimit`. An application makes one by a
+/// factory of its `Services`, with a store that nothing else fills:
+///
+/// ```
+/// async fn open_limiter(background: Background) -> Result<RateLimiter> {
+///     Ok(RateLimiter::new(Cache::new(MemoryStore::new(), background)))
+/// }
+///
+/// async fn export(Service(limiter): Service<RateLimiter>, user: User) -> Result<Export> {
+///     let limit = Limit::new("exports", 5, Duration::from_secs(60)).by(&user.id.to_string());
+///     limiter.take(&[limit]).await?.admit()?;
+///     build_export(&user).await
+/// }
+/// ```
+///
+/// Where the store cannot be asked, each function gives an `Err`, and lets no attempt pass. A clone is the same
+/// limiter.
+#[derive(Clone)]
+pub struct RateLimiter {
+    cache: Cache,
+}
+
+impl RateLimiter {
+    /// A limiter that counts by the counters of the cache.
+    pub fn new(cache: Cache) -> RateLimiter {
+        RateLimiter { cache }
+    }
+
+    /// Counts an attempt against the limits, and says how they stand after it.
+    ///
+    /// It asks them in their order, one step for each, and the first that is exceeded ends the call. So an attempt that
+    /// one refuses counts against it and those before it, and not against those behind it. The narrowest, such as that
+    /// of one client, stands first: behind one for all, a client that is refused would use up what the others need.
+    #[unconfined]
+    pub async fn take(&self, limits: &[Limit]) -> Result<Standing> {
+        let mut standing = Standing::open();
+        for limit in limits {
+            let held = self.counters_of(limit).add(limit.key(), 1, limit.window()).await?;
+            standing = standing.after_attempt(limit, held);
+            if standing.is_exceeded() {
+                break;
+            }
+        }
+        Ok(standing)
+    }
+
+    /// Says how the limits stand for an attempt that would come now, and counts none.
+    ///
+    /// It guards nothing, since others may count before its caller does: all who look at once see the same attempt
+    /// left. What has to stay within a limit goes through `take`.
+    #[unconfined]
+    pub async fn look(&self, limits: &[Limit]) -> Result<Standing> {
+        let mut standing = Standing::open();
+        for limit in limits {
+            let held = self.counters_of(limit).look(limit.key()).await?;
+            standing = standing.before_attempt(limit, held);
+            if standing.is_exceeded() {
+                break;
+            }
+        }
+        Ok(standing)
+    }
+
+    /// Forgets what was counted against the limits, such as once a password was right.
+    ///
+    /// Forget only a limit whose key names what the success has proven, such as the account. One by the client alone
+    /// stays, since a client with an account of its own would empty it between two guesses at that of somebody else.
+    #[unconfined]
+    pub async fn forget(&self, limits: &[Limit]) -> Result<()> {
+        for limit in limits {
+            self.counters_of(limit).forget(limit.key()).await?;
+        }
+        Ok(())
+    }
+
+    fn counters_of(&self, limit: &Limit) -> Counters {
+        self.cache.counters(&limit.counters())
+    }
+}
