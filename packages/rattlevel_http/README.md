@@ -312,8 +312,8 @@ let age: u8 = text.parse().map_err(|_| Error::new(Status::BAD_REQUEST, "The age 
 `Error` is that of a request. The faults of the start, such as a `PathPrefixFault` or the `BuildErrors` of a router, are
 each a `std::error::Error`, so a `main` that gives a `Result<(), Box<dyn Error>>` takes them by `?` and prints their
 texts. What takes a list of texts, such as `TrustedHosts::new` or `Cors::for_origins`, gives the faults of all its
-entries at once, as `Faults`. Two errors of other packages are none, `KeyTooShort` of `UrlSigner::new` and
-`MessageError` of `SecurityHeaders::with`: give their text, by `.map_err(|fault| fault.to_string())?`.
+entries at once, as `Faults`. Two errors of other packages are none, `KeyTooShort` of the `Signer` that a `UrlSigner`
+takes and `MessageError` of `SecurityHeaders::with`: give their text, by `.map_err(|fault| fault.to_string())?`.
 
 ## Middleware
 
@@ -401,22 +401,31 @@ as are one that no path has, such as `/a%20b`, and an empty text.
 These stand on a route or a group as well as before all:
 
 - **`BodyLimit`** sets how large a body may be, in place of 2 MiB. The innermost one counts, larger or smaller.
-- **`RequireSignature`** answers a URL that no `UrlSigner` of the application signed, or whose time is over, with a 403.
+- **`RequireSignature`** answers a URL that no `UrlSigner` of the application signed, or whose time is over, with a 403,
+  and each URL with a 500 while the clock of the machine cannot be read.
 
 ## URLs and files
 
 `Urls`, an argument of a handler, makes the path of a named route. The compiler checks the types of the parameters, and
 `path` their values against the pattern, so what it gives always matches that pattern. `UrlSigner` signs a path and its
-query until a time:
+query until a time. It stands on the `Signer` of the package `cookie`, which this one gives on, and whose
+`with_retired_key` takes an earlier key:
 
 ```rust
+use rattlebell__rattlevel_http::rattlebell__cookie::Signer;
+
+let signer = Signer::new(&key).map_err(|fault| fault.to_string())?;
+let router = Router::new().state(UrlSigner::new(signer));
+
 async fn invite(urls: Urls, State(signer): State<UrlSigner>) -> Result<String> {
     let path = urls.path(InvitesShow, (7,))?;
-    let signed = signer.sign(&path, SystemTime::now() + Duration::from_secs(86_400))?;
+    let now = UNIX_EPOCH + UNIX_EPOCH.try_elapsed()?;
+    let signed = signer.sign(&path, now + Duration::from_secs(86_400))?;
     Ok(urls.absolute(&signed)?)
 }
 ```
 
+- `try_elapsed` gives an `Err` where Linux does not let the process read the clock. `SystemTime::now` ends it there.
 - `absolute` puts the text of `Router::site` before a path, and never the host of a request.
 - A signed URL is a bearer token: whoever has it can use it, any number of times until its end. The signature covers the
   path and the query, not the host, the method, or the body.

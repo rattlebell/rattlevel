@@ -124,6 +124,7 @@ These have no counterpart in `rattlebell/io`, whose packages stand alone. Here o
    The type for all of them is `Faults` of `rattlevel_http`, over the fault type of the package. A fault type that a
    public function gives as its `Err` goes through the macro `impl_fault!` beside it, which makes it a
    `std::error::Error` whose `Debug` shows its `Display`, so that a `main` takes it by `?` and prints it readably.
+   `impl_display!` writes that `Display` from one text for each variant.
 5. **No detail of an internal error reaches a client**, and no value a client sent reaches the log, since it may be
    personal. An error keeps the two texts apart.
 
