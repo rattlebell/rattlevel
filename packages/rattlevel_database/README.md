@@ -136,7 +136,8 @@ transaction.commit().await?;
   outer one refuses every call by `InnerTransactionOpen`, since what ran there would come and go with the inner one. A
   savepoint has no isolation level and is never only read, so options within a transaction are `NestedOptions`.
 - `retry_transaction` calls the closure anew after a deadlock and a serialization failure, up to so many attempts, with
-  a pause that doubles from 10 ms. Any other error ends it. What the closure does beside the database happens again.
+  a pause that doubles from 10 ms. Any other error ends it. What the closure does beside the database happens again. On
+  a held connection that ended with an attempt there is no other, and the error is that of the attempt.
 - **`after_commit(future)`** runs the future once the outermost transaction is committed, and drops it where that one,
   or the savepoint it was given in, rolls back. For a job, an event, or a mail that must not tell of what is taken back.
   It runs once the connection is on its way to the pool, and at once outside of a transaction. Of several each runs
@@ -148,7 +149,9 @@ transaction.commit().await?;
 - **A call that is cut in a transaction ends it**, by a deadline too, since nobody knows what became of it. Each further
   call is `Ended`, and nothing is kept.
 - MySQL and MariaDB end a transaction by themselves at each change of the schema and at a deadlock. The transaction is
-  over then, and a further statement in it is `Ended`, in place of one that would run alone.
+  over then, and a further statement in it is `Ended`, in place of one that would run alone. Where the driver cannot say
+  whether they did, a statement that went well is `TransactionUnclear`, and the transaction has ended with it. One that
+  failed gives its own error.
 
 ## Lists of pages
 
@@ -824,6 +827,8 @@ wrong. Their docs say what each method owes. What they rest on:
   server prepares none of these and `MigrationCommand::Fresh` drops them.
 - **A driver has no deadline and no pool.** This package holds the deadline of a call, drops its future, and has
   `canceller` cancel what still runs. `reset` has to be right after that, and after a cut at any place.
+- **A stream that is dropped leaves the rest of its answer** to the call behind it: `reset` on the way to a pool, and
+  `check` in a held session, whose transaction goes on.
 - **A `DriverError` has no way in for the words of a server**, which repeat values: its `detail` is a `&'static str`.
   The server gives its code, the name of a constraint, and the position in the text. By the name of the constraint an
   application answers an insert that lost as the rule `unique` does, so give it wherever the server has it.
@@ -833,18 +838,25 @@ wrong. Their docs say what each method owes. What they rest on:
 - `Database::raw` gives the connection beneath, and `RawConnection::as_any_mut` the type of the driver. A driver gives
   it out by a function of its own, such as for `copy` of PostgreSQL. `finish().await` gives it back.
 
-The traits were weighed against three servers. MySQL ends a transaction by itself, which `is_transaction_gone` tells,
-and gives the key of an insert in its answer. SQLite has no network and blocks its thread: each future may wait for a
-thread of its own, and `begin immediate` takes its one lock to write at the begin, where a second writer waits. It ends
-a transaction by itself too, at some errors such as a full disk, and says so when it is asked for its state. Its driver
-gives an error of the code `SQLITE_BUSY` the kind `LockUnavailable`, for `attach` and for a pragma too, since the lock
-of a migrator waits by it, and its `reset` detaches what was attached.
+The traits were weighed against three servers. MySQL ends a transaction by itself, which `is_transaction_gone` tells:
+an error of its protocol does not say so, and its driver has to ask. It sends the whole answer of a stream without a
+stop, and gives the key of an insert in its answer. SQLite has no network and blocks its thread: each future may wait
+for a thread of its own, and `begin immediate` takes its one lock to write at the begin, where a second writer waits. It
+ends a transaction by itself too, at some errors such as a full disk, and says so when it is asked for its state. Its
+driver gives an error of the code `SQLITE_BUSY` the kind `LockUnavailable`, for `attach` and for a pragma too, since the
+lock of a migrator waits by it, and its `reset` detaches what was attached.
 
 ## For the packages built on it
 
 - **A connection comes back as new or not at all.** After each use it is reset, in a task of its own and not in the time
   of the request: nobody can tell from a statement whether it left something in the session, such as a setting that
-  holds a tenant. A call that was cut gets 100 ms to end, then a cancel. What takes more than 5 seconds is closed.
+  holds a tenant. A call that was cut and a stream that did not come to its end get 100 ms to end, then a cancel. What
+  takes more than 5 seconds is closed.
+- **A held session goes on behind a stream that did not come to its end**, whether its reader left between two portions,
+  its reader left while the server worked on one, or a portion failed. Its next call waits until the rest of the answer
+  has ended, by the same cancel and within the same 5 seconds. Beyond them the session has ended, and so it has behind a
+  portion that outlasted its deadline. On PostgreSQL a cancel and a portion that failed at the server fail the
+  transaction, as each statement that fails does, so all that is left to it is its rollback.
 - An idle connection is checked before it is lent once it lay idle for more than a second.
 - **A stream and a `raw` connection have a held connection for themselves.** Every other call on it is
   `ConnectionBusy` at once, in place of a wait for each other without end.

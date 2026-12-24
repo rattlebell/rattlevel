@@ -4,6 +4,7 @@
 use std::time::Duration;
 
 use beasync::join;
+use rattlebell__rattlevel_database::driver::DriverError;
 use rattlebell__rattlevel_database::{
     ConnectionSettings, Database, DatabaseError, DatabaseSettings, DefaultConnection, FailureKind, FakeCall,
     FakeDriver, IsolationLevel, Transaction, TransactionOptions,
@@ -14,7 +15,7 @@ use rattlebell__rattlevel_query::{table, Dialect};
 use crate::database_tests::{changed, raw, Reports, DIALECTS};
 use crate::lawful::holds_laws;
 use crate::rattlevel_database::support::{
-    calls, failed, ids, on_bench, on_bench_with, on_bench_with_reports, run_beneath, two_connections, Bench,
+    calls, change, failed, ids, on_bench, on_bench_with, on_bench_with_reports, run_beneath, two_connections, Bench,
 };
 
 const LEVELS: [IsolationLevel; 3] =
@@ -33,6 +34,8 @@ pub fn run() {
     further_attempts();
     no_further_attempt();
     ended_by_mysql();
+    asked_in_a_transaction();
+    unanswered_questions();
     ended_at_a_step();
     failed_on_postgres();
     cut_calls();
@@ -53,12 +56,6 @@ fn all_options() -> Vec<TransactionOptions> {
     let with_levels = LEVELS.map(|level| TransactionOptions::new().isolation(level));
     let options = [TransactionOptions::new()].into_iter().chain(with_levels);
     options.flat_map(|options| [options, options.read_only()]).collect()
-}
-
-/// Runs a statement that has its reply.
-async fn change(bench: &Bench, database: &Database, text: &str) {
-    bench.fake.reply(changed(1));
-    assert_eq!(database.run(&raw(text)).await, Ok(1), "{}", text);
 }
 
 async fn begin(database: &Database) -> Transaction {
@@ -374,6 +371,23 @@ fn no_further_attempt() {
         assert!(!retry(&outer, 3).await);
         assert_eq!(bench.fake.texts().iter().filter(|text| *text == "a").count(), 1);
     });
+    // Nor can one begin where the session ended with the attempt, whose error is the one to tell: on a held connection
+    // whose driver could not say what is open, and in a test whose own transaction went with the deadlock.
+    for is_test in [false, true] {
+        on_bench(Dialect::MySql, |bench| async move {
+            let database = if is_test {
+                bench.databases.in_test_transaction().database()
+            } else {
+                bench.gated.hold("is gone").fail(FailureKind::Cancelled);
+                bench.database().hold().await.unwrap()
+            };
+            bench.fake.reply(failed(FailureKind::Deadlock));
+            let work = |database: Database| async move { Ok(database.run(&raw("a")).await?) };
+            let error = database.retry_transaction(TransactionOptions::new(), 2, work).await.unwrap_err();
+            assert!(error.detail().unwrap().contains("a deadlock ended the transaction"), "{:?}", error);
+            assert_eq!(database.run(&raw("b")).await, Err(DatabaseError::Ended));
+        });
+    }
 }
 
 fn ended_by_mysql() {
@@ -397,19 +411,22 @@ fn ended_by_mysql() {
             });
         }
     }
-    // Nor does it owe that of one that is dropped while the server ends them all.
-    on_bench(Dialect::MySql, |bench| async move {
-        let held = bench.database().hold().await.unwrap();
-        let outer = begin(&held).await;
-        let inner = begin(&outer).await;
-        let inside: Database = (*inner).clone();
-        let gate = bench.gated.hold("create table a (id int)");
-        bench.fake.reply(changed(0));
-        let work = async move { inside.run(&raw("create table a (id int)")).await };
-        assert_eq!(bench.during(&gate, work, || drop(inner)).await, Ok(0));
-        change(&bench, &held, "c").await;
-        assert_eq!(bench.fake.texts()[2..], ["create table a (id int)", "c"]);
-    });
+    // Nor does it owe that of one that is dropped while the server ends them all, the outermost one too.
+    for is_outermost in [false, true] {
+        on_bench(Dialect::MySql, |bench| async move {
+            let held = bench.database().hold().await.unwrap();
+            let outer = begin(&held).await;
+            let inner = begin(&outer).await;
+            let inside: Database = (*inner).clone();
+            let gate = bench.gated.hold("create table a (id int)");
+            bench.fake.reply(changed(0));
+            let work = async move { inside.run(&raw("create table a (id int)")).await };
+            let (dropped, _other) = if is_outermost { (outer, inner) } else { (inner, outer) };
+            assert_eq!(bench.during(&gate, work, || drop(dropped)).await, Ok(0));
+            change(&bench, &held, "c").await;
+            assert_eq!(bench.fake.texts()[2..], ["create table a (id int)", "c"]);
+        });
+    }
     // Nor where a raw connection told of it behind a statement that came after.
     on_bench(Dialect::MySql, |bench| async move {
         let transaction = begin(&bench.database()).await;
@@ -430,6 +447,102 @@ fn ended_by_mysql() {
             transaction.commit().await.unwrap();
         });
     }
+}
+
+/// A driver may have to ask its server whether the transaction is gone, so it is asked where that matters alone.
+fn asked_in_a_transaction() {
+    on_bench(Dialect::MySql, |bench| async move {
+        let question = bench.gated.hold("is gone");
+        change(&bench, &bench.database(), "a").await;
+        let held = bench.database().hold().await.unwrap();
+        change(&bench, &held, "b").await;
+        bench.fake.reply(failed(FailureKind::UniqueViolation));
+        assert!(held.run(&raw("c")).await.is_err());
+        held.raw().await.unwrap().finish().await.unwrap();
+        let transaction = begin(&held).await;
+        // One that is lost has no answer.
+        bench.fake.reply(failed(FailureKind::ConnectionLost));
+        assert!(transaction.run(&raw("d")).await.is_err());
+        assert!(!question.is_reached());
+        question.release();
+        change(&bench, &transaction, "e").await;
+        assert!(question.is_reached());
+    });
+    // The ground of a test is a transaction too.
+    on_bench(Dialect::MySql, |bench| async move {
+        let question = bench.gated.hold("is gone");
+        question.release();
+        change(&bench, &bench.databases.in_test_transaction().database(), "a").await;
+        assert!(question.is_reached());
+    });
+}
+
+/// Nobody knows then what is open, so the session ends, and its reset rolls back whatever that is.
+fn unanswered_questions() {
+    for by_deadline in [true, false] {
+        for reply in [changed(1), failed(FailureKind::UniqueViolation)] {
+            on_bench(Dialect::MySql, |bench| async move {
+                let held = bench.database().hold().await.unwrap();
+                let transaction = begin(&held).await;
+                let question = bench.gated.hold("is gone");
+                let (deadline, silence) = if by_deadline {
+                    (Some(Duration::from_millis(5)), FailureKind::TimedOut)
+                } else {
+                    question.fail(FailureKind::Cancelled);
+                    (None, FailureKind::Cancelled)
+                };
+                // The error of the statement goes before that of the question.
+                let due = reply.as_ref().err().map_or(silence, DriverError::kind);
+                bench.fake.reply(reply);
+                let error = transaction.with_deadline(deadline).run(&raw("a")).await.unwrap_err();
+                assert_eq!(error.kind(), Some(due));
+                assert_eq!(matches!(error, DatabaseError::TransactionUnclear(_)), due == silence);
+                assert_eq!(transaction.run(&raw("b")).await, Err(DatabaseError::Ended));
+                assert_eq!(transaction.commit().await, Err(DatabaseError::Ended));
+                assert_eq!(held.run(&raw("c")).await, Err(DatabaseError::Ended));
+                assert_eq!(bench.close().await, ["connect", "start transaction", "a", "reset", "close"]);
+            });
+        }
+    }
+    // A caller that leaves meanwhile gets no answer either.
+    on_bench(Dialect::MySql, |bench| async move {
+        let transaction = begin(&bench.database()).await;
+        let question = bench.gated.hold("is gone");
+        bench.fake.reply(changed(1));
+        bench.cut(&question, transaction.run(&raw("a"))).await;
+        assert_eq!(transaction.run(&raw("b")).await, Err(DatabaseError::Ended));
+    });
+    // Behind a raw connection its `finish` is the one to tell.
+    on_bench(Dialect::MySql, |bench| async move {
+        let transaction = begin(&bench.database()).await;
+        bench.gated.hold("is gone").fail(FailureKind::Cancelled);
+        let unclear = DatabaseError::TransactionUnclear(DriverError::new(FailureKind::Cancelled));
+        assert_eq!(transaction.raw().await.unwrap().finish().await, Err(unclear));
+        assert_eq!(transaction.run(&raw("a")).await, Err(DatabaseError::Ended));
+    });
+    // On the ground of a test it comes behind the release too, which a statement beneath failed. Without an answer
+    // there is no way back to the savepoint.
+    on_bench(Dialect::Postgres, |bench| async move {
+        let database = bench.databases.in_test_transaction().database();
+        let mut connection = database.raw().await.unwrap();
+        bench.fake.reply(failed(FailureKind::UniqueViolation));
+        assert!(run_beneath(&mut connection, "a").await.is_err());
+        bench.gated.hold("is gone").release();
+        bench.gated.hold("is gone").fail(FailureKind::Cancelled);
+        let error = connection.finish().await.unwrap_err();
+        assert_eq!(error.kind(), Some(FailureKind::TransactionFailed));
+        assert_eq!(database.run(&raw("b")).await, Err(DatabaseError::Ended));
+        let (guard, release) = ("savepoint rattlevel_1", "release savepoint rattlevel_1");
+        assert_eq!(bench.close().await[2..], [guard, "a", release, "reset", "close"]);
+    });
+    // Why the statement failed stays kept, by which the transaction is worth another attempt.
+    on_bench(Dialect::MySql, |bench| async move {
+        bench.gated.hold("is gone").fail(FailureKind::Cancelled);
+        bench.fake.reply(failed(FailureKind::Deadlock));
+        bench.fake.reply(changed(1));
+        assert!(retry(&bench.database(), 2).await);
+        assert_eq!(begins_of(&bench), 2);
+    });
 }
 
 /// The server can end a transaction at a step of this package too.
@@ -689,6 +802,20 @@ fn failures_on_the_ground() {
             let back = "rollback to savepoint rattlevel_1; release savepoint rattlevel_1";
             let due = [guard, "a", back, guard, "b", release, guard, "stream c", back, guard, "stream d", release];
             assert_eq!(calls[2..], due);
+        });
+    }
+    // Where the way back to the savepoint fails too, the error of the statement is still the one to tell.
+    for is_stream in [false, true] {
+        on_bench(Dialect::Postgres, |bench| async move {
+            let database = bench.databases.in_test_transaction().database();
+            bench.fake.reply(failed(FailureKind::UniqueViolation));
+            bench.fake.reply_to("rollback to savepoint rattlevel_1", failed(FailureKind::ConnectionLost));
+            let error = if is_stream {
+                database.rows::<(i64,)>(&raw("a")).await.unwrap().next().await.unwrap_err()
+            } else {
+                database.run(&raw("a")).await.unwrap_err()
+            };
+            assert_eq!(error.kind(), Some(FailureKind::UniqueViolation));
         });
     }
 }

@@ -13,7 +13,7 @@ use rattlebell__rattlevel_http::{Boxed, Result as HttpResult};
 use rattlebell__rattlevel_query::Statement;
 
 use crate::caller::Caller;
-use crate::driver::{Answer, FailureKind};
+use crate::driver::{Answer, DriverError, FailureKind};
 use crate::error::DatabaseError;
 use crate::loan::Loan;
 use crate::step::{fails_whole, TransactionOptions, TransactionStep};
@@ -270,6 +270,32 @@ impl Session {
         self.state().failure
     }
 
+    /// Keeps why the last call failed, where it did.
+    #[unconfined]
+    fn keep_failure(&self, error: Option<&DatabaseError>) {
+        self.state().keep_failure(error);
+    }
+
+    /// Whether the connection stands in a transaction of the server. One that was dropped meanwhile is one, since its
+    /// rollback is still to come.
+    #[unconfined]
+    fn is_in_transaction(&self) -> bool {
+        let state = self.state();
+        self.is_test || !state.open.is_empty() || state.owed.is_some()
+    }
+
+    /// Takes every transaction off the stack, since the server ended them. The connection stands outside of a
+    /// transaction now, where a held one goes on and a test does not.
+    #[unconfined]
+    fn leave_transactions(&self) {
+        if self.is_test {
+            return self.end();
+        }
+        let open = self.state().clear();
+        // Behind the lock, as in `abandon`.
+        drop(open);
+    }
+
     /// Ends the session. Its connection goes back, at once or with the call that has it.
     #[unconfined]
     pub(crate) fn end(&self) {
@@ -428,8 +454,7 @@ impl Visit {
     ) -> Result<Vec<Answer>, DatabaseError> {
         self.begin_use(caller).await?;
         let outcome = self.loan.run(caller, statements).await;
-        self.end_use(caller, outcome.as_ref().err()).await?;
-        outcome
+        self.end_use(caller, outcome).await
     }
 
     /// The connection for calls that go past `run`. They stand between `begin_use` and `end_use`, and there between
@@ -452,21 +477,41 @@ impl Visit {
         Ok(())
     }
 
-    /// Notes in the session what became of the calls, and takes the savepoint of `begin_use` away, or goes back to it.
+    /// Ends what is left of the answer of a stream that did not come to its end, so that a session goes on. A
+    /// connection of a pool does so on its way back, for which nobody waits.
     #[unconfined]
-    pub(crate) async fn end_use(
+    pub(crate) async fn end_left_answer(&mut self) {
+        if self.home.is_some() {
+            self.loan.end_left_answer().await;
+        }
+    }
+
+    /// Ends the use, and gives the outcome of its calls. Where they went well, an error of what follows them takes its
+    /// place. Where they failed, their own error tells the caller more than any behind it.
+    #[unconfined]
+    pub(crate) async fn end_use<T>(
         &mut self,
         caller: &Caller,
-        error: Option<&DatabaseError>,
-    ) -> Result<(), DatabaseError> {
-        self.note_end(error);
+        outcome: Result<T, DatabaseError>,
+    ) -> Result<T, DatabaseError> {
+        let settled = self.settle(caller, outcome.as_ref().err()).await;
+        outcome.and_then(|value| settled.map(|()| value))
+    }
+
+    /// Notes in the session what became of the calls, and takes the savepoint of `begin_use` away, or goes back to it.
+    ///
+    /// It is an error where nobody can tell whether the transaction of the calls still stands. The session ends then.
+    #[unconfined]
+    async fn settle(&mut self, caller: &Caller, error: Option<&DatabaseError>) -> Result<(), DatabaseError> {
+        self.note_end(caller, error).await.map_err(DatabaseError::TransactionUnclear)?;
         let Some(depth) = self.guard.take().filter(|_| !self.loan.is_cut()) else {
             return Ok(());
         };
         if error.is_none() {
             match self.step(caller, TransactionStep::Release(depth)).await {
-                // A statement failed that nobody told of, such as on a raw connection.
-                Err(error) if error.kind() == Some(FailureKind::TransactionFailed) => {}
+                // A statement failed that nobody told of, such as on a raw connection. Where the driver could not say
+                // what is open behind that, the session ends in place of the way back.
+                Err(error) if error.kind() == Some(FailureKind::TransactionFailed) && !self.loan.is_cut() => {}
                 released => return released,
             }
         }
@@ -479,29 +524,29 @@ impl Visit {
     async fn step(&mut self, caller: &Caller, step: TransactionStep) -> Result<(), DatabaseError> {
         let outcome = self.loan.step(caller, step).await;
         if let Err(error) = &outcome {
-            self.note_end(Some(error));
+            // Why the step failed tells the caller more than why nobody knows what is open.
+            let _ = self.note_end(caller, Some(error)).await;
         }
         outcome
     }
 
     /// Keeps why the last call failed, where it did, and takes the transactions off the stack that the server ended
-    /// with it.
+    /// with it. An `Err` says that the driver could not tell whether it did, which leaves the loan cut.
     #[unconfined]
-    fn note_end(&self, error: Option<&DatabaseError>) {
+    async fn note_end(&mut self, caller: &Caller, error: Option<&DatabaseError>) -> Result<(), DriverError> {
         let Some(home) = &self.home else {
-            return;
+            return Ok(());
         };
-        let is_gone = !self.loan.is_cut() && self.loan.is_transaction_gone();
-        let mut state = home.session.state();
-        state.keep_failure(error);
-        if !is_gone {
-            return;
+        home.session.keep_failure(error);
+        let is_lost = error.and_then(|error| error.kind()) == Some(FailureKind::ConnectionLost);
+        // A connection that was cut or lost can answer nothing.
+        if !home.session.is_in_transaction() || is_lost || self.loan.is_cut() {
+            return Ok(());
         }
-        // The connection stands outside of a transaction now, where a held one goes on and a test does not.
-        let open = state.clear();
-        let ended = if home.session.is_test { Some(state.end()) } else { None };
-        drop(state);
-        drop((open, ended));
+        if self.loan.is_transaction_gone(caller.deadline()).await? {
+            home.session.leave_transactions();
+        }
+        Ok(())
     }
 }
 
