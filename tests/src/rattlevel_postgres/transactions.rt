@@ -1,0 +1,221 @@
+//! Transactions on a server: what is kept, the levels, conflicts that are tried again, and a request that is cut.
+
+use beasync::{join, race, Either};
+use rattlebell__rattlevel_database::{Database, DatabaseError, FailureKind, IsolationLevel, TransactionOptions};
+use rattlebell__rattlevel_http::Result as HttpResult;
+use rattlebell__rattlevel_postgres::PostgresConfig;
+
+use crate::rattlevel_postgres::failures::{nobody_sleeps, process_that_sleeps};
+use crate::rattlevel_postgres::server::{ask, one_connection, raw, run as run_text, Bench, Server};
+use crate::support::{soon, Gate, Steps};
+
+pub fn run(server: &Server) {
+    server.test(|bench| async move {
+        bench.run("create table accounts (id integer primary key, amount integer not null)").await;
+        bench.run("insert into accounts values (1, 100), (2, 100)").await;
+        kept_and_not_kept(&bench).await;
+        savepoints(&bench).await;
+        levels(&bench).await;
+        deadlock(&bench).await;
+        failed_serialization(&bench).await;
+        after_the_commit(&bench).await;
+        cut_request(&bench).await;
+        cut_commit(&bench).await;
+        ground_of_a_test(&bench).await;
+    });
+    server.on(PostgresConfig::new(server.login()).limits(one_connection()), |bench| async move {
+        steps_in_raw_sql(&bench).await;
+    });
+}
+
+async fn amount(database: &Database, id: i32) -> i32 {
+    database.value(&raw(&format!("select amount from accounts where id = {}", id))).await.unwrap().unwrap()
+}
+
+async fn add(database: &Database, id: i32, amount: i32) -> Result<u64, DatabaseError> {
+    database.run(&raw(&format!("update accounts set amount = amount + {} where id = {}", amount, id))).await
+}
+
+async fn kept_and_not_kept(bench: &Bench) {
+    let database = bench.database();
+    let kept: HttpResult<u64> =
+        database.transaction(|inside| async move { Ok(add(&inside, 1, 1).await?) }).await;
+    assert_eq!(kept.ok(), Some(1));
+    let refused: HttpResult<()> = database
+        .transaction(|inside| async move {
+            add(&inside, 1, 50).await?;
+            inside.run(&raw("select 1 / 0")).await?;
+            Ok(())
+        })
+        .await;
+    assert!(refused.is_err());
+    assert_eq!(amount(&database, 1).await, 101);
+    // The statements of one call are all kept or none.
+    let build = |text: &str| raw(text).build(database.dialect()).unwrap();
+    let statements = [build("update accounts set amount = 0"), build("insert into accounts values (1, 1)")];
+    assert_eq!(database.run_all(&statements).await.err().unwrap().kind(), Some(FailureKind::UniqueViolation));
+    assert_eq!(amount(&database, 1).await, 101);
+}
+
+async fn savepoints(bench: &Bench) {
+    let outer = bench.database().begin().await.unwrap();
+    add(&outer, 1, 1).await.unwrap();
+    let inner = outer.begin().await.unwrap();
+    add(&inner, 1, 10).await.unwrap();
+    // A failure within the inner one is over with it.
+    assert!(inner.run(&raw("select 1 / 0")).await.is_err());
+    inner.roll_back().await.unwrap();
+    let inner = outer.begin().await.unwrap();
+    add(&inner, 1, 100).await.unwrap();
+    inner.commit().await.unwrap();
+    assert_eq!(amount(&outer, 1).await, 202);
+    assert_eq!(amount(&bench.database(), 1).await, 101);
+    outer.commit().await.unwrap();
+    assert_eq!(amount(&bench.database(), 1).await, 202);
+}
+
+async fn levels(bench: &Bench) {
+    let levels = [
+        (IsolationLevel::ReadCommitted, "read committed"),
+        (IsolationLevel::RepeatableRead, "repeatable read"),
+        (IsolationLevel::Serializable, "serializable"),
+    ];
+    for (level, name) in levels {
+        let options = TransactionOptions::new().isolation(level).read_only();
+        let transaction = bench.database().begin_with(options).await.unwrap();
+        assert_eq!(ask(&transaction, "select current_setting('transaction_isolation')").await, name);
+        let written = add(&transaction, 1, 1).await.err().unwrap();
+        assert!(written.to_string().contains("25006"), "{}", written);
+        transaction.roll_back().await.unwrap();
+    }
+}
+
+/// Each of the two has one row and wants the other. The server ends one of them, which runs again.
+async fn deadlock(bench: &Bench) {
+    let (gate, steps, attempts) = (Gate::new(), Steps::new(), Steps::new());
+    let transfer = |from: i32, to: i32| {
+        let (database, gate, steps, attempts) = (bench.database(), gate.clone(), steps.clone(), attempts.clone());
+        async move {
+            let outcome: HttpResult<()> = database
+                .retry_transaction(3, |inside| {
+                    let (gate, steps, attempts) = (gate.clone(), steps.clone(), attempts.clone());
+                    async move {
+                        attempts.add("attempt");
+                        add(&inside, from, -1).await?;
+                        gate.pass(&steps).await?;
+                        add(&inside, to, 1).await?;
+                        Ok(())
+                    }
+                })
+                .await;
+            outcome.is_ok()
+        }
+    };
+    let opening = async {
+        crate::support::until(&bench.handle, "a row for each of the two", || steps.count() == 2).await;
+        gate.open(6);
+    };
+    let both = async { join(transfer(1, 2), transfer(2, 1)).await };
+    let (both, ()) = join(soon(&bench.handle, "the two transfers", both), opening).await;
+    assert_eq!(both, (true, true));
+    assert_eq!(attempts.count(), 3);
+    assert_eq!((amount(&bench.database(), 1).await, amount(&bench.database(), 2).await), (202, 100));
+}
+
+/// Both read what the other one writes, so one of them cannot stand behind the other, and runs again.
+async fn failed_serialization(bench: &Bench) {
+    let options = TransactionOptions::new().isolation(IsolationLevel::Serializable);
+    let first = bench.database().begin_with(options).await.unwrap();
+    let second = bench.database().begin_with(options).await.unwrap();
+    for (transaction, id) in [(&first, 1), (&second, 2)] {
+        run_text(transaction, "select sum(amount) from accounts").await;
+        add(transaction, id, 1).await.unwrap();
+    }
+    first.commit().await.unwrap();
+    assert_eq!(second.commit().await.err().unwrap().kind(), Some(FailureKind::SerializationFailure));
+    add(&bench.database(), 1, -1).await.unwrap();
+}
+
+/// The work sees what was committed from another connection, and never runs for what was not.
+async fn after_the_commit(bench: &Bench) {
+    let steps = Steps::new();
+    for is_kept in [true, false] {
+        let transaction = bench.database().begin().await.unwrap();
+        add(&transaction, 1, 1).await.unwrap();
+        let (database, steps) = (bench.database(), steps.clone());
+        let look = async move {
+            steps.add(&amount(&database, 1).await.to_string());
+            Ok(())
+        };
+        transaction.after_commit(look).await.unwrap();
+        if is_kept { transaction.commit().await.unwrap() } else { transaction.roll_back().await.unwrap() }
+    }
+    assert_eq!(steps.text(), "203");
+}
+
+/// What a client leaves in the middle keeps neither a row nor a lock, and nothing runs on for it.
+async fn cut_request(bench: &Bench) {
+    let database = bench.database();
+    let request = database.transaction(|inside| async move {
+        add(&inside, 1, 1000).await?;
+        inside.run(&raw("select pg_sleep(60)")).await?;
+        Ok(())
+    });
+    assert!(matches!(race(request, process_that_sleeps(bench)).await, Either::Second(_)));
+    nobody_sleeps(bench).await;
+    let idle = "select not exists (select from pg_stat_activity where state like 'idle in transaction%')";
+    bench.until("the end of the transaction", idle).await;
+    let hasty = database.begin().await.unwrap();
+    run_text(&hasty, "select from accounts where id = 1 for update nowait").await;
+    assert_eq!(amount(&hasty, 1).await, 203);
+    hasty.roll_back().await.unwrap();
+}
+
+/// A commit goes on without the one who asked for it.
+async fn cut_commit(bench: &Bench) {
+    let database = bench.database();
+    bench.run("create table slow (id integer)").await;
+    bench
+        .run(
+            "create function wait_at_commit() returns trigger language plpgsql as \
+             $$ begin perform pg_sleep(0.2); return null; end $$",
+        )
+        .await;
+    bench
+        .run(
+            "create constraint trigger slow_commit after insert on slow initially deferred for each row \
+             execute function wait_at_commit()",
+        )
+        .await;
+    let transaction = database.begin().await.unwrap();
+    run_text(&transaction, "insert into slow values (1)").await;
+    let committing = "select exists (select from pg_stat_activity where query = 'commit' and state = 'active')";
+    let seen = bench.until("the commit at the server", committing);
+    assert!(matches!(race(transaction.commit(), seen).await, Either::Second(())));
+    bench.until("the row", "select exists (select from slow)").await;
+}
+
+/// The transaction of a test is never committed, though the code in it commits its own.
+async fn ground_of_a_test(bench: &Bench) {
+    let test = bench.databases.in_test_transaction();
+    let database = test.database();
+    let outcome: HttpResult<u64> = database.transaction(|inside| async move { Ok(add(&inside, 1, 5).await?) }).await;
+    assert!(outcome.is_ok());
+    // A statement that fails takes nothing with it, as outside of a test.
+    assert!(database.run(&raw("select 1 / 0")).await.is_err());
+    assert_eq!(amount(&database, 1).await, 208);
+    assert_eq!(amount(&bench.database(), 1).await, 203);
+    test.close().await;
+    assert_eq!(amount(&bench.database(), 1).await, 203);
+}
+
+/// A transaction that a program opens by a statement of its own does not outlive its use of the connection.
+async fn steps_in_raw_sql(bench: &Bench) {
+    for begin in ["begin", "START TRANSACTION", "/* mine */ begin", "begin; "] {
+        let held = bench.database().hold().await.unwrap();
+        run_text(&held, begin).await;
+        add(&held, 1, 1).await.unwrap();
+        drop(held);
+        assert_eq!(amount(&bench.database(), 1).await, 203, "{}", begin);
+    }
+}
