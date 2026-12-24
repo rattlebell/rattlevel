@@ -159,6 +159,8 @@ a day of 0, and a `time` that is negative or longer than a day.
 - An update counts the rows it found, also those that had the new values already, as PostgreSQL counts them.
 - An upsert counts as the server does: 1 for a row that was added, 2 for one that changed, and 0 for one that stayed.
 - `replace` counts a row that it put in the place of another one twice.
+- A query of the form `with … into @variable` that has the word `delete` anywhere, such as in a text, counts 1. The
+  server counts the row that it read, and its answer is that of a delete.
 
 **The key of `insert_for_key`** is that of a column with `auto_increment`, of several rows the first one's. MariaDB
 gives it by `returning`, and MySQL in its answer, which holds less:
