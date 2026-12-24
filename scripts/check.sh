@@ -9,11 +9,7 @@
 # scripts/check-processes.mjs asks, and each program in tests/refused is refused. Exit 0 is a pass.
 # scripts/check-verified-build.sh and scripts/check-databases.sh are the other checks.
 set -eu
-# A loop over a folder that holds nothing runs not once, in place of once for the pattern itself.
-shopt -s nullglob
-
-# Without the CDPATH of the caller, under which cd may find another folder and print it.
-root=$(CDPATH= cd -- "$(dirname "$0")/.." && pwd)
+. "$(dirname "$0")/shared.sh"
 bell="$root/node_modules/.bin/bell"
 
 finish() {
@@ -24,11 +20,6 @@ finish() {
   exit "$status"
 }
 trap finish EXIT
-
-fail() {
-  echo "check.sh: $1" >&2
-  exit 1
-}
 
 step="test the scripts"
 node --test "$root"/scripts/*.test.mjs "$root"/scripts/release/*.test.mjs
