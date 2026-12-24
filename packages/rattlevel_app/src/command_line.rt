@@ -1,0 +1,361 @@
+#![dialect(Rust)]
+
+//! From the words of a process to the command they name, or to the help, or to what is wrong with them.
+
+use std::collections::BTreeSet;
+use std::fmt;
+use std::lang::rust::native::{Eq, Hash, Ord, PartialEq, PartialOrd};
+
+use rattlebell__args::{Matches, ParseError, Spec};
+
+use crate::arguments::{Parameter, ParameterKind, WordFault, Words};
+use crate::layout::align;
+
+const SERVE: &str = "serve";
+const HELP: &str = "help";
+const JSON: &str = "json";
+const NO_QUESTIONS: &str = "no-questions";
+/// The argument of `help`.
+const COMMAND: &str = "COMMAND";
+
+/// What the name of a command, of an option, or of an argument is made of.
+const FIT: &str = "letters, digits, `-`, `_`, and `:` with a letter first";
+
+/// A command as whoever calls it sees it.
+pub(crate) struct CommandSpec {
+    pub name: String,
+    pub about: String,
+    pub parameters: Vec<Parameter>,
+}
+
+impl CommandSpec {
+    pub(crate) fn of(name: &str, about: &str, parameters: Vec<Parameter>) -> CommandSpec {
+        CommandSpec { name: name.to_string(), about: about.to_string(), parameters }
+    }
+}
+
+/// What the words of a process ask for.
+pub(crate) enum CommandLine {
+    /// The server.
+    Serve,
+    /// The command at the place among those of the application.
+    Run { place: usize, words: Words, manner: Manner },
+    /// The help, which is this text.
+    Help(String),
+    /// The words do not fit, as this text tells.
+    Refused(String),
+}
+
+/// How a command speaks, by the options that each takes.
+#[derive(Clone, Copy)]
+pub(crate) struct Manner {
+    pub is_json: bool,
+    pub may_ask: bool,
+}
+
+/// What is wrong with the commands of an application, which the start tells together with the faults of the services
+/// and the routes.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum CommandFault {
+    /// Two commands have one name, or one is named `serve` or `help`, as those of the package are.
+    RegisteredTwice {
+        /// The name.
+        command: String,
+    },
+    /// The name is not made of ASCII letters, digits, `-`, `_`, and `:`, with a letter first.
+    UnfitName {
+        /// The name of the command.
+        command: String,
+        /// The name of its option or argument, where that is the unfit one.
+        parameter: Option<String>,
+    },
+    /// Two options or arguments of a command have one name, or an option is named `json`, `no-questions`, or `help`,
+    /// which each command takes.
+    TakenTwice {
+        /// The name of the command.
+        command: String,
+        /// The option or the argument.
+        parameter: String,
+    },
+    /// The argument stands behind the rest of the words, or it is due and stands behind one that may be left out, so
+    /// its place tells nothing.
+    OutOfPlace {
+        /// The name of the command.
+        command: String,
+        /// The argument.
+        parameter: String,
+    },
+}
+
+impl fmt::Display for CommandFault {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            CommandFault::RegisteredTwice { command } => write!(f, "the command {} is registered twice", command),
+            CommandFault::UnfitName { command, parameter: None } => {
+                write!(f, "a command is named {:?}, which is not made of {}", command, FIT)
+            }
+            CommandFault::UnfitName { command, parameter: Some(parameter) } => {
+                write!(f, "the command {} takes {:?}, which is not made of {}", command, parameter, FIT)
+            }
+            CommandFault::TakenTwice { command, parameter } => {
+                write!(f, "the command {} takes {} twice", command, parameter)
+            }
+            CommandFault::OutOfPlace { command, parameter } => {
+                write!(f, "the command {} takes {} behind words that may be left out", command, parameter)
+            }
+        }
+    }
+}
+
+impl std::error::Error for CommandFault {}
+
+/// Every fault of the commands, those of one behind each other.
+pub(crate) fn find_faults(commands: &[&CommandSpec]) -> Vec<CommandFault> {
+    let mut names: BTreeSet<String> = own_commands().into_iter().map(|own| own.name).collect();
+    let mut faults = Vec::new();
+    for spec in commands {
+        let command = spec.name.clone();
+        if !is_fit(&command) {
+            faults.push(CommandFault::UnfitName { command, parameter: None });
+        } else if !names.insert(command.clone()) {
+            faults.push(CommandFault::RegisteredTwice { command });
+        }
+        find_parameter_faults(spec, &mut faults);
+    }
+    faults
+}
+
+fn find_parameter_faults(spec: &CommandSpec, faults: &mut Vec<CommandFault>) {
+    let mut keys: BTreeSet<String> = common_options().iter().map(Parameter::key).collect();
+    let mut is_optional_before = false;
+    let mut is_rest_before = false;
+    for parameter in &spec.parameters {
+        let (command, key) = (spec.name.clone(), parameter.key());
+        if !is_fit(&parameter.name) {
+            faults.push(CommandFault::UnfitName { command, parameter: Some(key) });
+            continue;
+        }
+        if !keys.insert(key.clone()) {
+            faults.push(CommandFault::TakenTwice { command, parameter: key });
+            continue;
+        }
+        let is_out_of_place = match parameter.kind {
+            ParameterKind::Option | ParameterKind::Flag => false,
+            ParameterKind::Argument => is_rest_before || is_optional_before && parameter.is_needed,
+            ParameterKind::Rest => is_rest_before,
+        };
+        if is_out_of_place {
+            faults.push(CommandFault::OutOfPlace { command, parameter: key });
+        }
+        is_optional_before |= parameter.kind == ParameterKind::Argument && !parameter.is_needed;
+        is_rest_before |= parameter.kind == ParameterKind::Rest;
+    }
+}
+
+fn is_fit(name: &str) -> bool {
+    name.starts_with(|first: char| first.is_ascii_alphabetic())
+        && name.chars().all(|character| character.is_ascii_alphanumeric() || "-_:".contains(character))
+}
+
+/// The commands of the package, which stand first in the help.
+fn own_commands() -> Vec<CommandSpec> {
+    let command = Parameter::argument::<Option<String>>(COMMAND, &["The command to show, or all of them."]);
+    vec![
+        CommandSpec::of(SERVE, "Runs the server, as no word at all does.", Vec::new()),
+        CommandSpec::of(HELP, "Shows the commands, or what one of them takes.", vec![command]),
+    ]
+}
+
+/// The options that each command takes.
+fn common_options() -> Vec<Parameter> {
+    vec![
+        Parameter::flag(JSON, &["Writes results as JSON, and nothing else to the standard output."]),
+        Parameter::flag(NO_QUESTIONS, &["Asks nothing, and takes the safe answer to each question."]),
+        Parameter::flag(HELP, &["Shows this."]),
+    ]
+}
+
+/// Reads the words behind the name of the program, of which the first names the command.
+pub(crate) fn read_command_line(commands: &[&CommandSpec], words: Vec<String>) -> CommandLine {
+    let mut words = words.into_iter();
+    let name = match words.next() {
+        None => return CommandLine::Serve,
+        Some(name) if name == "--help" || name == "-h" => return CommandLine::Help(list_commands(commands)),
+        Some(name) => name,
+    };
+    let own = own_commands();
+    if let Some(spec) = own.iter().find(|spec| spec.name == name) {
+        return match read_words(spec, words.collect()) {
+            Ok((words, _)) if spec.name == HELP => help_with(commands, &words),
+            Ok(_) => CommandLine::Serve,
+            Err(outcome) => outcome,
+        };
+    }
+    let Some((place, spec)) = commands.iter().enumerate().find(|(_, spec)| spec.name == name) else {
+        return refuse_command(commands);
+    };
+    match read_words(spec, words.collect()) {
+        Ok((words, manner)) => CommandLine::Run { place, words, manner },
+        Err(outcome) => outcome,
+    }
+}
+
+/// What is told of words that do not fit the command, with the line that shows how it is called.
+pub(crate) fn refuse_words(spec: &CommandSpec, faults: impl fmt::Display) -> String {
+    format!("{}\n\n{}", faults, usage_of(spec))
+}
+
+fn refuse_command(commands: &[&CommandSpec]) -> CommandLine {
+    CommandLine::Refused(format!("there is no such command\n\n{}", list_commands(commands)))
+}
+
+fn help_with(commands: &[&CommandSpec], words: &Words) -> CommandLine {
+    let name: Option<String> = match words.read(COMMAND) {
+        Ok(name) => name,
+        // A text always is one.
+        Err(_) => None,
+    };
+    let Some(name) = name else {
+        return CommandLine::Help(list_commands(commands));
+    };
+    let own = own_commands();
+    match own.iter().chain(commands.iter().copied()).find(|spec| spec.name == name) {
+        Some(spec) => CommandLine::Help(describe_command(spec)),
+        None => refuse_command(commands),
+    }
+}
+
+/// The words of the command by their keys, or its help where they ask for it, or their first fault.
+fn read_words(spec: &CommandSpec, words: Vec<String>) -> Result<(Words, Manner), CommandLine> {
+    let matches = match declare(spec).parse(words) {
+        Ok(matches) => matches,
+        Err(error) => return Err(CommandLine::Refused(refuse_words(spec, tell_error(error)))),
+    };
+    if matches.is_set(HELP) {
+        return Err(CommandLine::Help(describe_command(spec)));
+    }
+    let manner = Manner { is_json: matches.is_set(JSON), may_ask: !matches.is_set(NO_QUESTIONS) };
+    match sort_words(spec, &matches) {
+        Ok(words) => Ok((words, manner)),
+        Err(fault) => Err(CommandLine::Refused(refuse_words(spec, fault))),
+    }
+}
+
+/// The options of the command for `rattlebell__args`, which takes any number of arguments here, since `sort_words`
+/// knows them better.
+fn declare(spec: &CommandSpec) -> Spec {
+    let mut declared = Spec::new().positionals("", 0, None);
+    for parameter in &spec.parameters {
+        declared = match parameter.kind {
+            ParameterKind::Option => declared.option(&parameter.name, None, "", ""),
+            ParameterKind::Flag => declared.flag(&parameter.name, None, ""),
+            ParameterKind::Argument | ParameterKind::Rest => declared,
+        };
+    }
+    let is_help = |option: &Parameter| option.name == HELP;
+    common_options().iter().fold(declared, |declared, option| {
+        declared.flag(&option.name, if is_help(option) { Some('h') } else { None }, "")
+    })
+}
+
+/// Gives each parameter its texts: the options by their names, and the arguments by their places.
+fn sort_words(spec: &CommandSpec, matches: &Matches) -> Result<Words, WordFault> {
+    let mut words = Words::new();
+    let mut texts = matches.positionals();
+    let given = texts.len();
+    for parameter in &spec.parameters {
+        match parameter.kind {
+            ParameterKind::Option if !matches.values(&parameter.name).is_empty() => {
+                words.give(parameter.key(), matches.values(&parameter.name));
+            }
+            ParameterKind::Flag if matches.is_set(&parameter.name) => words.give(parameter.key(), &[]),
+            ParameterKind::Option | ParameterKind::Flag => {}
+            ParameterKind::Argument => {
+                if let Some((first, others)) = texts.split_first() {
+                    words.give(parameter.key(), &[first.clone()]);
+                    texts = others;
+                }
+            }
+            ParameterKind::Rest => {
+                words.give(parameter.key(), texts);
+                texts = &[];
+            }
+        }
+    }
+    if texts.is_empty() { Ok(words) } else { Err(WordFault::TooMany { taken: given.saturating_sub(texts.len()) }) }
+}
+
+/// The fault without the word itself, which may hold a secret.
+fn tell_error(error: ParseError) -> WordFault {
+    match error {
+        ParseError::UnknownOption { option, .. } => WordFault::Unknown { key: option },
+        ParseError::MissingValue { option, .. } => WordFault::WithoutValue { key: option },
+        ParseError::UnexpectedValue { option, .. } => WordFault::WithValue { key: option },
+        // Neither comes, since any number of arguments is declared.
+        ParseError::TooFewPositionals { min, .. } => WordFault::TooMany { taken: min },
+        ParseError::TooManyPositionals { max, .. } => WordFault::TooMany { taken: max },
+    }
+}
+
+fn list_commands(commands: &[&CommandSpec]) -> String {
+    let own = own_commands();
+    let rows: Vec<Vec<String>> =
+        own.iter().chain(commands.iter().copied()).map(|spec| row_of(&spec.name, &spec.about)).collect();
+    let usage = "Usage: COMMAND [OPTIONS] [ARGUMENTS]";
+    format!("{}\n\nCommands:\n{}\n\n`help COMMAND` shows what one takes.", usage, align(&rows))
+}
+
+fn describe_command(spec: &CommandSpec) -> String {
+    let mut text = usage_of(spec);
+    if !spec.about.is_empty() {
+        text.push_str(&format!("\n\n{}", spec.about));
+    }
+    let is_argument = |parameter: &&Parameter| {
+        matches!(parameter.kind, ParameterKind::Argument | ParameterKind::Rest)
+    };
+    let arguments: Vec<Vec<String>> =
+        spec.parameters.iter().filter(is_argument).map(|argument| row_of(&argument.name, &argument.about)).collect();
+    if !arguments.is_empty() {
+        text.push_str(&format!("\n\nArguments:\n{}", align(&arguments)));
+    }
+    let common = common_options();
+    let options: Vec<Vec<String>> = spec
+        .parameters
+        .iter()
+        .filter(|parameter| !is_argument(parameter))
+        .chain(&common)
+        .map(|option| row_of(&show_option(option), &option.about))
+        .collect();
+    text.push_str(&format!("\n\nOptions:\n{}", align(&options)));
+    text
+}
+
+/// A line of the help, set in.
+fn row_of(name: &str, about: &str) -> Vec<String> {
+    vec![format!("  {}", name), about.to_string()]
+}
+
+/// How the command is called, such as `Usage: prune --team TEAM [OPTIONS] DAYS [GUEST]...`.
+fn usage_of(spec: &CommandSpec) -> String {
+    let mut parts = vec![format!("Usage: {}", spec.name)];
+    let is_due = |parameter: &&Parameter| parameter.kind == ParameterKind::Option && parameter.is_needed;
+    parts.extend(spec.parameters.iter().filter(is_due).map(show_option));
+    parts.push("[OPTIONS]".to_string());
+    for parameter in &spec.parameters {
+        match parameter.kind {
+            ParameterKind::Option | ParameterKind::Flag => {}
+            ParameterKind::Argument if parameter.is_needed => parts.push(parameter.name.clone()),
+            ParameterKind::Argument => parts.push(format!("[{}]", parameter.name)),
+            ParameterKind::Rest => parts.push(format!("[{}]...", parameter.name)),
+        }
+    }
+    parts.join(" ")
+}
+
+/// The option with a name for its value, such as `--dry-run` or `--days DAYS`.
+fn show_option(option: &Parameter) -> String {
+    match option.kind {
+        ParameterKind::Option => format!("{} {}", option.key(), option.name.to_ascii_uppercase()),
+        _ => option.key(),
+    }
+}

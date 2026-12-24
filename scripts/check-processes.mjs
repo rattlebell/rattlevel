@@ -14,6 +14,9 @@ const POLL_PAUSE_MS = 5;
 const SIGTERM_NUMBER = 15;
 // What RunError::Cut shows, so that a program which fails for another reason does not pass.
 const CUT_MESSAGE = 'a second signal cut the stop short';
+// 128 and the number of the signal, as a shell tells it.
+const DROPPED_EXIT_CODE = 128 + SIGTERM_NUMBER;
+const COMMAND_RUNS_MESSAGE = 'the command runs';
 const FAILED_START_MESSAGE = 'on_start hook 2 failed at the start: the disk is full';
 
 const waitUntil = async (isReached, abortSignal) =>
@@ -249,6 +252,54 @@ const refuseTakenPort = async (program) =>
   }
 };
 
+const dropCommand = async (program, _port, abortSignal) =>
+{
+  await waitForOutput(program, COMMAND_RUNS_MESSAGE, abortSignal);
+  program.child.kill('SIGTERM');
+  await expectExitCode(program, DROPPED_EXIT_CODE);
+};
+
+// The command takes `Stopping`, so it ends itself, with an exit code of its own.
+const stopCommand = async (program, _port, abortSignal) =>
+{
+  await waitForOutput(program, COMMAND_RUNS_MESSAGE, abortSignal);
+  program.child.kill('SIGTERM');
+  await expectExitCode(program, 3);
+
+  if (!program.output.includes('the command ends'))
+  {
+    throw new Error('it did not end by itself');
+  }
+};
+
+const cutCommand = async (program, _port, abortSignal) =>
+{
+  await waitForOutput(program, COMMAND_RUNS_MESSAGE, abortSignal);
+  await sendTwoSignals(program, abortSignal);
+  await expectCut(program);
+};
+
+// No terminal is there, so the safe answer stands and the command waits for nobody.
+const answerNothing = async (program) =>
+{
+  await expectExitCode(program, 0);
+
+  if (!program.output.includes('Go on? [yes] (nobody is asked)') || !program.output.includes('true\n'))
+  {
+    throw new Error('it did not take the safe answer');
+  }
+};
+
+const refuseWords = async (program) =>
+{
+  await expectExitCode(program, 2);
+
+  if (!program.output.startsWith('--loud: no such option\n'))
+  {
+    throw new Error('it did not name the option');
+  }
+};
+
 const runCase = async ({ name, path, programArguments, judge }, port) =>
 {
   const program = startProgram(path, programArguments, { APP_PORT: String(port) });
@@ -306,6 +357,11 @@ const checkProcesses = async () =>
     { name: 'a failed start', path: tests, programArguments: ['failed-start'], judge: endFailedStart },
     { name: 'a failed start that is cut', path: tests, programArguments: ['failed-start-cut'], judge: cutFailedStart },
     { name: 'a taken port', path: tests, programArguments: ['taken-port'], judge: refuseTakenPort },
+    { name: 'a command at a signal', path: tests, programArguments: ['wait'], judge: dropCommand },
+    { name: 'a command that is told to stop', path: tests, programArguments: ['work'], judge: stopCommand },
+    { name: 'a command that is cut', path: tests, programArguments: ['deaf'], judge: cutCommand },
+    { name: 'a question to nobody', path: tests, programArguments: ['ask'], judge: answerNothing },
+    { name: 'words that do not fit', path: tests, programArguments: ['ask', '--loud'], judge: refuseWords },
   ];
   const ports = await findFreePorts(cases.length);
   const outcomes = await Promise.all(cases.map((processCase, index) => runCase(processCase, ports[index])));
