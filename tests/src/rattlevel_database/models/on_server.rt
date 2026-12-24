@@ -1,0 +1,358 @@
+//! What only a server can show of the models: that a row comes back as it was written, what two requests at once do to
+//! each other, and what an index refuses. `rattlevel_database::database_tests` hands them to the tests of each driver.
+
+use beasync::join;
+use rattlebell__datetime::DateTime;
+use rattlebell__rattlevel_database::{
+    Database, Encrypted, FoundOrCreated, IsolationLevel, Model, Transaction, TransactionOptions,
+};
+use rattlebell__rattlevel_http::{Result as HttpResult, Status};
+use rattlebell__rattlevel_query::schema::{
+    big_integer, create, enumeration, fixed_string, id, json, primary_key, string, text, timestamp, unique, uuid,
+    Change,
+};
+use rattlebell__rattlevel_query::{Assignment, Dialect, Json};
+
+use crate::database_tests::raw;
+use crate::rattlevel_database::models::encrypted::{address, Patient, Turning};
+use crate::rattlevel_database::models::fixture::{
+    at, Country, Note, OfTenant, Post, Settings, State, Tag, Tenant, User,
+};
+use crate::rattlevel_database::models::pages::{asked, in_order, keyset};
+
+/// How often the server is asked whether a statement waits there, a hundredth of a second apart.
+const ATTEMPTS: u32 = 2_000;
+
+/// Makes the tables of the models.
+pub async fn fill(database: Database) {
+    let tables = [
+        create("users")
+            .add(id("id"))
+            .add(string("name", 80))
+            .add(string("country", 80).nullable().default("DE"))
+            .add(unique("name")),
+        create("posts")
+            .add(uuid("id"))
+            .add(big_integer("user_id"))
+            .add(string("headline", 80))
+            .add(big_integer("votes").default(0))
+            .add(enumeration::<State>("state").default(State::Draft))
+            .add(json("settings").nullable())
+            .add(timestamp("created_at"))
+            .add(timestamp("updated_at"))
+            .add(timestamp("deleted_at").nullable())
+            .add(primary_key("id")),
+        create("tags").add(fixed_string("id", 26)).add(string("name", 80)).add(primary_key("id")).add(unique("name")),
+        create("countries").add(string("code", 80)).add(string("name", 80)).add(primary_key("code")),
+        create("notes")
+            .add(id("id"))
+            .add(big_integer("tenant_id"))
+            .add(text("text"))
+            .add(timestamp("deleted_at").nullable()),
+        create("patients")
+            .add(id("id"))
+            .add(text("phone").nullable())
+            .add(text("home"))
+            .add(text("fax").nullable())
+            .add(text("score")),
+    ];
+    for table in tables {
+        database.run_all(table.build(database.dialect()).unwrap().statements()).await.unwrap();
+    }
+    let index = "create unique index posts_headline_unique on posts (headline) where deleted_at is null";
+    database.run(&raw(index)).await.unwrap();
+}
+
+/// Runs the tests. One that needs no second connection writes in a transaction that is rolled back.
+pub async fn run(database: Database) -> String {
+    rows_come_back_as_they_are_stored(&database).await;
+    changes_of_one_row(&database).await;
+    deleted_rows(&database).await;
+    found_or_created(&database).await;
+    counts_at_once(&database).await;
+    created_at_once(&database).await;
+    created_at_once_within_a_transaction(&database).await;
+    created_at_once_behind_a_snapshot(&database).await;
+    more_rows_than_a_statement_takes(&database).await;
+    upserts(&database).await;
+    a_value_of_a_deleted_row(&database).await;
+    rows_of_a_tenant(&database).await;
+    pages_and_portions(&database).await;
+    encrypted_values(&database).await;
+    "the models passed".to_string()
+}
+
+/// A post that was written last at the start of the year, so that each later write has another time.
+async fn new_post(database: &Database, title: &str) -> Post {
+    let row = [Post::user_id().set(1), Post::title().set(title), Post::updated_at().set(at(0))];
+    Post::create(database, row).await.unwrap()
+}
+
+fn status_of<T>(outcome: HttpResult<T>) -> Status {
+    outcome.err().unwrap().status()
+}
+
+async fn rows_come_back_as_they_are_stored(database: &Database) {
+    let work = database.begin().await.unwrap();
+    // The key and the country are those of the server.
+    let ada = User::create(&work, User::name().set("Ada")).await.unwrap();
+    assert_eq!(ada.country.as_deref(), Some("DE"));
+    assert_eq!(User::find(&work, ada.id).await.unwrap(), Some(ada.clone()));
+
+    // A column of time holds microseconds.
+    let time = DateTime::from_unix(at(0).unix_seconds(), 123_456_000).unwrap();
+    let settings = Json::new(Settings { color: "it's \"red\" \\".to_string() });
+    let row = [
+        Post::user_id().set(ada.id),
+        Post::title().set("It's \\ new"),
+        Post::settings().set(Some(settings.clone())),
+        Post::created_at().set(time),
+    ];
+    let post = Post::create(&work, row).await.unwrap();
+    assert_eq!((post.title.as_str(), post.votes, post.state), ("It's \\ new", 0, State::Draft));
+    assert_eq!((post.created_at, &post.settings, post.deleted_at), (time, &Some(settings), None));
+    assert_eq!(Post::find(&work, post.id).await.unwrap(), Some(post));
+
+    let tag = Tag::create(&work, Tag::name().set("rattle")).await.unwrap();
+    assert_eq!(Tag::find(&work, tag.id).await.unwrap(), Some(tag));
+    let row = [Country::code().set("FR"), Country::name().set("France")];
+    let country = Country::create(&work, row).await.unwrap();
+    assert_eq!(Country::find(&work, "FR".to_string()).await.unwrap(), Some(country));
+    work.roll_back().await.unwrap();
+}
+
+async fn changes_of_one_row(database: &Database) {
+    let work = database.begin().await.unwrap();
+    let post = new_post(&work, "One").await;
+    let updated = post.update(&work, Post::state().set(State::Published)).await.unwrap();
+    assert!(updated.updated_at > post.updated_at);
+    assert_eq!(updated, Post { state: State::Published, updated_at: updated.updated_at, ..post.clone() });
+
+    let mut edit = updated.edit();
+    edit.title.push('!');
+    edit.settings = Some(Json::new(Settings { color: "blue".to_string() }));
+    let saved = edit.save(&work).await.unwrap();
+    assert_eq!((saved.title.as_str(), saved.state), ("One!", State::Published));
+    assert_eq!(post.fresh(&work).await.unwrap(), saved);
+
+    post.clone().delete_for_good(&work).await.unwrap();
+    assert_eq!(Post::query().with_deleted().count(&work).await.unwrap(), 0);
+    assert_eq!(status_of(post.fresh(&work).await), Status::NOT_FOUND);
+    assert_eq!(status_of(post.update(&work, Post::votes().set(1)).await), Status::NOT_FOUND);
+    work.roll_back().await.unwrap();
+}
+
+async fn deleted_rows(database: &Database) {
+    let work = database.begin().await.unwrap();
+    let post = new_post(&work, "One").await;
+    post.clone().delete(&work).await.unwrap();
+    assert_eq!(Post::find(&work, post.id).await.unwrap(), None);
+    let deleted = Post::query().only_deleted().one(&work).await.unwrap();
+    assert!(deleted.id == post.id && deleted.deleted_at.is_some());
+    let restored = deleted.restore(&work).await.unwrap();
+    assert_eq!(restored, Post { updated_at: restored.updated_at, ..post });
+    assert_eq!(Post::query().all(&work).await.unwrap(), vec![restored]);
+    work.roll_back().await.unwrap();
+}
+
+async fn found_or_created(database: &Database) {
+    let work = database.begin().await.unwrap();
+    let by = || User::name().set("Ada");
+    let created = User::first_or_create(&work, by(), User::country().set("FR")).await.unwrap();
+    let ada = created.clone().into_model();
+    assert_eq!(created, FoundOrCreated::Created(ada.clone()));
+    let found = User::first_or_create(&work, by(), User::country().set("IT")).await.unwrap();
+    assert_eq!(found, FoundOrCreated::Found(ada.clone()));
+    let changed = User::update_or_create(&work, by(), User::country().set("IT")).await.unwrap();
+    let italian = User { country: Some("IT".to_string()), ..ada };
+    assert_eq!(changed, FoundOrCreated::Found(italian.clone()));
+    let created = User::update_or_create(&work, User::name().set("Ben"), User::country().set("IT")).await.unwrap();
+    assert!(matches!(created, FoundOrCreated::Created(user) if user.id != italian.id));
+    work.roll_back().await.unwrap();
+}
+
+/// Commits the transaction once a statement of another one waits for it.
+async fn commit_once_awaited(database: &Database, transaction: Transaction) {
+    let question = match database.dialect() {
+        Dialect::Postgres => raw("select count(*) > 0 from pg_stat_activity, pg_sleep(0.01) \
+            where datname = current_database() and wait_event_type = 'Lock'"),
+        other => panic!("nobody wrote down how {:?} tells of a statement that waits", other),
+    };
+    let mut attempts = 0;
+    while database.value::<bool>(&question).await.unwrap() != Some(true) {
+        attempts += 1;
+        assert!(attempts < ATTEMPTS, "no statement waits for the transaction");
+    }
+    transaction.commit().await.unwrap();
+}
+
+async fn counts_at_once(database: &Database) {
+    let post = new_post(database, "One").await;
+    let first = database.begin().await.unwrap();
+    assert_eq!(post.increment(&first, Post::votes(), 1).await.unwrap().votes, 1);
+    // It starts from the same row, whose count is 0, and waits for the first one.
+    let second = post.increment(database, Post::votes(), 2);
+    let (second, ()) = join(second, commit_once_awaited(database, first)).await;
+    assert_eq!(second.unwrap().votes, 3);
+    assert_eq!(post.fresh(database).await.unwrap().votes, 3);
+    post.delete_for_good(database).await.unwrap();
+}
+
+/// A tag of another request, whose transaction is still open, so that nobody else sees it.
+async fn tag_of_another(database: &Database) -> (Tag, Transaction) {
+    let other = database.begin().await.unwrap();
+    let tag = Tag::create(&other, Tag::name().set("rattle")).await.unwrap();
+    (tag, other)
+}
+
+async fn created_at_once(database: &Database) {
+    let (tag, other) = tag_of_another(database).await;
+    // It finds no tag, and its insert waits at the index until the other one is committed.
+    let late = Tag::first_or_create(database, Tag::name().set("rattle"), []);
+    let (late, ()) = join(late, commit_once_awaited(database, other)).await;
+    assert_eq!(late.unwrap(), FoundOrCreated::Found(tag.clone()));
+    tag.delete(database).await.unwrap();
+}
+
+async fn created_at_once_within_a_transaction(database: &Database) {
+    let (tag, other) = tag_of_another(database).await;
+    let work = database.begin().await.unwrap();
+    let late = Tag::first_or_create(&work, Tag::name().set("rattle"), []);
+    let (late, ()) = join(late, commit_once_awaited(database, other)).await;
+    assert_eq!(late.unwrap(), FoundOrCreated::Found(tag));
+    // The refused insert did not end the transaction.
+    Tag::create(&work, Tag::name().set("rust")).await.unwrap();
+    work.commit().await.unwrap();
+    assert_eq!(Tag::query().delete(database).await.unwrap(), 2);
+}
+
+/// At repeatable read a transaction sees what was committed before its first statement, so it cannot find the row.
+async fn created_at_once_behind_a_snapshot(database: &Database) {
+    let (tag, other) = tag_of_another(database).await;
+    let options = TransactionOptions::new().isolation(IsolationLevel::RepeatableRead);
+    let work = database.begin_with(options).await.unwrap();
+    let late = Tag::first_or_create(&work, Tag::name().set("rattle"), []);
+    let (late, ()) = join(late, commit_once_awaited(database, other)).await;
+    assert_eq!(status_of(late), Status::INTERNAL_SERVER_ERROR);
+    assert_eq!(Tag::query().count(&work).await.unwrap(), 0);
+    work.roll_back().await.unwrap();
+    tag.delete(database).await.unwrap();
+}
+
+fn country(number: u32) -> [Assignment; 2] {
+    [Country::code().set(number.to_string()), Country::name().set("A country")]
+}
+
+/// 33 000 rows of two values are more than the 65 535 parameters of a statement.
+async fn more_rows_than_a_statement_takes(database: &Database) {
+    let work = database.begin().await.unwrap();
+    Country::create(&work, country(0)).await.unwrap();
+    // The last row has the key of the first one, so the second statement fails and the first one is taken back.
+    let refused = Country::insert_all(&work, (1..33_000).chain([0]).map(country)).await;
+    assert_eq!(status_of(refused), Status::INTERNAL_SERVER_ERROR);
+    assert_eq!(Country::query().count(&work).await.unwrap(), 1);
+    assert_eq!(Country::insert_all(&work, (1..33_001).map(country)).await.unwrap(), 33_000);
+    assert_eq!(Country::query().count(&work).await.unwrap(), 33_001);
+    work.roll_back().await.unwrap();
+}
+
+async fn upserts(database: &Database) {
+    let work = database.begin().await.unwrap();
+    let ada = User::create(&work, User::name().set("Ada")).await.unwrap();
+    let row = |(name, country): (&str, &str)| [User::name().set(name), User::country().set(country)];
+    let rows = [("Ada", "FR"), ("Ben", "IT")].map(row);
+    assert_eq!(User::upsert(&work, rows, User::name(), User::country()).await.unwrap(), 2);
+    let french = User { country: Some("FR".to_string()), ..ada };
+    assert_eq!(User::find(&work, french.id).await.unwrap(), Some(french));
+    assert_eq!(User::query().count(&work).await.unwrap(), 2);
+
+    let post = new_post(&work, "One").await;
+    post.clone().delete(&work).await.unwrap();
+    let row = [Post::id().set(post.id), Post::user_id().set(2), Post::title().set("Two")];
+    assert_eq!(Post::upsert(&work, [row], Post::id(), Post::title()).await.unwrap(), 1);
+    // It keeps what the call does not name, and stays deleted.
+    let stored = post.fresh(&work).await.unwrap();
+    assert_eq!((stored.title.as_str(), stored.user_id, stored.created_at), ("Two", 1, post.created_at));
+    assert!(stored.deleted_at.is_some() && stored.updated_at > post.updated_at);
+    work.roll_back().await.unwrap();
+}
+
+/// The index over the titles leaves out the deleted posts.
+async fn a_value_of_a_deleted_row(database: &Database) {
+    let work = database.begin().await.unwrap();
+    let first = new_post(&work, "One").await;
+    first.clone().delete(&work).await.unwrap();
+    let second = new_post(&work, "One").await;
+    let inner = work.begin().await.unwrap();
+    assert_eq!(status_of(first.restore(&inner).await), Status::INTERNAL_SERVER_ERROR);
+    inner.roll_back().await.unwrap();
+    assert_eq!(Post::query().all(&work).await.unwrap(), vec![second]);
+    assert_eq!(Post::query().with_deleted().count(&work).await.unwrap(), 2);
+    work.roll_back().await.unwrap();
+}
+
+async fn rows_of_a_tenant(database: &Database) {
+    let work = database.begin().await.unwrap();
+    let row = |(tenant, text): (i64, &str)| [Note::tenant_id().set(tenant), Note::text().set(text)];
+    // A write of new rows asks no scope, so it needs no tenant.
+    assert_eq!(Note::insert_all(&work, [(1, "a"), (1, "b"), (2, "c")].map(row)).await.unwrap(), 3);
+    assert_eq!(status_of(Note::query().count(&work).await), Status::INTERNAL_SERVER_ERROR);
+    assert_eq!(Note::query().without::<OfTenant>().count(&work).await.unwrap(), 3);
+
+    let (ours, theirs) = (work.with(Tenant { id: 1 }), work.with(Tenant { id: 2 }));
+    let texts = Note::query().order_by(Note::id()).column::<String>(&ours, Note::text()).await.unwrap();
+    assert_eq!(texts, ["a", "b"]);
+    assert_eq!(Note::query().update(&ours, Note::text().set("ours")).await.unwrap(), 2);
+    assert_eq!(Note::query().delete(&ours).await.unwrap(), 2);
+    let left = Note::query().one(&theirs).await.unwrap();
+    assert_eq!(left.text, "c");
+    assert_eq!(Note::find(&ours, left.id).await.unwrap(), None);
+    assert_eq!(Note::query().restore(&ours).await.unwrap(), 2);
+    assert_eq!(Note::query().without::<OfTenant>().with_deleted().count(&work).await.unwrap(), 3);
+    work.roll_back().await.unwrap();
+}
+
+fn names(users: &[User]) -> Vec<&str> {
+    users.iter().map(|user| user.name.as_str()).collect()
+}
+
+async fn pages_and_portions(database: &Database) {
+    let work = database.begin().await.unwrap();
+    User::insert_all(&work, ["a", "b", "c", "d", "e"].map(|name| User::name().set(name))).await.unwrap();
+    let last = in_order().paginate(&work, 2, &asked("/users?page=3").await).await.unwrap();
+    assert_eq!((names(last.page().items()), last.page().total(), last.next_url()), (vec!["e"], 5, None));
+
+    let mut pages = Vec::new();
+    let mut target = Some("/users".to_string());
+    while let Some(url) = target {
+        let listing = User::query().cursor_paginate(&work, &keyset(), 2, &asked(&url).await).await.unwrap();
+        pages.push(names(listing.page().items()).concat());
+        target = listing.next_url().map(str::to_string);
+    }
+    assert_eq!(pages, ["ab", "cd", "e"]);
+
+    let mut portions = Vec::new();
+    let mut chunks = User::query().filter(User::name().ne("a")).chunks(&work, &keyset(), 3).unwrap();
+    while let Some(users) = chunks.next().await.unwrap() {
+        portions.push(names(&users).concat());
+    }
+    assert_eq!(portions, ["bcd", "e"]);
+    work.roll_back().await.unwrap();
+}
+
+async fn encrypted_values(database: &Database) {
+    let work = database.begin().await.unwrap();
+    let cipher = Turning::new();
+    let row = [
+        Patient::phone().set(Encrypted::seal(&cipher, Patient::phone(), &"030 1234".to_string()).unwrap()),
+        Patient::address().set(Encrypted::seal(&cipher, Patient::address(), &address()).unwrap()),
+        Patient::score().set(Encrypted::seal(&cipher, Patient::score(), &0.5).unwrap()),
+    ];
+    let key = Patient::create(&work, row).await.unwrap().id;
+    let found = Patient::find_or_404(&work, key).await.unwrap();
+    assert_eq!(found.phone.unwrap().open(&cipher, Patient::phone()).unwrap(), "030 1234");
+    assert_eq!(found.address.open(&cipher, Patient::address()).unwrap(), address());
+    assert_eq!(found.score.open(&cipher, Patient::score()).unwrap(), 0.5);
+    assert!(found.fax.is_none());
+    work.roll_back().await.unwrap();
+}
