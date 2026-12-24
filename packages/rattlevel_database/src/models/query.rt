@@ -8,8 +8,11 @@ use std::marker::PhantomData;
 use rattlebell__rattlevel_http::Result as HttpResult;
 use rattlebell__rattlevel_query::{any, table, ExprList, IntoSource, Operand, OrderList, Query, RowLock};
 
+use crate::carried::Carried;
 use crate::database::Database;
+use crate::models::condition::{Condition, IntoCondition, KnownOrNot};
 use crate::models::conditions::scope_condition;
+use crate::models::load::{Ahead, Related};
 use crate::models::scope::Scope;
 use crate::models::soft_delete::{NotDeleted, SoftDelete};
 use crate::models::table_row::TableRow;
@@ -31,91 +34,142 @@ mod writing;
 ///
 /// It is a value: nothing runs before one of the last calls, which take the `Database`. A clone goes on by itself.
 /// Every scope of the model holds, whatever the query says beside it, until `without` names the one it leaves out.
-pub struct ModelQuery<M> {
+///
+/// `L` says what it loads beside the rows: nothing, as here, or what `with` was given.
+pub struct ModelQuery<M, L = ()> {
     query: Query,
+    /// The conditions that the query lacks, since they hold scopes of other models.
+    conditions: Vec<Condition>,
     /// The scopes that do not hold.
     left_out: Vec<TypeId>,
+    loads: L,
     model: PhantomData<fn() -> M>,
 }
 
-impl<M> Clone for ModelQuery<M> {
-    fn clone(&self) -> ModelQuery<M> {
-        ModelQuery { query: self.query.clone(), left_out: self.left_out.clone(), model: PhantomData }
+impl<M, L: Clone> Clone for ModelQuery<M, L> {
+    fn clone(&self) -> ModelQuery<M, L> {
+        ModelQuery {
+            query: self.query.clone(),
+            conditions: self.conditions.clone(),
+            left_out: self.left_out.clone(),
+            loads: self.loads.clone(),
+            model: PhantomData,
+        }
     }
 }
 
 impl<M: TableRow> ModelQuery<M> {
     /// A query of all rows, for a struct without a key. One with a key has `Model::query`.
     pub fn new() -> ModelQuery<M> {
-        ModelQuery { query: table(M::table()), left_out: Vec::new(), model: PhantomData }
+        ModelQuery {
+            query: table(M::table()),
+            conditions: Vec::new(),
+            left_out: Vec::new(),
+            loads: (),
+            model: PhantomData,
+        }
     }
 
+    /// Reads what is related to the rows too, and gives each row beside it. A tuple loads up to eight relationships:
+    ///
+    /// ```
+    /// let posts = Post::query().with((Post::author(), Post::comments())).all(&database).await?;
+    /// for (post, (author, comments)) in &posts {
+    ///     …
+    /// }
+    /// ```
+    ///
+    /// It asks once for each relationship, however many rows there are. What was not named here is not there: a model
+    /// has no field for it, so to read it does not compile.
+    pub fn with<R: Related<M>>(self, related: R) -> ModelQuery<M, Ahead<R>> {
+        ModelQuery {
+            query: self.query,
+            conditions: self.conditions,
+            left_out: self.left_out,
+            loads: Ahead::of(related),
+            model: PhantomData,
+        }
+    }
+}
+
+impl<M: TableRow, L> ModelQuery<M, L> {
     /// Reads the rows alone for which `condition` holds too.
-    pub fn filter(self, condition: impl Operand<bool>) -> ModelQuery<M> {
-        self.change(|query| query.filter(condition))
+    pub fn filter(mut self, condition: impl IntoCondition) -> ModelQuery<M, L> {
+        match condition.into_condition() {
+            KnownOrNot::Known(condition) => self.change(|query| query.filter(condition)),
+            KnownOrNot::Unknown(condition) => {
+                self.conditions.push(condition);
+                self
+            }
+        }
     }
 
     /// Reads another table beside this one, and the pairs of rows alone for which `condition` holds. The columns of
     /// the model stay the answer, so a row stands in it once for each row beside it.
-    pub fn join(self, source: impl IntoSource, condition: impl Operand<bool>) -> ModelQuery<M> {
+    pub fn join(self, source: impl IntoSource, condition: impl Operand<bool>) -> ModelQuery<M, L> {
         self.change(|query| query.join(source, condition))
     }
 
     /// The same, and each row that has none beside it once.
-    pub fn left_join(self, source: impl IntoSource, condition: impl Operand<bool>) -> ModelQuery<M> {
+    pub fn left_join(self, source: impl IntoSource, condition: impl Operand<bool>) -> ModelQuery<M, L> {
         self.change(|query| query.left_join(source, condition))
     }
 
     /// Makes one row of the rows with equal `keys`.
-    pub fn group_by(self, keys: impl ExprList) -> ModelQuery<M> {
+    pub fn group_by(self, keys: impl ExprList) -> ModelQuery<M, L> {
         self.change(|query| query.group_by(keys))
     }
 
     /// Answers the groups alone for which `condition` holds.
-    pub fn having(self, condition: impl Operand<bool>) -> ModelQuery<M> {
+    pub fn having(self, condition: impl Operand<bool>) -> ModelQuery<M, L> {
         self.change(|query| query.having(condition))
     }
 
     /// Orders the rows, behind the orders it has.
-    pub fn order_by(self, orders: impl OrderList) -> ModelQuery<M> {
+    pub fn order_by(self, orders: impl OrderList) -> ModelQuery<M, L> {
         self.change(|query| query.order_by(orders))
     }
 
     /// Answers `limit` rows at most.
-    pub fn limit(self, limit: u64) -> ModelQuery<M> {
+    pub fn limit(self, limit: u64) -> ModelQuery<M, L> {
         self.change(|query| query.limit(limit))
     }
 
     /// Leaves out the first `offset` rows.
-    pub fn offset(self, offset: u64) -> ModelQuery<M> {
+    pub fn offset(self, offset: u64) -> ModelQuery<M, L> {
         self.change(|query| query.offset(offset))
     }
 
     /// Answers equal rows once.
-    pub fn distinct(self) -> ModelQuery<M> {
+    pub fn distinct(self) -> ModelQuery<M, L> {
         self.change(Query::distinct)
     }
 
     /// Locks the rows it reads until the transaction ends. SQLite has no lock of a row.
-    pub fn lock(self, lock: RowLock) -> ModelQuery<M> {
+    pub fn lock(self, lock: RowLock) -> ModelQuery<M, L> {
         self.change(|query| query.lock(lock))
     }
 
     /// `change` of this query where `is_wanted`, else this query.
-    pub fn when(self, is_wanted: bool, change: impl FnOnce(ModelQuery<M>) -> ModelQuery<M>) -> ModelQuery<M> {
+    pub fn when(
+        self,
+        is_wanted: bool,
+        change: impl FnOnce(ModelQuery<M, L>) -> ModelQuery<M, L>,
+    ) -> ModelQuery<M, L> {
         if is_wanted { change(self) } else { self }
     }
 
     /// The query with whatever `rattlevel_query` can do to it beside, such as a common table.
     ///
-    /// The scopes hold for the rows of the model. Another query that `change` brings in is as it was built.
-    pub fn change(mut self, change: impl FnOnce(Query) -> Query) -> ModelQuery<M> {
+    /// The scopes hold for the rows of the model, and so does each `Condition` that `filter` was given: they join the
+    /// query behind every change. Another query that `change` brings in is as it was built.
+    pub fn change(mut self, change: impl FnOnce(Query) -> Query) -> ModelQuery<M, L> {
         self.query = change(self.query);
         self
     }
 
     /// Leaves the scope `S` out of this query.
-    pub fn without<S: Scope<M>>(mut self) -> ModelQuery<M> {
+    pub fn without<S: Scope<M>>(mut self) -> ModelQuery<M, L> {
         self.left_out.push(TypeId::of::<S>());
         self
     }
@@ -123,23 +177,37 @@ impl<M: TableRow> ModelQuery<M> {
     /// The query with the conditions of its scopes, for a call of `rattlevel_query`, such as a condition of another
     /// query: `User::id().is_in_query(posts.to_query(&database)?.select(Post::user_id()))`. It names no columns yet.
     pub fn to_query(&self, database: &Database) -> HttpResult<Query> {
-        Ok(self.query.clone().filter(scope_condition::<M>(&self.left_out, database.carried())?))
+        self.resolve(database.carried())
+    }
+
+    /// The same from what the `Database` of the call carries.
+    pub(crate) fn resolve(&self, carried: &Carried) -> HttpResult<Query> {
+        let mut query = self.query.clone().filter(scope_condition::<M>(&self.left_out, carried)?);
+        for condition in &self.conditions {
+            query = query.filter(condition.resolve(carried)?);
+        }
+        Ok(query)
     }
 
     /// The query of the rows as models.
     fn rows(&self, database: &Database) -> HttpResult<Query> {
         Ok(self.to_query(database)?.select(M::columns()))
     }
+
+    /// What it loads beside its rows.
+    pub(crate) fn loads(&self) -> &L {
+        &self.loads
+    }
 }
 
-impl<M: SoftDelete> ModelQuery<M> {
+impl<M: SoftDelete, L> ModelQuery<M, L> {
     /// Reads the deleted rows too.
-    pub fn with_deleted(self) -> ModelQuery<M> {
+    pub fn with_deleted(self) -> ModelQuery<M, L> {
         self.without::<NotDeleted>()
     }
 
     /// Reads the deleted rows alone.
-    pub fn only_deleted(self) -> ModelQuery<M> {
+    pub fn only_deleted(self) -> ModelQuery<M, L> {
         // A table without the column has no deleted rows, and `any` of nothing holds for none.
         self.with_deleted().filter(any(M::stamps().deleted.map(|column| column.is_not_null())))
     }
