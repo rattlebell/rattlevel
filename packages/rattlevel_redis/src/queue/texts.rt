@@ -1,0 +1,271 @@
+#![dialect(Rust)]
+
+//! How a job, a time, and an end stand as text in the server, and how the answer of a script becomes a job.
+//!
+//! What a hash holds may have been written by somebody else. So each field is read into its type, and a reason why one
+//! does not read names the field and never its value.
+
+use std::str::FromStr;
+
+use rattlebell__datetime::DateTime;
+use rattlebell__rattlevel_http::Result;
+use rattlebell__rattlevel_queue::{Claim, ClaimOrder, ClaimedJob, Counts, End, FailedJob, JobId, KeyLife, NewJob};
+use rattlebell__redis_async::{FromReply, Reply, ReplyError};
+
+const MICROS_PER_SECOND: i64 = 1_000_000;
+
+const NANOS_PER_MICRO: u32 = 1_000;
+
+/// The microseconds since 1970, below zero for a time before.
+pub(super) fn text_of_time(time: DateTime) -> String {
+    let whole = time.unix_seconds().saturating_mul(MICROS_PER_SECOND);
+    whole.saturating_add(i64::from(time.nanosecond() / NANOS_PER_MICRO)).to_string()
+}
+
+fn time_of(micros: i64) -> Option<DateTime> {
+    let fraction = u32::try_from(micros.rem_euclid(MICROS_PER_SECOND)).ok()?;
+    DateTime::from_unix(micros.div_euclid(MICROS_PER_SECOND), fraction.saturating_mul(NANOS_PER_MICRO)).ok()
+}
+
+/// What a push says of a job beside the texts that the job holds itself.
+pub(super) struct JobTexts {
+    id: String,
+    due_at: String,
+    dispatched_at: String,
+    /// Empty where the job is not unique.
+    key: String,
+    /// Empty where the key is held until the job is over.
+    key_ends_at: String,
+}
+
+impl JobTexts {
+    pub fn of(job: &NewJob) -> JobTexts {
+        let (key, key_ends_at) = match &job.unique {
+            None => (String::new(), String::new()),
+            Some(unique) => {
+                let ends_at = match unique.life {
+                    KeyLife::UntilOver => String::new(),
+                    KeyLife::Until(end) => text_of_time(end),
+                };
+                (unique.key.to_string(), ends_at)
+            }
+        };
+        JobTexts {
+            id: job.id.to_string(),
+            due_at: text_of_time(job.due_at),
+            dispatched_at: text_of_time(job.dispatched_at),
+            key,
+            key_ends_at,
+        }
+    }
+
+    /// The arguments of the job, whose texts these are, in the order of the script.
+    pub fn arguments<'a>(&'a self, job: &'a NewJob) -> [&'a [u8]; 8] {
+        [
+            self.id.as_bytes(),
+            job.name.as_bytes(),
+            job.queue.as_bytes(),
+            job.payload.as_bytes(),
+            self.due_at.as_bytes(),
+            self.dispatched_at.as_bytes(),
+            self.key.as_bytes(),
+            self.key_ends_at.as_bytes(),
+        ]
+    }
+}
+
+/// The arguments of a claim of so many jobs, whose payloads have so many bytes at most.
+pub(super) fn texts_of_order(order: &ClaimOrder, limit: u32, max_payload: u32, now: DateTime) -> [String; 6] {
+    [
+        order.queue.clone(),
+        text_of_time(now),
+        limit.to_string(),
+        text_of_time(order.lease_end),
+        order.token.to_string(),
+        max_payload.to_string(),
+    ]
+}
+
+/// The arguments of the end of a claim.
+pub(super) fn texts_of_end(claim: Claim, end: &End, now: DateTime) -> [String; 8] {
+    let (how, due_at, counts, error) = match end {
+        End::Done => ("done", String::new(), Counts::default(), ""),
+        End::Later { due_at, counts, error } => {
+            ("later", text_of_time(*due_at), *counts, error.as_deref().unwrap_or_default())
+        }
+        End::Failed { counts, error } => ("failed", String::new(), *counts, error.as_str()),
+    };
+    [
+        claim.id.to_string(),
+        claim.token.to_string(),
+        text_of_time(now),
+        how.to_string(),
+        due_at,
+        counts.attempts.to_string(),
+        counts.errors.to_string(),
+        error.to_string(),
+    ]
+}
+
+/// Where a page of the failed jobs begins: below the id, or at the last one of all.
+pub(super) fn text_below(id: Option<JobId>) -> Vec<u8> {
+    id.map_or(b"+".to_vec(), |id| below(id.to_string().as_bytes()))
+}
+
+fn below(id: &[u8]) -> Vec<u8> {
+    [b"(", id].concat()
+}
+
+/// A field of a job. `None` is one that is longer than it may be, or that the script could not read.
+type Field = Option<Vec<u8>>;
+
+/// The fields of a job that a claim took, whose id has the form of one.
+pub(super) struct ClaimedFields {
+    id: JobId,
+    name: Field,
+    /// Those before this one.
+    attempts: Field,
+    errors: Field,
+    dispatched_at: Field,
+    payload: Field,
+}
+
+impl FromReply for ClaimedFields {
+    fn from_reply(reply: Reply) -> Result<ClaimedFields, ReplyError> {
+        let [id, name, attempts, errors, dispatched_at, payload] = read_fields(reply)?;
+        Ok(ClaimedFields { id: read_id(id)?, name, attempts, errors, dispatched_at, payload })
+    }
+}
+
+/// A job that a claim took and that does not read, with the end it gets.
+pub(super) struct BrokenJob {
+    pub claim: Claim,
+    pub end: End,
+}
+
+impl ClaimedFields {
+    /// The job that the worker of the order gets, whose payload is `None` where it is too large.
+    pub fn into_job(self, order: &ClaimOrder) -> Result<ClaimedJob, BrokenJob> {
+        let claim = Claim { id: self.id, token: order.token };
+        self.read(claim, order).map_err(|reason| {
+            let error = format!("the job cannot be read: {}", reason);
+            BrokenJob { claim, end: End::Failed { counts: Counts::default(), error } }
+        })
+    }
+
+    fn read(self, claim: Claim, order: &ClaimOrder) -> Result<ClaimedJob, &'static str> {
+        let attempts: u32 = read(self.attempts).ok_or("its attempts are no count")?;
+        let payload = match self.payload {
+            Some(bytes) => Some(String::from_utf8(bytes).map_err(|_| "its payload is no text")?),
+            None => None,
+        };
+        Ok(ClaimedJob {
+            claim,
+            name: read(self.name).ok_or("its name is no text, or a very long one")?,
+            queue: order.queue.clone(),
+            payload,
+            counts: Counts {
+                attempts: attempts.saturating_add(1),
+                errors: read(self.errors).ok_or("its errors are no count")?,
+            },
+            dispatched_at: read_time(self.dispatched_at).ok_or("the time of its dispatch is none")?,
+        })
+    }
+}
+
+/// What a claim gives.
+pub(super) struct Taken {
+    /// How many ids stood there, those without a job among them.
+    pub looked: u64,
+    pub jobs: Vec<ClaimedFields>,
+}
+
+impl FromReply for Taken {
+    fn from_reply(reply: Reply) -> Result<Taken, ReplyError> {
+        let [looked, jobs] = read_parts(reply, "the claimed jobs")?;
+        Ok(Taken { looked: u64::from_reply(looked)?, jobs: Vec::from_reply(jobs)? })
+    }
+}
+
+/// The fields of a failed job, whose id has the form of one.
+struct FailedFields {
+    id: JobId,
+    name: Field,
+    attempts: Field,
+    errors: Field,
+    dispatched_at: Field,
+    queue: Field,
+    failed_at: Field,
+    /// The start of a long one.
+    error: Field,
+}
+
+impl FromReply for FailedFields {
+    fn from_reply(reply: Reply) -> Result<FailedFields, ReplyError> {
+        let [id, name, attempts, errors, dispatched_at, queue, failed_at, error] = read_fields(reply)?;
+        Ok(FailedFields { id: read_id(id)?, name, attempts, errors, dispatched_at, queue, failed_at, error })
+    }
+}
+
+impl FailedFields {
+    /// The job. What does not read is shown as an empty text, as 0, or as the start of 1970, so that whoever looks at
+    /// the list sees the job and can forget it.
+    fn into_job(self) -> FailedJob {
+        FailedJob {
+            id: self.id,
+            name: read(self.name).unwrap_or_default(),
+            queue: read(self.queue).unwrap_or_default(),
+            counts: Counts {
+                attempts: read(self.attempts).unwrap_or_default(),
+                errors: read(self.errors).unwrap_or_default(),
+            },
+            // The start of a long one can end within a character.
+            error: String::from_utf8_lossy(&self.error.unwrap_or_default()).into_owned(),
+            dispatched_at: read_time(self.dispatched_at).unwrap_or(DateTime::UNIX_EPOCH),
+            failed_at: read_time(self.failed_at).unwrap_or(DateTime::UNIX_EPOCH),
+        }
+    }
+}
+
+/// A page of the failed jobs.
+pub(super) struct FailedPage {
+    pub jobs: Vec<FailedJob>,
+    /// Where the next one begins, unless this one is the last.
+    pub next: Option<Vec<u8>>,
+}
+
+impl FromReply for FailedPage {
+    fn from_reply(reply: Reply) -> Result<FailedPage, ReplyError> {
+        let [last, jobs] = read_parts(reply, "the failed jobs")?;
+        let last: Field = Option::from_reply(last)?;
+        let jobs: Vec<FailedFields> = Vec::from_reply(jobs)?;
+        Ok(FailedPage {
+            jobs: jobs.into_iter().map(FailedFields::into_job).collect(),
+            next: last.map(|last| below(&last)),
+        })
+    }
+}
+
+/// The parts of an answer that has so many.
+fn read_parts<const N: usize>(reply: Reply, expected: &'static str) -> Result<[Reply; N], ReplyError> {
+    let parts: Vec<Reply> = Vec::from_reply(reply)?;
+    parts.try_into().map_err(|_| ReplyError::Unexpected { expected })
+}
+
+fn read_fields<const N: usize>(reply: Reply) -> Result<[Field; N], ReplyError> {
+    let fields: Vec<Field> = Vec::from_reply(reply)?;
+    fields.try_into().map_err(|_| ReplyError::Unexpected { expected: "the fields of a job" })
+}
+
+/// The id of a job. The scripts give none of another form.
+fn read_id(field: Field) -> Result<JobId, ReplyError> {
+    read(field).ok_or(ReplyError::Unexpected { expected: "the id of a job" })
+}
+
+fn read<T: FromStr>(field: Field) -> Option<T> {
+    String::from_utf8(field?).ok()?.parse().ok()
+}
+
+fn read_time(field: Field) -> Option<DateTime> {
+    read(field).and_then(time_of)
+}
