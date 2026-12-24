@@ -386,8 +386,9 @@ impl Middleware for OpenVisit {
 ```
 
 - The router asks each middleware of each route from the outside in, then the arguments of the handler. An extractor
-  asks by `RouteFacts::is_given` for the type it takes out. An async function as a middleware says nothing of what it
-  gives, so a value that an extractor asks for this way comes from a struct.
+  asks by `RouteFacts::need_given` for the type it takes out, and takes it by `RequestParts::need_given`. An async
+  function as a middleware says nothing of what it gives, so a value that an extractor asks for this way comes from a
+  struct.
 - The router does not ask what stands around it by `Dispatcher::wrapped_in`. So an extractor whose middleware may stand
   there, such as `RequestId`, does not ask at the build, and without its middleware each request is a 500.
 - A tuple of extractors, the trait `Arguments`, judges and takes what the middleware needs of a request, as the
