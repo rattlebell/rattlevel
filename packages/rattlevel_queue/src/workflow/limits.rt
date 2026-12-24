@@ -1,0 +1,119 @@
+#![dialect(Rust)]
+
+//! How much a run may hold, over values alone. Every store holds its writes to it, and a store that others can write to
+//! its reads too.
+
+use rattlebell__rattlevel_app::Retry;
+use rattlebell__rattlevel_http::{Error, Result};
+
+use crate::id::JobId;
+use crate::names::MAX_NAME_BYTES;
+use crate::workflow::store::{KeptSignal, KeptStep, NewRun, RunEnd, StepState};
+
+/// How long the name of a step or a signal may be.
+pub(crate) const MAX_ENTRY_NAME_BYTES: u8 = 200;
+
+/// How large a result, the value of a signal, and an output may be.
+pub(crate) const MAX_VALUE_BYTES: u32 = 1_048_576;
+
+/// How much of an error is kept, which `verdict::bound` cuts.
+pub(crate) const MAX_ERROR_BYTES: u32 = 4_000;
+
+/// How many steps a run may have, and how many signals.
+pub(crate) const MAX_ENTRIES: u32 = 1_000;
+
+/// How large all that a turn begins with may be. No driver takes an answer of any size.
+pub(crate) const MAX_RUN_BYTES: u32 = 33_554_432;
+
+/// How much a run holds of its steps, or of its signals.
+#[derive(Clone, Copy)]
+pub(crate) struct Load {
+    pub count: u64,
+    /// The bytes of the results and the errors, or of the values.
+    pub bytes: u64,
+}
+
+impl Load {
+    /// The same with one more of so many bytes.
+    pub(crate) fn and(self, bytes: usize) -> Load {
+        let bytes = u64::try_from(bytes).unwrap_or(u64::MAX);
+        Load { count: self.count.saturating_add(1), bytes: self.bytes.saturating_add(bytes) }
+    }
+}
+
+/// How many bytes the step adds to its run. An error counts as the longest one, since a store may write one of its
+/// characters as a longer one.
+pub(crate) fn size_of(step: &KeptStep) -> usize {
+    match &step.state {
+        StepState::Over(result) => result.len(),
+        StepState::Failed(_) => to_len(MAX_ERROR_BYTES),
+        StepState::Waits { .. } => 0,
+    }
+}
+
+/// An `Err` where the run cannot be kept.
+pub(crate) fn check_run(run: &NewRun) -> Result<()> {
+    check_name("the name of the workflow", run.id, &run.name, MAX_NAME_BYTES)
+}
+
+/// An `Err` where no run can keep the step.
+pub(crate) fn check_step(run: JobId, step: &KeptStep) -> Result<()> {
+    check_name("the name of a step", run, &step.name, MAX_ENTRY_NAME_BYTES)?;
+    match &step.state {
+        StepState::Over(result) => check_value(&format!("the result of the step {:?}", step.name), run, result),
+        StepState::Failed(_) | StepState::Waits { .. } => Ok(()),
+    }
+}
+
+/// An `Err` where no run can keep the signal.
+pub(crate) fn check_signal(run: JobId, signal: &KeptSignal) -> Result<()> {
+    check_name("the name of a signal", run, &signal.name, MAX_ENTRY_NAME_BYTES)?;
+    check_value(&format!("the value of the signal {:?}", signal.name), run, &signal.value)
+}
+
+/// An `Err` where no run can end so.
+pub(crate) fn check_end(run: JobId, end: &RunEnd) -> Result<()> {
+    match end {
+        RunEnd::Done(output) => check_value("the output", run, output),
+        RunEnd::Failed(_) | RunEnd::Cancelled => Ok(()),
+    }
+}
+
+/// An `Err` where the run would hold more than a turn can begin with.
+pub(crate) fn check_load(run: JobId, steps: Load, signals: Load) -> Result<()> {
+    for (load, what) in [(steps, "steps"), (signals, "signals")] {
+        if load.count > u64::from(MAX_ENTRIES) {
+            return Err(refuse(&format!("the run {} may have {} {}, and no more", run, MAX_ENTRIES, what)));
+        }
+    }
+    if steps.bytes.saturating_add(signals.bytes) > u64::from(MAX_RUN_BYTES) {
+        let rule = "bytes of results, errors, and signals, and no more";
+        return Err(refuse(&format!("the run {} may have {} {}", run, MAX_RUN_BYTES, rule)));
+    }
+    Ok(())
+}
+
+/// PostgreSQL keeps no zero byte in a text, so no store takes one in a name.
+fn check_name(what: &str, run: JobId, name: &str, most: u8) -> Result<()> {
+    if (1..=usize::from(most)).contains(&name.len()) && !name.contains('\0') {
+        return Ok(());
+    }
+    Err(refuse(&format!("{} in the run {} has to have 1 to {} bytes, none of them zero", what, run, most)))
+}
+
+fn check_value(what: &str, run: JobId, value: &str) -> Result<()> {
+    if value.len() <= to_len(MAX_VALUE_BYTES) {
+        return Ok(());
+    }
+    let size = value.len();
+    Err(refuse(&format!("{} in the run {} has {} bytes, and may have {}", what, run, size, MAX_VALUE_BYTES)))
+}
+
+/// The error of what meets the same limit at each further try.
+fn refuse(reason: &str) -> Error {
+    Error::internal(reason).with_extension(Retry::Never)
+}
+
+fn to_len(bytes: u32) -> usize {
+    usize::try_from(bytes).unwrap_or(usize::MAX)
+}

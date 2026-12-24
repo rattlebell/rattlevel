@@ -1,0 +1,184 @@
+//! The store of the runs on a server: the contract outside and within a transaction, two workers or two callers that
+//! meet at one run, and rows that somebody else wrote.
+
+use std::sync::Arc;
+
+use beasync::join;
+use rattlebell__rattlevel_database::Database;
+use rattlebell__rattlevel_query::{col, set, table};
+use rattlebell__rattlevel_queue::{DatabaseRuns, RunEnd, RunState, StepState, UndoReason, WorkflowStore};
+
+use crate::rattlevel_queue::database::support::nowhere;
+use crate::rattlevel_queue::support::count;
+use crate::stores::hold_run_store;
+use crate::stores::queues::{at, id};
+use crate::stores::runs::{done, failed, hold_full_runs, new_run, over, signal, step, turn};
+
+const ROUNDS: usize = 20;
+
+/// The contract and the races over a database that has the tables.
+pub async fn hold_runs(database: &Database) {
+    let store = store_on(database);
+    hold_run_store(store.clone()).await;
+    hold_full_runs(store.clone()).await;
+    let transaction = database.begin().await.unwrap();
+    hold_run_store(store_on(&transaction)).await;
+    transaction.roll_back().await.unwrap();
+    with_its_transaction(database, &store).await;
+    behind_a_look(database, &store).await;
+
+    turns_at_once(&store).await;
+    signal_beside_an_end(database, &store).await;
+    undo_beside_an_end(&store).await;
+    prunes_at_once(&store).await;
+    broken_rows(database, &store).await;
+    zero_byte(&store).await;
+    for name in ["workflow_runs", "workflow_steps", "workflow_signals"] {
+        assert_eq!(count(database, name).await, 0, "{}", name);
+    }
+}
+
+/// The store whose calls run on the database.
+fn store_on(database: &Database) -> Arc<dyn WorkflowStore> {
+    DatabaseRuns::new(nowhere()).within(database).unwrap()
+}
+
+/// Deletes the runs, each of which has ended.
+async fn prune(store: &Arc<dyn WorkflowStore>, count: u64) {
+    assert_eq!(store.prune(at(1_000)).await.unwrap(), count);
+}
+
+/// What a transaction wrote goes with it.
+async fn with_its_transaction(database: &Database, store: &Arc<dyn WorkflowStore>) {
+    let transaction = database.begin().await.unwrap();
+    store_on(&transaction).begin(&new_run(1)).await.unwrap();
+    transaction.roll_back().await.unwrap();
+    assert_eq!(store.find(id(1)).await.unwrap(), None);
+}
+
+/// A transaction sees what others kept since it began to read, also where its reads show it an older state.
+async fn behind_a_look(database: &Database, store: &Arc<dyn WorkflowStore>) {
+    let first = store.open_turn(&new_run(1)).await.unwrap().turn;
+    let transaction = database.begin().await.unwrap();
+    let within = store_on(&transaction);
+    assert!(within.find(id(1)).await.unwrap().is_some());
+    assert_eq!(count(&transaction, "workflow_steps").await + count(&transaction, "workflow_signals").await, 0);
+    assert!(store.keep_step(first, &over("pay", "1")).await.unwrap());
+    assert!(store.signal(id(1), &signal("approved", "1", 0)).await.unwrap());
+    let open = within.open_turn(&new_run(1)).await.unwrap();
+    assert_eq!((open.steps, open.signals), (vec![over("pay", "1")], vec![signal("approved", "1", 0)]));
+    assert!(within.keep_step(open.turn, &over("mail", "2")).await.unwrap());
+    transaction.commit().await.unwrap();
+    let open = store.open_turn(&new_run(1)).await.unwrap();
+    assert_eq!(open.steps, [over("pay", "1"), over("mail", "2")]);
+    assert!(store.end(open.turn, &done(), at(1)).await.unwrap());
+    prune(store, 1).await;
+}
+
+/// Two workers begin a turn of a run that is not there yet, and one of them alone has the last one.
+async fn turns_at_once(store: &Arc<dyn WorkflowStore>) {
+    for _ in 0..ROUNDS {
+        let run = new_run(1);
+        let (left, right) = join(store.open_turn(&run), store.open_turn(&run)).await;
+        let (left, right) = (left.unwrap().turn, right.unwrap().turn);
+        assert_eq!(left.number.max(right.number), 2);
+        assert_eq!(left.number.min(right.number), 1);
+        let (of_left, of_right) = (over("pay", "\"left\""), over("pay", "\"right\""));
+        let kept = join(store.keep_step(left, &of_left), store.keep_step(right, &of_right)).await;
+        assert_eq!((kept.0.unwrap(), kept.1.unwrap()), (left.number == 2, right.number == 2));
+        let due = if left.number == 2 { of_left } else { of_right };
+        let open = store.open_turn(&run).await.unwrap();
+        assert_eq!(open.steps, [due]);
+        assert!(store.end(open.turn, &done(), at(1)).await.unwrap());
+        prune(store, 1).await;
+    }
+}
+
+/// A signal that says it was kept was there before the end.
+async fn signal_beside_an_end(database: &Database, store: &Arc<dyn WorkflowStore>) {
+    for _ in 0..ROUNDS {
+        store.begin(&new_run(1)).await.unwrap();
+        let (sent, end) = (signal("approved", "1", 0), done());
+        let run = id(1);
+        let (is_kept, has_ended) = join(store.signal(run, &sent), store.end(turn(1, 0), &end, at(1))).await;
+        assert!(has_ended.unwrap());
+        assert_eq!(count(database, "workflow_signals").await, u64::from(is_kept.unwrap()));
+        prune(store, 1).await;
+    }
+}
+
+/// A run that is to be undone never ends as done, and one that is done is never undone.
+async fn undo_beside_an_end(store: &Arc<dyn WorkflowStore>) {
+    for _ in 0..ROUNDS {
+        store.begin(&new_run(1)).await.unwrap();
+        let end = done();
+        let (undone, is_done) =
+            join(store.undo(id(1), &UndoReason::Cancelled), store.end(turn(1, 0), &end, at(1))).await;
+        let state = store.find(id(1)).await.unwrap().unwrap().state;
+        match undone.unwrap() {
+            Some(last) => {
+                assert!(!is_done.unwrap());
+                assert_eq!(state, RunState::Undoing(UndoReason::Cancelled));
+                assert!(store.end(last, &RunEnd::Cancelled, at(1)).await.unwrap());
+            }
+            None => assert!(is_done.unwrap() && matches!(state, RunState::Done(_))),
+        }
+        prune(store, 1).await;
+    }
+}
+
+/// More than go at once, and each counted by one of two that delete them.
+async fn prunes_at_once(store: &Arc<dyn WorkflowStore>) {
+    for number in 1..=250 {
+        let open = store.open_turn(&new_run(number)).await.unwrap();
+        assert!(store.keep_step(open.turn, &over("pay", "1")).await.unwrap());
+        assert!(store.end(open.turn, &done(), at(1)).await.unwrap());
+    }
+    let (left, right) = join(store.prune(at(2)), store.prune(at(2))).await;
+    let rest = store.prune(at(2)).await.unwrap();
+    assert_eq!(left.unwrap() + right.unwrap() + rest, 250);
+}
+
+/// What does not read is an error that names where it stands, and changes nothing.
+async fn broken_rows(database: &Database, store: &Arc<dyn WorkflowStore>) {
+    let open = store.open_turn(&new_run(1)).await.unwrap();
+    assert!(store.keep_step(open.turn, &over("pay", "1")).await.unwrap());
+    let of = |name: &str, column: &str| table(name).filter(col(column).eq(id(1).uuid()));
+    let steps = || of("workflow_steps", "run_id");
+    // As many characters as fit, and more bytes than a result has.
+    database.run(&steps().update(set! { result: "é".repeat(600_000) })).await.unwrap();
+    let error = store.open_turn(&new_run(1)).await.unwrap_err();
+    let run = id(1).to_string();
+    let due = "the step \"pay\" of the run {} cannot be read: the column \"result\": expected a text, found NULL";
+    assert_eq!(error.log_text(), due.replace("{}", &run));
+    database.run(&steps().update(set! { result: "1", attempts: -1i64 })).await.unwrap();
+    let error = store.open_turn(&new_run(1)).await.unwrap_err();
+    let due = "the step \"pay\" of the run {} cannot be read: the column \"attempts\": an integer does not fit a u32";
+    assert_eq!(error.log_text(), due.replace("{}", &run));
+
+    let runs = || of("workflow_runs", "id");
+    database.run(&runs().update(set! { state: "lost" })).await.unwrap();
+    let error = store.find(id(1)).await.unwrap_err();
+    let due = "the run {} of the workflow \"check-out\" cannot be read: the column \"state\": \
+               a text does not fit the state of a run";
+    assert_eq!(error.log_text(), due.replace("{}", &run));
+    database.run(&runs().update(set! { state: "running" })).await.unwrap();
+    // The turns that could not begin have taken no number.
+    assert!(store.end(open.turn, &done(), at(1)).await.unwrap());
+    prune(store, 1).await;
+}
+
+/// PostgreSQL keeps no text with a zero byte, and an error with one is kept all the same, within its limit.
+async fn zero_byte(store: &Arc<dyn WorkflowStore>) {
+    let turn = store.open_turn(&new_run(1)).await.unwrap().turn;
+    let zeros = StepState::Failed("\0".repeat(4_000));
+    assert!(store.keep_step(turn, &step("pay", zeros)).await.unwrap());
+    let marks = "\u{FFFD}".repeat(1_333);
+    let open = store.open_turn(&new_run(1)).await.unwrap();
+    assert_eq!(open.steps, [step("pay", StepState::Failed(marks))]);
+    assert_eq!(store.undo(id(1), &failed("a\0b")).await.unwrap(), Some(open.turn));
+    let kept = store.find(id(1)).await.unwrap().unwrap();
+    assert_eq!(kept.state, RunState::Undoing(failed("a\u{FFFD}b")));
+    assert!(store.end(open.turn, &RunEnd::Failed(String::from("a\0b")), at(1)).await.unwrap());
+    prune(store, 1).await;
+}
