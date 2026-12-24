@@ -106,10 +106,10 @@ the rules above.
 | --- | --- | --- |
 | `queue(Emails)` | the queue it goes to | the `DefaultQueue` |
 | `attempts(5)` | how many attempts may begin | 3 |
-| `errors(3)` | how many of them may end with an error | as many as begin |
+| `errors(3)` | how many of them may end with an error, one at least | as many as begin |
 | `pause(Backoff::steps(..))` | the pause after an error | doubles from 10 seconds up to an hour |
 | `deadline(..)` | how long one attempt may take | a minute |
-| `window(..)` | how long after its dispatch another attempt may begin | without an end |
+| `window(..)` | how long after its dispatch a further attempt may begin | without an end |
 
 The worker asks its own version of the program for them, so a change holds for the jobs that wait too, but for their
 queue.
@@ -129,10 +129,25 @@ queue.dispatch_all(guests.into_iter().map(|guest| Dispatch::of(Greet { guest }))
 | `on_queue(Name)` | it goes to this queue in place of that of its options |
 | `unique(key)` | it is left out where a job of its name with this key waits or runs |
 | `unique_for(key, time)` | the same for the time from now on, also once the first one is over |
+| `id(id)` | it has this id of `queue.draw_id()?`, so that it can be made again after an `Err` |
 
 The answer is a `Dispatched`: `Queued`, `AfterCommit`, or `AlreadyThere` where another job holds the key. `dispatch_all`
-writes all of its jobs or none. An `Err` says that the store failed, that the job is too large or no JSON, or that its
-queue is not declared.
+writes all of its jobs or none. An `Err` says that the store failed, that the job is too large or no JSON, that its
+queue is not declared, or that two jobs of one `dispatch_all` have the same id.
+
+**Where the store failed, nobody knows whether the job is there**, since the answer alone may be lost. A dispatch made
+again could so write a second job. One with an id of its own does not:
+
+```rust
+let id = queue.draw_id()?;
+let invoice = || Dispatch::of(SendInvoice { order }).id(id);
+if queue.dispatch(invoice()).await.is_err() {
+    queue.dispatch(invoice()).await?;
+}
+```
+
+It adds nothing as long as the first job is in the store, waiting, running, or failed. Once that one is done, the same
+id is a new job, unless its key of `unique_for` still lives. So make it again soon, not a day later.
 
 **`AlreadyThere` does not say that a job sees your change.** The one with the key may run already, and may have looked
 before you changed something. So a unique job is for what need not be done again so soon. One that has to follow each
@@ -162,11 +177,18 @@ listener dispatches at once, also within a transaction it does not know of, so f
 - **A queue is a name**, declared by `queue_names!`, so that a misspelled one does not compile. The `DefaultQueue` is
   always there, behind the others. A worker takes the jobs of the first name first, so the order is the priority: the
   others wait as long as it has some. Work that must not wait goes to a worker of its own, by `--queue`.
-- **A connection is a store under a name** of `connection_names!` of `rattlevel_database`:
-  `QueueSettings::new(store).connection(Reports, other)`. `queue.on(Reports)` is the queue there. A worker runs the jobs
-  of one connection.
+- **A connection is a store under a name** of `connection_names!` of `rattlevel_database`, and `queue.on(Reports)` is
+  the queue there. A worker runs the jobs of one connection. The settings declare the names beside the stores, so each
+  name has to have a store, and no store can stand under another one:
+
+  ```rust
+  QueueSettings::new(DatabaseQueue::new(databases.clone()))
+      .connection_names::<AppConnections>()
+      .connection(Reports, DatabaseQueue::new(databases).on(Reports))
+  ```
+
 - `Queue::open` gives every `QueueFault` at once, and so does `Worker::open` for the jobs: two of one name, a name of a
-  wrong form, a queue that nobody declared, no attempt, no time.
+  wrong form, a name without a store, a queue that nobody declared, a limit of zero.
 
 ## The worker
 
@@ -193,8 +215,12 @@ number of them share a store.
 | ended with its process | comes again once the lease is over, and the attempt counts |
 | was cut by the stop of the worker | comes again at once, as if there had been no attempt |
 
-It fails once no further attempt may begin: after so many attempts, after so many errors, or behind the window. `Retry`
-is that of `rattlevel_app`, so an error of a mail or of an HTTP client says by itself whether another try makes sense.
+It fails once no further attempt may begin: after so many attempts, after so many errors, or behind the window. The
+first attempt always begins, however late. `Retry` is that of `rattlevel_app`, so an error of a mail or of an HTTP
+client says by itself whether another try makes sense.
+
+A job that failed with the text of a limit alone, such as `it had 3 attempts and may have 3`, never told an error. Most
+likely its worker died within it each time, or no worker had a place for it before its window was over.
 
 - **At the stop** it takes no further job, and those that run have their time. What runs still is dropped and goes back.
   A job that can stop in the middle takes the service `Stopping`. Give the process a little more than `stop_within`
@@ -210,7 +236,9 @@ is that of `rattlevel_app`, so an error of a mail or of an HTTP client says by i
 
 A failed job stays in the store with its error until somebody runs it again or forgets it. `queue.failed(before, limit)`
 lists them page by page, the last dispatched first, `queue.retry(&ids)` runs some again as if they were dispatched now,
-and `queue.forget(&ids)` deletes them. The commands of the console are thin over these:
+and `queue.forget(&ids)` deletes them. `queue.retry_all()` runs every one again, and `queue.forget_all(before)` deletes
+those that failed before a time, or all. Both go page by page, so an `Err` can leave a part done. The commands of the
+console are thin over these:
 
 | Command | Does |
 | --- | --- |
@@ -244,9 +272,9 @@ let queue = Queue::open(QueueSettings::new(store.clone()).clock(clock.clone()))?
 queue.dispatch(Dispatch::of(RemindGuest { guest: 7 }).after(Duration::from_secs(3600))).await?;
 assert_eq!(store.dispatched::<RemindGuest>().len(), 1);
 
-assert_eq!(worker.run_until_empty().await?.done, 0);
+assert_eq!(worker.run_until_empty().await?.done(), 0);
 clock.move_by(Duration::from_secs(3600));
-assert_eq!(worker.run_until_empty().await?.done, 1);
+assert_eq!(worker.run_until_empty().await?.done(), 1);
 ```
 
 - `MemoryQueue` keeps every rule of a store, and tells what was dispatched, by its type. After `refuse(error)` each
@@ -255,7 +283,7 @@ assert_eq!(worker.run_until_empty().await?.done, 1);
   that wait for a time are due once the `TestClock` was moved, on which the pauses between attempts go too. Deadlines and
   leases go by the clock of the machine.
 - `AtOnceQueue` runs each job within its dispatch, for an application in development without a worker. It makes one
-  attempt, whose error is that of the dispatch.
+  attempt, whose error is that of the dispatch. It keeps no job, so one that is dispatched again with its id runs again.
 - In a transaction of a test, `queue.with(&database)` over a `DatabaseQueue` leaves nothing behind either.
 
 ## For the packages built on it
@@ -302,9 +330,9 @@ Jobs::new().on(send_invoice).join(rattlevel_mail::jobs())
 - `wait` is a pause unless a store knows better, such as by a list of Redis that wakes who waits.
 - A payload in a store may come from anybody: `ClaimOrder::max_payload` says how much of one to give.
 
-`Queue`, `Jobs`, `Worker`, `Dispatch`, the stores, and `TestClock` hold closures, connections, or what a test changes,
-so they are no values and have neither a comparison nor a `Debug`. The `Debug` of `NewJob` and `ClaimedJob` shows the
-payload, so neither belongs into a log.
+`Queue`, `QueueSettings`, `Jobs`, `JobHandler`, `Queued`, `Worker`, `Dispatch`, the stores, and `TestClock` hold
+closures, connections, an error, or what a test changes, so they are no values and have neither a comparison nor a
+`Debug`. The `Debug` of `NewJob` and `ClaimedJob` shows the payload, so neither belongs into a log.
 
 ## The tables
 
