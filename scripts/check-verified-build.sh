@@ -21,7 +21,9 @@
 # step read, and looks for it before it runs one. The folder is given to the user of the image.
 #
 # The test program is checked a package at a time, each time without the lines of its main.rt that name another package,
-# since the proofs of all its tests at once outgrow the 16 GB of memory a runner of CI has.
+# since the proofs of all its tests at once outgrow the 16 GB of memory a runner of CI has. Before the first one it is
+# checked without the lines of any package, which proves the packages themselves: a proof takes the memory it finds
+# free, so the one of the tests of a large package would run out of it beside the one of that package.
 set -eu
 . "$(dirname "$0")/shared.sh"
 
@@ -90,7 +92,11 @@ check_program() {
       cd "project/$PROGRAM"
       bell toolchain install --proof-kit --frozen-lockfile
       bell install --frozen-lockfile
-      [ "$PROGRAM" != tests ] || cp src/main.rt "$HOME/main.rt"
+      if [ "$PROGRAM" = tests ]; then
+        cp src/main.rt "$HOME/main.rt"
+        # The folder of them all is none of them, so its check leaves out the lines of each.
+        PARTS="packages $PARTS"
+      fi
       status=0
       for part in $PARTS; do
         echo "$part:"
