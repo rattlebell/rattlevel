@@ -317,7 +317,8 @@ let age: u8 = text.parse().map_err(|_| Error::new(Status::BAD_REQUEST, "The age 
 - **The client never sees a detail** unless the router was built with `debug(true)`, which is for the machine of a
   developer alone. A renderer of the application does not get it either.
 - The detail of a 500 is what an application logs. `?` puts the text of the error there, so an error type whose
-  `Display` holds a personal value brings that value into the log.
+  `Display` holds a personal value brings that value into the log. `Error::log_text` gives it, or the message of an
+  error without a detail.
 - `Err(Status::NOT_FOUND)?` is a 500, since a `Status` has a `Display` as any error has. Write `Error::of`.
 
 `Error` is that of a request. The faults of the start, such as a `PathPrefixFault` or the `BuildErrors` of a router, are
