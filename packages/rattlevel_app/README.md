@@ -570,7 +570,8 @@ started.stop().await?;
 - `sockets!(Listening, Stream)` stands once in the program, since the verified build of bell refuses a library that
   names a socket of `beasync`.
 - The line of a request is written when its handler has answered. A body that streams and breaks later cuts the
-  connection, and the line does not say so. A request that is cut at the deadline of the stop has no line.
+  connection, and the line does not say so. A request that is cut, at the deadline of the stop or since its client left,
+  has no line. Its span ends all the same, after those of its services, with an error that says so.
 - `server(settings)` sets the deadlines and the number of connections. `limits.body` counts for nothing there: the
   limit of a body is that of `rattlevel_http`, with its middleware `BodyLimit`.
 - `Env` and `Words` have no `Debug`, since they hold secrets. `Secret` has one that shows none, and no comparison, and

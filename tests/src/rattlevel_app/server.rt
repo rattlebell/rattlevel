@@ -14,12 +14,15 @@ use beasync::sync::oneshot;
 use beasync::time::sleep;
 use beasync::{block_on, join, Handle, Runtime};
 use rattlebell__rattlevel_app::rattlebell__http_async::{Answer, Listener, Socket, Upgraded};
-use rattlebell__rattlevel_app::{sockets, AppListener, Application, RunError, Service, Services, Settings, Stopping};
+use rattlebell__rattlevel_app::rattlebell__tracing::Status as SpanStatus;
+use rattlebell__rattlevel_app::{
+    sockets, AppListener, Application, RunError, Service, Services, Settings, SpanKind, Stopping, Tracer,
+};
 use rattlebell__rattlevel_http::{AnySocket, BodyLimit, Bytes, Headers, RequestParts, Result, Router};
 
 use crate::support::{
-    application, hour, say_goodbye, soon, stopping_within, until, until_async, wait_for_ever, work_until_told, Gate,
-    Output, Steps,
+    application, hour, say_goodbye, soon, stopping_within, until, until_async, wait_for_ever, with_spans,
+    work_until_told, Gate, Output, Steps,
 };
 
 sockets!(Listening, Stream);
@@ -34,6 +37,7 @@ pub fn run() {
     request_under_way_at_the_stop();
     request_without_a_turn_at_the_stop();
     past_the_deadline();
+    spans_past_the_deadline();
     connection_that_hears_of_the_stop();
     connection_that_does_not();
     handler_that_outlives_its_connection();
@@ -306,10 +310,10 @@ fn many_connections() {
     assert_eq!(output.lines().len(), 100);
 }
 
-/// It ends no handler that has not answered yet, which goes on to its end.
+/// It ends no handler that has not answered yet, which goes on to its end. So the line and the span tell its answer.
 fn client_that_leaves() {
-    let (steps, gate) = (Steps::new(), Gate::new());
-    let application = gated(&Output::new(), &steps, &gate);
+    let (output, steps, gate) = (Output::new(), Steps::new(), Gate::new());
+    let (application, spans) = with_spans(gated(&output, &steps, &gate));
     let seen = steps.clone();
     serve(application, |visit| async move {
         let stream = visit.connect().await;
@@ -322,6 +326,12 @@ fn client_that_leaves() {
     })
     .unwrap();
     assert_eq!(steps.text(), "begin end goodbye");
+    let lines = output.lines();
+    assert_eq!(lines.len(), 1);
+    assert!(lines[0].contains("http.response.status_code=200"));
+    let spans = spans.lock().unwrap();
+    assert_eq!(spans.len(), 1);
+    assert_eq!(*spans[0].span().status(), SpanStatus::Unset);
 }
 
 fn request_under_way_at_the_stop() {
@@ -412,13 +422,13 @@ fn request_without_a_turn_at_the_stop() {
     .unwrap();
 }
 
-/// All that the client of a request gets where the application stops once its handler has begun.
-fn answer_at_the_stop(output: &Output, steps: &Steps, path: &str, deadline: Duration) -> String {
-    let application = gated(output, steps, &Gate::new()).server(stopping_within(deadline));
+/// All that the client of a request gets where the application stops once its handler has begun, which adds its first
+/// step then.
+fn answer_at_the_stop(application: Application, steps: &Steps, path: &str, deadline: Duration) -> String {
     let (request, seen) = (offer(path), steps.clone());
     let answer = Arc::new(Mutex::new(String::new()));
     let heard = answer.clone();
-    serve(application, |visit| async move {
+    serve(application.server(stopping_within(deadline)), |visit| async move {
         let stream = visit.connect().await;
         stream.write_all(request.as_bytes()).await.unwrap();
         until(&visit.handle, "the handler", || seen.count() == 1).await;
@@ -432,23 +442,47 @@ fn answer_at_the_stop(output: &Output, steps: &Steps, path: &str, deadline: Dura
 
 fn past_the_deadline() {
     let (output, steps) = (Output::new(), Steps::new());
-    assert_eq!(answer_at_the_stop(&output, &steps, "/never", Duration::from_millis(20)), "");
+    let application = gated(&output, &steps, &Gate::new());
+    assert_eq!(answer_at_the_stop(application, &steps, "/never", Duration::from_millis(20)), "");
     // The handler is gone before a hook takes away what it uses.
     assert_eq!(steps.text(), "begin cut goodbye");
     // Nothing answered the request, so it has no line.
     assert_eq!(output.text(), "");
 }
 
+async fn never_find(Service(tracer): Service<Tracer>, steps: Service<Steps>) {
+    let _span = tracer.start(SpanKind::Client, "map", "find place");
+    wait_for_ever(&steps.0, "cut").await;
+}
+
+/// The span of a request that is cut comes too, after the one of its handler, which names it as its parent.
+fn spans_past_the_deadline() {
+    let steps = Steps::new();
+    let (application, spans) = with_spans(application(&Output::new(), |routes| {
+        routes.get("/never", never_find);
+    }));
+    let application = application.services(Services::new().value(steps.clone()));
+    assert_eq!(answer_at_the_stop(application, &steps, "/never", Duration::from_millis(20)), "");
+    let spans = spans.lock().unwrap();
+    assert_eq!(spans.len(), 2);
+    let (written, request) = (spans[0].span(), spans[1].span());
+    assert_eq!(written.name(), "find place");
+    assert_eq!(written.parent(), Some(request.context()));
+    assert_eq!(*request.status(), SpanStatus::Error("the request was cut before its answer".to_string()));
+}
+
 fn connection_that_hears_of_the_stop() {
     let steps = Steps::new();
-    let answer = answer_at_the_stop(&Output::new(), &steps, "/goodbye", hour());
+    let application = gated(&Output::new(), &steps, &Gate::new());
+    let answer = answer_at_the_stop(application, &steps, "/goodbye", hour());
     assert!(answer.starts_with("HTTP/1.1 101 ") && answer.ends_with("\r\n\r\ngoodbye"), "{:?}", answer);
     assert_eq!(steps.text(), "begin end goodbye");
 }
 
 fn connection_that_does_not() {
     let steps = Steps::new();
-    let answer = answer_at_the_stop(&Output::new(), &steps, "/deaf", Duration::from_millis(20));
+    let application = gated(&Output::new(), &steps, &Gate::new());
+    let answer = answer_at_the_stop(application, &steps, "/deaf", Duration::from_millis(20));
     assert!(answer.starts_with("HTTP/1.1 101 ") && answer.ends_with("\r\n\r\n"), "{:?}", answer);
     assert_eq!(steps.text(), "begin cut goodbye");
 }
