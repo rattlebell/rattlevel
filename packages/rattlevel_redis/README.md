@@ -282,13 +282,13 @@ impl Stock {
 }
 ```
 
-A subscriber hears the messages of a channel:
+A subscriber hears the messages of a channel, here until the application stops:
 
 ```rust
-async fn listen(redis: &Redis) -> Result<()> {
+async fn listen(redis: Redis, stopping: Stopping) -> Result<()> {
     let subscriber = redis.client().subscriber();
     subscriber.subscribe(&[&redis.key("news")]).await?;
-    while let Some(event) = subscriber.next().await {
+    while let Either::First(Some(event)) = race(subscriber.next(), stopping.wait()).await {
         match event {
             SubscriberEvent::Message(message) => println!("{} bytes", message.payload.len()),
             SubscriberEvent::Resumed | SubscriberEvent::Overflowed { .. } => println!("messages were lost"),
@@ -355,6 +355,9 @@ its own for tests.
   gets `Error::PoolExhausted`. So a package with many workers says how many connections it takes.
 - **A subscriber has a connection of its own**, outside of the pool. `Redis::close` does not end it: it goes on until it
   is dropped.
+- **What loops over either takes the service `Stopping`**, or the stop of the application waits for it. A subscriber can
+  wait in a `race` with it, since a `next` that is dropped loses nothing. A blocking command cannot, since a job that
+  it took is lost with its answer: give it a short wait, and ask `is_told` before the next one.
 - A package takes a `Redis` and no name of a connection, so the application picks which one it gives.
 
 ## What an application has to know
