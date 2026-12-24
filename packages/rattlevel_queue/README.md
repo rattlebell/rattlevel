@@ -493,8 +493,8 @@ each finished step runs, the last step first, as a step `undo <name>` with three
 
 `runs.find(id)` tells where a run is: `Running`, `Undoing` with the reason, or `Ended` with how and when it did.
 `runs.list(before, limit)` gives them page by page. In a transaction, by `runs.with(&database)`, a run begins with it or
-not at all, as a job does. Where `runs.start` gives an `Err`, a run that is there already ends as `Failed`, and one in a
-transaction goes when that is rolled back.
+not at all, as a job does. Where `runs.start` gives an `Err`, a run that is there already ends as `Failed`, and of one in
+a transaction nothing is left.
 
 | Command | Does |
 | --- | --- |

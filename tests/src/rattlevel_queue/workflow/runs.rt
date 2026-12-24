@@ -5,7 +5,8 @@ use std::time::Duration;
 
 use beasync::block_on;
 use rattlebell__rattlevel_app::Ran;
-use rattlebell__rattlevel_database::FakeDriver;
+use rattlebell__rattlevel_database::driver::DriverError;
+use rattlebell__rattlevel_database::{Databases, FailureKind, FakeDriver};
 use rattlebell__rattlevel_query::Dialect;
 use rattlebell__rattlevel_queue::{
     commands, DatabaseQueue, DatabaseRuns, End, JobId, Jobs, NewJob, NewRun, Queue, QueueSettings, QueueStore,
@@ -28,6 +29,7 @@ pub fn run() {
     refused_starts();
     behind_a_commit();
     within_a_transaction();
+    both_or_none();
     cancelled();
     cancelled_under_way();
     result_that_does_not_read();
@@ -146,22 +148,39 @@ fn behind_a_commit() {
     });
 }
 
+/// Runs that live on the connection of the databases, as their jobs do.
+fn runs_on(databases: &Databases) -> Runs {
+    let queue = Queue::open(QueueSettings::new(DatabaseQueue::new(databases.clone()))).unwrap();
+    Runs::open(DatabaseRuns::new(databases.clone()), queue, workflows(), Output::new().logger().log())
+}
+
 /// Stores that live there take part in it.
 fn within_a_transaction() {
     let fake = answering(Dialect::Postgres, [changed(1), changed(1)]);
     let driver = fake.clone();
     with_runtime(|handle| async move {
         let databases = open_over(&handle, &driver);
-        let queue = Queue::open(QueueSettings::new(DatabaseQueue::new(databases.clone()))).unwrap();
-        let log = Output::new().logger().log();
-        let runs = Runs::open(DatabaseRuns::new(databases.clone()), queue, workflows(), log);
         let transaction = databases.database().begin().await.unwrap();
-        runs.with(&transaction).start(Script { acts: Vec::new() }).await.unwrap();
+        runs_on(&databases).with(&transaction).start(Script { acts: Vec::new() }).await.unwrap();
         transaction.commit().await.unwrap();
     });
     let place_of = |text: &str| fake.texts().iter().position(|other| other.contains(text)).unwrap();
     let (job, run, commit) = (place_of("into \"jobs\""), place_of("into \"workflow_runs\""), place_of("commit"));
     assert!(run < job && job < commit, "{:?}", fake.texts());
+}
+
+/// Outside of a transaction a start takes one of its own, so no run is there without its job.
+fn both_or_none() {
+    let fake = answering(Dialect::Postgres, [changed(1), Err(DriverError::new(FailureKind::Other))]);
+    let driver = fake.clone();
+    with_runtime(|handle| async move {
+        let databases = open_over(&handle, &driver);
+        let runs = runs_on(&databases).with(&databases.database());
+        assert!(runs.start(Script { acts: Vec::new() }).await.is_err());
+    });
+    let texts = fake.texts();
+    let words: Vec<&str> = texts.iter().map(|text| text.split(' ').next().unwrap()).collect();
+    assert_eq!(words, ["begin", "insert", "insert", "rollback"], "{:?}", texts);
 }
 
 fn cancelled() {
