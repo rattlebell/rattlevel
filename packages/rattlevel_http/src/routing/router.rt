@@ -15,6 +15,7 @@ use crate::extract::RouteFacts;
 use crate::faults::Faults;
 use crate::handler::{Check, Endpoint};
 use crate::middleware::{IntoMiddleware, Layer};
+use crate::names::{check_names, NameFault};
 use crate::render::{render_plainly, Rendering};
 use crate::request::RouteMatch;
 use crate::response::{RedirectFault, Response};
@@ -121,8 +122,8 @@ impl Router {
         }
         // Before the plan, which leaves out a route whose pattern does not parse, so that its name counts as used.
         let used = self.routes.names();
-        plan.add_group(self.routes, "", &[]);
-        plan.check_names(&self.names, &used);
+        plan.add_group(self.routes, &Prefix { text: String::new(), judged: String::new() }, &[]);
+        plan.faults.extend(check_names("route", Some(&self.names), &used).into_iter().map(BuildFault::Name));
         // The checks go by the state that the requests get, so the `Urls` have to stand in it.
         let urls = Urls::new(site.flatten(), plan.named_patterns());
         let mut state = self.state;
@@ -155,6 +156,21 @@ struct Plan {
     faults: Vec<BuildFault>,
 }
 
+/// The prefixes of the groups around a route, joined.
+struct Prefix {
+    /// All of them, as a fault shows them.
+    text: String,
+    /// Those behind the last one that is refused, by which a pattern is judged, since the refused one is told already.
+    judged: String,
+}
+
+impl Prefix {
+    /// Whether one of them is refused, so that nothing below them can be a route.
+    fn is_refused(&self) -> bool {
+        self.judged != self.text
+    }
+}
+
 /// What judges the middleware of a route and the arguments of its handler, once the state stands.
 struct ChainCheck {
     layers: Arc<Vec<Layer>>,
@@ -166,18 +182,26 @@ struct ChainCheck {
 }
 
 impl Plan {
-    fn add_group(&mut self, group: Routes, outer_prefix: &str, outer_layers: &[Layer]) {
-        // A slash at its end would stand twice before the pattern of a route.
-        let own_prefix = group.prefix.strip_suffix('/').unwrap_or(&group.prefix);
-        let prefix = [outer_prefix, own_prefix].concat();
-        let layers = [outer_layers, group.middleware.as_slice()].concat();
-        if !own_prefix.is_empty() {
-            if let Err(fault) = Pattern::parse_below(outer_prefix, own_prefix) {
-                // Each pattern of the group would show the same fault.
-                self.faults.push(BuildFault::Pattern { pattern: prefix, fault });
-                return;
+    /// The pattern of `text` below the prefix it is judged by. None where it is refused, and its fault is told then.
+    fn parse(&mut self, prefix: &Prefix, text: &str) -> Option<Pattern> {
+        match Pattern::parse_below(&prefix.judged, text) {
+            Ok(pattern) => Some(pattern),
+            Err(fault) => {
+                self.faults.push(BuildFault::Pattern { pattern: [prefix.text.as_str(), text].concat(), fault });
+                None
             }
         }
+    }
+
+    fn add_group(&mut self, group: Routes, outer: &Prefix, outer_layers: &[Layer]) {
+        // A slash at its end would stand twice before the pattern of a route.
+        let own_prefix = group.prefix.strip_suffix('/').unwrap_or(&group.prefix);
+        let is_sound = own_prefix.is_empty() || self.parse(outer, own_prefix).is_some();
+        let prefix = Prefix {
+            text: [outer.text.as_str(), own_prefix].concat(),
+            judged: if is_sound { [outer.judged.as_str(), own_prefix].concat() } else { String::new() },
+        };
+        let layers = [outer_layers, group.middleware.as_slice()].concat();
         for route in group.routes {
             self.add_route(route, &prefix, &layers);
         }
@@ -189,17 +213,13 @@ impl Plan {
         }
     }
 
-    fn add_route(&mut self, route: Route, prefix: &str, outer_layers: &[Layer]) {
-        let shown = [prefix, &route.pattern].concat();
+    fn add_route(&mut self, route: Route, prefix: &Prefix, outer_layers: &[Layer]) {
         if let Some(fault) = route.fault {
-            self.faults.push(BuildFault::Redirect { pattern: shown.clone(), fault });
+            let pattern = [prefix.text.as_str(), &route.pattern].concat();
+            self.faults.push(BuildFault::Redirect { pattern, fault });
         }
-        let pattern = match Pattern::parse_below(prefix, &route.pattern) {
-            Ok(pattern) => pattern,
-            Err(fault) => {
-                self.faults.push(BuildFault::Pattern { pattern: shown, fault });
-                return;
-            }
+        let Some(pattern) = self.parse(prefix, &route.pattern).filter(|_| !prefix.is_refused()) else {
+            return;
         };
         let layers = Arc::new([outer_layers, route.middleware.as_slice()].concat());
         self.checks.push(ChainCheck {
@@ -224,13 +244,9 @@ impl Plan {
         });
     }
 
-    fn add_fallback(&mut self, endpoint: Endpoint, prefix: &str, layers: &[Layer]) {
-        let pattern = match Pattern::parse_below(prefix, "/") {
-            Ok(pattern) => pattern,
-            Err(fault) => {
-                self.faults.push(BuildFault::Pattern { pattern: prefix.to_string(), fault });
-                return;
-            }
+    fn add_fallback(&mut self, endpoint: Endpoint, prefix: &Prefix, layers: &[Layer]) {
+        let Some(pattern) = self.parse(prefix, "/").filter(|_| !prefix.is_refused()) else {
+            return;
         };
         let layers = Arc::new(layers.to_vec());
         self.checks.push(ChainCheck {
@@ -258,18 +274,6 @@ impl Plan {
             for reason in check(&mut facts) {
                 self.faults.push(BuildFault::Argument { pattern: pattern.clone(), reason });
             }
-        }
-    }
-
-    fn check_names(&mut self, declared: &[&'static str], used: &[&'static str]) {
-        for name in find_repeated(declared).into_iter().chain(find_repeated(used)) {
-            self.faults.push(BuildFault::NameRepeated { name: name.to_string() });
-        }
-        for name in used.iter().filter(|name| !declared.contains(*name)) {
-            self.faults.push(BuildFault::NameUndeclared { name: name.to_string() });
-        }
-        for name in declared.iter().filter(|name| !used.contains(*name)) {
-            self.faults.push(BuildFault::NameUnused { name: name.to_string() });
         }
     }
 
@@ -303,16 +307,6 @@ impl Plan {
             TableFault::TooManyStates => BuildFault::TooManyStates,
         }))
     }
-}
-
-/// Each name that stands more than once, once.
-fn find_repeated(names: &[&'static str]) -> Vec<&'static str> {
-    let mut sorted = names.to_vec();
-    sorted.sort();
-    let mut repeated: Vec<&'static str> =
-        sorted.windows(2).filter(|pair| pair.first() == pair.last()).filter_map(|pair| pair.first().copied()).collect();
-    repeated.dedup();
-    repeated
 }
 
 /// A fault of a router, found when it is built. A pattern is shown with the prefixes of its groups.
@@ -363,21 +357,8 @@ pub enum BuildFault {
         /// Why.
         fault: RedirectFault,
     },
-    /// A declared name has no route.
-    NameUnused {
-        /// The text of the name.
-        name: String,
-    },
-    /// A name is declared twice, or two routes have it.
-    NameRepeated {
-        /// The text of the name.
-        name: String,
-    },
-    /// A route has a name that `Router::names` was not given.
-    NameUndeclared {
-        /// The text of the name.
-        name: String,
-    },
+    /// A name is empty, is declared or taken twice, has no route, or is one that `Router::names` was not given.
+    Name(NameFault),
     /// The types a name was declared with do not fit the parameters of its pattern: their count, or an `Option` or a
     /// `Vec` in the wrong place.
     NameParameters {
@@ -412,9 +393,7 @@ impl fmt::Display for BuildFault {
                 write!(f, "a global middleware can never run: {}", reason)
             }
             BuildFault::Redirect { pattern, fault } => write!(f, "the redirect of {:?} is refused: {}", pattern, fault),
-            BuildFault::NameUnused { name } => write!(f, "the name {:?} has no route", name),
-            BuildFault::NameRepeated { name } => write!(f, "the name {:?} is taken twice", name),
-            BuildFault::NameUndeclared { name } => write!(f, "the name {:?} is not declared", name),
+            BuildFault::Name(fault) => write!(f, "{}", fault),
             BuildFault::NameParameters { name, pattern } => {
                 write!(f, "the types of the name {:?} do not fit the parameters of {:?}", name, pattern)
             }

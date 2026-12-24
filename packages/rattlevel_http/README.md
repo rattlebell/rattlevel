@@ -85,8 +85,9 @@ whole path, segment by segment, each decoded once:
   route of its group has.
 - A path with a broken escape, bytes that are no UTF-8, a control character, a backslash, or a dot segment is a 400 and
   reaches no route.
-- Names are types that `route_names!` declares, so a misspelled name does not compile, and a declared one without a
-  route is a fault of the build.
+- Names are types that `route_names!` declares, so a misspelled name does not compile. A declared one without a route
+  is a fault of the build, as an empty one is, one that stands twice, and one that `Router::names` was not given. Each
+  is a `NameFault`, which the lists of other packages give too.
 
 ## Handlers and extractors
 
