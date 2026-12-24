@@ -1,0 +1,106 @@
+//! Migrations on MySQL and MariaDB, which commit each change of the schema by itself: their answers to what every
+//! server is asked, and what they alone do.
+
+mod fresh;
+
+use std::future::Future;
+use std::pin::Pin;
+
+use rattlebell__rattlevel_database::migrations::{Migration, Steps};
+use rattlebell__rattlevel_database::Database;
+use rattlebell__rattlevel_http::Result;
+use rattlebell__rattlevel_mysql::ServerKind;
+use rattlebell__rattlevel_query::schema::drop;
+
+use crate::database_tests::bench::Bench;
+use crate::database_tests::migrations::commands::create_logs;
+use crate::database_tests::migrations::support::{create_orders, tables};
+use crate::database_tests::migrations::{processes, Meeting, Remainder, ServerMigrations};
+use crate::database_tests::server::TestServer;
+use crate::database_tests::{create_users, raw};
+use crate::rattlevel_mysql::server::SLEEP;
+
+pub fn migrations() -> ServerMigrations {
+    ServerMigrations {
+        index: || Migration::new("index", index_orders, drop_index),
+        has_index: "exists (select 1 from information_schema.statistics where table_schema = database() \
+            and table_name = 'orders' and index_name = 'orders_by_user')",
+        create_orders_and_sleep,
+        failed_logs: Remainder { look: logs_stay, mended: create_logs_anew },
+        ended_orders: Remainder { look: orders_stay, mended: create_orders_anew },
+        holdings: fresh::HOLDINGS,
+        meeting: Meeting { create_users: create_users_and_meet, create_orders_and_die },
+    }
+}
+
+pub fn run(server: &TestServer, kind: ServerKind) {
+    fresh::run(server, kind);
+}
+
+/// While the table is read and written. The foreign key of the column needs an index at every moment, so the one that
+/// the server made for it goes in the same statement in which the other one comes, and the other way round.
+fn index_orders(steps: &mut Steps) {
+    steps.run(raw("alter table orders add index orders_by_user (user_id), drop index orders_user_id_foreign, \
+        algorithm = inplace, lock = none"));
+}
+
+fn drop_index(steps: &mut Steps) {
+    steps.run(raw("alter table orders add index orders_user_id_foreign (user_id), drop index orders_by_user, \
+        algorithm = inplace, lock = none"));
+}
+
+fn create_orders_and_sleep(steps: &mut Steps) {
+    create_orders(steps);
+    steps.run(raw(SLEEP));
+}
+
+/// The table that a migration made before its end stays, though the record does not name the migration.
+fn logs_stay(bench: &Bench) -> Pin<Box<dyn Future<Output = ()> + '_>> {
+    Box::pin(async move { assert_eq!(tables(bench).await, "logs users") })
+}
+
+fn orders_stay(bench: &Bench) -> Pin<Box<dyn Future<Output = ()> + '_>> {
+    Box::pin(async move { assert_eq!(tables(bench).await, "orders users") })
+}
+
+/// What its first steps did is taken back, and all of it runs again.
+fn create_logs_anew(steps: &mut Steps) {
+    steps.change(drop("logs"));
+    create_logs(steps);
+}
+
+fn create_orders_anew(steps: &mut Steps) {
+    steps.change(drop("orders"));
+    create_orders(steps);
+}
+
+/// The other process asks for the lock, and gets none as long as this one has it. On both servers the log of all
+/// statements alone tells of one that is over, so it is on for the time of the wait.
+async fn meet_the_other(database: Database) -> Result<()> {
+    let is_refused = "select exists (select 1 from mysql.general_log where argument like 'select coalesce(get_lock(%' \
+        and thread_id in (select id from information_schema.processlist \
+        where db = database() and id <> connection_id()))";
+    for text in ["set global log_output = 'TABLE'", "set global general_log = 1"] {
+        database.run(&raw(text)).await?;
+    }
+    let met = processes::meet(database.clone(), &["do sleep(0.01)"], is_refused).await;
+    for text in ["set global general_log = 0", "set global log_output = 'FILE'"] {
+        database.run(&raw(text)).await?;
+    }
+    met
+}
+
+fn create_users_and_meet(steps: &mut Steps) {
+    create_users(steps);
+    steps.work("wait for the other process", meet_the_other);
+}
+
+async fn meet_the_other_and_die(database: Database) -> Result<()> {
+    meet_the_other(database).await?;
+    processes::die()
+}
+
+fn create_orders_and_die(steps: &mut Steps) {
+    create_orders(steps);
+    steps.work("wait for the other process, and end this one", meet_the_other_and_die);
+}
