@@ -1,8 +1,8 @@
-//! `MemoryLocks`: that it holds what each store of locks promises, and how many it takes. `Locks`: the owners and the
-//! times it asks a store with.
+//! `MemoryLocks`: that it holds what each store of locks promises, and how many it takes. `Locks`: work under a lock,
+//! the owners, and the times it asks a store with.
 
-use std::future::Future;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::future::{pending, Future};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -11,17 +11,18 @@ use beasync::Handle;
 use rattlebell__rattlevel_app::{
     LockOwner, LockOwnerFault, LockStore, Locks, MemoryLocks, StoreFuture, StoreKey, TimeToLive,
 };
-use rattlebell__rattlevel_http::Error;
+use rattlebell__rattlevel_http::{Error, Result};
 
 use crate::lawful::{hashes_alike, holds_laws, is_less, is_same};
 use crate::stores::hold_lock_store;
-use crate::support::{hour, soon, wait_for_ever, with_runtime, Steps};
+use crate::support::{hour, soon, until, wait_for_ever, with_runtime, Steps};
 
 pub fn run() {
     hold_lock_store(|_| async { MemoryLocks::new() });
     work_under_a_lock();
     work_longer_than_its_lock();
     work_that_lost_its_lock();
+    work_over_a_silent_store();
     more_than_fits();
     owners();
     times_to_live();
@@ -39,19 +40,25 @@ async fn is_free(locks: &Locks, name: &str) -> bool {
     }
 }
 
-/// The work begins under the lock alone, and what it gives comes back as it is, also an `Err`.
+/// Work under the lock, beside which no other work under it begins.
+async fn print_report(locks: &Locks, steps: &Steps) -> Result<()> {
+    assert!(!is_free(locks, "report").await);
+    let second = locks.run("report", hour(), async { steps.add("second") }).await;
+    assert!(second.unwrap().is_none());
+    steps.add("first");
+    Err(Error::internal("no paper"))
+}
+
+/// What the work gives comes back as it is, also an `Err`, and the lock is free then.
 fn work_under_a_lock() {
+    let steps = Steps::new();
+    let printing = steps.clone();
     with_locks(|_, locks| async move {
-        let work = async {
-            assert!(!is_free(&locks, "report").await);
-            // Somebody else has it, so this work never begins.
-            let second = locks.run("report", hour(), async { panic!("two run at once") }).await;
-            assert!(second.unwrap().is_none());
-            Err::<u32, &str>("no paper")
-        };
-        assert_eq!(locks.run("report", hour(), work).await.unwrap(), Some(Err("no paper")));
+        let printed = locks.run("report", hour(), print_report(&locks, &printing)).await.unwrap().unwrap();
+        assert!(printed.unwrap_err().log_text().contains("no paper"));
         assert!(is_free(&locks, "report").await);
     });
+    assert_eq!(steps.text(), "first");
 }
 
 fn work_longer_than_its_lock() {
@@ -83,6 +90,20 @@ fn work_that_lost_its_lock() {
     assert!(text.starts_with("the work was given up") && text.contains("the store is gone"), "{}", text);
     assert_eq!(steps.text(), "begin dropped");
     assert!(asked.lives.lock().unwrap().len() > 2);
+}
+
+/// A store that does not answer costs the work its lock only where it stays so, and never its output.
+fn work_over_a_silent_store() {
+    let store = Silent { extends: Arc::new(AtomicUsize::new(0)) };
+    let output = with_runtime(|handle| async move {
+        let locks = Locks::new(store.clone(), handle.clone());
+        let work = async {
+            until(&handle, "the second extend", || store.extends.load(Ordering::SeqCst) >= 2).await;
+            7
+        };
+        soon(&handle, "the output", locks.run("report", Duration::from_millis(600), work)).await
+    });
+    assert_eq!(output.unwrap(), Some(7));
 }
 
 /// A store of locks never gives one up before its end, so one too many is an error.
@@ -152,6 +173,27 @@ impl LockStore for Asked {
 
     fn unlock<'a>(&'a self, _: &'a StoreKey, _: &'a LockOwner) -> StoreFuture<'a, bool> {
         Box::pin(async { Ok(true) })
+    }
+}
+
+/// A store whose first `extend` and whose `unlock` never answer. It counts the extends.
+#[derive(Clone)]
+struct Silent {
+    extends: Arc<AtomicUsize>,
+}
+
+impl LockStore for Silent {
+    fn lock<'a>(&'a self, _: &'a StoreKey, _: &'a LockOwner, _: TimeToLive) -> StoreFuture<'a, bool> {
+        Box::pin(async { Ok(true) })
+    }
+
+    fn extend<'a>(&'a self, _: &'a StoreKey, _: &'a LockOwner, _: TimeToLive) -> StoreFuture<'a, bool> {
+        let is_first = self.extends.fetch_add(1, Ordering::SeqCst) == 0;
+        if is_first { Box::pin(pending()) } else { Box::pin(async { Ok(true) }) }
+    }
+
+    fn unlock<'a>(&'a self, _: &'a StoreKey, _: &'a LockOwner) -> StoreFuture<'a, bool> {
+        Box::pin(pending())
     }
 }
 
