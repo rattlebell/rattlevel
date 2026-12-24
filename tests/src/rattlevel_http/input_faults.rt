@@ -2,16 +2,18 @@
 //! again.
 
 use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex};
 
 use rattlebell__rattlevel_http::{
-    input, Anyone, Client, Error, FaultKind, FieldType, InputErrors, InputFault, IntoResponse, Json, Messages, Method,
-    Next, Parsed, Query, Reading, Redirect, Reply, Request, RequestParts, Response, Result, Router, Sent, Status,
-    Upload, Valid,
+    input, Anyone, Client, Error, FaultKind, FieldErrors, FieldType, Flash, InputErrors, InputFault, IntoResponse,
+    Json, Messages, Method, Middleware, Next, Parsed, Query, Reading, Redirect, Reply, Request, RequestParts, Response,
+    Result, Router, Sent, Status, Upload, Valid,
 };
 use rattlebell__serialize::Deserialize;
 
 use super::support::{
-    client, client_of, errors, errors_of, get, part, post, post_json, send_built, told, FORM, JSON, PARTS, REQUIRED,
+    client, client_of, errors, errors_of, get, part, post, post_json, read, send_built, told, FORM, JSON, PARTS,
+    REQUIRED,
 };
 use crate::lawful::holds_laws;
 
@@ -64,8 +66,8 @@ fn sample() -> InputErrors {
 
 fn errors_as_a_value() {
     let sample = sample().with_old_input(vec![("b".to_string(), "secret".to_string())]);
-    let due = [("", "This is taken."), ("a", "Second."), ("b", "First."), ("b", "Second.")];
-    assert_eq!(sample.texts(), errors(&due));
+    let due = FieldErrors::new().with("a", "Second.").with("b", "First.").with("b", "Second.");
+    assert_eq!(sample.texts(), due.with("", "This is taken."));
     assert_eq!(sample.faults().len(), 4);
     assert_eq!(sample.old_input(), [("b".to_string(), "secret".to_string())].as_slice());
     assert!(!format!("{:?}", sample).contains("secret"));
@@ -75,7 +77,7 @@ fn errors_as_a_value() {
     // The detail goes to the log, so it has no path, and each text once.
     assert_eq!(error.detail(), Some("First. Second. This is taken."));
     assert_eq!(error.extensions().get::<InputErrors>(), Some(&sample));
-    let names: Vec<&str> = error.members().iter().map(|member| member.0.as_str()).collect();
+    let names: Vec<&str> = error.members().iter().map(|member| member.0).collect();
     assert_eq!(names, vec!["errors"]);
 }
 
@@ -185,26 +187,50 @@ fn texts() {
     assert_eq!(send(false, JSON, "7"), (422, [message, "\n- This must hold named values.\n"].concat()));
 }
 
-/// What a session keeps for the next page, as its middleware would.
-async fn back_to_the_form(request: Request, next: Next) -> Result<Response> {
-    let response = next.run(request).await;
-    let Some(errors) = response.extensions().get::<InputErrors>() else {
-        return Ok(response);
-    };
-    let count = errors.texts().len();
-    let kept: Vec<String> = errors.old_input().iter().map(|field| format!("{}={}", field.0, field.1)).collect();
-    let redirect = Redirect::to("/form")?.into_response();
-    Ok(redirect.with_header("x-faults", count.to_string())?.with_header("x-kept", kept.join("&"))?)
+/// The middleware of a session with one client: what was wrong with a form and what stood in it go on to the next
+/// request.
+#[derive(Clone, Default)]
+struct OneSession {
+    kept: Arc<Mutex<Option<(FieldErrors, Flash)>>>,
+}
+
+impl Middleware for OneSession {
+    async fn handle(&self, mut request: Request, next: Next) -> Response {
+        let kept = self.kept.lock().unwrap().take();
+        if let Some((errors, flash)) = kept {
+            request.extensions_mut().insert(errors);
+            request.extensions_mut().insert(flash);
+        }
+        let response = next.run(request).await;
+        let Some(errors) = response.extensions().get::<InputErrors>() else {
+            return response;
+        };
+        let old_input: BTreeMap<String, String> = errors.old_input().iter().cloned().collect();
+        let flash = Flash::new().with("old_input", &old_input).unwrap();
+        *self.kept.lock().unwrap() = Some((errors.texts(), flash));
+        Redirect::to("/form").unwrap().into_response()
+    }
+}
+
+/// The page of the form, with what was wrong with its two fields and what stood in them.
+async fn show_form(errors: FieldErrors, flash: Flash) -> String {
+    let texts = ["name", "age"].map(|field| errors.first(field).unwrap_or("fine").to_string());
+    let old_input = flash.get("old_input").map_or("nothing".to_string(), |old_input| old_input.to_string());
+    format!("{} {} {}", texts[0], texts[1], old_input)
 }
 
 fn extensions() {
-    let client = client_of(|routes| {
-        routes.post("/", |_: Valid<Guest>| async { "stored" }).middleware(back_to_the_form);
+    let router = Router::new().global(OneSession::default()).routes(|routes| {
+        routes.get("/form", show_form);
+        routes.post("/", |_: Valid<Guest>| async { "stored" });
     });
+    let client = client(router);
     let send = |body: &str| send_accepting(&client, "text/html", FORM, body.as_bytes());
     let reply = send("name=&age=1x");
     assert_eq!((reply.status(), reply.header("location")), (Status::SEE_OTHER, Some("/form")));
-    assert_eq!((reply.header("x-faults"), reply.header("x-kept")), (Some("2"), Some("name=&age=1x")));
+    let page = "This field is required. This must be an integer. {\"age\":\"1x\",\"name\":\"\"}";
+    assert_eq!(read(&client, "/form"), (200, page.to_string()));
+    assert_eq!(read(&client, "/form"), (200, "fine fine nothing".to_string()));
     assert_eq!(told(&send("name=a&age=18")), (200, "stored".to_string()));
 }
 

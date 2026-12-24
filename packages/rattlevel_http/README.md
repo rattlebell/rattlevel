@@ -285,7 +285,8 @@ holds a value that the client sent.
 - The `InputErrors` in the extensions of that response hold the faults, and for a client that wants a page also what it
   had filled in, in a form or in a query. A file is not among it, and neither is a list or a struct that a `Deserialize`
   reads as a whole, since a part of it can be a secret that its type alone knows of. The middleware of a session takes
-  both from there, keeps them for the next request, and answers with a redirect to the form.
+  both from there, the faults as the `FieldErrors` of `InputErrors::texts` and the old input into a `Flash`, keeps them
+  for the next request, and answers with a redirect to the form.
 - A handler that finds a fault itself answers in the same form by `InputErrors::new(vec![fault]).into_error()`.
 
 ### For other packages
@@ -470,8 +471,8 @@ folder, by `..` or by a link, is the same 404 as a missing one, and so is a hidd
   which hold keys, and `Urls`, `Files`, and `Maintenance`, whose clones share one thing. `Messages` holds a closure, and
   `Field`, `Reading`, `Members`, and `Slot` live for one request alone, so they have neither too. `Anyone` and `Today`
   say one thing and have nothing to compare. A `Flash` has no order, since the `Value` of the package `json` has none.
-- The `Debug` of `InputFault`, `InputErrors`, and `Upload` leaves out what the client sent: a path, whose keys a client
-  can choose, the old input, and the name and the content of a file.
+- The `Debug` of `InputFault`, `InputErrors`, `FieldErrors`, `Flash`, and `Upload` leaves out what the client sent: a
+  path, whose keys a client can choose, the old input, and the name and the content of a file.
 
 ## Not here
 
