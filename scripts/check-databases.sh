@@ -8,9 +8,8 @@
 # Each server is asked through the client of its image. CI names its service containers in CONTAINERS, with a blank
 # between two; without them the script starts the images of ci.yml itself and removes them at the end. Exit 0 is a pass.
 set -eu
+. "$(dirname "$0")/shared.sh"
 
-# Without the CDPATH of the caller, under which cd may find another folder and print it.
-root=$(CDPATH= cd -- "$(dirname "$0")/.." && pwd)
 # The one ci.yml gives its servers.
 password="rattlevel"
 work=$(mktemp -d)
@@ -28,11 +27,6 @@ finish() {
   exit "$status"
 }
 trap finish EXIT
-
-fail() {
-  echo "check-databases.sh: $1" >&2
-  exit 1
-}
 
 # Runs the client of a server in its container. Over TCP, because the server an image fills its folder with at the
 # first start listens on its socket alone.
