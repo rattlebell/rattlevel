@@ -1,0 +1,192 @@
+#![dialect(Rust)]
+
+//! Tokens that are good once, for a link in a mail: for a new password, and for whatever else an application checks.
+
+use std::time::Duration;
+
+use rattlebell__rattlevel_app::Service;
+use rattlebell__rattlevel_http::{Extract, Request, Result, RouteFacts};
+
+use crate::once_ledger::{Good, OnceLedger};
+use crate::passwords::Passwords;
+use crate::records::Records;
+use crate::users::{replace_stamp, Account, Users};
+
+/// How long a token for a new password is good.
+const RESET_SECONDS: u64 = 60 * 60;
+
+/// The name of the tokens for a new password.
+const RESET_NAME: &str = "password_reset";
+
+/// What a token is for, and what of the user it rests on.
+///
+/// ```
+/// /// Shows that a mail address belongs to its customer.
+/// struct AddressCheck;
+///
+/// impl OneTimePurpose for AddressCheck {
+///     type Users = Customers;
+///
+///     const NAME: &'static str = "address_check";
+///
+///     fn state(customer: &Customer) -> String {
+///         customer.mail.clone()
+///     }
+/// }
+/// ```
+pub trait OneTimePurpose: Send + Sync + 'static {
+    /// The kind of users who get such a token.
+    type Users: Users;
+
+    /// The name, one of its own in the application, at most 27 lower-case letters, digits, and underscores. The name
+    /// `password_reset` belongs to `PasswordResets`.
+    const NAME: &'static str;
+
+    /// What the token rests on: once this is another text than it was when the token was made, the token is good no
+    /// more. The store has its hash alone.
+    fn state(user: &<Self::Users as Users>::User) -> String;
+}
+
+/// One of the users of a purpose.
+type UserOf<P> = <<P as OneTimePurpose>::Users as Users>::User;
+
+/// The tokens for one purpose, each of them good once.
+///
+/// ```
+/// async fn send_check(SignedIn(customer): SignedIn<Customers>, checks: OneTimeTokens<AddressCheck>) -> … {
+///     let token = checks.issue(&customer, Duration::from_secs(86_400)).await?;
+///     // A mail to `customer.mail` with a link that holds the token.
+/// }
+///
+/// async fn check_address(Path(token): Path<String>, checks: OneTimeTokens<AddressCheck>) -> … {
+///     let Some(customer) = checks.redeem(&token).await? else {
+///         // The link is not good, or not any more.
+///     };
+/// }
+/// ```
+///
+/// It is an extractor over the services `Records` and the users of the purpose.
+pub struct OneTimeTokens<P: OneTimePurpose> {
+    tokens: OnceLedger<P::Users>,
+}
+
+impl<P: OneTimePurpose> OneTimeTokens<P> {
+    /// A new token for the user, 43 characters of base64url. The ones from before stay good beside it.
+    #[unconfined]
+    pub async fn issue(&self, user: &UserOf<P>, lifetime: Duration) -> Result<String> {
+        self.tokens.issue(user, lifetime).await
+    }
+
+    /// The user of the token, which stays good, such as for the page with the form that will redeem it. `None` says
+    /// that it is none, was redeemed, is over, or rests on what is other by now, and not which of these.
+    #[unconfined]
+    pub async fn find(&self, token: &str) -> Result<Option<UserOf<P>>> {
+        Ok(self.tokens.open(token).await?.map(|good| good.user))
+    }
+
+    /// The user of the token, which is worth nothing from now on. `None` says what that of `find` does. Of two who
+    /// come with one token at once, one gets the user.
+    #[unconfined]
+    pub async fn redeem(&self, token: &str) -> Result<Option<UserOf<P>>> {
+        let Some(Good { held, user }) = self.tokens.open(token).await? else {
+            return Ok(None);
+        };
+        Ok(if held.remove().await? { Some(user) } else { None })
+    }
+}
+
+impl<P: OneTimePurpose> Extract for OneTimeTokens<P> {
+    fn check(facts: &mut RouteFacts<'_>) -> Result<(), String> {
+        <OnceLedger<P::Users>>::check(P::NAME, facts)?;
+        if P::NAME == RESET_NAME {
+            return Err(format!("the name {:?} belongs to `PasswordResets`", P::NAME));
+        }
+        Ok(())
+    }
+
+    #[unconfined]
+    async fn extract(request: &mut Request) -> Result<OneTimeTokens<P>> {
+        let Service(users) = <Service<P::Users>>::extract(request).await?;
+        let Service(records) = <Service<Records>>::extract(request).await?;
+        Ok(OneTimeTokens { tokens: OnceLedger::new(users, records, P::NAME, P::state)? })
+    }
+}
+
+/// The tokens by which a user who forgot the password sets a new one.
+///
+/// ```
+/// async fn ask_reset(resets: PasswordResets<Customers>, …) -> … {
+///     if let Some(customer) = customers.find_by_name(&form.mail).await? {
+///         let token = resets.issue(&customer).await?;
+///         // A mail to the customer with a link that holds the token.
+///     }
+///     // The same page either way, so that nobody learns who has an account.
+/// }
+///
+/// async fn reset(resets: PasswordResets<Customers>, Form(form): Form<NewPassword>) -> … {
+///     let Some(customer) = resets.reset(&form.token, &form.password).await? else {
+///         // The link is not good, or not any more.
+///     };
+/// }
+/// ```
+///
+/// A token is good for an hour, and for as long as the user has the stamp that it was made under. So each one ends with
+/// the first that is used, and with any other change of the password. It is an extractor over the services `U`,
+/// `Records`, and `Passwords`.
+pub struct PasswordResets<U: Users> {
+    tokens: OnceLedger<U>,
+    passwords: Passwords,
+}
+
+impl<U: Users> PasswordResets<U> {
+    /// A new token for the user.
+    #[unconfined]
+    pub async fn issue(&self, user: &U::User) -> Result<String> {
+        self.tokens.issue(user, Duration::from_secs(RESET_SECONDS)).await
+    }
+
+    /// The user of the token, which stays good, for the page that asks for the new password. `None` says that it is
+    /// not good, or not any more.
+    #[unconfined]
+    pub async fn find(&self, token: &str) -> Result<Option<U::User>> {
+        Ok(self.tokens.open(token).await?.map(|good| good.user))
+    }
+
+    /// Gives the user of the token the password, and the user as it is then, or `None` where the token is not good.
+    /// Every browser of the user is signed out. A password that is refused leaves the token good.
+    #[unconfined]
+    pub async fn reset(&self, token: &str, password: &str) -> Result<Option<U::User>> {
+        let Some(Good { held, user }) = self.tokens.open(token).await? else {
+            return Ok(None);
+        };
+        let password_hash = self.passwords.hash(password).await?;
+        if !held.remove().await? {
+            return Ok(None);
+        }
+        let (id, credentials) = (user.id(), user.credentials());
+        match replace_stamp(&self.tokens.users, &id, credentials.stamp(), Some(password_hash)).await? {
+            Some(_) => self.tokens.users.find(&id).await,
+            None => Ok(None),
+        }
+    }
+}
+
+impl<U: Users> Extract for PasswordResets<U> {
+    #[unconfined]
+    fn check(facts: &mut RouteFacts<'_>) -> Result<(), String> {
+        <OnceLedger<U>>::check(RESET_NAME, facts)?;
+        <Service<Passwords>>::check(facts)
+    }
+
+    #[unconfined]
+    async fn extract(request: &mut Request) -> Result<PasswordResets<U>> {
+        let Service(users) = <Service<U>>::extract(request).await?;
+        let Service(records) = <Service<Records>>::extract(request).await?;
+        let Service(passwords) = <Service<Passwords>>::extract(request).await?;
+        Ok(PasswordResets { tokens: OnceLedger::new(users, records, RESET_NAME, stamp_of::<U>)?, passwords })
+    }
+}
+
+fn stamp_of<U: Users>(user: &U::User) -> String {
+    user.credentials().stamp().as_str().to_string()
+}

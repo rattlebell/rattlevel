@@ -1,0 +1,278 @@
+//! `Guard`, `Identity`, and `SignedIn`: who a request comes from, by its session or by its token.
+
+use std::time::Duration;
+
+use rattlebell__rattlevel_app::Services;
+use rattlebell__rattlevel_auth::{
+    Abilities, Account, ApiTokens, Auth, Credentials, Guard, Identity, Records, SignInWay, SignedIn, Sessions, Users,
+};
+use rattlebell__rattlevel_http::{Method, Reply, Request, Result, Routes};
+
+use super::encryption::new_keys;
+use super::shop::{enter, pages, show_identity, show_me, show_orders, sign_in_pages};
+use super::shop::{Customer, Customers, Shop, Staff, ADA, BOB, PASSWORD};
+use super::support::{changes_of, is_success, on_site, Browser};
+use crate::lawful::holds_laws;
+use crate::support::{application, refuse, Output};
+
+const SESSION: &str = "__Host-session";
+
+pub fn run() {
+    sessions_that_are_over();
+    tokens_alone();
+    either_way();
+    sessions_alone();
+    two_kinds_of_users();
+    broken_store();
+    faults_at_the_start();
+    laws();
+}
+
+/// The reply to a `GET` with a bearer token.
+async fn ask(browser: &Browser, target: &str, authorization: &str) -> Reply {
+    browser.send(Request::builder(Method::Get, target).header("authorization", authorization)).await
+}
+
+/// The header of a token of the customer.
+async fn new_token(shop: &Shop, mail: &str) -> String {
+    let (tokens, customer) = (<ApiTokens<Customers>>::new(shop.records()).unwrap(), shop.customers.get(mail));
+    let made = tokens.create(&customer, "test", Abilities::of(&["orders:read"]), Duration::from_secs(60)).await;
+    format!("Bearer {}", made.unwrap().text())
+}
+
+fn sessions_that_are_over() {
+    let shop = Shop::new();
+    on_site(shop.application(pages), |site| async move {
+        let (ada, bob) = (site.browser(), site.browser());
+        enter(&ada, ADA).await;
+        enter(&bob, BOB).await;
+        for browser in [&ada, &bob] {
+            browser.read("/note/mine").await;
+        }
+        // One customer is gone, and the other one has another stamp by now.
+        shop.customers.remove(ADA);
+        let changed = shop.customers.get(BOB);
+        let hash = changed.credentials().password_hash().map(|hash| hash.to_string());
+        shop.customers.put(Customer { credentials: Credentials::begin(hash).unwrap(), ..changed });
+        for browser in [&ada, &bob] {
+            let reply = browser.get("/note").await;
+            assert_eq!((reply.text().unwrap(), changes_of(&reply).len()), ("-", 0));
+            assert_eq!(browser.read("/me").await, "guest");
+        }
+        assert_eq!(shop.spy.count_of("session").await, 0);
+
+        // A guest goes on under a new id.
+        let before = bob.cookie(SESSION);
+        bob.read("/note/again").await;
+        assert_eq!(bob.read("/note").await, "again");
+        assert!(bob.cookie(SESSION) != before);
+    });
+}
+
+fn token_pages(routes: &mut Routes) {
+    routes.middleware(<Guard<Customers>>::by_token());
+    routes.get("/me", show_me);
+    routes.get("/orders", show_orders);
+    routes.get("/identity", show_identity);
+}
+
+/// The tokens that no route takes.
+fn bad_tokens() -> Vec<String> {
+    let unknown = format!("Bearer {}", "A".repeat(43));
+    let texts = ["Bearer", "Bearer ", "bearer x", "Bearer \u{e9}", "Bearer a b", &unknown];
+    texts.iter().map(|text| text.to_string()).collect()
+}
+
+fn assert_refused(reply: &Reply, challenge: &str) {
+    assert_eq!(reply.status().code(), 401);
+    assert_eq!(reply.headers().text("www-authenticate"), Some(challenge));
+}
+
+fn tokens_alone() {
+    let shop = Shop::new();
+    on_site(shop.application(token_pages), |site| async move {
+        let client = site.browser();
+        let token = new_token(&shop, ADA).await;
+        assert_eq!(ask(&client, "/me", &token).await.text().unwrap(), ADA);
+        assert_eq!(ask(&client, "/orders", &token.replace("Bearer", "bEARER ")).await.status().code(), 200);
+        assert_eq!(ask(&client, "/identity", &token).await.text().unwrap(), "customers:7 Some(Token) false");
+        // Without a token somebody is a guest, and with another scheme too.
+        assert_eq!(client.read("/me").await, "guest");
+        assert_eq!(ask(&client, "/me", "Basic eDp5").await.text().unwrap(), "guest");
+        assert_refused(&client.get("/orders").await, "Bearer");
+        for bad in bad_tokens() {
+            let reply = ask(&client, "/me", &bad).await;
+            assert_refused(&reply, "Bearer error=\"invalid_token\"");
+            assert!(reply.text().unwrap().contains("The token is not good, or not any more."));
+        }
+        // That of a customer who is gone, and one whose time is over.
+        shop.spy.let_pass(Duration::from_secs(60)).await;
+        assert_refused(&ask(&client, "/me", &token).await, "Bearer error=\"invalid_token\"");
+        let token = new_token(&shop, ADA).await;
+        shop.customers.remove(ADA);
+        assert_refused(&ask(&client, "/me", &token).await, "Bearer error=\"invalid_token\"");
+    });
+}
+
+fn either_way() {
+    let shop = Shop::new();
+    let application = shop.application(|routes| {
+        routes.middleware(Sessions::in_records()).middleware(<Guard<Customers>>::by_session_or_token());
+        sign_in_pages(routes);
+    });
+    on_site(application, |site| async move {
+        let browser = site.browser();
+        enter(&browser, ADA).await;
+        assert_eq!(browser.read("/identity").await, "customers:7 Some(Session) true");
+        // A token decides alone, whoever is signed in.
+        let token = new_token(&shop, BOB).await;
+        assert_eq!(ask(&browser, "/identity", &token).await.text().unwrap(), "customers:8 Some(Token) false");
+        for bad in bad_tokens() {
+            assert_refused(&ask(&browser, "/me", &bad).await, "Bearer error=\"invalid_token\"");
+        }
+        assert_eq!(browser.read("/me").await, ADA);
+        assert_refused(&site.browser().get("/orders").await, "Bearer");
+    });
+}
+
+fn sessions_alone() {
+    let shop = Shop::new();
+    on_site(shop.application(pages), |site| async move {
+        let browser = site.browser();
+        let token = new_token(&shop, BOB).await;
+        assert_eq!(ask(&browser, "/me", &token).await.text().unwrap(), "guest");
+        let reply = ask(&browser, "/orders", &token).await;
+        assert_eq!((reply.status().code(), reply.headers().text("www-authenticate")), (401, None));
+        enter(&browser, ADA).await;
+        assert_eq!(ask(&browser, "/me", "Bearer x").await.text().unwrap(), ADA);
+    });
+}
+
+async fn enter_staff(auth: Auth<Staff>) -> Result<()> {
+    Ok(auth.attempt(ADA, PASSWORD).await.map(|_| ())?)
+}
+
+async fn show_member(SignedIn(member): SignedIn<Staff>, identity: Identity) -> String {
+    format!("{} {}", member.id(), identity.owner().unwrap().provider())
+}
+
+fn two_kinds_of_users() {
+    let shop = Shop::new();
+    let application = shop.application(|routes| {
+        routes.middleware(Sessions::in_records());
+        routes.group(|routes| {
+            routes.middleware(<Guard<Customers>>::by_session());
+            sign_in_pages(routes);
+        });
+        routes.group(|routes| {
+            routes.middleware(<Guard<Staff>>::by_session());
+            routes.get("/staff", show_member);
+            routes.post("/staff", enter_staff);
+        });
+    });
+    on_site(application, |site| async move {
+        let browser = site.browser();
+        assert!(is_success(&browser.post("/staff", &[]).await));
+        // The id is the one of Ada, and the kind is another one. The session stands for whom it belongs to.
+        assert_eq!((browser.read("/me").await, browser.read("/staff").await), ("guest".to_string(), "7 staff".to_string()));
+        assert_eq!(browser.get("/orders").await.status().code(), 401);
+        // One session has one user.
+        enter(&browser, ADA).await;
+        assert_eq!(browser.read("/me").await, ADA);
+        assert_eq!(browser.get("/staff").await.status().code(), 401);
+        assert_eq!(browser.read("/me").await, ADA);
+    });
+}
+
+fn broken_store() {
+    let shop = Shop::new();
+    on_site(shop.application(token_pages), |site| async move {
+        let client = site.browser();
+        let token = new_token(&shop, ADA).await;
+        shop.spy.break_down();
+        // Nobody knows whether the token is good, so it is no 401.
+        assert_eq!(ask(&client, "/me", &token).await.status().code(), 500);
+    });
+}
+
+/// Users under a name that stands in no record.
+#[derive(Clone)]
+struct Nameless;
+
+impl Users for Nameless {
+    type User = Customer;
+
+    const NAME: &'static str = "Name less";
+
+    async fn find(&self, _id: &str) -> Result<Option<Customer>> {
+        Ok(None)
+    }
+
+    async fn find_by_name(&self, _name: &str) -> Result<Option<Customer>> {
+        Ok(None)
+    }
+
+    async fn replace_credentials(&self, _id: &str, _old: &Credentials, _new: &Credentials) -> Result<bool> {
+        Ok(false)
+    }
+}
+
+/// The fault of an application whose start has to fail, with the services.
+fn fault_of<F: FnOnce(&mut Routes)>(services: Services, define: F) -> String {
+    refuse(application(&Output::new(), define).services(services)).to_string()
+}
+
+fn assert_tells(fault: &str, texts: &[&str]) {
+    for text in texts {
+        assert!(fault.contains(text), "{:?} is not in {}", text, fault);
+    }
+}
+
+fn faults_at_the_start() {
+    let shop = Shop::new();
+    let fault = fault_of(shop.services(), |routes| {
+        routes.get("/me", show_me);
+        routes.get("/identity", show_identity);
+    });
+    assert_tells(&fault, &["no `Guard` before it knows the users \"customers\""]);
+    assert_tells(&fault, &["no `Guard` before it says who sends the request"]);
+
+    let fault = fault_of(shop.services(), |routes| {
+        routes.middleware(<Guard<Customers>>::by_session()).middleware(Sessions::in_records());
+        routes.get("/me", show_me);
+    });
+    assert_tells(&fault, &["Sessions"]);
+
+    let fault = fault_of(shop.services(), |routes| {
+        routes.middleware(<Guard<Customers>>::by_token()).middleware(<Guard<Staff>>::by_token());
+        routes.get("/me", show_me);
+    });
+    assert_tells(&fault, &["another `Guard` stands before it, and a request has one identity"]);
+
+    let fault = fault_of(shop.services(), |routes| {
+        routes.middleware(<Guard<Staff>>::by_token());
+        routes.get("/me", show_me);
+    });
+    assert_tells(&fault, &["no `Guard` before it knows the users \"customers\""]);
+
+    // Both that are missing at once.
+    let fault = fault_of(Services::new(), token_pages);
+    assert_tells(&fault, &["Customers", "Records"]);
+
+    let services = Services::new().value(Nameless).value(Records::in_memory()).value(new_keys());
+    let fault = fault_of(services, |routes| {
+        routes.middleware(<Guard<Nameless>>::by_token());
+        routes.get("/identity", show_identity);
+    });
+    assert_tells(&fault, &["\"Name less\" names no users, since it is not 1 to 32 letters, digits, and underscores"]);
+}
+
+fn laws() {
+    assert!(holds_laws(&SignInWay::Session, &SignInWay::Session, &SignInWay::Token));
+    let names = ["orders:write", "orders:read", "orders:write"];
+    let (some, again) = (Abilities::of(&names), Abilities::of(&["orders:read", "orders:write"]));
+    assert!(holds_laws(&Abilities::all(), &Abilities::all(), &some));
+    assert!(holds_laws(&some, &again, &Abilities::of(&["stock:read"])));
+    assert!(some.holds("orders:read") && !some.holds("orders") && !some.holds("orders:read:all"));
+    assert!(Abilities::all().holds("anything") && !Abilities::of(&[]).holds(""));
+}

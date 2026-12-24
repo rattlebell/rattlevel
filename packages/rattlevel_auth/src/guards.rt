@@ -1,0 +1,159 @@
+#![dialect(Rust)]
+
+//! The middleware that finds out who sends a request.
+
+use std::marker::PhantomData;
+
+use rattlebell__rattlevel_app::{Log, Service};
+use rattlebell__rattlevel_http::{
+    Cookies, Error, Extract, IntoResponse, Middleware, Next, Request, Response, Result, RouteFacts, Status,
+};
+
+use crate::api_tokens::ApiTokens;
+use crate::bearer::bearer_token;
+use crate::clock::now;
+use crate::identity::{ask_for_token, give_identity, put_identity, Identity};
+use crate::records::Records;
+use crate::remember::{Remembering, Turn};
+use crate::session::Session;
+use crate::signed_session::{begin_session, find_session_user, SessionUser};
+use crate::users::{check_users, find_with_stamp, id_among, owner_of, replace_stamp, Users};
+
+/// Finds out which of the users `U` sends each request behind it, for `SignedIn`, `Identity`, and `Authorize`.
+///
+/// ```
+/// routes.group(|pages| {
+///     pages.middleware(Sessions::in_records()).middleware(Csrf::new()).middleware(<Guard<Customers>>::by_session());
+///     pages.get("/orders", show_orders);
+/// });
+/// routes.group(|api| {
+///     api.middleware(<Guard<Customers>>::by_token());
+///     api.get("/api/orders", list_orders);
+/// });
+/// ```
+///
+/// It lets a guest through: whoever needs a user asks for one. A route has one guard, and it needs the services `U` and
+/// `Records`.
+pub struct Guard<U> {
+    ways: Ways,
+    users: PhantomData<fn() -> U>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Ways {
+    Session,
+    Token,
+    Either,
+}
+
+impl<U: Users> Guard<U> {
+    /// By the session, behind `Sessions`. A browser that `Auth::remember` knows gets a new session where it has none.
+    ///
+    /// A session whose user is gone, or has another stamp by now, ends, and the request is that of a guest.
+    pub fn by_session() -> Guard<U> {
+        Guard { ways: Ways::Session, users: PhantomData }
+    }
+
+    /// By the bearer token of a program, see `ApiTokens`. One that is unknown, over, or malformed is a 401 at once and
+    /// never a guest.
+    pub fn by_token() -> Guard<U> {
+        Guard { ways: Ways::Token, users: PhantomData }
+    }
+
+    /// By the bearer token where the request has one, and by that alone, and by the session where it has none.
+    pub fn by_session_or_token() -> Guard<U> {
+        Guard { ways: Ways::Either, users: PhantomData }
+    }
+
+    #[unconfined]
+    async fn answer(&self, mut request: Request, next: Next) -> Result<Response> {
+        let Service(users) = <Service<U>>::extract(&mut request).await?;
+        let Service(records) = <Service<Records>>::extract(&mut request).await?;
+        let token = bearer_token(&request).filter(|_| self.ways != Ways::Session).map(|token| token.to_vec());
+        let takes_tokens = self.ways != Ways::Session;
+        if let Some(token) = token {
+            let found = <ApiTokens<U>>::new(records)?.find_user(&users, &token).await?;
+            let Some((user, abilities)) = found else {
+                let error = Error::new(Status::UNAUTHORIZED, "The token is not good, or not any more.");
+                return Err(ask_for_token(error, "Bearer error=\"invalid_token\""));
+            };
+            put_identity::<U>(&mut request, Identity::by_token(owner_of::<U>(&user)?, abilities), Some(user));
+        } else if self.ways == Ways::Token {
+            put_identity::<U>(&mut request, Identity::guest(takes_tokens), None);
+        } else {
+            let session = Session::extract(&mut request).await?;
+            let found = match find_session_user(&users, &session).await? {
+                Some(found) => Some(found),
+                None => recall(&users, records, &session, &mut request).await?,
+            };
+            let (identity, user) = match found {
+                Some(SessionUser { user, proven_at, .. }) => {
+                    (Identity::by_session(owner_of::<U>(&user)?, proven_at, takes_tokens), Some(user))
+                }
+                None => (Identity::guest(takes_tokens), None),
+            };
+            put_identity::<U>(&mut request, identity, user);
+        }
+        Ok(next.run(request).await)
+    }
+}
+
+/// Signs in the user whom the browser remembers, where nobody else is signed in.
+#[unconfined]
+async fn recall<U: Users>(
+    users: &U,
+    records: Records,
+    session: &Session,
+    request: &mut Request,
+) -> Result<Option<SessionUser<U>>> {
+    if session.owner()?.is_some() {
+        return Ok(None);
+    }
+    let (cookies, now) = (Cookies::extract(request).await?, now()?);
+    let remembering = Remembering::of::<U>(records, session.cookie_policy()?)?;
+    let Some(remembered) = remembering.find(&cookies, now).await? else {
+        return Ok(None);
+    };
+    let Some(id) = id_among::<U>(remembered.owner()) else {
+        return Ok(None);
+    };
+    let stamp = remembered.stamp().clone();
+    let Some(user) = find_with_stamp(users, &id, &stamp).await? else {
+        remembered.remove(now).await?;
+        return Ok(None);
+    };
+    match remembering.take_turn(remembered, now).await? {
+        Turn::Next(cookie) => {
+            begin_session(session, owner_of::<U>(&user)?, stamp.clone(), None)?;
+            session.set_cookie(cookie)?;
+            Ok(Some(SessionUser { user, stamp, proven_at: None }))
+        }
+        Turn::Stolen => {
+            replace_stamp(users, &id, &stamp, None).await?;
+            let log = Log::extract(request).await?;
+            log.with("users", U::NAME).warn("a remember token came back after its change, so its user is signed out");
+            Ok(None)
+        }
+        Turn::Gone => Ok(None),
+    }
+}
+
+impl<U: Users> Middleware for Guard<U> {
+    fn check(&self, facts: &mut RouteFacts<'_>) -> Vec<String> {
+        let mut reasons: Vec<String> =
+            [check_users::<U>(facts), <Service<Records>>::check(facts)].into_iter().filter_map(|it| it.err()).collect();
+        if self.ways != Ways::Token {
+            reasons.extend(Session::check(facts).err());
+        }
+        if facts.is_given::<Identity>() {
+            reasons.push("another `Guard` stands before it, and a request has one identity".to_string());
+        }
+        give_identity::<U>(facts);
+        reasons
+    }
+
+    #[unconfined]
+    async fn handle(&self, request: Request, next: Next) -> Response {
+        self.answer(request, next).await.unwrap_or_else(|error| error.into_response())
+    }
+}
