@@ -89,15 +89,28 @@ impl<U: Users> Guard<U> {
             put_user(&mut request, Some(found), takes_tokens);
             return Ok(next.run(request).await);
         }
-        let recalled = recall(&users, &remembering, &session, &mut request).await?;
-        let is_recalled = recalled.is_some();
+        let (recalled, stay) = recall(&users, &remembering, &session, &mut request).await?.unzip();
         put_user(&mut request, recalled, takes_tokens);
         let response = next.run(request).await;
-        if is_recalled {
-            drop_unless_remembered(&remembering, &session).await?;
+        match stay {
+            Some(Stay::Session) => drop_unless_remembered(&remembering, &session).await?,
+            Some(Stay::Request) if response.status() != Status::SWITCHING_PROTOCOLS => {
+                remembering.take_late_turn(now()?).await?;
+            }
+            Some(Stay::Request) | None => {}
         }
         Ok(response)
     }
+}
+
+/// How long a browser that was recalled is signed in.
+enum Stay {
+    /// As long as its new session.
+    Session,
+    /// For this request alone, since it offers to speak another protocol, and no cookie goes with a 101. A browser that
+    /// got neither the id of a new session nor the next token would lose the session that it has, and come back as a
+    /// thief.
+    Request,
 }
 
 /// The 401 for a token that no user has, whatever is wrong with it.
@@ -124,7 +137,7 @@ async fn recall<U: Users>(
     remembering: &Remembering,
     session: &Session,
     request: &mut Request,
-) -> Result<Option<SessionUser<U>>> {
+) -> Result<Option<(SessionUser<U>, Stay)>> {
     if session.sign_in()?.is_some() || session.came_late()? {
         return Ok(None);
     }
@@ -140,17 +153,18 @@ async fn recall<U: Users>(
         remembered.remove(now).await?;
         return Ok(None);
     };
-    let turn = if request.offers_upgrade() {
-        // No cookie goes with a 101. A browser that never got the next token would come back as a thief.
-        remembered.turn_without_a_change(now)
+    let (turn, stay) = if request.offers_upgrade() {
+        (remembered.judge(now), Stay::Request)
     } else {
-        remembering.take_turn(remembered, now).await?
+        (remembering.take_turn(remembered, now).await?, Stay::Session)
     };
     match turn {
         Turn::Good => {
             let sign_in = SignIn { owner: owner_of(&user)?, stamp, proven_at: None };
-            session.begin_for(sign_in.clone())?;
-            Ok(Some(SessionUser { user, sign_in }))
+            if let Stay::Session = stay {
+                session.begin_for(sign_in.clone())?;
+            }
+            Ok(Some((SessionUser { user, sign_in }, stay)))
         }
         Turn::Stolen => {
             replace_stamp(users, &id, &stamp, None).await?;
