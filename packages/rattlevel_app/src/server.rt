@@ -22,6 +22,7 @@ use rattlebell__rattlevel_http::{AnySocket, Boxed, Dispatcher, Request};
 use crate::log::Log;
 use crate::seats::{Seat, Seats};
 use crate::sockets::AppListener;
+use crate::stopping::{Stopper, Stopping};
 use crate::tasks::Tasks;
 use crate::trace::HTTP;
 use crate::word::Word;
@@ -32,9 +33,10 @@ const ACCEPT_PAUSE_MILLIS: u64 = 100;
 
 /// Answers the requests of all connections by the dispatcher until `stop` is ready.
 ///
-/// It then takes no new connection, and has each connection finish the request that runs or arrives, for at most
-/// `Deadlines::stop`. It cancels the rest, and returns once every request has ended or is dropped. It does the same and
-/// gives the error where the listener breaks. Dropped before it is ready, it cancels every connection.
+/// It then tells the `Stopper`, takes no new connection, and has each connection finish the request that runs or
+/// arrives, for at most `Deadlines::stop`. It cancels the rest, and returns once every request has ended or is dropped.
+/// It does the same and gives the error where the listener breaks. Dropped before it is ready, it cancels every
+/// connection.
 ///
 /// `Limits::body` of the settings does not count, since the body of a request has a limit of its own, which a route can
 /// raise.
@@ -45,10 +47,11 @@ pub(crate) async fn serve_connections<L: AppListener, P: Future>(
     listener: L,
     dispatcher: &Dispatcher,
     log: &Log,
+    stopper: &Stopper,
     stop: P,
 ) -> io::Result<()> {
     let mut site =
-        Site { handle: handle.clone(), settings, dispatcher: dispatcher.clone(), stopping: Word::new() };
+        Site { handle: handle.clone(), settings, dispatcher: dispatcher.clone(), stopping: stopper.stopping() };
     site.settings.limits.body = u64::MAX;
     let mut connections = Tasks::new();
     let log = log.named(HTTP);
@@ -57,7 +60,7 @@ pub(crate) async fn serve_connections<L: AppListener, P: Future>(
         Either::Second(error) => Err(error),
     };
     // In this order a client whose connection is refused knows that every later answer says `Connection: close`.
-    site.stopping.give();
+    stopper.tell();
     drop(listener);
     // The `serve` of each connection holds the deadline, and cancels its request there.
     connections.join().await;
@@ -70,8 +73,7 @@ struct Site {
     handle: Handle,
     settings: Settings,
     dispatcher: Dispatcher,
-    /// Tells every connection that the server stops.
-    stopping: Word,
+    stopping: Stopping,
 }
 
 /// Accepts until the listener breaks, and gives its error.
@@ -106,7 +108,7 @@ async fn accept_all<L: AppListener>(site: &Site, listener: &L, log: &Log, connec
 #[unconfined]
 async fn run_connection<S: Socket>(_seat: Seat, site: Site, socket: S, peer: SocketAddr) {
     let (ended, ending) = oneshot::channel::<()>();
-    let word = StopWord { given: site.stopping.clone(), passed_on: Word::new() };
+    let word = StopWord { stopping: site.stopping.clone(), passed_on: Word::new() };
     // The drop of `ended` tells the end, also where a handler has the socket by then.
     let socket = AnySocket::new(socket).keeping(ended);
     let single = Single { socket: Mutex::new(Some(socket)), word: word.clone() };
@@ -136,21 +138,20 @@ fn answer(
     })
 }
 
-/// The word that the server stops, on its way to the `serve` of one connection.
+/// The word that the application stops, on its way to the `serve` of one connection.
 #[derive(Clone)]
 struct StopWord {
-    /// Given once the server stops.
-    given: Word,
+    stopping: Stopping,
     /// Given once the `serve` of the connection knows it.
     passed_on: Word,
 }
 
 impl StopWord {
-    /// Once the server stops, waits until the `serve` of the connection knows it, which may have had no turn since. It
-    /// writes `Connection: close` only then, and a client without it would send a next request into the end.
+    /// Once the application stops, waits until the `serve` of the connection knows it, which may have had no turn
+    /// since. It writes `Connection: close` only then, and a client without it would send a next request into the end.
     #[unconfined]
     async fn settle(&self) {
-        if self.given.is_given() {
+        if self.stopping.is_told() {
             self.passed_on.wait().await;
         }
     }

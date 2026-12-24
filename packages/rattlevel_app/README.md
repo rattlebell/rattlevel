@@ -117,10 +117,10 @@ none is a fault of the start, and all of them come at once with the faults of th
 A service is a plain struct with a `Clone`, without type parameters, as a value of the state is. It is cloned for each
 use, so it holds what is shared behind an `Arc`.
 
-Seven are there without a word: the `Handle` of the runtime, the `Log`, the `Background`, the `Events`, the `Caller`,
-and in a request its `Context` and its `RequestParts`. Those are the head of the request, with its headers and with what
-the middleware put into its extensions until the service is made, such as who signed in. A command has its `Console` and
-`Stopping` beside them.
+Eight are there without a word: the `Handle` of the runtime, the `Log`, the `Background`, the `Events`, the `Caller`,
+`Stopping`, and in a request its `Context` and its `RequestParts`. Those are the head of the request, with its headers
+and with what the middleware put into its extensions until the service is made, such as who signed in. A command has its
+`Console` beside them.
 
 ## The log
 
@@ -170,6 +170,29 @@ what supervises it can start it again.
   have their own ticks.
 - `serve` is the same for a program with a runtime of its own, until a future of its choice is ready. Await it, or
   `join` it with what goes on beside it: the verified build refuses a program that spawns it.
+
+### What has no end of its own
+
+A connection that a handler took over, work in the `Background` that repeats itself, and a command such as the worker of
+a queue go on until the application stops. They take the service `Stopping`, and end by themselves once it is told:
+
+```rust
+async fn refresh(rates: Rates, handle: Handle, stopping: Stopping) -> Result<()> {
+    while !stopping.is_told() {
+        rates.load().await?;
+        race(stopping.wait(), sleep(&handle, Duration::from_secs(60))).await;
+    }
+    Ok(())
+}
+```
+
+- It is told as soon as the stop begins, before the ticks run a last time and before anything waits for what still runs,
+  and also where the start fails. In a command the first signal tells it, and the end of the command, for the work it
+  left.
+- What does not listen has the end it had before: a connection is cut at `deadlines.stop`, and work in the `Background`
+  holds the stop up until a second signal.
+- `Stopping` only hears. In the test of a function that takes one, a `Stopper` tells it: `stopper.stopping()` is the
+  argument, and `stopper.tell()` the stop.
 
 ## Work after the response
 

@@ -13,11 +13,11 @@ use beasync::net::TcpStream;
 use beasync::sync::oneshot;
 use beasync::time::sleep;
 use beasync::{block_on, join, Handle, Runtime};
-use rattlebell__rattlevel_app::rattlebell__http_async::Listener;
-use rattlebell__rattlevel_app::{sockets, AppListener, Application, RunError, Service, Services, Settings};
-use rattlebell__rattlevel_http::{BodyLimit, Bytes, RequestParts, Result, Router};
+use rattlebell__rattlevel_app::rattlebell__http_async::{Answer, Listener, Socket, Upgraded};
+use rattlebell__rattlevel_app::{sockets, AppListener, Application, RunError, Service, Services, Settings, Stopping};
+use rattlebell__rattlevel_http::{AnySocket, BodyLimit, Bytes, Headers, RequestParts, Result, Router, Routes};
 
-use crate::support::{application, soon, until, until_async, wait_for_ever, Gate, Output, Steps};
+use crate::support::{application, hour, soon, until, until_async, wait_for_ever, Gate, Output, Steps};
 
 sockets!(Listening, Stream);
 
@@ -31,6 +31,8 @@ pub fn run() {
     request_under_way_at_the_stop();
     request_without_a_turn_at_the_stop();
     past_the_deadline();
+    connection_that_hears_of_the_stop();
+    connection_that_does_not();
     accept_that_fails();
     accept_that_breaks();
     fault_of_the_start();
@@ -390,6 +392,69 @@ fn past_the_deadline() {
     assert_eq!(steps.text(), "begin cut stop");
     // Nothing answered the request, so it has no line.
     assert_eq!(output.text(), "");
+}
+
+/// Takes its connection over, and says goodbye there once the application stops.
+async fn take_over(stopping: Service<Stopping>, steps: Service<Steps>) -> Result<Answer<AnySocket>> {
+    Ok(Answer::upgrade("own", Headers::new(), move |upgraded: Upgraded<AnySocket>| async move {
+        steps.0.add("begin");
+        stopping.0.wait().await;
+        upgraded.socket.write(b"goodbye").await.unwrap();
+        upgraded.socket.flush().await.unwrap();
+        upgraded.socket.shutdown().await.unwrap();
+        steps.0.add("end");
+    })?)
+}
+
+/// Takes its connection over for ever.
+async fn never_leave(steps: Service<Steps>) -> Result<Answer<AnySocket>> {
+    Ok(Answer::upgrade("own", Headers::new(), move |upgraded: Upgraded<AnySocket>| async move {
+        let _upgraded = upgraded;
+        wait_for_ever(&steps.0, "cut").await;
+    })?)
+}
+
+/// What a client gets behind the 101 when the application, whose handler takes the connection over, stops.
+fn goodbye_of(steps: &Steps, stop: Duration, handler: fn(&mut Routes)) -> String {
+    let mut settings = Settings::default();
+    settings.deadlines.stop = stop;
+    let application = application(&Output::new(), handler)
+        .services(Services::new().value(steps.clone()))
+        .on_stop(|steps: Steps| async move {
+            steps.add("stop");
+            Ok(())
+        })
+        .server(settings);
+    let (seen, goodbye) = (steps.clone(), Arc::new(Mutex::new(String::new())));
+    let heard = goodbye.clone();
+    serve(application, |visit| async move {
+        let stream = visit.connect().await;
+        let head = "GET / HTTP/1.1\r\nhost: a\r\nconnection: upgrade\r\nupgrade: own\r\n\r\n";
+        stream.write_all(head.as_bytes()).await.unwrap();
+        assert!(visit.read_to(&stream, "\r\n\r\n").await.starts_with("HTTP/1.1 101 "));
+        until(&visit.handle, "the handler", || seen.count() == 1).await;
+        let visit = visit.send_stop();
+        *heard.lock().unwrap() = visit.read_all(&stream).await;
+    })
+    .unwrap();
+    let goodbye = goodbye.lock().unwrap().clone();
+    goodbye
+}
+
+fn connection_that_hears_of_the_stop() {
+    let steps = Steps::new();
+    let goodbye = goodbye_of(&steps, hour(), |routes| {
+        routes.get("/", take_over);
+    });
+    assert_eq!((goodbye.as_str(), steps.text().as_str()), ("goodbye", "begin end stop"));
+}
+
+fn connection_that_does_not() {
+    let steps = Steps::new();
+    let goodbye = goodbye_of(&steps, Duration::from_millis(20), |routes| {
+        routes.get("/", never_leave);
+    });
+    assert_eq!((goodbye.as_str(), steps.text().as_str()), ("", "begin cut stop"));
 }
 
 const EMFILE: i32 = 24;
