@@ -1,0 +1,325 @@
+#![dialect(Rust)]
+
+//! A store in memory, for tests.
+
+use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex};
+
+use rattlebell__datetime::DateTime;
+use rattlebell__rattlevel_app::{Recording, StoreFuture};
+use rattlebell__rattlevel_http::{Error, Result};
+
+use crate::id::{ClaimToken, JobId};
+use crate::job::Job;
+use crate::payload;
+use crate::store::{Claim, ClaimOrder, ClaimedJob, End, FailedJob, NewJob, Pushed, QueueStore};
+use crate::tries::Counts;
+use crate::unique::{JobKey, KeyLife, UniqueKey};
+
+/// Keeps jobs in memory, for a test, which asks it what was dispatched:
+///
+/// ```
+/// let store = MemoryQueue::new();
+/// let queue = Queue::open(QueueSettings::new(store.clone()))?;
+/// register(queue, guest).await?;
+/// assert_eq!(store.dispatched::<SendWelcome>(), [SendWelcome { guest: 7 }]);
+/// ```
+///
+/// It does all that a store does, so a worker can work it off too. Its jobs end with the process. A clone is the same
+/// store.
+#[derive(Clone)]
+pub struct MemoryQueue {
+    shelf: Arc<Mutex<Shelf>>,
+    /// What each push wrote.
+    written: Recording<Vec<NewJob>, Error>,
+}
+
+impl MemoryQueue {
+    /// A store without jobs.
+    pub fn new() -> MemoryQueue {
+        MemoryQueue { shelf: Arc::new(Mutex::new(Shelf::default())), written: Recording::new() }
+    }
+
+    /// Every job of the type that was dispatched so far, in their order, those that are done among them. One that was
+    /// left out for its key is not.
+    #[unconfined]
+    pub fn dispatched<J: Job>(&self) -> Vec<J> {
+        let jobs = self.written.items().into_iter().flatten().filter(|job| job.name == J::NAME);
+        jobs.filter_map(|job| payload::read::<J>(&job.payload).ok()).collect()
+    }
+
+    /// From now on each dispatch gives this error, and nothing of it is kept, for a test of what happens then.
+    #[unconfined]
+    pub fn refuse(&self, error: Error) {
+        self.written.refuse(error);
+    }
+
+    /// Calls `act` with the shelf. It waits for no other call but for as long as one takes.
+    #[unconfined]
+    fn with<R>(&self, act: impl FnOnce(&mut Shelf) -> R) -> Result<R> {
+        let mut shelf = self.shelf.lock().map_err(|_| broken())?;
+        Ok(act(&mut shelf))
+    }
+
+    #[unconfined]
+    fn write(&self, shelf: &mut Shelf, jobs: &[NewJob], now: DateTime) -> Result<Vec<Pushed>> {
+        let mut written = Vec::new();
+        let pushed = jobs.iter().map(|job| shelf.push(job, now, &mut written)).collect();
+        if let Err(error) = self.written.take(&written, broken()) {
+            for job in &written {
+                shelf.withdraw(job);
+            }
+            return Err(error);
+        }
+        Ok(pushed)
+    }
+}
+
+impl Default for MemoryQueue {
+    fn default() -> MemoryQueue {
+        MemoryQueue::new()
+    }
+}
+
+fn broken() -> Error {
+    Error::internal("the queue in memory is broken")
+}
+
+impl QueueStore for MemoryQueue {
+    #[unconfined]
+    fn push<'a>(&'a self, jobs: &'a [NewJob], now: DateTime) -> StoreFuture<'a, Vec<Pushed>> {
+        Box::pin(async move { self.with(|shelf| self.write(shelf, jobs, now))? })
+    }
+
+    #[unconfined]
+    fn claim<'a>(&'a self, order: &'a ClaimOrder, now: DateTime) -> StoreFuture<'a, Vec<ClaimedJob>> {
+        Box::pin(async move { self.with(|shelf| shelf.claim(order, now)) })
+    }
+
+    #[unconfined]
+    fn extend<'a>(&'a self, claim: Claim, lease_end: DateTime) -> StoreFuture<'a, bool> {
+        Box::pin(async move { self.with(|shelf| shelf.extend(claim, lease_end)) })
+    }
+
+    #[unconfined]
+    fn finish<'a>(&'a self, claim: Claim, end: &'a End, now: DateTime) -> StoreFuture<'a, bool> {
+        Box::pin(async move { self.with(|shelf| shelf.finish(claim, end, now)) })
+    }
+
+    #[unconfined]
+    fn failed<'a>(&'a self, before: Option<JobId>, limit: u32) -> StoreFuture<'a, Vec<FailedJob>> {
+        Box::pin(async move { self.with(|shelf| shelf.failed(before, limit)) })
+    }
+
+    #[unconfined]
+    fn retry<'a>(&'a self, ids: &'a [JobId], now: DateTime) -> StoreFuture<'a, u64> {
+        Box::pin(async move { self.with(|shelf| shelf.retry(ids, now)) })
+    }
+
+    #[unconfined]
+    fn forget<'a>(&'a self, ids: &'a [JobId]) -> StoreFuture<'a, u64> {
+        Box::pin(async move { self.with(|shelf| shelf.forget(ids)) })
+    }
+}
+
+/// The jobs with their keys, and what a store does with them, over values alone.
+#[derive(Default)]
+struct Shelf {
+    rows: BTreeMap<JobId, Row>,
+    keys: BTreeMap<JobKey, Held>,
+}
+
+struct Row {
+    name: String,
+    queue: String,
+    payload: String,
+    dispatched_at: DateTime,
+    unique: Option<UniqueKey>,
+    counts: Counts,
+    place: Place,
+}
+
+enum Place {
+    /// It is due at the time, which is the end of the lease while a worker holds it.
+    Due { at: DateTime, claimed_by: Option<ClaimToken> },
+    Failed { at: DateTime, error: String },
+}
+
+/// Who holds a key.
+struct Held {
+    by: JobId,
+    life: KeyLife,
+}
+
+impl Shelf {
+    /// Adds the job, to `written` too, where it is new.
+    fn push(&mut self, job: &NewJob, now: DateTime, written: &mut Vec<NewJob>) -> Pushed {
+        if self.rows.contains_key(&job.id) {
+            return Pushed::Written;
+        }
+        if let Some(unique) = job.unique {
+            match self.holder(unique.key, now) {
+                // It is done already, and its key outlasts it.
+                Some(holder) if holder == job.id => return Pushed::Written,
+                Some(_) => return Pushed::KeyHeld,
+                None => self.keys.insert(unique.key, Held { by: job.id, life: unique.life }),
+            };
+        }
+        let NewJob { id, name, queue, payload, due_at, dispatched_at, unique } = job.clone();
+        let place = Place::Due { at: due_at, claimed_by: None };
+        self.rows.insert(id, Row { name, queue, payload, dispatched_at, unique, counts: Counts::default(), place });
+        written.push(job.clone());
+        Pushed::Written
+    }
+
+    /// Takes a job back that was just written.
+    fn withdraw(&mut self, job: &NewJob) {
+        self.rows.remove(&job.id);
+        if let Some(unique) = job.unique {
+            self.keys.remove(&unique.key);
+        }
+    }
+
+    fn holder(&self, key: JobKey, now: DateTime) -> Option<JobId> {
+        self.keys.get(&key).filter(|held| !held.life.is_over(now)).map(|held| held.by)
+    }
+
+    fn claim(&mut self, order: &ClaimOrder, now: DateTime) -> Vec<ClaimedJob> {
+        let of_queue = self.rows.iter().filter(|(_, row)| row.queue == order.queue);
+        let mut due: Vec<(DateTime, JobId)> = of_queue
+            .filter_map(|(id, row)| match &row.place {
+                Place::Due { at, .. } if *at <= now => Some((*at, *id)),
+                _ => None,
+            })
+            .collect();
+        due.sort();
+        due.truncate(to_len(order.limit));
+        let mut claimed = Vec::new();
+        for (_, id) in due {
+            if let Some(row) = self.rows.get_mut(&id) {
+                claimed.push(row.give_to(id, order));
+            }
+        }
+        claimed
+    }
+
+    fn row_of(&mut self, claim: Claim) -> Option<&mut Row> {
+        let is_held = |row: &Row| match &row.place {
+            Place::Due { claimed_by, .. } => *claimed_by == Some(claim.token),
+            Place::Failed { .. } => false,
+        };
+        self.rows.get_mut(&claim.id).filter(|row| is_held(row))
+    }
+
+    fn extend(&mut self, claim: Claim, lease_end: DateTime) -> bool {
+        let Some(row) = self.row_of(claim) else {
+            return false;
+        };
+        row.place = Place::Due { at: lease_end, claimed_by: Some(claim.token) };
+        true
+    }
+
+    fn finish(&mut self, claim: Claim, end: &End, now: DateTime) -> bool {
+        let Some(row) = self.row_of(claim) else {
+            return false;
+        };
+        let unique = row.unique;
+        match end {
+            End::Later { due_at, counts, .. } => {
+                row.counts = *counts;
+                row.place = Place::Due { at: *due_at, claimed_by: None };
+                return true;
+            }
+            End::Failed { counts, error } => {
+                row.counts = *counts;
+                row.place = Place::Failed { at: now, error: error.clone() };
+            }
+            End::Done => {
+                self.rows.remove(&claim.id);
+            }
+        }
+        if let Some(UniqueKey { key, life: KeyLife::UntilOver }) = unique {
+            if self.holder(key, now) == Some(claim.id) {
+                self.keys.remove(&key);
+            }
+        }
+        true
+    }
+
+    fn failed(&self, before: Option<JobId>, limit: u32) -> Vec<FailedJob> {
+        let older = self.rows.iter().rev().filter(|(id, _)| before.is_none_or(|before| **id < before));
+        older.filter_map(|(id, row)| row.failure(*id)).take(to_len(limit)).collect()
+    }
+
+    fn retry(&mut self, ids: &[JobId], now: DateTime) -> u64 {
+        let mut count = 0u64;
+        for id in ids {
+            let Some(row) = self.rows.get(id).filter(|row| row.has_failed()) else {
+                continue;
+            };
+            if let Some(UniqueKey { key, life: KeyLife::UntilOver }) = row.unique {
+                if self.holder(key, now).is_some() {
+                    continue;
+                }
+                self.keys.insert(key, Held { by: *id, life: KeyLife::UntilOver });
+            }
+            if let Some(row) = self.rows.get_mut(id) {
+                row.counts = Counts::default();
+                row.dispatched_at = now;
+                row.place = Place::Due { at: now, claimed_by: None };
+                count = count.saturating_add(1);
+            }
+        }
+        count
+    }
+
+    fn forget(&mut self, ids: &[JobId]) -> u64 {
+        let mut count = 0u64;
+        for id in ids {
+            if self.rows.get(id).is_some_and(Row::has_failed) {
+                self.rows.remove(id);
+                count = count.saturating_add(1);
+            }
+        }
+        count
+    }
+}
+
+impl Row {
+    fn has_failed(&self) -> bool {
+        matches!(&self.place, Place::Failed { .. })
+    }
+
+    /// Has the worker of the order hold it.
+    fn give_to(&mut self, id: JobId, order: &ClaimOrder) -> ClaimedJob {
+        self.counts.attempts = self.counts.attempts.saturating_add(1);
+        self.place = Place::Due { at: order.lease_end, claimed_by: Some(order.token) };
+        ClaimedJob {
+            claim: Claim { id, token: order.token },
+            name: self.name.clone(),
+            queue: self.queue.clone(),
+            payload: (self.payload.len() <= to_len(order.max_payload)).then(|| self.payload.clone()),
+            counts: self.counts,
+            dispatched_at: self.dispatched_at,
+        }
+    }
+
+    fn failure(&self, id: JobId) -> Option<FailedJob> {
+        match &self.place {
+            Place::Due { .. } => None,
+            Place::Failed { at, error } => Some(FailedJob {
+                id,
+                name: self.name.clone(),
+                queue: self.queue.clone(),
+                counts: self.counts,
+                error: error.clone(),
+                dispatched_at: self.dispatched_at,
+                failed_at: *at,
+            }),
+        }
+    }
+}
+
+fn to_len(limit: u32) -> usize {
+    usize::try_from(limit).unwrap_or(usize::MAX)
+}
