@@ -1,0 +1,309 @@
+//! What the tests of `rattlevel_broadcast` share: an application of the protocol, its channels and the proofs for them,
+//! and a server at work with the pages that visit it.
+
+use std::future::Future;
+use std::net::{Ipv4Addr, SocketAddr};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use beasync::net::TcpStream;
+use beasync::sync::oneshot;
+use beasync::{block_on, join, Handle, Runtime};
+use rattlebell__hex as hex;
+use rattlebell__hmac::Hmac;
+use rattlebell__rattlevel_app::{sockets, AppListener, Secret, Services, Settings as ServerSettings};
+use rattlebell__rattlevel_broadcast::rattlebell__websocket_async::{
+    connect_over, ConnectError, Connection, Ending, Message as Content, Receiver, Request, Settings,
+};
+use rattlebell__rattlevel_broadcast::{
+    serve_sockets, BroadcastApp, Broadcaster, Channel, Channels, ClientFault, Member, Message, Payload, ProtocolClient,
+    ServerFrame, SocketId, SocketServer, Sockets,
+};
+use rattlebell__rattlevel_http::{Boxed, PageOrigins, Result};
+use rattlebell__serialize::{json, Serialize};
+use rattlebell__sha2::Sha256;
+
+use crate::support::{application, soon, Output};
+
+sockets!(Listening, Stream);
+
+/// The key and the secret of the examples in the documentation of Pusher.
+pub const KEY: &str = "278d425bdf160c739803";
+pub const SECRET: &str = "7ad3773142a6692b25b8";
+
+pub fn app() -> BroadcastApp {
+    BroadcastApp::new("3", KEY, Secret::new(SECRET.to_string())).unwrap()
+}
+
+pub fn pages() -> PageOrigins {
+    PageOrigins::new(&["https://app.example.com"]).unwrap()
+}
+
+pub fn public(name: &str) -> Channel {
+    Channel::public(name).unwrap()
+}
+
+pub fn private(name: &str) -> Channel {
+    Channel::private(name).unwrap()
+}
+
+pub fn presence(name: &str) -> Channel {
+    Channel::presence(name).unwrap()
+}
+
+/// Private orders, and rooms and chats whose pages may talk to each other. The server asks no function, since a page
+/// brings the proof of the endpoint.
+pub fn channels() -> Channels {
+    let channels = Channels::new(|list| {
+        list.private("orders.{order}", || async { Ok(true) });
+        list.private("chats.{chat}", || async { Ok(true) }).allow_client_events();
+        list.presence("rooms.{room}", || async { Ok(Some(Member::new(1))) }).allow_client_events();
+    });
+    channels.unwrap()
+}
+
+pub fn server() -> SocketServer {
+    SocketServer::new(&app(), &channels(), &pages())
+}
+
+/// A message with one field, for these channels.
+pub fn message(event: &str, channels: &[Channel], total: u64) -> Message {
+    Message::new(event, channels.to_vec(), Payload::new().with("total", &total)).unwrap()
+}
+
+/// The answer of the endpoint for the connection and the channel, signed here by the documentation of the protocol.
+pub fn proof(socket: SocketId, channel: &Channel, channel_data: Option<&str>) -> String {
+    let signed = match channel_data {
+        Some(data) => format!("{}:{}:{}", socket, channel, data),
+        None => format!("{}:{}", socket, channel),
+    };
+    let signature = hex::encode(&Hmac::<Sha256>::mac(SECRET.as_bytes(), signed.as_bytes()));
+    let auth = format!("{}:{}", KEY, signature);
+    let proof = Proof { auth, channel_data: channel_data.map(str::to_string) };
+    json::to_string(&proof).unwrap()
+}
+
+/// The fields of that answer. A `null` counts as none.
+#[derive(Serialize)]
+struct Proof {
+    auth: String,
+    channel_data: Option<String>,
+}
+
+/// The data by which a page enters a presence channel as this user.
+pub fn user(id: u32) -> String {
+    format!(r#"{{"user_id":"{}","user_info":{{"name":"user {}"}}}}"#, id, id)
+}
+
+/// The member that `user` stands for.
+pub fn member(id: u32) -> Member {
+    Member::new(id).with("name", &format!("user {}", id))
+}
+
+/// What a test has while a server is at work. The server stops once this is dropped.
+pub struct Visit {
+    pub handle: Handle,
+    address: SocketAddr,
+    slot: Arc<Mutex<Option<Broadcaster>>>,
+    stop: Option<oneshot::Sender<()>>,
+}
+
+impl Visit {
+    /// Tells the server to stop, which goes on while its connections end.
+    pub fn stop(&mut self) {
+        self.stop = None;
+    }
+
+    pub async fn connect(&self) -> TcpStream {
+        soon(&self.handle, "the connection", TcpStream::connect(&self.handle, self.address)).await.unwrap()
+    }
+
+    /// A page whose connection stands.
+    pub async fn open(&self) -> Page {
+        let connecting = ProtocolClient::connect(&self.handle, Stream(self.connect().await), KEY);
+        let client = soon(&self.handle, "the handshake", connecting).await.unwrap();
+        let mut page = Page { handle: self.handle.clone(), client, socket: "0.0".parse().unwrap() };
+        match page.next().await {
+            ServerFrame::Established(socket) => page.socket = socket,
+            other => panic!("the connection begins with {:?}", other),
+        }
+        page
+    }
+
+    /// A WebSocket at this target, whose client says what it likes.
+    pub async fn dial(&self, target: &str) -> Connection {
+        self.dial_as(target, None).await.unwrap()
+    }
+
+    /// The same for a page of this origin, as far as it gets.
+    pub async fn dial_as(&self, target: &str, origin: Option<&str>) -> std::result::Result<Connection, ConnectError> {
+        let mut request = Request::new(&format!("ws://localhost{}", target)).unwrap();
+        if let Some(origin) = origin {
+            request = request.with_header("origin", origin).unwrap();
+        }
+        let (stream, most) = (Stream(self.connect().await), Duration::from_secs(10));
+        connect_over(&self.handle, stream, &request, Settings::default(), most).await
+    }
+
+    /// The broadcaster of the application, which is there once a page has connected.
+    pub fn broadcaster(&self) -> Broadcaster {
+        self.slot.lock().unwrap().clone().unwrap()
+    }
+
+    pub async fn send(&self, message: &Message) {
+        self.broadcaster().deliver(message).await.unwrap();
+    }
+}
+
+/// The path of a client that speaks the protocol.
+pub fn target() -> String {
+    format!("/app/{}?protocol=7&client=js&version=8.6.0&flash=false", KEY)
+}
+
+/// An open page of a test.
+pub struct Page {
+    handle: Handle,
+    pub client: ProtocolClient,
+    pub socket: SocketId,
+}
+
+impl Page {
+    pub async fn next(&mut self) -> ServerFrame {
+        soon(&self.handle, "the next frame", self.client.next()).await.unwrap()
+    }
+
+    /// The names and the totals of the next events, each `<channel> <event> <total>`.
+    pub async fn events(&mut self, count: usize) -> Vec<String> {
+        let mut events = Vec::new();
+        for _ in 0..count {
+            match self.next().await {
+                ServerFrame::Event(event) => {
+                    events.push(format!("{} {} {}", event.channel, event.event, event.data.get("total").unwrap()));
+                }
+                other => panic!("no event but {:?}", other),
+            }
+        }
+        events
+    }
+
+    /// Holds that nothing waits for the page: what comes next is the answer to its own question.
+    pub async fn hears_nothing(&mut self) {
+        self.client.ping().await;
+        assert_eq!(self.next().await, ServerFrame::Pong);
+    }
+
+    /// Why the connection is over, which it has to be next.
+    pub async fn end(&mut self) -> Ending {
+        match soon(&self.handle, "the end of the connection", self.client.next()).await {
+            Err(ClientFault::Ended(ending)) => ending,
+            other => panic!("no end but {:?}", other),
+        }
+    }
+
+    /// Asks for the channel with the proof that belongs to it.
+    pub async fn ask(&mut self, channel: &Channel, channel_data: Option<&str>) {
+        let proof = proof(self.socket, channel, channel_data);
+        self.client.subscribe(channel, Some(&proof)).await.unwrap();
+    }
+
+    /// Subscribes to the channel, and gives the members that the page is told.
+    pub async fn hear(&mut self, channel: &Channel, channel_data: Option<&str>) -> Vec<Member> {
+        self.ask(channel, channel_data).await;
+        match self.next().await {
+            ServerFrame::Subscribed { channel: heard, members } if heard == *channel => members,
+            other => panic!("no subscription but {:?}", other),
+        }
+    }
+}
+
+/// The code and the text by which the server ended a connection.
+pub fn close_of(ending: &Ending) -> (u16, String) {
+    match ending {
+        Ending::ByPeer(Some(reason)) => (reason.code.value(), reason.text.clone()),
+        other => panic!("the server did not close it: {:?}", other),
+    }
+}
+
+/// What a page hears of an event that the server does not hand on.
+pub fn refused_event(code: Option<u16>, reason: &str) -> ServerFrame {
+    ServerFrame::Error { code, message: reason.to_string() }
+}
+
+/// Why the WebSocket is over, which it has to be next.
+pub async fn end_of(handle: &Handle, receiver: &mut Receiver) -> Ending {
+    match soon(handle, "the end of the connection", receiver.receive()).await {
+        Err(ending) => ending,
+        Ok(content) => panic!("no end but {:?}", content),
+    }
+}
+
+/// The next text of a WebSocket.
+pub async fn next_text(handle: &Handle, receiver: &mut Receiver) -> String {
+    match soon(handle, "the next text", receiver.receive()).await {
+        Ok(Content::Text(text)) => text,
+        other => panic!("no text but {:?}", other),
+    }
+}
+
+/// Runs the server for the visit, and gives its log.
+pub fn serve<F: Future<Output = ()>, V: FnOnce(Visit) -> F>(server: SocketServer, visit: V) -> Output {
+    serve_with(ServerSettings::default(), server, visit)
+}
+
+/// The same with these settings of the application.
+pub fn serve_with<F: Future<Output = ()>, V: FnOnce(Visit) -> F>(
+    settings: ServerSettings,
+    server: SocketServer,
+    visit: V,
+) -> Output {
+    let output = Output::new();
+    let runtime = Runtime::new().unwrap();
+    let (visiting, serving) = start(runtime.handle(), settings, server, &output);
+    let visiting = visit(visiting);
+    block_on(join(serving, visiting));
+    output
+}
+
+/// Runs two servers, as two processes of one application would.
+pub fn serve_two<F: Future<Output = ()>, V: FnOnce(Visit, Visit) -> F>(
+    first: SocketServer,
+    second: SocketServer,
+    visit: V,
+) {
+    let output = Output::new();
+    let runtime = Runtime::new().unwrap();
+    let (first, serving_first) = start(runtime.handle(), ServerSettings::default(), first, &output);
+    let (second, serving_second) = start(runtime.handle(), ServerSettings::default(), second, &output);
+    let visiting = visit(first, second);
+    block_on(join(join(serving_first, serving_second), visiting));
+}
+
+async fn open_broadcaster(sockets: Sockets) -> Result<Broadcaster> {
+    Ok(Broadcaster::new(sockets))
+}
+
+/// An application with the server on a port of its own, and what a test needs to visit it.
+fn start(
+    handle: &Handle,
+    settings: ServerSettings,
+    server: SocketServer,
+    output: &Output,
+) -> (Visit, Boxed<()>) {
+    let slot = Arc::new(Mutex::new(None));
+    let filled = slot.clone();
+    let application = application(output, serve_sockets)
+        .server(settings)
+        .services(Services::new().single(server).single(open_broadcaster))
+        .on_start(move |broadcaster: Broadcaster| {
+            *filled.lock().unwrap() = Some(broadcaster);
+            async { Ok(()) }
+        });
+    let listener = Listening::bind(handle, SocketAddr::from((Ipv4Addr::LOCALHOST, 0))).unwrap();
+    let address = listener.0.local_addr().unwrap();
+    let (stop, stopped) = oneshot::channel::<()>();
+    let served = handle.clone();
+    let serving = Box::pin(async move {
+        soon(&served, "the stop", application.serve(&served, listener, stopped)).await.unwrap();
+    });
+    (Visit { handle: handle.clone(), address, slot, stop: Some(stop) }, serving)
+}

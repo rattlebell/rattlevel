@@ -1,0 +1,136 @@
+#![dialect(Rust)]
+
+//! Who is connected, and who hears what, as values: every decision about it, without a socket.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use rattlebell__rattlevel_http::Network;
+
+use crate::channel::Channel;
+use crate::member::Member;
+use crate::protocol::{Farewell, SubscriptionRefusal};
+use crate::server::limits::SocketLimits;
+use crate::socket_id::SocketId;
+
+/// The connections of a server with their channels, within its limits.
+pub(super) struct Roster {
+    limits: SocketLimits,
+    visitors: BTreeMap<SocketId, Visitor>,
+    /// How many connections each client has.
+    clients: BTreeMap<Network, usize>,
+    /// Who hears each channel, with who they are in a presence channel. None is empty.
+    audiences: BTreeMap<Channel, BTreeMap<SocketId, Option<Member>>>,
+}
+
+struct Visitor {
+    client: Network,
+    channels: BTreeSet<Channel>,
+}
+
+/// What becomes of a connection that asks for a channel.
+pub(super) enum Joining {
+    /// It hears the channel from now on.
+    Joined {
+        /// Everybody in a presence channel, the new one among them, each user once.
+        members: Vec<Member>,
+        /// Whether the user has no other connection there.
+        is_new: bool,
+    },
+    /// It has heard the channel before.
+    AlreadyThere,
+    Refused(SubscriptionRefusal),
+}
+
+/// A channel that a connection has left.
+pub(super) struct Left {
+    pub(super) channel: Channel,
+    /// The user in a presence channel whose last connection there it was.
+    pub(super) gone: Option<String>,
+    /// Whether nobody hears the channel any more.
+    pub(super) is_empty: bool,
+}
+
+impl Roster {
+    pub(super) fn new(limits: SocketLimits) -> Roster {
+        Roster { limits, visitors: BTreeMap::new(), clients: BTreeMap::new(), audiences: BTreeMap::new() }
+    }
+
+    /// Takes the connection in, or says how to send it away.
+    pub(super) fn enter(&mut self, socket: SocketId, client: Network) -> Result<(), Farewell> {
+        let of_client = self.clients.get(&client).copied().unwrap_or(0);
+        if self.visitors.len() >= self.limits.connections
+            || of_client >= self.limits.connections_by_client
+            || self.visitors.contains_key(&socket)
+        {
+            return Err(Farewell::OverCapacity);
+        }
+        self.clients.insert(client, of_client.saturating_add(1));
+        self.visitors.insert(socket, Visitor { client, channels: BTreeSet::new() });
+        Ok(())
+    }
+
+    /// Lets the connection hear the channel, as the member for a presence channel.
+    pub(super) fn join(&mut self, socket: SocketId, channel: &Channel, member: Option<Member>) -> Joining {
+        let Some(visitor) = self.visitors.get_mut(&socket) else {
+            return Joining::Refused(SubscriptionRefusal::Unauthorized);
+        };
+        if visitor.channels.contains(channel) {
+            return Joining::AlreadyThere;
+        }
+        if visitor.channels.len() >= self.limits.channels {
+            return Joining::Refused(SubscriptionRefusal::TooManyChannels);
+        }
+        let audience = self.audiences.get(channel);
+        let mut members = audience.map(members_of).unwrap_or_default();
+        let is_new = member.as_ref().is_some_and(|member| !members.iter().any(|other| other.id() == member.id()));
+        if is_new && members.len() >= self.limits.members {
+            return Joining::Refused(SubscriptionRefusal::Full);
+        }
+        if let Some(member) = member.as_ref().filter(|_| is_new) {
+            members.push(member.clone());
+        }
+        visitor.channels.insert(channel.clone());
+        self.audiences.entry(channel.clone()).or_default().insert(socket, member);
+        Joining::Joined { members, is_new }
+    }
+
+    /// Who the connection is on the channel, or `None` where it does not hear it.
+    pub(super) fn find(&self, socket: SocketId, channel: &Channel) -> Option<Option<&Member>> {
+        self.audiences.get(channel)?.get(&socket).map(Option::as_ref)
+    }
+
+    /// Takes the connection out of the channel, or gives `None` where it does not hear it.
+    pub(super) fn leave(&mut self, socket: SocketId, channel: &Channel) -> Option<Left> {
+        self.visitors.get_mut(&socket)?.channels.remove(channel);
+        let audience = self.audiences.get_mut(channel)?;
+        let member = audience.remove(&socket)?;
+        let gone = member.filter(|member| !members_of(audience).iter().any(|other| other.id() == member.id()));
+        let is_empty = audience.is_empty();
+        if is_empty {
+            self.audiences.remove(channel);
+        }
+        Some(Left { channel: channel.clone(), gone: gone.map(|member| member.id().to_string()), is_empty })
+    }
+
+    /// Takes the connection out of every channel and forgets it.
+    pub(super) fn go(&mut self, socket: SocketId) -> Vec<Left> {
+        let channels = self.visitors.get(&socket).map(|visitor| visitor.channels.clone()).unwrap_or_default();
+        let left = channels.iter().filter_map(|channel| self.leave(socket, channel)).collect();
+        if let Some(Visitor { client, .. }) = self.visitors.remove(&socket) {
+            match self.clients.get(&client).copied().unwrap_or(0) {
+                0 | 1 => self.clients.remove(&client),
+                count => self.clients.insert(client, count - 1),
+            };
+        }
+        left
+    }
+}
+
+/// Everybody in a presence channel, each user once, also one with several connections.
+fn members_of(audience: &BTreeMap<SocketId, Option<Member>>) -> Vec<Member> {
+    let mut members: BTreeMap<&str, &Member> = BTreeMap::new();
+    for member in audience.values().flatten() {
+        members.entry(member.id()).or_insert(member);
+    }
+    members.into_values().cloned().collect()
+}

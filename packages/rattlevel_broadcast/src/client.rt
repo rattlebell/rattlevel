@@ -1,0 +1,127 @@
+#![dialect(Rust)]
+
+//! A client of the protocol for the tests of an application.
+
+use std::lang::rust::native::{Eq, Hash, Ord, PartialEq, PartialOrd};
+use std::time::Duration;
+
+use beasync::Handle;
+use rattlebell__http_async::Socket;
+use rattlebell__rattlevel_http::{impl_display, impl_fault};
+use rattlebell__serialize::{json, Patch};
+use rattlebell__websocket_async::{connect_over, Ending, Message, Receiver, Request, Sender, Settings};
+
+use crate::channel::Channel;
+use crate::payload::Payload;
+use crate::protocol::{ChannelEvent, ClientFrame, ServerFrame, Subscription, VERSION};
+use crate::subscriptions::Signed;
+
+/// How long the handshake may take.
+const HANDSHAKE_SECS: u64 = 10;
+
+/// A client of the protocol for the tests of an application, over a socket that the test has connected. What the pages
+/// use is `pusher-js` or `laravel-echo`.
+///
+/// ```
+/// let mut page = ProtocolClient::connect(&handle, Stream(stream), config.broadcast.key()).await?;
+/// let ServerFrame::Established(socket) = page.next().await? else { … };
+/// // The session of the test asks for the proof as the page does.
+/// let proof = ask_endpoint(&session, socket, "private-orders.7").await?;
+/// page.subscribe(&Channel::private("orders.7")?, Some(&proof)).await?;
+/// ```
+///
+/// What it sends is lost where the connection is over, and `next` says why it is. Dropped, it leaves.
+pub struct ProtocolClient {
+    sender: Sender,
+    receiver: Receiver,
+}
+
+/// Why a `ProtocolClient` goes no further.
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum ClientFault {
+    /// There is no connection, since the handshake failed.
+    NoConnection {
+        /// What went wrong, such as the status of the answer.
+        detail: String,
+    },
+    /// The connection is over, with the code of the server where it closed it.
+    Ended(Ending),
+    /// The server sent what is no frame of the protocol.
+    NoFrame,
+    /// The proof is not what the endpoint of `sign_subscriptions` answers.
+    NoProof,
+}
+
+impl_display!(ClientFault {
+    NoConnection { detail } => "there is no connection: {}", detail;
+    Ended(ending) => "the connection is over: {}", ending;
+    NoFrame => "the server sent what is no frame of the protocol";
+    NoProof => "the proof is no answer of the endpoint";
+});
+
+impl_fault!(ClientFault);
+
+impl ProtocolClient {
+    /// Connects over the socket to the application with this key. The first frame that `next` gives is then
+    /// `ServerFrame::Established`.
+    #[unconfined]
+    pub async fn connect<S: Socket>(handle: &Handle, socket: S, key: &str) -> Result<ProtocolClient, ClientFault> {
+        let url = format!("ws://localhost/app/{}?protocol={}&client=rattlevel", key, VERSION);
+        let request = Request::new(&url).map_err(|error| ClientFault::NoConnection { detail: error.to_string() })?;
+        let most = Duration::from_secs(HANDSHAKE_SECS);
+        let connection = connect_over(handle, socket, &request, Settings::default(), most).await;
+        let connection = connection.map_err(|error| ClientFault::NoConnection { detail: error.to_string() })?;
+        let (sender, receiver) = connection.split();
+        Ok(ProtocolClient { sender, receiver })
+    }
+
+    /// Waits for what the server sends next, or says why nothing comes any more.
+    #[unconfined]
+    pub async fn next(&mut self) -> Result<ServerFrame, ClientFault> {
+        match self.receiver.receive().await {
+            Ok(Message::Text(text)) => ServerFrame::parse(&text).ok_or(ClientFault::NoFrame),
+            Ok(Message::Binary(_)) => Err(ClientFault::NoFrame),
+            Err(ending) => Err(ClientFault::Ended(ending)),
+        }
+    }
+
+    /// Asks to hear the channel. A private or a presence channel needs as its proof what the endpoint answered.
+    #[unconfined]
+    pub async fn subscribe(&self, channel: &Channel, proof: Option<&str>) -> Result<(), ClientFault> {
+        let signed = proof.map(json::from_str::<Signed>).transpose().map_err(|_| ClientFault::NoProof)?;
+        let (auth, channel_data) = match signed {
+            Some(Signed { auth, channel_data: Patch::Value(data) }) => (Some(auth), Some(data)),
+            Some(Signed { auth, .. }) => (Some(auth), None),
+            None => (None, None),
+        };
+        self.send(ClientFrame::Subscribe(Subscription { channel: channel.clone(), auth, channel_data })).await;
+        Ok(())
+    }
+
+    /// Asks to hear the channel no more.
+    #[unconfined]
+    pub async fn unsubscribe(&self, channel: &Channel) {
+        self.send(ClientFrame::Unsubscribe(channel.clone())).await;
+    }
+
+    /// Sends an event to the others on the channel, whose name starts with `client-`.
+    #[unconfined]
+    pub async fn send_event(&self, channel: &Channel, name: &str, payload: &Payload) -> Result<(), ClientFault> {
+        let data = payload.to_value().ok_or(ClientFault::NoFrame)?;
+        let event = ChannelEvent { event: name.to_string(), channel: channel.clone(), data, user_id: None };
+        self.send(ClientFrame::Event(event)).await;
+        Ok(())
+    }
+
+    /// Asks whether the server is there, which answers by a `ServerFrame::Pong`.
+    #[unconfined]
+    pub async fn ping(&self) {
+        self.send(ClientFrame::Ping).await;
+    }
+
+    #[unconfined]
+    async fn send(&self, frame: ClientFrame) {
+        // Why the connection is over is told by `next`.
+        let _ = self.sender.send(frame.to_text()).await;
+    }
+}

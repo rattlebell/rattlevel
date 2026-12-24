@@ -1,0 +1,116 @@
+#![dialect(Rust)]
+
+//! The endpoint where a page asks whether it may hear a channel, and gets the proof for the server that it may.
+
+use rattlebell__rattlevel_auth::Csrf;
+use rattlebell__rattlevel_http::{
+    Error, Extract, Form, IntoResponse, Json, Middleware, Next, PageOrigins, Request, Response, Result, RouteFacts,
+    Routes,
+};
+use rattlebell__serialize::{Deserialize, Patch, Serialize};
+
+use crate::app::BroadcastApp;
+use crate::channel::Channel;
+use crate::channels::Channels;
+use crate::member::Member;
+use crate::socket_id::SocketId;
+
+/// Where `laravel-echo` asks, unless a page says otherwise.
+const PATH: &str = "/broadcasting/auth";
+
+/// The most that is told of a member, 1 KiB, since each page on the channel gets it of every other.
+const MEMBER_MAX_BYTES: usize = 1024;
+
+/// Adds `POST /broadcasting/auth`, where a page asks for a private or a presence channel. The function of the channel
+/// decides, and the answer is a signature that lets this connection hear this channel and is good for nothing else.
+///
+/// ```
+/// routes.group(|pages| {
+///     pages.middleware(Sessions::in_records());
+///     sign_subscriptions(pages, &config.broadcast, &channels, &config.pages);
+/// });
+/// ```
+///
+/// It stands behind `Sessions`, which is a fault of the start where it is missing, and brings its own `Csrf`, which
+/// trusts the own site and `pages`. A channel that is not in the list, or whose function says no, is a 403.
+///
+/// A signature has no end: whoever has one hears the channel until its connection ends.
+#[unconfined]
+pub fn sign_subscriptions(routes: &mut Routes, app: &BroadcastApp, channels: &Channels, pages: &PageOrigins) {
+    let signing = Signing { app: app.clone(), channels: channels.clone() };
+    routes.post(PATH, answer).middleware(Csrf::new().trust(pages)).middleware(signing);
+}
+
+/// What a page asks for.
+#[derive(Deserialize)]
+struct Wanted {
+    socket_id: SocketId,
+    channel_name: Channel,
+}
+
+/// The answer in the form of the protocol, which a page hands to the server as its proof.
+#[derive(Clone, Serialize, Deserialize)]
+pub(crate) struct Signed {
+    pub(crate) auth: String,
+    /// Who enters a presence channel, as the text that the signature covers.
+    pub(crate) channel_data: Patch<String>,
+}
+
+/// Judges the wish and leaves the answer for the handler. It is a middleware, since only one of those is asked at the
+/// start with what it holds, and so tells of a function in the list that can never get its arguments.
+struct Signing {
+    app: BroadcastApp,
+    channels: Channels,
+}
+
+impl Signing {
+    #[unconfined]
+    async fn sign(&self, request: &mut Request) -> Result<Signed> {
+        let Form(Wanted { socket_id, channel_name }) = Form::<Wanted>::extract(request).await?;
+        let member = self.channels.admit(&channel_name, request).await?;
+        let channel_data = member.as_ref().map(describe).transpose()?;
+        let auth = self.app.sign_subscription(socket_id, &channel_name, channel_data.as_deref());
+        Ok(Signed { auth, channel_data: channel_data.map_or(Patch::Missing, Patch::Value) })
+    }
+}
+
+/// What the others get of the member, within its bound.
+fn describe(member: &Member) -> Result<String> {
+    let data = member.to_channel_data().map_err(|fault| Error::internal(&format!("a member has no form: {}", fault)))?;
+    if data.len() > MEMBER_MAX_BYTES {
+        return Err(Error::internal("what the others see of a member of a presence channel has more than 1 KiB"));
+    }
+    Ok(data)
+}
+
+impl Middleware for Signing {
+    fn check(&self, facts: &mut RouteFacts<'_>) -> Vec<String> {
+        let mut faults: Vec<String> = Form::<Wanted>::check(facts).err().into_iter().collect();
+        faults.extend(self.channels.check(facts));
+        faults
+    }
+
+    #[unconfined]
+    async fn handle(&self, mut request: Request, next: Next) -> Response {
+        match self.sign(&mut request).await {
+            Ok(signed) => {
+                request.extensions_mut().insert(signed);
+                next.run(request).await
+            }
+            Err(error) => error.into_response(),
+        }
+    }
+}
+
+impl Extract for Signed {
+    #[unconfined]
+    async fn extract(request: &mut Request) -> Result<Signed> {
+        let signed = request.extensions().get::<Signed>().cloned();
+        signed.ok_or_else(|| Error::internal("nobody judged the subscription"))
+    }
+}
+
+#[unconfined]
+async fn answer(signed: Signed) -> Json<Signed> {
+    Json(signed)
+}
