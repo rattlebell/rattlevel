@@ -1,0 +1,168 @@
+#![dialect(Rust)]
+
+//! What a command would run, as values.
+//!
+//! The statements of a change follow from the change alone, but where SQLite builds a table anew: these follow from the
+//! table as it is by then. So they are known only while no step before may have changed that table.
+
+use std::lang::rust::native::{Eq, Hash, Ord, PartialEq, PartialOrd};
+
+use rattlebell__rattlevel_query::schema::Plan;
+use rattlebell__rattlevel_query::{BuildError, Dialect, Name, Statement};
+
+use crate::migrations::migration::{Direction, SchemaChange, Step};
+use crate::migrations::plan::Move;
+
+/// What a command would do to the database as it is now.
+///
+/// It leaves out what stands around the steps and changes no table of the application: the lock, the transactions, the
+/// foreign keys that are switched off and on, the checks, and the record.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct MigrationPreview {
+    drops: Vec<String>,
+    migrations: Vec<PlannedMigration>,
+}
+
+/// A migration that a command would run or take back.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct PlannedMigration {
+    name: String,
+    direction: Direction,
+    batch: i64,
+    steps: Vec<PlannedStep>,
+}
+
+/// What a step of a migration would run.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum PlannedStep {
+    /// These statements, each with its placeholders and no value beside them.
+    Statements(Vec<String>),
+    /// Statements that follow from a table which a step before it may change, so nobody knows them yet. On SQLite
+    /// alone.
+    DependsOnTable {
+        /// The name of the table.
+        table: String,
+    },
+    /// The function of a `Steps::work`.
+    Work {
+        /// What the migration says about it.
+        text: String,
+    },
+}
+
+impl MigrationPreview {
+    pub(crate) fn new(drops: Vec<String>, migrations: Vec<PlannedMigration>) -> MigrationPreview {
+        MigrationPreview { drops, migrations }
+    }
+
+    /// The statements that drop every table before the first migration, for `MigrationCommand::Fresh` alone.
+    pub fn drops(&self) -> &[String] {
+        &self.drops
+    }
+
+    /// The migrations, in the order they would go.
+    pub fn migrations(&self) -> &[PlannedMigration] {
+        &self.migrations
+    }
+}
+
+impl PlannedMigration {
+    pub(crate) fn new(planned: &Move<'_>, steps: Vec<PlannedStep>) -> PlannedMigration {
+        let Move { name, direction, batch, .. } = planned;
+        PlannedMigration { name: name.to_string(), direction: *direction, batch: *batch, steps }
+    }
+
+    /// The name of the migration.
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    /// Whether it would run or be taken back.
+    pub fn direction(&self) -> Direction {
+        self.direction
+    }
+
+    /// The batch it would belong to, or belongs to until it is taken back.
+    pub fn batch(&self) -> i64 {
+        self.batch
+    }
+
+    /// Its steps.
+    pub fn steps(&self) -> &[PlannedStep] {
+        &self.steps
+    }
+}
+
+/// What the steps so far may have changed.
+pub(crate) struct Changed {
+    /// Whether it can be any table.
+    is_any: bool,
+    tables: Vec<String>,
+}
+
+/// What is known of a step.
+pub(crate) enum Known<'a> {
+    Planned(PlannedStep),
+    /// The statements follow from the table as it is in the database now.
+    NeedsPresentTable(&'a SchemaChange),
+}
+
+impl Changed {
+    /// Nothing is changed yet, or every table by a drop of all.
+    pub(crate) fn new(is_any: bool) -> Changed {
+        Changed { is_any, tables: Vec::new() }
+    }
+
+    /// What the step would run behind those before it.
+    pub(crate) fn follow<'a>(&mut self, step: &'a Step, dialect: Dialect) -> Result<Known<'a>, BuildError> {
+        let planned = match step {
+            Step::Change(change) => match change.build(dialect) {
+                Err(BuildError::NeedsPresentTable) => {
+                    if !self.contains(change.table()) {
+                        return Ok(Known::NeedsPresentTable(&**change));
+                    }
+                    // It may give a column another name, by which SQLite changes every table that points to it.
+                    self.is_any = true;
+                    PlannedStep::DependsOnTable { table: change.table().last().to_string() }
+                }
+                plan => self.follow_plan(change.table(), &plan?),
+            },
+            Step::Run(statement) => {
+                self.is_any = true;
+                PlannedStep::Statements(vec![statement.to_statement(dialect)?.text().to_string()])
+            }
+            Step::Work { text, .. } => {
+                self.is_any = true;
+                PlannedStep::Work { text: text.clone() }
+            }
+        };
+        Ok(Known::Planned(planned))
+    }
+
+    /// The step of a plan that is known, for a change of the table.
+    pub(crate) fn follow_plan(&mut self, table: &Name, plan: &Plan) -> PlannedStep {
+        self.tables.push(table.last().to_string());
+        self.is_any = self.is_any || gives_new_name(plan);
+        PlannedStep::Statements(texts_of(plan.statements()))
+    }
+
+    /// Whether the table may be another one than in the database. SQLite reads `Users` as `users`.
+    fn contains(&self, table: &Name) -> bool {
+        self.is_any || self.tables.iter().any(|changed| changed.eq_ignore_ascii_case(table.last()))
+    }
+}
+
+/// The texts of the statements.
+pub(crate) fn texts_of(statements: &[Statement]) -> Vec<String> {
+    statements.iter().map(|statement| statement.text().to_string()).collect()
+}
+
+/// Whether a table or a column has another name afterwards. SQLite writes it into every table that points there. The
+/// plan that builds a table anew, which alone has a check there, renames it too, but only back to its own name.
+fn gives_new_name(plan: &Plan) -> bool {
+    let is_rebuild = !plan.checks().is_empty();
+    plan.statements().iter().any(|statement| {
+        let text = statement.text();
+        text.contains(" rename column ") || !is_rebuild && text.contains(" rename to ")
+    })
+}
