@@ -1,0 +1,270 @@
+#![dialect(Rust)]
+
+//! A store of the runs over rattlevel_database.
+//!
+//! Every step locks the row of its run first, and its steps and signals behind it. None touches a job.
+
+mod rows;
+mod statements;
+mod tables;
+
+use std::sync::Arc;
+
+use rattlebell__datetime::DateTime;
+use rattlebell__rattlevel_app::StoreFuture;
+use rattlebell__rattlevel_database::{ConnectionName, Database, Databases};
+use rattlebell__rattlevel_http::{Error, Result};
+use rattlebell__rattlevel_query::{Query, Value};
+
+use crate::database::site::{rows, Sites};
+use crate::id::JobId;
+use crate::workflow::database::rows::{read_load, read_run, read_signal, read_step, StoredRun};
+use crate::workflow::limits::{check_end, check_load, check_run, check_signal, check_step, size_of, Load};
+use crate::workflow::store::{
+    KeptRun, KeptSignal, KeptStep, NewRun, OpenTurn, RunEnd, RunState, Turn, UndoReason, WorkflowStore,
+};
+
+pub(crate) use tables::migrations;
+
+/// How many runs one page has at most, such that their outputs, of a mebibyte each, have 32 MiB together.
+const RUNS_PER_PAGE: u32 = 32;
+
+/// Keeps the runs of workflows in the tables `workflow_runs`, `workflow_steps`, and `workflow_signals` of a database,
+/// which `migrations` makes. On the connection of the `DatabaseQueue` that has their jobs, a run and its job begin in
+/// one transaction.
+///
+/// A page of `list` has 32 runs at most.
+///
+/// Within a transaction of the application that is repeatable read or serializable on PostgreSQL, a call is an `Err`
+/// where another transaction changed the same run since that one began.
+#[derive(Clone)]
+pub struct DatabaseRuns {
+    sites: Sites,
+}
+
+impl DatabaseRuns {
+    /// The store on the `DefaultConnection`.
+    #[unconfined]
+    pub fn new(databases: Databases) -> DatabaseRuns {
+        DatabaseRuns { sites: Sites::new(databases) }
+    }
+
+    /// The same store on the connection of the name. Where the `Databases` have none of it, each call is an `Err`.
+    #[unconfined]
+    pub fn on<N: ConnectionName>(self, name: N) -> DatabaseRuns {
+        DatabaseRuns { sites: self.sites.on(name) }
+    }
+}
+
+impl WorkflowStore for DatabaseRuns {
+    #[unconfined]
+    fn within(&self, database: &Database) -> Option<Arc<dyn WorkflowStore>> {
+        let sites = self.sites.within(database)?;
+        Some(Arc::new(DatabaseRuns { sites }))
+    }
+
+    #[unconfined]
+    fn begin<'a>(&'a self, run: &'a NewRun) -> StoreFuture<'a, ()> {
+        Box::pin(async move {
+            check_run(run)?;
+            self.sites.site()?.database.run(&statements::insert_run(run)).await?;
+            Ok(())
+        })
+    }
+
+    #[unconfined]
+    fn open_turn<'a>(&'a self, run: &'a NewRun) -> StoreFuture<'a, OpenTurn> {
+        Box::pin(async move {
+            check_run(run)?;
+            self.sites.site()?.whole(|database| open_turn(database, run)).await
+        })
+    }
+
+    #[unconfined]
+    fn keep_step<'a>(&'a self, turn: Turn, step: &'a KeptStep) -> StoreFuture<'a, bool> {
+        Box::pin(async move {
+            check_step(turn.run, step)?;
+            self.sites.site()?.whole(|database| keep_step(database, turn, step)).await
+        })
+    }
+
+    #[unconfined]
+    fn signal<'a>(&'a self, id: JobId, signal: &'a KeptSignal) -> StoreFuture<'a, bool> {
+        Box::pin(async move {
+            check_signal(id, signal)?;
+            self.sites.site()?.whole(|database| keep_signal(database, id, signal)).await
+        })
+    }
+
+    #[unconfined]
+    fn undo<'a>(&'a self, id: JobId, reason: &'a UndoReason) -> StoreFuture<'a, Option<Turn>> {
+        Box::pin(async move { self.sites.site()?.whole(|database| undo(database, id, reason)).await })
+    }
+
+    #[unconfined]
+    fn end<'a>(&'a self, turn: Turn, end: &'a RunEnd, now: DateTime) -> StoreFuture<'a, bool> {
+        Box::pin(async move {
+            check_end(turn.run, end)?;
+            Ok(self.sites.site()?.database.run(&statements::end(turn, end, now)).await? > 0)
+        })
+    }
+
+    #[unconfined]
+    fn find<'a>(&'a self, id: JobId) -> StoreFuture<'a, Option<KeptRun>> {
+        Box::pin(async move {
+            let database = self.sites.site()?.database;
+            let found = find_one(&database, &statements::find_run(id, database.dialect())).await?;
+            Ok(found.map(|stored| stored.run))
+        })
+    }
+
+    #[unconfined]
+    fn list<'a>(&'a self, before: Option<JobId>, limit: u32) -> StoreFuture<'a, Vec<KeptRun>> {
+        Box::pin(async move {
+            if limit == 0 {
+                return Ok(Vec::new());
+            }
+            let database = self.sites.site()?.database;
+            let list = statements::list_runs(before, limit.min(RUNS_PER_PAGE), database.dialect());
+            rows(&database, &list).await?.iter().map(|row| Ok(read_run(row)?.run)).collect()
+        })
+    }
+
+    #[unconfined]
+    fn prune<'a>(&'a self, before: DateTime) -> StoreFuture<'a, u64> {
+        Box::pin(async move {
+            let site = self.sites.site()?;
+            let mut count = 0u64;
+            loop {
+                let deleted = site.whole(|database| prune_some(database, before)).await?;
+                count = count.saturating_add(deleted);
+                if deleted < statements::RUNS_AT_ONCE {
+                    return Ok(count);
+                }
+            }
+        })
+    }
+}
+
+#[unconfined]
+async fn find_one(database: &Database, query: &Query) -> Result<Option<StoredRun>> {
+    rows(database, query).await?.first().map(read_run).transpose()
+}
+
+/// The run with a lock on its row, where it has not ended.
+#[unconfined]
+async fn lock_open(database: &Database, id: JobId) -> Result<Option<StoredRun>> {
+    let found = find_one(database, &statements::lock_run(id, database.dialect())).await?;
+    Ok(found.filter(|stored| !stored.run.state.has_ended()))
+}
+
+#[unconfined]
+fn open_turn<'a>(database: Database, run: &'a NewRun) -> StoreFuture<'a, OpenTurn> {
+    Box::pin(async move {
+        let dialect = database.dialect();
+        let StoredRun { run: KeptRun { state, .. }, turn } = lock_or_begin(&database, run).await?;
+        if state.has_ended() {
+            return Ok(OpenTurn { turn, state, steps: Vec::new(), signals: Vec::new() });
+        }
+        let number = turn.number.checked_add(1);
+        let number = number.ok_or_else(|| Error::internal("a run has no number for another turn"))?;
+        let turn = Turn { number, ..turn };
+        database.run(&statements::begin_turn(turn)).await?;
+        // Their sizes first, so that no answer is larger than a driver takes.
+        let steps = load(&database, &statements::load_of_steps(run.id, None, dialect)).await?;
+        let signals = load(&database, &statements::load_of_signals(run.id, None, dialect)).await?;
+        check_load(run.id, steps, signals)?;
+        let steps = rows(&database, &statements::find_steps(run.id, dialect)).await?;
+        let signals = rows(&database, &statements::find_signals(run.id, dialect)).await?;
+        Ok(OpenTurn {
+            turn,
+            state,
+            steps: steps.iter().map(|row| read_step(row, run.id)).collect::<Result<_>>()?,
+            signals: signals.iter().map(|row| read_signal(row, run.id)).collect::<Result<_>>()?,
+        })
+    })
+}
+
+/// The run with a lock on its row, which is new where there was none. Most are there, so it looks before it writes.
+#[unconfined]
+async fn lock_or_begin(database: &Database, run: &NewRun) -> Result<StoredRun> {
+    let look = statements::lock_run(run.id, database.dialect());
+    if let Some(stored) = find_one(database, &look).await? {
+        return Ok(stored);
+    }
+    database.run(&statements::insert_run(run)).await?;
+    let stored = find_one(database, &look).await?;
+    stored.ok_or_else(|| Error::internal("another transaction wrote the run, and this one cannot see it yet"))
+}
+
+#[unconfined]
+async fn load(database: &Database, query: &Query) -> Result<Load> {
+    match rows(database, query).await?.first() {
+        Some(row) => Ok(read_load(row)?),
+        None => Err(Error::internal("the database told no size of a run")),
+    }
+}
+
+#[unconfined]
+fn keep_step<'a>(database: Database, turn: Turn, step: &'a KeptStep) -> StoreFuture<'a, bool> {
+    Box::pin(async move {
+        let dialect = database.dialect();
+        if !lock_open(&database, turn.run).await?.is_some_and(|stored| stored.turn == turn) {
+            return Ok(false);
+        }
+        let others = load(&database, &statements::load_of_steps(turn.run, Some(&step.name), dialect)).await?;
+        let signals = load(&database, &statements::load_of_signals(turn.run, None, dialect)).await?;
+        check_load(turn.run, others.and(size_of(step)), signals)?;
+        // No step is ever taken out alone, so a new one stands behind as many as there are.
+        database.run(&statements::keep_step(turn.run, others.count, step)).await?;
+        Ok(true)
+    })
+}
+
+#[unconfined]
+fn keep_signal<'a>(database: Database, id: JobId, signal: &'a KeptSignal) -> StoreFuture<'a, bool> {
+    Box::pin(async move {
+        let dialect = database.dialect();
+        if lock_open(&database, id).await?.is_none() {
+            return Ok(false);
+        }
+        if database.run(&statements::insert_signal(id, signal)).await? == 0 {
+            return Ok(true);
+        }
+        // Where it is one too many, the error takes it back out.
+        let steps = load(&database, &statements::load_of_steps(id, None, dialect)).await?;
+        let signals = load(&database, &statements::load_of_signals(id, None, dialect)).await?;
+        check_load(id, steps, signals)?;
+        Ok(true)
+    })
+}
+
+#[unconfined]
+fn undo<'a>(database: Database, id: JobId, reason: &'a UndoReason) -> StoreFuture<'a, Option<Turn>> {
+    Box::pin(async move {
+        let Some(stored) = lock_open(&database, id).await? else {
+            return Ok(None);
+        };
+        if stored.run.state == RunState::Running {
+            database.run(&statements::undo(id, reason)).await?;
+        }
+        Ok(Some(stored.turn))
+    })
+}
+
+#[unconfined]
+fn prune_some<'a>(database: Database, before: DateTime) -> StoreFuture<'a, u64> {
+    Box::pin(async move {
+        let dialect = database.dialect();
+        let ended = rows(&database, &statements::find_ended(before, dialect)).await?;
+        if ended.is_empty() {
+            return Ok(0);
+        }
+        let column =
+            |name: &str| -> Vec<Value> { ended.iter().filter_map(|row| row.value(name).ok().cloned()).collect() };
+        for delete in statements::delete_entries(column("id")) {
+            database.run(&delete).await?;
+        }
+        Ok(database.run(&statements::delete_runs(column("handle"), dialect)).await?)
+    })
+}
