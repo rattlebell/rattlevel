@@ -26,8 +26,12 @@ use crate::tries::Counts;
 /// has at most 1000 steps and 1000 signals, and all that these hold has at most 32 MiB. A write past one of these
 /// limits is an `Err` that names the limit, and changes nothing. Of an error the first 4000 bytes are kept.
 ///
+/// A run that has used up its room can still be undone. While it is `Undoing`, `keep_step` lets it have 1000 steps
+/// more, and 8 MiB more, and a turn begins with all of these. A signal gets nothing of that room.
+///
 /// What a store holds may have been written by somebody else. What does not read there, or is past a limit, is an `Err`
-/// that names the run and the step, and no value.
+/// that names the run and the step, and no value. `list` and `undo` alone take such a run as it is, so that somebody
+/// sees it and can end it.
 pub trait WorkflowStore: Send + Sync + 'static {
     /// The same store within the transaction that the database is in, where it lives on that connection. `None` for a
     /// store that lives elsewhere.
@@ -59,6 +63,9 @@ pub trait WorkflowStore: Send + Sync + 'static {
     /// Has the run undone, for the reason, where it is `Running`, and leaves one alone that is `Undoing` already. The
     /// number of its turn stays, so a turn that runs at this moment still keeps the step it is at. It gives the last
     /// turn of a run that is `Undoing` now, and `None` where the run has ended or was never there.
+    ///
+    /// It mends a run that somebody broke as far as the end of it needs: where the state does not read, the run is taken
+    /// for one that is `Running`, and where the number of its turn does not, for one that had none.
     #[unconfined]
     fn undo<'a>(&'a self, id: JobId, reason: &'a UndoReason) -> StoreFuture<'a, Option<Turn>>;
 
@@ -74,7 +81,8 @@ pub trait WorkflowStore: Send + Sync + 'static {
     /// The runs, the last one that began first, and only those whose id is below `before`, where one is given.
     ///
     /// It may give fewer than the limit while there are more, such as for the size of its answer. None at all says that
-    /// there is none.
+    /// there is none. What does not read of a run is shown as `RunState::Broken` for its state, and else as an empty
+    /// text, as 0, or as the start of 1970.
     #[unconfined]
     fn list<'a>(&'a self, before: Option<JobId>, limit: u32) -> StoreFuture<'a, Vec<KeptRun>>;
 
@@ -111,6 +119,8 @@ pub struct Turn {
 pub struct OpenTurn {
     /// The turn.
     pub turn: Turn,
+    /// The run as it began, which is not always as whoever opens the turn says.
+    pub begun: NewRun,
     /// Where the run is. One that has ended has nothing left to do.
     pub state: RunState,
     /// Every step it has met so far, in the order in which each was met first.
@@ -142,8 +152,13 @@ pub enum StepState {
         /// When it stops waiting.
         until: Option<DateTime>,
     },
-    /// Its last attempt failed, for the reason that a log may tell, and it is to be tried again.
-    Failed(String),
+    /// Its last attempt failed, and it is to be tried again, unless that one was the last it may have.
+    Failed {
+        /// The reason, which a log may tell.
+        error: String,
+        /// When the next attempt may begin.
+        until: DateTime,
+    },
 }
 
 /// A signal that a run got.
@@ -179,13 +194,16 @@ pub enum RunState {
     Failed(String),
     /// It was cancelled, and its finished steps are undone.
     Cancelled,
+    /// Nobody can read where it is, for the reason, which shows nothing of what stands there. A list alone has such a
+    /// run, which somebody else has changed in the store. It can be cancelled.
+    Broken(String),
 }
 
 impl RunState {
     /// Whether nothing of the run changes any more.
     pub(crate) fn has_ended(&self) -> bool {
         match self {
-            RunState::Running | RunState::Undoing(_) => false,
+            RunState::Running | RunState::Undoing(_) | RunState::Broken(_) => false,
             RunState::Done(_) | RunState::Failed(_) | RunState::Cancelled => true,
         }
     }
