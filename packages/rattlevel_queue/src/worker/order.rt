@@ -1,0 +1,98 @@
+#![dialect(Rust)]
+
+//! What one run of a worker is about: which queues, on which connection, and how many jobs at a time.
+
+use std::lang::rust::native::{Eq, Hash, Ord, PartialEq, PartialOrd};
+
+use rattlebell__rattlevel_database::ConnectionName;
+use rattlebell__rattlevel_http::{add_once, Error, Result};
+
+use crate::names::QueueName;
+use crate::queue::Queue;
+use crate::worker::settings::find_count_fault;
+
+/// What one run of a worker is about: every queue of the default connection, unless it says otherwise.
+///
+/// ```
+/// worker.run(&WorkOrder::default().queue(Urgent).queue(Emails).jobs_at_once(4), &stopping).await?;
+/// ```
+#[derive(Debug, Clone, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct WorkOrder {
+    connection: Option<&'static str>,
+    queues: Vec<&'static str>,
+    jobs_at_once: Option<u32>,
+}
+
+/// An order whose names are there.
+pub(crate) struct OpenOrder {
+    /// The queue on the connection of the order.
+    pub queue: Queue,
+    /// The names, the one whose jobs come first in front.
+    pub names: Vec<String>,
+    pub jobs_at_once: u32,
+}
+
+impl WorkOrder {
+    /// The jobs of this connection.
+    pub fn on<N: ConnectionName>(mut self, _name: N) -> WorkOrder {
+        self.connection = Some(N::TEXT);
+        self
+    }
+
+    /// The jobs of this queue, and of those that further calls name. Those of the first call come first.
+    pub fn queue<N: QueueName>(mut self, _name: N) -> WorkOrder {
+        add_once(&mut self.queues, N::TEXT);
+        self
+    }
+
+    /// So many jobs at a time, in place of what the settings of the worker say.
+    pub fn jobs_at_once(mut self, count: u32) -> WorkOrder {
+        self.jobs_at_once = Some(count);
+        self
+    }
+
+    /// The order of the words of a command, where the names of the queues have a comma between them.
+    pub(crate) fn read(
+        queue: &Queue,
+        connection: Option<&str>,
+        queues: Option<&str>,
+        jobs_at_once: Option<u32>,
+    ) -> Result<WorkOrder> {
+        let connection = connection.map(|word| find_declared("connection", word, &queue.connections())).transpose()?;
+        let mut names = Vec::new();
+        for word in queues.into_iter().flat_map(|words| words.split(',')) {
+            add_once(&mut names, find_declared("queue", word.trim(), queue.names())?);
+        }
+        Ok(WorkOrder { connection, queues: names, jobs_at_once })
+    }
+
+    /// The order against what the queue has, with `jobs_at_once` where it names no count.
+    #[unconfined]
+    pub(crate) fn open(&self, queue: &Queue, jobs_at_once: u32) -> Result<OpenOrder> {
+        let jobs_at_once = self.jobs_at_once.unwrap_or(jobs_at_once);
+        if let Some(fault) = find_count_fault(jobs_at_once) {
+            return Err(Error::internal(&fault.to_string()));
+        }
+        let queue = self.connection.map_or_else(|| Ok(queue.clone()), |word| open_connection(queue, word))?;
+        for name in &self.queues {
+            find_declared("queue", name, queue.names())?;
+        }
+        let names = if self.queues.is_empty() { queue.names() } else { &self.queues };
+        let names = names.iter().map(|name| name.to_string()).collect();
+        Ok(OpenOrder { queue, names, jobs_at_once })
+    }
+}
+
+/// The queue on the connection that the word names.
+#[unconfined]
+pub(crate) fn open_connection(queue: &Queue, word: &str) -> Result<Queue> {
+    let name = find_declared("connection", word, &queue.connections())?;
+    queue.on_connection(name).ok_or_else(|| Error::internal("a connection of the queue has no store"))
+}
+
+/// The declared name that the word is, or an `Err` with all there are.
+fn find_declared(entry: &str, word: &str, declared: &[&'static str]) -> Result<&'static str> {
+    declared.iter().find(|name| **name == word).copied().ok_or_else(|| {
+        Error::internal(&format!("the {} {:?} is not declared, only {}", entry, word, declared.join(", ")))
+    })
+}

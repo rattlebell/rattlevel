@@ -1,3 +1,114 @@
 #![dialect(Rust)]
 
 //! What becomes of a job after an attempt, over values alone.
+
+use std::time::Duration;
+
+use rattlebell__datetime::DateTime;
+use rattlebell__rattlevel_app::Retry;
+use rattlebell__rattlevel_http::Error;
+
+use crate::clock::later;
+use crate::outcome::Outcome;
+use crate::store::End;
+use crate::tries::{Counts, Tries};
+
+/// How much of an error a store keeps, in bytes.
+const MAX_ERROR_BYTES: usize = 4_000;
+
+/// How an attempt came to its end.
+pub(crate) enum Attempted {
+    /// It gave an `Ok`.
+    Ended(Outcome),
+    /// It gave an `Err`.
+    Erred {
+        /// What the log may tell of it.
+        text: String,
+        /// Whether the error says that another try makes sense.
+        retry: Option<Retry>,
+    },
+    /// It was dropped at its deadline.
+    TimedOut,
+    /// It was dropped, or never began, because whoever runs it stops.
+    Cut,
+}
+
+impl From<&Error> for Attempted {
+    fn from(error: &Error) -> Attempted {
+        let retry = error.extensions().get::<Retry>().copied();
+        Attempted::Erred { text: error.log_text().to_string(), retry }
+    }
+}
+
+/// The end of a claim whose attempt came out like this. `counts` are those of the claim, this attempt among them.
+///
+/// Whatever asks for another attempt gets it only where the limits allow one at the time it would be due. An attempt
+/// that was not made is given back.
+pub(crate) fn judge(
+    attempted: Attempted,
+    counts: Counts,
+    dispatched_at: DateTime,
+    tries: &Tries,
+    now: DateTime,
+) -> End {
+    let given_back = Counts { attempts: counts.attempts.saturating_sub(1), ..counts };
+    let erred = Counts { errors: counts.errors.saturating_add(1), ..counts };
+    let (pause, counts, error) = match attempted {
+        Attempted::Ended(Outcome::Done) => return End::Done,
+        Attempted::Ended(Outcome::Again(pause)) => (pause, counts, None),
+        Attempted::Ended(Outcome::NotNow(pause)) => (pause, given_back, None),
+        Attempted::Cut => (Duration::ZERO, given_back, None),
+        Attempted::TimedOut => {
+            (tries.pause.pause_after(erred.errors), erred, Some("it was not done within its deadline".to_string()))
+        }
+        Attempted::Erred { text, retry } => {
+            let pause = match retry {
+                Some(Retry::Never) => return End::Failed { counts: erred, error: bound(&text) },
+                Some(Retry::After(pause)) => pause,
+                Some(Retry::Later) | None => tries.pause.pause_after(erred.errors),
+            };
+            (pause, erred, Some(text))
+        }
+    };
+    let due_at = later(now, pause);
+    if tries.allow_another(counts, dispatched_at, due_at) {
+        return End::Later { due_at, counts, error: error.map(|text| bound(&text)) };
+    }
+    let limit = name_limit(tries, counts);
+    let error = match error {
+        Some(text) => bound(&format!("{}: {}", limit, text)),
+        None => format!("{}, though it asked for another one", limit),
+    };
+    End::Failed { counts, error }
+}
+
+/// The end of a claim whose attempt is one more than the job may have, so that it must not begin. The one before it
+/// began and never told an end, mostly since its worker died with it.
+pub(crate) fn refuse(counts: Counts, tries: &Tries) -> Option<End> {
+    if counts.attempts <= tries.attempts {
+        return None;
+    }
+    let counts = Counts { attempts: counts.attempts.saturating_sub(1), ..counts };
+    Some(End::Failed { counts, error: format!("{}, and the last one told no end", name_limit(tries, counts)) })
+}
+
+/// Which limit leaves no further attempt, in the order of `Tries::allow_another`.
+fn name_limit(tries: &Tries, counts: Counts) -> String {
+    if counts.attempts >= tries.attempts {
+        return format!("it had {} attempts and may have {}", counts.attempts, tries.attempts);
+    }
+    match tries.errors {
+        Some(limit) if counts.errors >= limit => format!("it had {} errors and may have {}", counts.errors, limit),
+        _ => "another attempt would begin behind its window".to_string(),
+    }
+}
+
+/// The text as a store can keep it: of a bounded length, and without the zero byte, which PostgreSQL refuses.
+pub(crate) fn bound(text: &str) -> String {
+    cut(text, MAX_ERROR_BYTES).replace('\0', " ")
+}
+
+/// The start of the text, so many bytes at most.
+pub(crate) fn cut(text: &str, max_bytes: usize) -> &str {
+    text.split_at(text.floor_char_boundary(max_bytes)).0
+}
