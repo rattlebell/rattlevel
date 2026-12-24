@@ -474,7 +474,15 @@ each finished step runs, the last step first, as a step `undo <name>` with three
 `Failed` with the error, or `Cancelled`. This is what it does not do:
 
 - It undoes no step that failed, or whose process died before the result was kept, though that may have done a part. A
-  step takes back by itself what it did before its `Err`.
+  step takes back by itself what it did before its `Err`. What nobody can know, such as whether a charge went through
+  whose answer never came, is undone by a step that stands before it, does nothing, and names the undo. That one then
+  runs also where there is nothing to take back:
+
+  ```rust
+  run.step_with("expect a charge", StepOptions::new().undo(refund), || async { Ok(true) }).await?;
+  let receipt = run.step("charge", || async { payments.charge(key, input.cart).await }).await?;
+  ```
+
 - An undo knows nothing of the result of its step, so both go by a key that was there before.
 - An undo that fails for good ends the run as `Failed` with both errors, and the steps before that one stay as they are.
 - A cancel drops nothing: the step that runs goes on to its end, and is undone then.
@@ -586,14 +594,16 @@ Jobs::new().on(send_invoice).join(rattlevel_mail::jobs())
 error, or what a test changes, so they are no values and have neither a comparison nor a `Debug`. Neither have
 `NoOverlap`, `RateLimited`, and `PauseAfterErrors`, which hold the closure they were given, and `Next`, which holds the
 run of the handler. The `Debug` of `NewJob`, `ClaimedJob`, and `Follower` shows the payload, and so does that of
-`Followers`, `BatchFollowers`, `NewBatch`, and `Push`, which hold such jobs. So none of them belongs into a log.
+`Followers`, `BatchFollowers`, `NewBatch`, and `Push`, which hold such jobs. That of `KeptStep`, `KeptSignal`, and
+`OpenTurn` shows what a run keeps. So none of them belongs into a log.
 
 ## The tables
 
 `jobs` holds a row for each job that waits, runs, or has failed, with those that follow it, `job_keys` one for each
 unique key, as the SHA-256 of the job and its key, and `job_batches` one for each batch. A job that is done is gone.
 `workflow_runs`, `workflow_steps`, and `workflow_signals` hold the runs of workflows until they are pruned, with the
-results and the signals as readable text. Times are in UTC, so a developer can read when a job is due. It works on every dialect of `rattlevel_query`:
+results and the signals as readable text. Times are in UTC, so a developer can read when a job is due. It works on every
+dialect of `rattlevel_query`:
 
 - On PostgreSQL, MySQL, and MariaDB a claim passes over the rows that another worker takes at that moment, by
   `skip locked`.
