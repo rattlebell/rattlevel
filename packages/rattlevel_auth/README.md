@@ -140,6 +140,8 @@ request learns that another one wrote first. Its changes then run again on what 
 - Of two sign ins each begins a session, since both rest on a proof and the browser goes on with either. The second one
   takes along the values that the session has by then where the user is the same, as after a double click on the
   button. Where the session is somebody else's by then, or has ended, it begins without them.
+- A sign in beside a `renew` of the guest takes along the values that the guest had before the new id, and none that
+  came after it.
 - After eight tries the request gets a 503.
 
 A session that gets a new id is written under it before the record of the old one goes. So where the store fails in
