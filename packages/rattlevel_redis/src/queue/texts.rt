@@ -1,24 +1,24 @@
 #![dialect(Rust)]
 
-//! How a job, a time, and an end stand as text in the server, and how the answer of a script becomes a job.
+//! How a time, an order, and an end stand as text in the server, and how the answer of a script becomes a job or a
+//! batch.
 //!
 //! What a hash holds may have been written by somebody else. So each field is read into its type, and a reason why one
 //! does not read names the field and never its value.
 //!
 //! Here also stands how much one step asks for.
 
-use std::borrow::Cow;
 use std::str::FromStr;
 
 use rattlebell__datetime::DateTime;
 use rattlebell__rattlevel_http::Result;
-use rattlebell__rattlevel_queue::{Claim, ClaimOrder, ClaimedJob, Counts, End, FailedJob, JobId, KeyLife, NewJob};
+use rattlebell__rattlevel_queue::{BatchState, Claim, ClaimOrder, ClaimedJob, Counts, End, Ended, FailedJob, JobId};
 use rattlebell__redis_async::{FromReply, Reply, ReplyError};
 
 use crate::redis::MAX_ANSWER_BYTES;
 
 /// The most jobs of one claim, and of one page of the failed ones, so that others go on between two. A claim removes as
-/// many keys whose time is over.
+/// many keys whose time is over, and drops about as many jobs, and one step of a prune takes as many batches.
 pub(super) const MAX_JOBS: u32 = 1_000;
 
 const MICROS_PER_SECOND: i64 = 1_000_000;
@@ -51,31 +51,6 @@ fn max_payload_of(order: &ClaimOrder) -> u32 {
 pub(super) fn limit_of(order: &ClaimOrder) -> u32 {
     let most = max_answer().checked_div(max_payload_of(order)).unwrap_or(MAX_JOBS);
     order.limit.min(most.clamp(1, MAX_JOBS))
-}
-
-/// The arguments of a push for the job. The key is empty where the job is not unique, and its end where the key is held
-/// until the job is over.
-pub(super) fn texts_of_job(job: &NewJob) -> [Cow<'_, [u8]>; 8] {
-    let (key, key_ends_at) = match &job.unique {
-        None => (String::new(), String::new()),
-        Some(unique) => {
-            let ends_at = match unique.life {
-                KeyLife::UntilOver => String::new(),
-                KeyLife::Until(end) => text_of_time(end),
-            };
-            (unique.key.to_string(), ends_at)
-        }
-    };
-    [
-        Cow::Owned(job.id.to_string().into_bytes()),
-        Cow::Borrowed(job.name.as_bytes()),
-        Cow::Borrowed(job.queue.as_bytes()),
-        Cow::Borrowed(job.payload.as_bytes()),
-        Cow::Owned(text_of_time(job.due_at).into_bytes()),
-        Cow::Owned(text_of_time(job.dispatched_at).into_bytes()),
-        Cow::Owned(key.into_bytes()),
-        Cow::Owned(key_ends_at.into_bytes()),
-    ]
 }
 
 /// The arguments that every claim has. Behind them stand the queues that it hands on.
@@ -112,6 +87,21 @@ pub(super) fn texts_of_end(claim: Claim, end: &End, now: DateTime) -> [String; 8
     ]
 }
 
+/// What the script of an end gives.
+pub(super) struct EndedJob(pub Ended);
+
+impl FromReply for EndedJob {
+    fn from_reply(reply: Reply) -> Result<EndedJob, ReplyError> {
+        let [told, error] = read_parts::<2>(reply, "the end of a job")?;
+        match String::from_reply(told)?.as_str() {
+            "as told" => Ok(EndedJob(Ended::AsTold)),
+            "failed" => Ok(EndedJob(Ended::Failed { error: String::from_reply(error)? })),
+            "dropped" => Ok(EndedJob(Ended::Dropped)),
+            _ => Err(ReplyError::Unexpected { expected: "the end of a job" }),
+        }
+    }
+}
+
 /// Where a page of the failed jobs begins: below the id, or at the last one of all.
 pub(super) fn text_below(id: Option<JobId>) -> Vec<u8> {
     id.map_or(b"+".to_vec(), |id| below(id.to_string().as_bytes()))
@@ -145,7 +135,7 @@ pub(super) struct BrokenJob {
 }
 
 /// The job that the worker of the order gets, whose payload is `None` where it is too large.
-pub(super) fn read_claimed(fields: Fields<5>, order: &ClaimOrder) -> Result<ClaimedJob, BrokenJob> {
+pub(super) fn read_claimed(fields: Fields<6>, order: &ClaimOrder) -> Result<ClaimedJob, BrokenJob> {
     let claim = Claim { id: fields.0, token: order.token };
     read_job(fields, claim, order).map_err(|reason| {
         let error = format!("the job cannot be read: {}", reason);
@@ -155,11 +145,15 @@ pub(super) fn read_claimed(fields: Fields<5>, order: &ClaimOrder) -> Result<Clai
 
 /// The attempts among the fields are those before this one.
 fn read_job(
-    Fields(_, [name, attempts, errors, dispatched_at, payload]): Fields<5>,
+    Fields(_, [name, attempts, errors, dispatched_at, batch, payload]): Fields<6>,
     claim: Claim,
     order: &ClaimOrder,
 ) -> Result<ClaimedJob, &'static str> {
     let attempts: u32 = read(attempts).ok_or("its attempts are no count")?;
+    let batch = match batch {
+        Some(text) if text.is_empty() => None,
+        batch => Some(read(batch).ok_or("its batch is no id")?),
+    };
     let payload = match payload {
         Some(bytes) => Some(String::from_utf8(bytes).map_err(|_| "its payload is no text")?),
         None => None,
@@ -174,20 +168,21 @@ fn read_job(
             errors: read(errors).ok_or("its errors are no count")?,
         },
         dispatched_at: read_time(dispatched_at).ok_or("the time of its dispatch is none")?,
+        batch,
     })
 }
 
 /// What a claim gives.
 pub(super) struct Taken {
-    /// How many ids stood there, those without a job among them.
-    pub looked: u64,
-    pub jobs: Vec<Fields<5>>,
+    /// How many ids its last look found, those among them that no worker gets. Where there was none, none is due.
+    pub found: u64,
+    pub jobs: Vec<Fields<6>>,
 }
 
 impl FromReply for Taken {
     fn from_reply(reply: Reply) -> Result<Taken, ReplyError> {
-        let [looked, jobs] = read_parts(reply, "the claimed jobs")?;
-        Ok(Taken { looked: u64::from_reply(looked)?, jobs: Vec::from_reply(jobs)? })
+        let [found, jobs] = read_parts(reply, "the claimed jobs")?;
+        Ok(Taken { found: u64::from_reply(found)?, jobs: Vec::from_reply(jobs)? })
     }
 }
 
@@ -227,8 +222,25 @@ impl FromReply for FailedPage {
     }
 }
 
+/// A batch as its script gives it. A name that does not read is shown as an empty text.
+pub(super) struct StoredBatch(pub BatchState);
+
+impl FromReply for StoredBatch {
+    fn from_reply(reply: Reply) -> Result<StoredBatch, ReplyError> {
+        let [name, total, open, failed, is_cancelled, is_ended] = read_parts(reply, "a batch")?;
+        Ok(StoredBatch(BatchState {
+            name: read(Option::from_reply(name)?).unwrap_or_default(),
+            total: u64::from_reply(total)?,
+            open: u64::from_reply(open)?,
+            failed: u64::from_reply(failed)?,
+            is_cancelled: bool::from_reply(is_cancelled)?,
+            is_ended: bool::from_reply(is_ended)?,
+        }))
+    }
+}
+
 /// The parts of an answer that has so many.
-fn read_parts<const N: usize>(reply: Reply, expected: &'static str) -> Result<[Reply; N], ReplyError> {
+pub(super) fn read_parts<const N: usize>(reply: Reply, expected: &'static str) -> Result<[Reply; N], ReplyError> {
     let parts: Vec<Reply> = Vec::from_reply(reply)?;
     parts.try_into().map_err(|_| ReplyError::Unexpected { expected })
 }

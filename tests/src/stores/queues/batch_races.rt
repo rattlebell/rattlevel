@@ -1,16 +1,14 @@
-//! Chains and batches on a server: workers that meet at one batch, a cancel beside them, pushes of the same jobs, and
-//! rows that somebody else wrote.
+//! Callers that meet at one chain or one batch: workers that end its jobs, a cancel beside them, and pushes of the same
+//! jobs. Each case has the batch 1 to itself.
 
 use std::sync::Arc;
 
 use beasync::{join, join_all};
-use rattlebell__rattlevel_database::Database;
-use rattlebell__rattlevel_query::{col, set, table, Uuid};
+use rattlebell__rattlevel_query::Uuid;
 use rattlebell__rattlevel_queue::{
     BatchState, ClaimOrder, End, Ended, Followers, JobId, KeyLife, NewBatch, NewJob, Push, Pushed, QueueStore,
 };
 
-use crate::rattlevel_queue::support::count;
 use crate::stores::queues::{
     at, batch_id, claim, counts, fail, follower, ids_of, job, named_followers, new_batch, order, push_of, unique_job,
 };
@@ -20,7 +18,7 @@ const WORKERS: u8 = 8;
 
 type Store = Arc<dyn QueueStore>;
 
-pub async fn run_all(database: &Database, store: &Store) {
+pub async fn hold(store: &Store) {
     ends_at_once(store).await;
     failures_at_once(store).await;
     one_end_at_once(store).await;
@@ -28,30 +26,31 @@ pub async fn run_all(database: &Database, store: &Store) {
     cancel_beside_retries(store).await;
     same_jobs_at_once(store).await;
     same_batch_at_once(store).await;
-    many_waiting(database, store).await;
-    broken_followers(database, store).await;
-    assert_eq!((count(database, "jobs").await, count(database, "job_batches").await), (0, 0));
+    many_waiting(store).await;
 }
 
 fn numbered(number: u32) -> JobId {
     JobId::from_uuid(Uuid::from_bytes(u128::from(number).to_be_bytes()))
 }
 
-fn member(number: u32) -> NewJob {
+/// A job of the batch.
+pub fn member(number: u32) -> NewJob {
     NewJob { id: numbered(number), batch: Some(batch_id(1)), ..job(1) }
 }
 
-async fn open(store: &Store, allows_failures: bool, jobs: Vec<NewJob>) {
+/// Opens the batch, which the jobs of `named_followers` follow.
+pub async fn open(store: &Store, allows_failures: bool, jobs: Vec<NewJob>) {
     let opens = Some(NewBatch { allows_failures, followers: named_followers(), ..new_batch(1) });
     store.push(&Push { jobs, opens }, at(0)).await.unwrap();
 }
 
-async fn state(store: &Store) -> BatchState {
+/// How far the batch is.
+pub async fn state(store: &Store) -> BatchState {
     store.batch(batch_id(1)).await.unwrap().unwrap()
 }
 
 /// Ends each job that is due as done until none is left, and gives the names of those of no batch in their order.
-async fn sweep(store: &Store) -> String {
+pub async fn sweep(store: &Store) -> String {
     let mut names: Vec<String> = Vec::new();
     loop {
         let claimed = store.claim(&ClaimOrder { limit: 100, ..order(9) }, at(0)).await.unwrap();
@@ -68,7 +67,7 @@ async fn sweep(store: &Store) -> String {
 }
 
 /// Forgets the failed jobs and deletes the batch, which is over.
-async fn clean(store: &Store) {
+pub async fn clean(store: &Store) {
     let failed: Vec<JobId> = store.failed(None, 1_000).await.unwrap().iter().map(|job| job.id).collect();
     store.forget(&failed).await.unwrap();
     assert_eq!(store.prune_batches(at(1)).await.unwrap(), 1);
@@ -219,14 +218,12 @@ async fn same_batch_at_once(store: &Store) {
     }
 }
 
-/// More than one statement changes or drops.
-async fn many_waiting(database: &Database, store: &Store) {
+/// More than a store cancels or drops in one go. All of them are due at once, so one claim takes them out.
+async fn many_waiting(store: &Store) {
     let late = |number: u32| NewJob { due_at: at(500), ..member(number) };
     open(store, false, (1..=2_500).map(late).collect()).await;
     assert_eq!(state(store).await.open, 2_500);
     assert!(store.cancel_batch(batch_id(1), at(0)).await.unwrap());
-    let due = table("jobs").filter(col("due_at").le(at(0)));
-    assert_eq!(database.count(&due).await.unwrap(), 2_500);
     let claimed = store.claim(&order(9), at(0)).await.unwrap();
     assert_eq!(claimed.iter().map(|job| job.name.as_str()).collect::<Vec<&str>>(), ["end"]);
     assert!(store.finish(claimed[0].claim, &End::Done, at(0)).await.unwrap().is_some());
@@ -234,14 +231,9 @@ async fn many_waiting(database: &Database, store: &Store) {
     clean(store).await;
 }
 
-/// The job whose chain does not read fails, and its batch counts the whole of it. A batch that does not read starts
-/// nothing.
-async fn broken_followers(database: &Database, store: &Store) {
-    let chained = NewJob { followers: Followers { next: vec![follower(2)], when_failed: Vec::new() }, ..member(1) };
-    open(store, true, vec![chained]).await;
-    let hostile = || set! { followers: "{\"next\":[{\"id\":\"hunter2\"}]}" };
-    database.run(&table("jobs").update(hostile())).await.unwrap();
-    database.run(&table("job_batches").update(hostile())).await.unwrap();
+/// The end of a job of the batch as done, whose chain of two somebody has written over. The job fails, and the batch
+/// counts both.
+pub async fn end_with_broken_chain(store: &Store) {
     let claimed = store.claim(&order(9), at(0)).await.unwrap();
     let due = "it is done, but what follows it cannot be read: it is no list of jobs";
     let ended = store.finish(claimed[0].claim, &End::Done, at(0)).await.unwrap();
@@ -249,7 +241,5 @@ async fn broken_followers(database: &Database, store: &Store) {
     let BatchState { total, open, failed, .. } = state(store).await;
     assert_eq!((total, open, failed), (2, 0, 2));
     let failed = store.failed(None, 10).await.unwrap();
-    assert_eq!(failed.iter().map(|job| job.error.as_str()).collect::<Vec<&str>>(), [due]);
-    assert_eq!(sweep(store).await, "");
-    clean(store).await;
+    assert_eq!(failed.iter().map(|job| (job.error.as_str(), job.counts)).collect::<Vec<_>>(), [(due, counts(1, 0))]);
 }
