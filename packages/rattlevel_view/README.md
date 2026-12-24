@@ -128,14 +128,34 @@ let vite = match &config.vite_address {
 ```
 
 - An entry is written with its styles, a `modulepreload` for each script it imports, and the script, each with its
-  `integrity`. The styles of what a script imports stand before its own, as Vite orders them, so its own win.
+  `integrity`. What a script imports stands before it, as Vite orders the styles, so its own styles win.
 - A frontend that is not built, an entry that the manifest lacks, and a file of the build that does not read are faults
   of the start, all told at once. So is an address of the files with a `?` or a `#`, behind which none could stand.
-- **The application serves the files itself**, by `Files` of `rattlevel_http` below the address it gave, or it gives the
-  address of a network that delivers them. The names below `assets/` hold a hash, so they can stay in a cache for good.
+- **The application serves the files itself**, by a route below the address it gave, or it gives the address of a
+  network that delivers them.
 - React needs `import "@vitejs/plugin-react/preamble"` as the first line of the entry, since no template writes the
   script that Vite puts into a page of its own.
 - The server of Vite stands on another port, so its configuration names that of the application in `server.cors`.
+
+The route takes the `Files` of `rattlevel_http` as a service. The names below `assets/` hold a hash, so a browser can
+keep those files for good:
+
+```rust
+async fn send_built(Service(files): Service<Files>, Path(path): Path<String>) -> Result<Response> {
+    let response = files.send_path(&path).await?;
+    if !path.starts_with("assets/") {
+        return Ok(response);
+    }
+    Ok(response.with_header("cache-control", "public, max-age=31536000, immutable")?)
+}
+
+async fn open_build(handle: Handle) -> Result<Files> {
+    Ok(Files::below(&handle, "frontend/dist")?)
+}
+
+routes.get("/build/{path*}", send_built);
+let services = Services::new().single(open_build);
+```
 
 `ContentSecurityPolicy` sends a policy with a new nonce for each request, and each element of `Vite` names it:
 
@@ -189,15 +209,29 @@ loaded, all at the same time.** What else a prop is, it says by a function, and 
 | `once()`, `once_for(time)`, `once_as(key)`   | is kept by the client over its visits, and not loaded while it is   |
 | `refreshed()`                                | is sent once more although the client keeps one                     |
 
-A prop that every page needs comes from `InertiaAppBuilder::share`, or from a middleware by `SharedData::prop`. The
-component gets `errors` as a prop on every page, and the flash data beside the props. A prop that fails to load answers
-the request in place of the page. A partial reload alone goes without one that is `rescued`, and leaves a warning in the
-log.
+A prop that every page needs comes from `InertiaAppBuilder::share`, or from a middleware by `SharedData::prop`. One of a
+middleware that holds a value reaches the page of an error too, after a page that failed; one that a future loads
+reaches the first page alone. The component gets `errors` as a prop on every page, and the flash data beside the props.
+A prop that fails to load answers the request in place of the page. A partial reload alone goes without one that is
+`rescued`, and leaves a warning in the log.
 
 ### Errors, history, and rendering on the server
 
-- `InertiaPage::render_into` writes a page into a response that is there, with its status and its error for the log. So
-  a middleware behind `HandleInertia` shows every error as a page of the frontend, which its doc has as an example.
+`InertiaPage::render_into` writes a page into a response that is there, with its status and its error for the log. So a
+middleware behind `HandleInertia` shows every error as a page of the frontend:
+
+```rust
+async fn show_errors(mut request: Request, next: Next) -> Result<Response> {
+    let inertia = Inertia::extract(&mut request).await?;
+    let response = next.run(request).await;
+    if response.error().is_none() {
+        return Ok(response);
+    }
+    let status = response.status().code();
+    inertia.page("Error").with("status", &status).render_into(response).await
+}
+```
+
 - `encrypting_history` has the browser encrypt what it keeps of a page for the way back, and `clearing_history` drop the
   key: a login page that follows a logout says so. Both need `https`.
 - `InertiaAppBuilder::server_rendering` has the component of a first visit rendered by the process that Inertia ships,
@@ -229,7 +263,8 @@ let page = PageObject::read(&client.send(page.reload(&["reviews"]).build()?).awa
 assert_eq!(page.prop_as::<String>("reviews.0")?, "Strong.");
 ```
 
-A test needs no built frontend: `Vite::dev_server` reads nothing.
+The error of a nested field stands under the path of the field, so `page.prop("errors.address.city")` finds it. A test
+needs no built frontend: `Vite::dev_server` reads nothing.
 
 ## What a package with sessions does for a page
 
@@ -247,7 +282,9 @@ A test needs no built frontend: `Vite::dev_server` reads nothing.
 - **Every prop reaches the browser**, whether the component shows it or not. Give it what the page shows, and no struct
   of the database.
 - The version of the assets is a hash of the manifest, so each build that changed a file has the browsers load the page
-  anew at their next visit. With the server of Vite it is empty.
+  anew at their next visit. With the server of Vite it is empty. One that the application gives by
+  `InertiaAppBuilder::version` is of visible characters of ASCII with blanks between them alone, since the browser sends
+  it back in a header.
 - `Inertia` and `Nonce` ask at the start for the middleware around their route. One that stands around everything by
   `Dispatcher::wrapped_in` the router does not see, so both have to be middleware of the router.
 - What this package reads is bounded: a folder of views by 16 levels, 10,000 templates, and a mebibyte each, a file of a
