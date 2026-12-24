@@ -5,9 +5,9 @@
 # packages/rattlevel_query/README.md names, each in every mode in which it reads quotes and backslashes another way, and
 # the sqlite3 on the PATH.
 #
-# On PostgreSQL the test program runs them itself, over the driver of rattlevel_postgres, and the tests of that driver
-# behind them. Then two processes of it at a time migrate one database. For a database without a driver it writes each
-# case as a script, and the client of the image runs that.
+# On PostgreSQL the test program runs them itself, over the driver of rattlevel_postgres, and behind them the models of
+# rattlevel_database and the tests of that driver. Then two processes of it at a time migrate one database. For a
+# database without a driver it writes each case as a script, and the client of the image runs that.
 #
 # scripts/servers.sh says where the servers come from. Exit 0 is a pass.
 set -eu
