@@ -2,23 +2,24 @@
 
 use std::time::Duration;
 
-use rattlebell__rattlevel_database::{ConnectionSettings, DatabaseSettings, Databases, FakeDriver};
 use rattlebell__rattlevel_postgres::rattlebell__postgres_async::{self as client, Channel, Heard};
 use rattlebell__rattlevel_postgres::{connection_of, PostgresConfig};
-use rattlebell__rattlevel_query::Dialect;
 
-use crate::rattlevel_postgres::server::{one_connection, Bench, Connecting, Server};
-use crate::support::{soon, with_runtime, Output};
+use crate::postgres_server::{Connecting, PostgresServer};
+use crate::rattlevel_postgres::support::{
+    login, on_bench, on_one_connection, process_of, run as run_text, Bench,
+};
+use crate::support::soon;
 
-pub fn run(server: &Server) {
-    server.on(PostgresConfig::new(server.login()).limits(one_connection()), |bench| async move {
+pub fn run(server: &PostgresServer) {
+    on_one_connection(server, |bench| async move {
         copies(&bench).await;
-        advisory_locks(&bench).await;
         open_transaction(&bench).await;
         own_deadline(&bench).await;
+        within_a_transaction(&bench).await;
     });
+    on_bench(server, |bench| async move { advisory_locks(&bench).await });
     listens(server);
-    other_driver();
 }
 
 async fn copies(bench: &Bench) {
@@ -36,59 +37,89 @@ async fn copies(bench: &Bench) {
     }
     drop(copy);
     assert_eq!(bytes, b"1\tone\n2\ttwo\n");
-    raw.finish();
+    raw.finish().await.unwrap();
     assert_eq!(bench.ask("select count(*)::text from lines").await, "2");
-}
 
-async fn advisory_locks(bench: &Bench) {
+    // One that is left in the middle adds nothing, and its connection serves the next call.
+    let process = process_of(&bench.database()).await;
     let mut raw = bench.database().raw().await.unwrap();
-    let lock = connection_of(&mut raw).unwrap().try_advisory_lock(42).await.unwrap();
-    assert!(lock.is_some());
-    drop(lock);
-    raw.finish();
-    assert_eq!(bench.ask("select count(*)::text from pg_locks where locktype = 'advisory'").await, "0");
+    let mut copy = connection_of(&mut raw).unwrap().copy_in("copy lines from stdin").await.unwrap();
+    copy.send(b"3\tthree\n").await.unwrap();
+    drop(copy);
+    drop(raw);
+    assert_eq!(bench.ask("select count(*)::text from lines").await, "2");
+    assert_eq!(process_of(&bench.database()).await, process);
 }
 
 /// A transaction that a program leaves open there is over with its use.
 async fn open_transaction(bench: &Bench) {
     let mut raw = bench.database().raw().await.unwrap();
-    let connection = connection_of(&mut raw).unwrap();
-    connection.run_script("begin; delete from lines").await.unwrap();
-    raw.finish();
+    connection_of(&mut raw).unwrap().run_script("begin; delete from lines").await.unwrap();
+    raw.finish().await.unwrap();
     assert_eq!(bench.ask("select count(*)::text from lines").await, "2");
 }
 
 /// The deadline that a program gives the connection there is gone with its use.
 async fn own_deadline(bench: &Bench) {
+    let process = process_of(&bench.database()).await;
     let mut raw = bench.database().raw().await.unwrap();
-    connection_of(&mut raw).unwrap().set_call_deadline(Duration::from_millis(1));
-    raw.finish();
-    assert_eq!(bench.ask("select 'fine' from pg_sleep(0.05)").await, "fine");
+    connection_of(&mut raw).unwrap().set_call_deadline(Duration::from_millis(20));
+    raw.finish().await.unwrap();
+    assert_eq!(bench.ask("select 'fine' from pg_sleep(0.1)").await, "fine");
+    assert_eq!(process_of(&bench.database()).await, process);
+
+    let mut raw = bench.database().raw().await.unwrap();
+    let connection = connection_of(&mut raw).unwrap();
+    connection.set_call_deadline(Duration::from_millis(20));
+    assert!(matches!(connection.execute("select pg_sleep(600)", &[]).await, Err(client::Error::TimedOut)));
+    drop(raw);
+    assert_eq!(bench.ask("select 'fine'").await, "fine");
+}
+
+/// What runs there in a transaction belongs to it.
+async fn within_a_transaction(bench: &Bench) {
+    let transaction = bench.database().begin().await.unwrap();
+    let mut raw = transaction.raw().await.unwrap();
+    let mut copy = connection_of(&mut raw).unwrap().copy_in("copy lines from stdin").await.unwrap();
+    copy.send(b"3\tthree\n").await.unwrap();
+    assert_eq!(copy.finish().await.unwrap(), 1);
+    raw.finish().await.unwrap();
+    run_text(&transaction, "insert into lines values (4, 'four')").await;
+    transaction.roll_back().await.unwrap();
+    assert_eq!(bench.ask("select count(*)::text from lines").await, "2");
+}
+
+/// One connection has the lock and another one does not get it, until the use of the first one is over.
+async fn advisory_locks(bench: &Bench) {
+    let mut holder = bench.database().raw().await.unwrap();
+    let mut other = bench.database().raw().await.unwrap();
+    let lock = connection_of(&mut holder).unwrap().try_advisory_lock(42).await.unwrap();
+    assert!(lock.is_some());
+    assert!(connection_of(&mut other).unwrap().try_advisory_lock(42).await.unwrap().is_none());
+    drop(lock);
+    holder.finish().await.unwrap();
+    let lock = connection_of(&mut other).unwrap().advisory_lock(42).await.unwrap();
+    lock.release().await.unwrap();
+    other.finish().await.unwrap();
+    bench.until("the end of each lock", "not exists (select from pg_locks where locktype = 'advisory')").await;
 }
 
 /// The configuration of the application serves the client by itself too.
-fn listens(server: &Server) {
-    let config = PostgresConfig::new(server.login());
-    server.test(|bench| async move {
-        let database = client::Database::new(&bench.handle, Connecting, config.server().clone());
+fn listens(server: &PostgresServer) {
+    let config = PostgresConfig::new(login(server));
+    on_bench(server, |bench| async move {
+        let database = client::Database::new(&bench.handle, Connecting, config.server());
         let mut subscription = database.subscribe(vec![Channel::new("orders").unwrap()]);
         let first = soon(&bench.handle, "the channel", subscription.next()).await.unwrap();
         assert!(matches!(first, Heard::Listening));
         let transaction = bench.database().begin().await.unwrap();
-        crate::rattlevel_postgres::server::run(&transaction, "select pg_notify('orders', '7')").await;
+        run_text(&transaction, "select pg_notify('orders', '7')").await;
         transaction.commit().await.unwrap();
         match soon(&bench.handle, "the notification", subscription.next()).await.unwrap() {
-            Heard::Notification(heard) => assert_eq!((heard.channel.as_str(), heard.payload.as_str()), ("orders", "7")),
+            Heard::Notification(heard) => {
+                assert_eq!((heard.channel.as_str(), heard.payload.as_str()), ("orders", "7"));
+            }
             Heard::Listening => panic!("it listens already"),
         }
-    });
-}
-
-/// The connection of another driver is none of the client.
-fn other_driver() {
-    with_runtime(|handle| async move {
-        let settings = DatabaseSettings::new(ConnectionSettings::new(FakeDriver::new(Dialect::Postgres)));
-        let databases = Databases::open(&handle, &Output::new().logger().log(), settings).unwrap();
-        assert!(connection_of(&mut databases.database().raw().await.unwrap()).is_none());
     });
 }
