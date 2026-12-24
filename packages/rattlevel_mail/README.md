@@ -229,12 +229,11 @@ An `Email` is a value that serializes with its attachments, and reading it back 
 the request composes, the job delivers, and `SendError::retry` says whether the job runs again. A job that composes
 itself names the `id` of the message, such as `order-shipped-4711`, so that it stays one mail when the job runs twice.
 
-`deliver` gives the bare `SendError`, of which a `?` keeps the text alone. So a job that gives the error on puts the
-`Retry` into its extensions, as `send` does, where the worker of the queue finds it:
+`deliver` gives the bare `SendError`, of which a `?` keeps the text alone. So a job makes its error by `into_error`, as
+`send` does, and the worker of the queue finds the `Retry` in its extensions:
 
 ```rust
-let failed = |error: SendError| Error::internal(&error.to_string()).with_extension(error.retry());
-mailer.deliver(&email).await.map_err(failed)?;
+mailer.deliver(&email).await.map_err(|error| error.retry().into_error(&error.to_string(), error))?;
 ```
 
 ## A transport of your own

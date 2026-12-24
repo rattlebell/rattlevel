@@ -552,8 +552,13 @@ all alike, and finds none where nobody judged:
 let retry = error.extensions().get::<Retry>().copied();
 ```
 
-`Retry::of_answer(status, retry_after)` is what the status of an answer over HTTP says, for a service of your own, whose
-error takes it by `with_extension(retry)`.
+`Retry::of_answer(status, retry_after)` is what the status of an answer over HTTP says, for a service of your own.
+`into_error` makes the `Error` that holds it, with a detail for the log and the cause, where a `?` would keep the text of
+the cause alone:
+
+```rust
+mailer.deliver(&email).await.map_err(|error| error.retry().into_error(&error.to_string(), error))?;
+```
 
 ## A test without a socket
 
