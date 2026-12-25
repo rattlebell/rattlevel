@@ -12,8 +12,9 @@ name is `rattlebell__<folder>`. They build on the packages of
 
 ## The packages
 
-An application installs one package, `rattlevel`, which gives on what the core packages hold under one prelude. Behind
-it stand six packages, released together under one version:
+An application installs one package, [`rattlevel`](packages/rattlevel/README.md), which gives on what the core packages
+hold, sorted by task, with one prelude. Its README is the way in: it builds an application from the first route to the
+first test. Behind it stand six packages, released together under one version:
 
 | Core package                                                  | What it holds                                                     |
 | ------------------------------------------------------------- | ----------------------------------------------------------------- |
@@ -44,7 +45,8 @@ added.
 
 - **The packages come one by one.** Of those that ["The packages"](#the-packages) lists, the ones with a link stand,
   though not yet with all that their row names: the README of each says what it holds today.
-  [`examples/hello`](examples/hello/src/main.rt) is the smallest whole application of them, and
+  [`examples/tour`](examples/tour/src/main.rt) is the application of the README of `rattlevel`, which lists that package
+  alone. [`examples/hello`](examples/hello/src/main.rt) is the smallest one over the core packages themselves, and
   [`examples/notes`](examples/notes/src/main.rt) one with a frontend in React.
 - **No contracts and no proofs so far.** No function states a contract, so no theorem covers what it returns, also
   where `bell check`, the verified build of bell, accepts the package. Contracts and proofs come as later versions of
@@ -100,6 +102,8 @@ hold applies to it here. What a package takes from the registry is held, which r
 | `scripts/servers.sh`              | how these two get their servers: those of CI, or containers they start themselves      |
 | `scripts/check-verified-build.sh` | the verified build of each package, its tests, and each example, on a machine as in CI |
 | `scripts/check-modules.mjs`       | the check that refuses a circle of modules in a package, with its test                |
+| `scripts/check-given-on.mjs`      | the check that `rattlevel` gives on what the core packages show, with its test         |
+| `scripts/check-readme-code.mjs`   | the check that a source holds the Rust code in the README of `rattlevel`, with its test |
 | `scripts/check-processes.mjs`     | the check of how a process with an application starts, and ends by a signal           |
 | `scripts/drive-pusher.mjs`        | the part of that check which visits an application with the published Pusher clients   |
 | `scripts/shared.sh`               | what the shell scripts share: the folder, how one fails, and the modules of tests      |

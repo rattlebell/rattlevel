@@ -1,0 +1,86 @@
+//! The test that the README shows, and beside it the page of a template.
+
+use std::io::sink;
+
+use rattlebell__rattlevel::app::{Application, Env, FromEnv, Handle, Services};
+use rattlebell__rattlevel::database::driver::Answer;
+use rattlebell__rattlevel::database::{ConnectionSettings, DatabaseSettings, Databases};
+use rattlebell__rattlevel::log::Logger;
+use rattlebell__rattlevel::prelude::*;
+use rattlebell__rattlevel::query::{Dialect, Value};
+use rattlebell__rattlevel::queue::{MemoryQueue, Queue, QueueSettings};
+use rattlebell__rattlevel::routing::Router;
+use rattlebell__rattlevel::testing::{Client, FakeDriver};
+use rattlebell__rattlevel_mail::{Address, Mailers, Outbox};
+use rattlebell__rattlevel_view::Views;
+
+use super::news::{TellMember, WalkMail};
+use super::{build_application, pages, ClubConfig};
+
+pub async fn check(handle: Handle) -> Result<()> {
+    check_list(&handle).await?;
+    check_mail(&handle).await
+}
+
+/// The application of the club, whose database is the driver.
+fn build_with(handle: &Handle, driver: &FakeDriver) -> Result<Application> {
+    let variables = [
+        ("APP_ENV", "testing"),
+        ("APP_KEY", "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"),
+        ("DATABASE_URL", "postgresql://club@localhost/club"),
+        ("MAIL_FROM", "club@example.com"),
+    ];
+    let config = ClubConfig::from_env(&Env::of(variables))?;
+    let settings = DatabaseSettings::new(ConnectionSettings::new(driver.clone()));
+    let databases = Databases::open(handle, &Logger::to(sink()).log(), settings)?;
+    Ok(build_application(&config).replace(databases))
+}
+
+fn answer_walk() -> Result<Answer> {
+    let row = vec![Value::BigInt(7), Value::Text("Round the lake".to_string()), Value::Int(12)];
+    Ok(Answer::of_rows(&["id", "title", "kilometres"], vec![row])?)
+}
+
+async fn check_list(handle: &Handle) -> Result<()> {
+    let driver = FakeDriver::new(Dialect::Postgres);
+    driver.reply(Ok(answer_walk()?));
+    let started = build_with(handle, &driver)?.start(handle).await?;
+    let client = Client::new(started.dispatcher().clone());
+
+    let reply = client.get("/walks").await?;
+    assert_eq!(reply.status(), Status::OK);
+    assert!(reply.text()?.contains("Round the lake"));
+    Ok(started.stop().await?)
+}
+
+async fn check_mail(handle: &Handle) -> Result<()> {
+    let queue = Queue::open(QueueSettings::new(MemoryQueue::new()))?;
+    queue.dispatch(TellMember { walk: 7, member: 1 }).await?;
+    let outbox = Outbox::new();
+    let mailers = Mailers::new("test").with("test", outbox.clone()).from(Address::parse("club@example.com")?);
+    let mailer = mailers.build(&Logger::to(sink()).log())?;
+
+    let driver = FakeDriver::new(Dialect::Postgres);
+    driver.reply(Ok(answer_walk()?));
+    let texts = ["ada@example.com", "a hash", "a stamp"].map(|text| Value::Text(text.to_string()));
+    let member = [vec![Value::BigInt(1)], texts.to_vec()].concat();
+    driver.reply(Ok(Answer::of_rows(&["id", "email", "password_hash", "stamp"], vec![member])?));
+
+    let application = build_with(handle, &driver)?.replace(queue).replace(mailer);
+    let ran = application.command(handle, &["queue:work", "--until-empty"], &[]).await;
+    assert_eq!((ran.code(), ran.output()), (0, "1 done, 0 to come again, 0 failed\n"));
+    assert_eq!(outbox.sent().of::<WalkMail>().to("ada@example.com").with_text("Round the lake").count(), 1);
+    Ok(())
+}
+
+/// The page out of a template, whose folder a text stands in for.
+pub async fn check_templates(handle: &Handle) -> Result<()> {
+    let views = Views::builder().texts(&[("places", "{% for place in places %}<li>{{ place }}</li>{% endfor %}")]);
+    let application = Application::new(Router::new().routes(pages::define_routes))
+        .services(Services::new().single(pages::read_views))
+        .replace(views.names::<pages::ClubViews>().read()?);
+    let started = application.log(Logger::to(sink())).start(handle).await?;
+    let client = Client::new(started.dispatcher().clone());
+    assert_eq!(client.get("/places").await?.text()?, "<li>The old mill</li><li>The lake</li>");
+    Ok(started.stop().await?)
+}
