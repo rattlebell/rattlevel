@@ -169,6 +169,9 @@ database.transaction(|database| async move {
 - Any other store gets it after the commit, which is `Dispatched::AfterCommit`. It can still be lost where the process
   ends in between or the store fails then, which the log alone tells.
 - Without `with` a job is there at once, and a worker may run it before the commit, when it finds nothing of the change.
+- MariaDB from 11.6 on ends a transaction at repeatable read, its default, that asks for a unique key, a batch, or the
+  run of a workflow which another one changed since it began to read. `database.retry_transaction` begins it anew, and
+  at `IsolationLevel::ReadCommitted` it goes on.
 
 **An event becomes a job** by `Listeners::new().on(queued(|event: &OrderPaid| SendInvoice { order: event.order }))`. The
 listener dispatches at once, also within a transaction it does not know of, so fire such an event by `after_commit`.

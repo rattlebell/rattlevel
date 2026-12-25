@@ -8,7 +8,7 @@ use rattlebell__rattlevel_database::{Database, Databases};
 use rattlebell__rattlevel_query::{col, set, table};
 use rattlebell__rattlevel_queue::{DatabaseRuns, OpenTurn, RunEnd, RunState, UndoReason, WorkflowStore};
 
-use crate::rattlevel_queue::support::count;
+use crate::rattlevel_queue::support::{count, transactions_with_a_look, unless_ended};
 use crate::stores::hold_run_store;
 use crate::stores::queues::{at, id};
 use crate::stores::runs::{done, ended, failed, hold_full_runs, missed, new_run, over, signal, step, turn};
@@ -57,23 +57,30 @@ async fn with_its_transaction(database: &Database, store: &Arc<dyn WorkflowStore
     assert_eq!(store.find(id(1)).await.unwrap(), None);
 }
 
-/// A transaction sees what others kept since it began to read, also where its reads show it an older state.
+/// A transaction sees what others kept since it began to read, also where its reads show it an older state, or it is
+/// ended and leaves nothing.
 async fn behind_a_look(database: &Database, store: &Arc<dyn WorkflowStore>) {
-    let first = open(store, 1).await.turn;
-    let transaction = database.begin().await.unwrap();
-    let within = store.within(&transaction).unwrap();
-    assert!(within.find(id(1)).await.unwrap().is_some());
-    assert_eq!(count(&transaction, "workflow_steps").await + count(&transaction, "workflow_signals").await, 0);
-    assert!(store.keep_step(first, &over("pay", "1")).await.unwrap());
-    assert!(store.signal(id(1), &signal("approved", "1", 0)).await.unwrap());
-    let second = within.open_turn(id(1)).await.unwrap().unwrap();
-    assert_eq!((second.steps, second.signals), (vec![over("pay", "1")], vec![signal("approved", "1", 0)]));
-    assert!(within.keep_step(second.turn, &over("mail", "2")).await.unwrap());
-    transaction.commit().await.unwrap();
-    let third = open(store, 1).await;
-    assert_eq!(third.steps, [over("pay", "1"), over("mail", "2")]);
-    assert!(store.end(third.turn, &done(), at(1)).await.unwrap());
-    prune(store, 1).await;
+    for options in transactions_with_a_look() {
+        let first = open(store, 1).await.turn;
+        let transaction = database.begin_with(options).await.unwrap();
+        let within = store.within(&transaction).unwrap();
+        assert!(within.find(id(1)).await.unwrap().is_some());
+        assert_eq!(count(&transaction, "workflow_steps").await + count(&transaction, "workflow_signals").await, 0);
+        assert!(store.keep_step(first, &over("pay", "1")).await.unwrap());
+        assert!(store.signal(id(1), &signal("approved", "1", 0)).await.unwrap());
+        let mut kept = vec![over("pay", "1")];
+        if let Some(second) = unless_ended(within.open_turn(id(1)).await, options, database.dialect()) {
+            let second = second.unwrap();
+            assert_eq!((&second.steps, second.signals), (&kept, vec![signal("approved", "1", 0)]));
+            kept.push(over("mail", "2"));
+            assert!(within.keep_step(second.turn, &kept[1]).await.unwrap());
+            transaction.commit().await.unwrap();
+        }
+        let third = open(store, 1).await;
+        assert_eq!(third.steps, kept);
+        assert!(store.end(third.turn, &done(), at(1)).await.unwrap());
+        prune(store, 1).await;
+    }
 }
 
 /// Two workers begin a turn of one run, and one of them alone has the last one.
