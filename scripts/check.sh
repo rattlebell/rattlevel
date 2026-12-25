@@ -54,10 +54,26 @@ for dir in "$root"/packages/*/; do
   ! sed 's@//.*@@' "$root/tests/src/main.rt" | grep -Fw "$name" |
     grep -Fw -f <(ls "$root/packages" | grep -Fvx "$name") ||
     fail "packages/$name: the line above of tests/src/main.rt names another package too, so give each a line of its own"
-  # It leaves out the tests of the package too where it checks those of another.
-  ! grep -rnw "crate::$name" "$root/tests/src" --include="*.rt" --exclude-dir="$name" --exclude="$name.rt" ||
-    fail "packages/$name: the lines above use a module of its tests, so move what they share to tests/src/support.rt"
 done
+
+step="keep what the tests of a package use in its verified build"
+# The packages whose verified build keeps the line of tests/src/main.rt: those it names, or all of them.
+keeping() {
+  { grep -owFf <(ls "$root/packages") <<<"$1" || ls "$root/packages"; } | sort -u
+}
+while read -r line; do
+  module=$(sed -E "s/^mod ([a-z_]+);.*/\1/" <<<"$line")
+  # The lines of the modules that use this one, and the other lines of main.rt that do.
+  while read -r user; do
+    lacking=$(comm -13 <(keeping "$line") <(keeping "$user") | paste -sd " " -)
+    [ -z "$lacking" ] ||
+      fail "tests/src/main.rt: \"$user\" uses \"$line\", which the verified build leaves out for: $lacking"
+  done < <(
+    grep -rlw "crate::$module" "$root/tests/src" --include="*.rt" | sed -E "s@^$root/tests/src/([a-z_]+).*@^mod \1;@" |
+      sort -u | grep -f - "$root/tests/src/main.rt" || true
+    grep -vE "^(mod|//)" "$root/tests/src/main.rt" | grep -E "(^|[^a-z_])$module::" || true
+  )
+done < <(grep "^mod " "$root/tests/src/main.rt")
 
 step="hold each package to the dependencies CONTRIBUTING.md allows"
 for dir in "$root"/packages/*/; do
