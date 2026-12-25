@@ -59,9 +59,9 @@ for module in $test_modules; do
   # The whole line as main writes it, so a call in a comment or of a longer name does not count.
   grep -Fqx "    $module::run();" "$root/tests/src/main.rt" ||
     fail "tests/src/main.rt does not call $module::run(); on a line of its own"
-  # The verified build of one module leaves out each line that names another, so it would prove a line that names two
-  # for neither.
-  ! grep -Fw "$module" "$root/tests/src/main.rt" |
+  # The verified build of one module leaves out every other one, so a line whose code names two builds for neither. A
+  # comment may name several, each of which keeps the line.
+  ! sed 's@//.*@@' "$root/tests/src/main.rt" | grep -Fw "$module" |
     grep -Fw -f <(grep -Fvx "$module" <<<"$test_modules") ||
     fail "the line above of tests/src/main.rt names $module and another module of tests, so give each a line of its own"
   # It leaves out the module too where it checks another.

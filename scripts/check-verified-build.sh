@@ -20,11 +20,12 @@
 # BAZEL_DISK_CACHE names a folder in which Bazel keeps the result of each step that passed, under the hash of all the
 # step read, and looks for it before it runs one. The folder is given to the user of the image.
 #
-# The test program is checked a module of tests at a time, each time without the lines of its main.rt that name another
-# one, since the proofs of all its tests at once outgrow the 16 GB of memory a runner of CI has. Most packages have one
-# module, and the doc of main.rt says when a package has more. Before the first one it is checked without the lines of
-# any, which proves the packages themselves: a proof takes the memory it finds free, so the one of the tests of a large
-# package would run out of it beside the one of that package.
+# The test program is checked a module of tests at a time, since the proofs of all its tests at once outgrow the 16 GB of
+# memory a runner of CI has: each time without the lines of its main.rt that name other ones and not that one. A line
+# that names several is kept for each of them. Most packages have one module, and the doc of main.rt says when a package
+# has more. Before the first one it is checked without the lines of any, which proves the packages themselves: a proof
+# takes the memory it finds free, so the one of the tests of a large package would run out of it beside the one of that
+# package.
 set -eu
 . "$(dirname "$0")/shared.sh"
 
@@ -101,7 +102,11 @@ check_program() {
           for module in $MODULES; do
             [ "$module" = "$check" ] || echo "$module"
           done >"$HOME/others"
-          grep -vwFf "$HOME/others" "$HOME/main.rt" >src/main.rt
+          # The number of each line keeps them in order, and a line that both commands print is kept once.
+          {
+            grep -nvwFf "$HOME/others" "$HOME/main.rt" || true
+            grep -nwF "$check" "$HOME/main.rt" || true
+          } | sort -nu | cut -d: -f2- >src/main.rt
         fi
         bell check "$@" || {
           status=$((status ? status : $?))
