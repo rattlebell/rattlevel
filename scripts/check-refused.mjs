@@ -6,7 +6,8 @@ import { spawnSync } from 'node:child_process';
 import { copyFileSync, globSync, mkdirSync, readFileSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 
-const root = join(import.meta.dirname, '..');
+import { reportFaults, root } from './root-check.mjs';
+
 const testsFolder = join(root, 'tests');
 // Beside tests/, so that the paths of the manifest and the lock lead to the packages from here too.
 const projectFolder = join(root, '.rattlebell');
@@ -113,15 +114,12 @@ const checkRefused = () =>
 
   const faults = files.flatMap(findFaults);
 
-  if (faults.length > 0)
+  reportFaults(faults);
+
+  if (faults.length === 0)
   {
-    console.error(faults.join('\n'));
-    process.exitCode = 1;
-
-    return;
+    console.log(`check-refused.mjs: ${files.length} programs are refused as they say`);
   }
-
-  console.log(`check-refused.mjs: ${files.length} programs are refused as they say`);
 };
 
 checkRefused();

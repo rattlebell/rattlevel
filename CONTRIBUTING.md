@@ -11,10 +11,10 @@ repository. Mend a fault of one there too.
 
 **Differs:** `scripts/run-program.sh`, `scripts/check-refused.mjs`, `scripts/check-databases.sh`,
 `scripts/check-redis.sh`, `scripts/servers.sh`, `scripts/check-modules.mjs`, `scripts/check-given-on.mjs`,
-`scripts/check-readme-code.mjs`, and the tests beside them have no counterpart there: only here does a package promise
-what does not compile, write text that a database reads, hold the stores on a server to the promises of those in memory,
-have so many modules that their order needs a check, and give on what others hold, with a README that builds a whole
-application.
+`scripts/check-readme-code.mjs`, `scripts/root-check.mjs`, and the tests beside them have no counterpart there: only
+here does a package promise what does not compile, write text that a database reads, hold the stores on a server to the
+promises of those in memory, have so many modules that their order needs a check, and give on what others hold, with a
+README that builds a whole application.
 
 ## The rules of a package
 

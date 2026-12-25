@@ -104,6 +104,7 @@ hold applies to it here. What a package takes from the registry is held, which r
 | `scripts/check-modules.mjs`       | the check that refuses a circle of modules in a package, with its test                |
 | `scripts/check-given-on.mjs`      | the check that `rattlevel` gives on what the core packages show, with its test         |
 | `scripts/check-readme-code.mjs`   | the check that a source holds the Rust code in the README of `rattlevel`, with its test |
+| `scripts/root-check.mjs`          | what these three and `check-refused.mjs` share: the root, its files, and the faults   |
 | `scripts/check-processes.mjs`     | the check of how a process with an application starts, and ends by a signal           |
 | `scripts/drive-pusher.mjs`        | the part of that check which visits an application with the published Pusher clients   |
 | `scripts/shared.sh`               | what the shell scripts share: the folder, how one fails, and the modules of tests      |
