@@ -372,11 +372,12 @@ let age: u8 = text.parse().map_err(|_| Error::new(Status::BAD_REQUEST, "The age 
   error without a detail.
 - `Err(Status::NOT_FOUND)?` is a 500, since a `Status` has a `Display` as any error has. Write `Error::of`.
 
-`Error` is that of a request. The faults of the start, such as a `PathPrefixFault` or the `BuildErrors` of a router, are
-each a `std::error::Error`, so a `main` that gives a `Result<(), Box<dyn Error>>` takes them by `?` and prints their
-texts. What takes a list of texts, such as `TrustedHosts::new` or `PageOrigins::new`, gives the faults of all its
-entries at once, as `Faults`. Two errors of other packages are none, `KeyTooShort` of the `Signer` that a `UrlSigner`
-takes and `MessageError` of `SecurityHeaders::with`: give their text, by `.map_err(|fault| fault.to_string())?`.
+`Error` is that of a request. The faults of the start, such as a `PathPrefixFault`, the `HeaderFault` of
+`SecurityHeaders::with`, or the `BuildErrors` of a router, are each a `std::error::Error`, so a `main` that gives a
+`Result<(), Box<dyn Error>>` takes them by `?` and prints their texts. What takes a list of texts, such as
+`TrustedHosts::new` or `PageOrigins::new`, gives the faults of all its entries at once, as `Faults`. One error of
+another package is none, `KeyTooShort` of the `Signer` that a `UrlSigner` takes: give its text, by
+`.map_err(|fault| fault.to_string())?`.
 
 ## Middleware
 
