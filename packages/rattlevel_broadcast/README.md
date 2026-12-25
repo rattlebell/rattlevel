@@ -16,7 +16,7 @@ use rattlebell__rattlevel_app::{
 use rattlebell__rattlevel_auth::{session_keys, Csrf, Records, Session, Sessions};
 use rattlebell__rattlevel_broadcast::{
     broadcast, serve_sockets, sign_subscriptions, Broadcast, BroadcastApp, Broadcaster, CausingSocket, Channel,
-    Channels, Payload, SocketId, SocketServer, Sockets,
+    Channels, Payload, SocketId, SocketServer,
 };
 use rattlebell__rattlevel_http::{PageOrigins, Path, Result, Router, Status};
 
@@ -73,10 +73,6 @@ async fn pay(
     Ok(Status::NO_CONTENT)
 }
 
-async fn open_broadcaster(sockets: Sockets) -> Result<Broadcaster> {
-    Ok(Broadcaster::new(sockets))
-}
-
 fn build_application(config: &AppConfig) -> std::result::Result<Application, Box<dyn std::error::Error>> {
     let channels = Channels::new(|list| {
         list.private("users.{user}", may_hear_user);
@@ -93,7 +89,7 @@ fn build_application(config: &AppConfig) -> std::result::Result<Application, Box
     let services = Services::new()
         .value(Records::in_memory())
         .single(SocketServer::new(&config.broadcast, &channels, &config.pages))
-        .single(open_broadcaster);
+        .single(Broadcaster::over);
     Ok(Application::new(router).services(services).listeners(Listeners::new().on_or_log(broadcast::<OrderPaid>)))
 }
 
@@ -282,7 +278,7 @@ let services = Services::new()
     .single(open_redis)
     .single(RedisRelay::open)
     .single(server.relay_from::<RedisRelay>())
-    .single(open_broadcaster);
+    .single(Broadcaster::over);
 ```
 
 `open_redis` stands in the README of `rattlevel_redis`.
