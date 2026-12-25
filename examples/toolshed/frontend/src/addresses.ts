@@ -11,3 +11,7 @@ export const buildToolsAddress = (shed: number): string => {
 export const buildToolAddress = (shed: number, tool: number): string => {
   return `${buildToolsAddress(shed)}/${tool}`;
 };
+
+export const buildLoansAddress = (shed: number, tool: number): string => {
+  return `${buildToolAddress(shed, tool)}/loans`;
+};
