@@ -9,19 +9,22 @@ version may break the API.
 
 ## Example
 
-`bell add @rattlebell/rattlevel_postgres` adds it. A program names `beasync` among its own dependencies too, since
-`beasync_connector!` writes the sockets of `beasync` into it, over the `Stream` that `sockets!` declared:
+`bell add @rattlebell/rattlevel_postgres` adds it. A program lists it beside the other packages of rattlevel that it
+names, but not `beasync`, since `sockets!` and `connector!` of `rattlevel_app` reach that by themselves:
 
 ```rust
-use beasync::Handle;
-use rattlebell__rattlevel_app::{config, sockets, Application, Env, FromEnv, Log, ServerAddress, Service, Services};
+#![dialect(Rust)]
+
+use rattlebell__rattlevel_app::{
+    config, connector, sockets, Application, Env, FromEnv, Handle, Log, ServerAddress, Service, Services,
+};
 use rattlebell__rattlevel_database::{Database, DatabaseSettings, Databases};
 use rattlebell__rattlevel_http::{Path, Result, Router, Routes};
-use rattlebell__rattlevel_postgres::{beasync_connector, PostgresConfig};
+use rattlebell__rattlevel_postgres::PostgresConfig;
 use rattlebell__rattlevel_query::{col, table};
 
 sockets!(Listening, Stream);
-beasync_connector!(Connecting, Stream);
+connector!(Connecting, Stream);
 
 config! {
     pub struct AppConfig {
@@ -62,7 +65,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
-A program without `sockets!` declares the `Stream` by `beasync_sockets!(Stream)` of this package.
+The connector serves every other client too, such as that of a mail server. A program that serves nothing declares the
+socket alone, by `sockets!(Stream)`.
 
 ## Configuration
 
