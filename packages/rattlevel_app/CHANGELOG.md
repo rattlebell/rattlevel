@@ -29,4 +29,4 @@ What changed for a user of `rattlebell__rattlevel_app` in each release, the newe
 - take the cache, the locks, and the rate limiter from a factory each, by `in_memory` and `RateLimiter::over` (#87)
 - read the log of an application in a test, by a `LogRecorder` (#87)
 - give `Held`, which a store of the cache answers with, public fields in place of functions (#90)
-- ask a match over a fault for an arm for the rest, so that a new one breaks no caller (#90)
+- ask a match over a fault or an `Environment` for an arm for the rest, so that a new one breaks no caller (#90)

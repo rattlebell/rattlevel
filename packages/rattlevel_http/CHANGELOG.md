@@ -22,4 +22,4 @@ What changed for a user of `rattlebell__rattlevel_http` in each release, the new
 - test as a browser does, and keep uploads (#79)
 - refuse a zero byte in a text of an input, help a page show texts, and let a future hold a response (#82)
 - let an extractor give every reason of its `check` as a list, and refuse a header by a `HeaderFault` (#90)
-- ask a match over a fault for an arm for the rest, so that a new one breaks no caller (#90)
+- ask a match over a fault, `FileKind`, or `ErrorFormat` for an arm for the rest, so a new one breaks no caller (#90)

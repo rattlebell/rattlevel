@@ -4,11 +4,12 @@
 # of examples/toolshed; every package is linked under "The packages" in README.md, is wired into the test
 # program, depends on nothing but packages of the scope rattlebell and beasync at its one version,
 # carries the root LICENSE and proofs/Lib.antt, starts each module but src/lib.rt with the dialect line, holds
-# no unsafe and no circle of modules, and passes the local rules of a publish; rattlevel gives on what the core
-# packages show, and each Rust block of its README stands in a source that is compiled; then each example pins the
-# toolchain of the test program, builds, and passes the check it runs on itself with the argument test, the test
-# program builds and runs, on x86-64 Linux both start and end as processes of their own as
-# scripts/check-processes.mjs asks, and each program in tests/refused is refused. Exit 0 is a pass.
+# no unsafe and no circle of modules, marks each public enum as growing unless it is closed on purpose, and passes the
+# local rules of a publish; rattlevel gives on what the core packages show, and each Rust block of its README stands in
+# a source that is compiled; then each example pins the toolchain of the test program, builds, and passes the check it
+# runs on itself with the argument test, the test program builds and runs, on x86-64 Linux both start and end as
+# processes of their own as scripts/check-processes.mjs asks, and each program in tests/refused is refused. Exit 0 is a
+# pass.
 # scripts/check-verified-build.sh, scripts/check-databases.sh, and scripts/check-redis.sh are the other checks.
 set -eu
 . "$(dirname "$0")/shared.sh"
@@ -113,6 +114,10 @@ done
 step="hold each module of a package to its rules"
 node "$root/scripts/check-modules.mjs" ||
   fail "the modules named above break the rules of CONTRIBUTING.md that each line names"
+
+step="keep room for a new case in each public enum"
+node "$root/scripts/check-growing-enums.mjs" ||
+  fail "a public enum carries #[non_exhaustive], or scripts/check-growing-enums.mjs names it as closed on purpose"
 
 step="give on in rattlevel what the core packages show"
 node "$root/scripts/check-given-on.mjs" ||
