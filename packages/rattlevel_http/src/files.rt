@@ -1,7 +1,8 @@
 #![dialect(Rust)]
 
-//! The files below one folder, as responses.
+//! The files below one folder: as responses, and those that the application keeps there.
 
+mod keeping;
 mod name;
 
 use std::fs::{self, File};
@@ -12,13 +13,19 @@ use std::sync::Arc;
 
 use beasync::Handle;
 use rattlebell__http_async::{Aborted, Status};
+use rattlebell__secure_random::hex_token;
 
 use crate::body::{Body, BodyWriter};
 use crate::error::{Error, Result};
 use crate::faults::{impl_display, impl_fault};
+use crate::files::keeping::{remove_file, write_new};
 use crate::files::name::{admit_name, admit_path};
 use crate::media_type::media_type_of;
 use crate::response::{append_known, typed_response, Response};
+use crate::upload::Upload;
+
+/// How many random bits the name of a kept file has, so that nobody guesses one and no two are alike.
+const NAME_BITS: u16 = 128;
 
 /// How much of a file is in memory at once, for each response: 64 KiB.
 const PIECE_BYTES: u64 = 65_536;
@@ -109,6 +116,60 @@ impl Files {
         self.send_admitted(admit_path(path, self.is_showing_hidden)).await
     }
 
+    /// Keeps the upload right in the folder and gives the name of its file, by which `send` finds it and `remove`
+    /// removes it.
+    ///
+    /// The name is a new one that nobody guesses, with the ending of what the content starts as, such as `5f0c….jpg`.
+    /// Nothing of it comes from the client, and it replaces no file. It is given once the whole file is on the disk,
+    /// with its name where the file system can sync a folder.
+    ///
+    /// An upload that is no `FileKind`, such as a text or an SVG, is a 415: the rule `file_kind` or `image` tells that
+    /// beside the field before a handler runs. A folder that is gone or full is an internal error.
+    ///
+    /// No part of the file stays after an error, nor where the call is dropped before its end, as a deadline does. A
+    /// process that is killed in the middle can leave a part of a file under a name that nobody got.
+    ///
+    /// ```
+    /// let photo = files.keep(&new.photo).await?;
+    /// ```
+    #[unconfined]
+    pub async fn keep(&self, upload: &Upload) -> Result<String> {
+        let Some(kind) = upload.kind() else {
+            let error = Error::of(Status::UNSUPPORTED_MEDIA_TYPE);
+            return Err(error.with_detail("the content of an upload is of no kind that a file is kept as"));
+        };
+        let token = hex_token(NAME_BITS).map_err(|fault| Error::internal(&format!("no name for a file: {}", fault)))?;
+        let name = [&token, ".", kind.extension()].concat();
+        let (folder, file_name, upload) = (self.folder.clone(), name.clone(), upload.clone());
+        let writing = self.handle.spawn_blocking(move || write_new(&folder, &file_name, upload.bytes()));
+        let written = writing.await?;
+        let new_file = written.map_err(|fault| Error::internal(&format!("a file cannot be kept: {}", fault.kind())))?;
+        // Nothing waits behind this, so whoever gets no name leaves no file.
+        new_file.keep();
+        Ok(name)
+    }
+
+    /// Removes the file of the name, right in the folder.
+    ///
+    /// The name goes by the rules of `send`, so it can come from the client as it is, and one that `send` refuses is
+    /// the same 404: a hidden one, a folder, and a link that leads out of the folder, to a folder, or to nothing.
+    /// Nothing is removed then. But a name under which nothing stands is no fault, so a file can be removed twice.
+    ///
+    /// A link by which `send` finds a file is no fault either. It stays, and so does the file.
+    #[unconfined]
+    pub async fn remove(&self, name: &str) -> Result<()> {
+        let Some(name) = admit_name(name, self.is_showing_hidden) else {
+            return Err(Error::of(Status::NOT_FOUND));
+        };
+        let (folder, path) = (self.folder.clone(), PathBuf::from(name));
+        let removed = self.handle.spawn_blocking(move || remove_below(&folder, &path)).await?;
+        match removed {
+            Ok(true) => Ok(()),
+            Ok(false) => Err(Error::of(Status::NOT_FOUND)),
+            Err(fault) => Err(Error::internal(&format!("a file cannot be removed: {}", fault.kind()))),
+        }
+    }
+
     /// The response of the file at the path below the folder, or a 404 where there is none.
     #[unconfined]
     async fn send_admitted(&self, path: Option<&str>) -> Result<Response> {
@@ -143,15 +204,33 @@ fn open_below(folder: &Path, name: &Path) -> io::Result<Option<(File, u64)>> {
     Ok(Some((file, length)))
 }
 
-fn refuse(fault: &io::Error) -> Error {
-    match fault.kind() {
-        ErrorKind::NotFound
-        | ErrorKind::NotADirectory
-        | ErrorKind::PermissionDenied
-        | ErrorKind::InvalidFilename => Error::of(Status::NOT_FOUND),
-        _ if fault.raw_os_error() == Some(TOO_MANY_LINKS) => Error::of(Status::NOT_FOUND),
-        kind => Error::internal(&format!("a file cannot be opened: {}", kind)),
+/// Removes the file at `name` right in the folder, and tells whether the name is one that a file can have or `send`
+/// finds one by. What is no file stays.
+#[unconfined]
+fn remove_below(folder: &Path, name: &Path) -> io::Result<bool> {
+    if remove_file(&folder.join(name))? {
+        return Ok(true);
     }
+    match open_below(folder, name) {
+        Err(fault) if !is_missing(&fault) => Err(fault),
+        found => Ok(matches!(found, Ok(Some(_)))),
+    }
+}
+
+fn refuse(fault: &io::Error) -> Error {
+    if is_missing(fault) {
+        return Error::of(Status::NOT_FOUND);
+    }
+    Error::internal(&format!("a file cannot be opened: {}", fault.kind()))
+}
+
+/// Whether the fault says that no file of the name is there for the process.
+fn is_missing(fault: &io::Error) -> bool {
+    let is_kind_of_missing = matches!(
+        fault.kind(),
+        ErrorKind::NotFound | ErrorKind::NotADirectory | ErrorKind::PermissionDenied | ErrorKind::InvalidFilename
+    );
+    is_kind_of_missing || fault.raw_os_error() == Some(TOO_MANY_LINKS)
 }
 
 /// Writes the first `length` bytes of the file. One that has become shorter aborts the body.

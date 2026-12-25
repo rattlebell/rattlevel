@@ -1,0 +1,138 @@
+#![dialect(Rust)]
+
+//! A visitor for tests: a client that does by itself what a browser does on the pages of an application.
+
+mod jar;
+
+use std::collections::BTreeMap;
+use std::sync::{Mutex, MutexGuard, PoisonError};
+
+use rattlebell__datetime::DateTime;
+use rattlebell__http_async::Method;
+
+use crate::browser::jar::{change, header};
+use crate::client::{Client, Reply};
+use crate::clock::read_time;
+use crate::error::Result;
+use crate::request::{Request, RequestBuilder};
+
+/// The headers of a browser that opens a page from another one of the same site.
+const SAID_BY_A_BROWSER: [(&str, &str); 2] = [("accept", "text/html,*/*;q=0.8"), ("sec-fetch-site", "same-origin")];
+
+/// A `Client` that keeps the cookies which the application sets and sends them back, asks for pages, and says of each
+/// request that a page of the application sent it. So a test signs in and sends forms as a visitor does:
+///
+/// ```
+/// let ada = Browser::new(&client);
+/// ada.post_form("/sign-in", &[("mail", "ada@example.com"), ("password", PASSWORD)]).await?;
+/// assert_eq!(ada.get("/loans").await?.status(), Status::OK);
+/// ```
+///
+/// It visits one site over HTTPS, so it sends every cookie with every request and looks at no `Path`, no `Domain`, and
+/// no `Secure`. A name stands for one cookie, whatever these say. A reply takes a cookie away by a `Max-Age` of 0 or
+/// less or an `Expires` that is over. One with a later end stays, however long the test takes: `drop_cookie` lets its
+/// time pass.
+///
+/// It follows no redirect, so that a test sees by `Reply::location` where one leads.
+///
+/// Each one is a visitor of its own. It is no `Clone`, since that would leave open whether both share their cookies:
+/// `copy` gives another visitor.
+pub struct Browser {
+    client: Client,
+    /// The value of each cookie by its name.
+    cookies: Mutex<BTreeMap<String, String>>,
+}
+
+impl Browser {
+    /// A visitor of the application behind the client, without a cookie.
+    pub fn new(client: &Client) -> Browser {
+        Browser { client: client.clone(), cookies: Mutex::new(BTreeMap::new()) }
+    }
+
+    /// Sends a `GET` for a path with its query, as `send` does.
+    #[unconfined]
+    pub async fn get(&self, target: &str) -> Result<Reply> {
+        self.send(Request::builder(Method::Get, target)).await
+    }
+
+    /// Sends a `POST` with a form, as `send` does.
+    #[unconfined]
+    pub async fn post_form(&self, target: &str, fields: &[(&str, &str)]) -> Result<Reply> {
+        self.send(Request::builder(Method::Post, target).form(fields)).await
+    }
+
+    /// Sends the request with the cookies and with what a browser says when it opens a page, and keeps the cookies of
+    /// the reply:
+    ///
+    /// - `accept: text/html,*/*;q=0.8`, by which the application answers with a page, or leads to one, also where it
+    ///   refuses the request;
+    /// - `sec-fetch-site: same-origin`, by which the `Csrf` of `rattlevel_auth` knows a page of the own site.
+    ///
+    /// A request that has one of the two keeps its own, such as that of a script that asks for JSON, or of a page of
+    /// another site.
+    ///
+    /// It fails where the request cannot be built, and where the reply sets a cookie while the clock of the machine
+    /// cannot be read. An answer that refuses the request is a `Reply` like any other.
+    #[unconfined]
+    pub async fn send(&self, mut request: RequestBuilder) -> Result<Reply> {
+        for (name, value) in SAID_BY_A_BROWSER {
+            if !request.has_header(name) {
+                request = request.header(name, value);
+            }
+        }
+        self.send_as_it_stands(request).await
+    }
+
+    /// The same with the cookies alone, as a client sends it that says nothing of the two.
+    #[unconfined]
+    pub async fn send_as_it_stands(&self, request: RequestBuilder) -> Result<Reply> {
+        let cookie_header = header(&self.cookies());
+        let request = match cookie_header {
+            Some(text) => request.header("cookie", text),
+            None => request,
+        };
+        let reply = self.client.send(request.build()?).await;
+        self.keep_cookies(&reply)?;
+        Ok(reply)
+    }
+
+    /// The value of the cookie, as the application set it.
+    pub fn cookie(&self, name: &str) -> Option<String> {
+        self.cookies().get(name).cloned()
+    }
+
+    /// Sets a cookie by hand, as whoever stole one does. The next request fails where the text fits into no header.
+    pub fn set_cookie(&self, name: &str, value: &str) {
+        self.cookies().insert(name.to_string(), value.to_string());
+    }
+
+    /// Forgets the cookie, as a browser does with one whose time is over.
+    pub fn drop_cookie(&self, name: &str) {
+        self.cookies().remove(name);
+    }
+
+    /// Another visitor, who starts with the same cookies and goes an own way from there.
+    pub fn copy(&self) -> Browser {
+        let cookies = self.cookies().clone();
+        Browser { client: self.client.clone(), cookies: Mutex::new(cookies) }
+    }
+
+    #[unconfined]
+    fn keep_cookies(&self, reply: &Reply) -> Result<()> {
+        let values = reply.headers().all("set-cookie");
+        if values.is_empty() {
+            return Ok(());
+        }
+        let now = DateTime::from_system_time(read_time()?)?;
+        let mut cookies = self.cookies();
+        for value in values {
+            change(&mut cookies, &String::from_utf8_lossy(value), now);
+        }
+        Ok(())
+    }
+
+    /// No change of the cookies stops half way, so those that a panic left behind are whole too.
+    fn cookies(&self) -> MutexGuard<'_, BTreeMap<String, String>> {
+        self.cookies.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}

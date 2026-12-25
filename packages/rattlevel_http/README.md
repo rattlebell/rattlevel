@@ -59,6 +59,28 @@ assert_eq!(reply.status(), Status::OK);
 assert_eq!(reply.text()?, "{\"id\":0,\"name\":\"Ada\"}");
 ```
 
+A `Client` keeps nothing between two requests. A `Browser` over it is a visitor: it sends the cookies back that the
+application set, asks for pages, and says of each request that a page of the own site sent it. So a test signs in as
+people do, and sees the page or the redirect that they get where a program gets JSON.
+`form_with_files` writes a form as a browser sends one with files:
+
+```rust
+let ada = Browser::new(&client);
+let reply = ada.post_form("/sign-in", &[("name", "ada"), ("password", "correct horse")]).await?;
+assert_eq!(reply.location()?, "/photos");
+
+let photo = Upload::new("tea.png", Some("image/png"), png_bytes);
+let form = Request::builder(Method::Post, "/photos").form_with_files(&[("title", "Tea")], &[("photo", photo)]);
+assert_eq!(ada.send(form).await?.status(), Status::SEE_OTHER);
+```
+
+- It is one visitor of one site over HTTPS: it sends every cookie with every request, whatever its `Path`, `Domain`, and
+  `Secure` say. A cookie goes by a `Max-Age` of 0 or an `Expires` that is over, and by `drop_cookie`.
+- `copy` gives another visitor with the same cookies, such as a thief of one, and `set_cookie` sets one by hand.
+- It names `accept: text/html,*/*;q=0.8` and `sec-fetch-site: same-origin`, each only where the request does not, such
+  as that of a script that asks for JSON. `send_as_it_stands` sends the cookies alone.
+- It follows no redirect.
+
 ## Routes
 
 An application writes its routes in one place, with `Router::routes`; nothing is found by itself. A pattern matches a
@@ -315,7 +337,8 @@ holds a value that the client sent.
   so `Secret` stands around the whole type of such a field, as in `Secret<Parsed<Tokens>>`. The middleware of a session
   takes both from there, the faults as the `FieldErrors` of `InputErrors::texts` and the old input into a `Flash`, keeps
   them for the next request, and answers with a redirect to the form.
-- A handler that finds a fault itself answers in the same form by `InputErrors::new(vec![fault]).into_error()`.
+- A handler that finds a fault itself answers in the same form: `InputErrors::of_field("name", kind).into_error()` puts
+  one `FaultKind` on a field, and `InputErrors::new` takes several faults, also deeper ones.
 
 ### For other packages
 
@@ -475,14 +498,31 @@ async fn invite(urls: Urls, State(signer): State<UrlSigner>) -> Result<String> {
   path and the query, not the host, the method, or the body.
 - A path is encoded for a URL and not for HTML, so a page escapes it as any other text.
 
-`Files::below` sends the files of one folder. The name can come from the client as it is: one that leads out of the
-folder, by `..` or by a link, is the same 404 as a missing one, and so is a hidden file.
+`Files::below` sends the files of one folder, and keeps those that people upload. The name can come from the client as
+it is: one that leads out of the folder, by `..` or by a link, is the same 404 as a missing one, and so is a hidden
+file.
 
 - `send` takes the name of one file, as a parameter `{name}` gives it, and `send_path` a path below the folder, as
   `{path*}` does. A `/` in a name is a 404: a client can send one as `%2F` within a segment, and so could reach a
   subfolder that the middleware of another route guards.
 - A file that somebody uploaded goes out by `files.send(&name).await?.as_download(&shown_name)`, so that the browser
   saves it. A page or an SVG among such files would run its scripts in the name of the site.
+- `keep` writes an `Upload` right into the folder and gives the name that it drew, which nobody guesses and which ends as
+  the content does. The name is given once the whole file is on the disk, and no file is replaced. Store that name, and
+  never the one of the client. An upload that is no `FileKind` is a 415, so let the rule `file_kind` judge the field
+  before. No part of a file stays after an error, nor where the call is dropped before its end. A process that is killed
+  in the middle can leave a part of a file under a name that nobody got.
+- `remove` removes a file by its name. One that is not there is no fault, and a name that `send` refuses is the same
+  404, such as that of a hidden file, a folder, or a link that leads out of the folder. Every folder and link stays.
+
+  ```rust
+  let photo = files.keep(&new.photo).await?;
+  if let Err(fault) = write_tool(&new.name, &photo).await {
+      files.remove(&photo).await?;
+      return Err(fault);
+  }
+  ```
+
 - `media_type_of` tells the content type of a file by the ending of its name, for any other place that sends one.
 
 ## Connections to other servers
@@ -511,11 +551,11 @@ for each connect, each read, and each write.
 - `Error`, `Response`, `Request`, `RequestParts`, `AnySocket`, and `TypeMap` hold bodies, closures, sockets, or values of
   any type, so they derive no comparison, and all but `Error` no `Debug`. That of `Error` leaves its members and its
   extensions out.
-  `Cookies` has neither, since a cookie is often the key to a session. Nor have `UrlSigner` and `RequireSignature`,
-  which hold keys, and `AnyConnector`, `Urls`, `Files`, and `Maintenance`, whose clones share one thing. `Messages`
-  holds a closure, and `Field`, `Reading`, `Members`, and `Slot` live for one request alone, so they have neither too.
-  `Anyone` and `Today` say one thing and have nothing to compare. A `Flash` has no order, since the `Value` of the
-  package `json` has none.
+  `Cookies` and `Browser` have neither, since a cookie is often the key to a session. Nor have `UrlSigner` and
+  `RequireSignature`, which hold keys, and `AnyConnector`, `Urls`, `Files`, and `Maintenance`, whose clones share one
+  thing. `Messages` holds a closure, and `Field`, `Reading`, `Members`, and `Slot` live for one request alone, so they
+  have neither too. `Anyone` and `Today` say one thing and have nothing to compare. A `Flash` has no order, since the
+  `Value` of the package `json` has none.
 - The `Debug` of `InputFault`, `InputErrors`, `FieldErrors`, `Flash`, and `Upload` leaves out what the client sent: a
   path, whose keys a client can choose, the old input, and the name and the content of a file.
 

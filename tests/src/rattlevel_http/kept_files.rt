@@ -1,0 +1,191 @@
+//! The files that an application keeps in a folder: their names, their content, and what no name removes.
+
+use std::fs::{self, File};
+use std::future::ready;
+use std::os::unix::fs::symlink;
+use std::path::Path;
+use std::time::UNIX_EPOCH;
+
+use beasync::{block_on, join, Runtime};
+use rattlebell__rattlevel_http::{FileKind, Files, Upload};
+
+use super::files::fill_folder;
+use crate::folder::Folder;
+use crate::support::{cut, until};
+
+pub fn run() {
+    let runtime = Runtime::new().unwrap();
+    kept_uploads(&runtime);
+    uploads_of_no_kind(&runtime);
+    uploads_at_once(&runtime);
+    folder_behind_a_link(&runtime);
+    failed_writes(&runtime);
+    dropped_calls(&runtime);
+    removed_files(&runtime);
+    names_that_remove_nothing(&runtime);
+}
+
+const PNG: &[u8] = b"\x89PNG\r\n\x1a\nthe rest";
+
+fn png(file_name: &str) -> Upload {
+    Upload::new(file_name, Some("text/html"), PNG)
+}
+
+fn files_of(runtime: &Runtime, folder: &Path) -> Files {
+    Files::below(runtime.handle(), folder).unwrap()
+}
+
+/// The names in the folder, the hidden ones among them.
+fn names_in(folder: &Path) -> Vec<String> {
+    let entries = fs::read_dir(folder).unwrap();
+    let mut names: Vec<String> =
+        entries.map(|entry| entry.unwrap().file_name().to_string_lossy().to_string()).collect();
+    names.sort();
+    names
+}
+
+/// The name is drawn and ends as the content does, whatever the client says of either.
+fn kept_uploads(runtime: &Runtime) {
+    let folder = Folder::new("kept");
+    let files = files_of(runtime, &folder.path);
+    let mut kept = Vec::new();
+    for claimed in ["a.html", "../../a.php", "", ".env", "a\0b", "a.html"] {
+        let name = block_on(files.keep(&png(claimed))).unwrap();
+        let token = name.strip_suffix(".png").unwrap();
+        assert!(token.len() == 32 && token.bytes().all(|byte| byte.is_ascii_hexdigit()), "{}", name);
+        assert_eq!(fs::read(folder.path.join(&name)).unwrap(), PNG);
+        let response = block_on(files.send(&name)).unwrap();
+        assert_eq!(response.headers().text("content-type"), Some("image/png"));
+        kept.push(name);
+    }
+    let pdf = Upload::new("a.png", Some("image/png"), b"%PDF-1.7".as_slice());
+    let name = block_on(files.keep(&pdf)).unwrap();
+    assert!(name.ends_with(".pdf"));
+    kept.push(name);
+    // Each has a name of its own, and no hidden file is left beside them.
+    kept.sort();
+    kept.dedup();
+    assert_eq!((kept.len(), names_in(&folder.path)), (7, kept));
+}
+
+fn uploads_of_no_kind(runtime: &Runtime) {
+    let folder = Folder::new("kept_kinds");
+    let files = files_of(runtime, &folder.path);
+    for content in ["", "a,b\n", "<svg xmlns=\"http://www.w3.org/2000/svg\"/>"] {
+        let upload = Upload::new("a.png", Some("image/png"), content);
+        assert_eq!(upload.kind(), None::<FileKind>);
+        assert_eq!(block_on(files.keep(&upload)).err().unwrap().status().code(), 415, "{}", content);
+    }
+    assert!(names_in(&folder.path).is_empty());
+}
+
+fn uploads_at_once(runtime: &Runtime) {
+    let folder = Folder::new("kept_at_once");
+    let files = files_of(runtime, &folder.path);
+    let upload = png("a.png");
+    let (one, two) = block_on(join(files.keep(&upload), files.keep(&upload)));
+    let mut kept = vec![one.unwrap(), two.unwrap()];
+    kept.sort();
+    assert!(kept[0] != kept[1]);
+    assert_eq!(names_in(&folder.path), kept);
+}
+
+/// The folder is the one that the link led to at the start.
+fn folder_behind_a_link(runtime: &Runtime) {
+    let folder = Folder::new("kept_link");
+    let (first, second, link) = (folder.path.join("first"), folder.path.join("second"), folder.path.join("link"));
+    fs::create_dir(&first).unwrap();
+    fs::create_dir(&second).unwrap();
+    symlink(&first, &link).unwrap();
+    let files = files_of(runtime, &link);
+    fs::remove_file(&link).unwrap();
+    symlink(&second, &link).unwrap();
+    let name = block_on(files.keep(&png("a.png"))).unwrap();
+    assert_eq!((names_in(&first), names_in(&second)), (vec![name], Vec::new()));
+}
+
+/// A folder that is gone, and one that takes no file.
+fn failed_writes(runtime: &Runtime) {
+    let folder = Folder::new("kept_failed");
+    let photos = folder.path.join("photos");
+    fs::create_dir(&photos).unwrap();
+    let files = files_of(runtime, &photos);
+    fs::remove_dir(&photos).unwrap();
+    let refused = files_of(runtime, Path::new("/proc/self"));
+    for failing in [&files, &refused] {
+        let error = block_on(failing.keep(&png("a.png"))).err().unwrap();
+        assert_eq!(error.status().code(), 500);
+        assert!(error.detail().unwrap().starts_with("a file cannot be kept: "), "{:?}", error.detail());
+    }
+    assert!(names_in(&folder.path).is_empty());
+    // Nothing is there to remove either.
+    assert!(block_on(files.remove("a.png")).is_ok());
+    // The folder works again once it is back.
+    fs::create_dir(&photos).unwrap();
+    let name = block_on(files.keep(&png("a.png"))).unwrap();
+    assert_eq!(names_in(&photos), [name]);
+}
+
+/// Nobody learns the name of a file whose call was dropped, so none stays, however far the writing was.
+fn dropped_calls(runtime: &Runtime) {
+    let folder = Folder::new("kept_dropped");
+    let files = files_of(runtime, &folder.path);
+    // Large enough that the writing goes on while this thread looks.
+    let upload = Upload::new("a.png", None, [PNG, &vec![0; 16 << 20]].concat());
+    let is_empty = || names_in(&folder.path).is_empty();
+    // The writing changes the time of the folder, so an empty folder of another time is one that was cleaned up.
+    let is_changed = || fs::metadata(&folder.path).unwrap().modified().unwrap() != UNIX_EPOCH;
+    let assert_cleaned_up = || {
+        block_on(until(runtime.handle(), "the folder without the file", || is_changed() && is_empty()));
+        File::open(&folder.path).unwrap().set_modified(UNIX_EPOCH).unwrap();
+    };
+    File::open(&folder.path).unwrap().set_modified(UNIX_EPOCH).unwrap();
+
+    block_on(cut(files.keep(&upload), ready(())));
+    assert_cleaned_up();
+    // This one blocks the thread, so that the call does not hear of its end before it is dropped.
+    let written = async { block_on(until(runtime.handle(), "the file", || !is_empty())) };
+    block_on(cut(files.keep(&upload), written));
+    assert_cleaned_up();
+}
+
+fn removed_files(runtime: &Runtime) {
+    let folder = Folder::new("kept_removed");
+    let files = files_of(runtime, &folder.path);
+    let (name, other) = (block_on(files.keep(&png("a"))).unwrap(), block_on(files.keep(&png("a"))).unwrap());
+    for _ in 0..2 {
+        block_on(files.remove(&name)).unwrap();
+        assert_eq!(names_in(&folder.path), [other.as_str()]);
+    }
+    assert_eq!(block_on(files.send(&name)).err().unwrap().status().code(), 404);
+}
+
+fn names_that_remove_nothing(runtime: &Runtime) {
+    let folder = fill_folder();
+    let site = folder.path.join("site");
+    let files = files_of(runtime, &site);
+    let before = names_in(&site);
+    let status_of = |name: &str| block_on(files.remove(name)).err().map(|error| error.status().code());
+    // What `send` refuses, but for a file that is not there.
+    let absolute = folder.path.join("outside.txt").display().to_string();
+    let refused = [
+        "", ".", "..", "/", "../outside.txt", "up/outside.txt", "css/Main.CSS", "css", "empty", "empty/", "link.txt",
+        "up", "broken", "loop", "zero", ".env", "index.html/", "index.html\0", &absolute,
+    ];
+    for name in refused {
+        assert_eq!(block_on(files.send(name)).err().map(|error| error.status().code()), Some(404), "{:?}", name);
+        assert_eq!(status_of(name), Some(404), "{:?}", name);
+        assert_eq!(names_in(&site), before, "{:?}", name);
+    }
+    // A name without a file, one that is too long for any, and a link by which `send` finds a file.
+    for name in ["nothing.txt", &"a".repeat(5000), "inside.html"] {
+        assert_eq!(status_of(name), None, "{:?}", name);
+        assert_eq!(names_in(&site), before, "{:?}", name);
+    }
+    assert!(site.join("css/Main.CSS").exists() && folder.path.join("outside.txt").exists());
+    // Who shows the hidden files removes them too, and no hidden folder.
+    let showing = files.showing_hidden();
+    block_on(showing.remove(".env")).unwrap();
+    assert!(!site.join(".env").exists());
+    assert_eq!(block_on(showing.remove(".well-known")).err().unwrap().status().code(), 404);
+}

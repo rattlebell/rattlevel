@@ -1,6 +1,5 @@
-//! What the tests of the package share: a browser that keeps its cookies, and a store that a test looks into.
+//! What the tests of the package share: a site with its visitors, and a store that a test looks into.
 
-use std::collections::BTreeMap;
 use std::future::Future;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -10,10 +9,10 @@ use beasync::{block_on, join, yield_now, Handle, Runtime};
 use rattlebell__rattlevel_app::{Application, Services, StoreFuture};
 use rattlebell__rattlevel_auth::{MemoryRecords, Owner, Record, RecordId, RecordKind, RecordStore, UnixMillis};
 use rattlebell__rattlevel_http::{
-    Client, Error, Extract, InputErrors, Method, Reply, Request, RequestBuilder, Result, Routes,
+    Browser, Client, Error, Extract, InputErrors, Method, Reply, Request, RequestBuilder, Result, Routes,
 };
 
-use crate::support::{application, client_of, refuse, until, Gate, Output, Steps};
+use crate::support::{application, client_of, refuse, texts_of, until, Gate, Output, Steps};
 
 /// The cookie of a session.
 pub const SESSION: &str = "__Host-session";
@@ -40,81 +39,51 @@ pub fn on_site<F: Future, T: FnOnce(Site) -> F>(application: Application, test: 
 impl Site {
     /// A browser without a cookie.
     pub fn browser(&self) -> Browser {
-        Browser { client: self.client.clone(), cookies: Mutex::new(BTreeMap::new()) }
+        Browser::new(&self.client)
     }
 }
 
-/// A visitor, who sends back the cookies that the site set.
-pub struct Browser {
-    client: Client,
-    cookies: Mutex<BTreeMap<String, String>>,
+/// The reply to the request, which has to be one that can be sent.
+pub async fn send(browser: &Browser, request: RequestBuilder) -> Reply {
+    browser.send(request).await.unwrap()
 }
 
-impl Browser {
-    /// The reply to the request, whose cookies the browser keeps.
-    pub async fn send(&self, request: RequestBuilder) -> Reply {
-        let cookies: Vec<String> =
-            self.cookies.lock().unwrap().iter().map(|(name, value)| format!("{}={}", name, value)).collect();
-        let request = if cookies.is_empty() { request } else { request.header("cookie", cookies.join("; ")) };
-        let reply = self.client.send(request.build().unwrap()).await;
-        let mut cookies = self.cookies.lock().unwrap();
-        for change in changes_of(&reply) {
-            let (name, value) = change.split(';').next().unwrap().split_once('=').unwrap();
-            if change.contains("Expires=Thu, 01 Jan 1970") {
-                cookies.remove(name);
-            } else {
-                cookies.insert(name.to_string(), value.to_string());
-            }
-        }
-        reply
-    }
-
-    /// The reply to a `GET`.
-    pub async fn get(&self, target: &str) -> Reply {
-        self.send(Request::builder(Method::Get, target)).await
-    }
-
-    /// The reply to a `POST` of the form.
-    pub async fn post(&self, target: &str, fields: &[(&str, &str)]) -> Reply {
-        self.send(Request::builder(Method::Post, target).form(fields)).await
-    }
-
-    /// The reply to a `GET` with the header `authorization`.
-    pub async fn get_as(&self, target: &str, authorization: &str) -> Reply {
-        self.send(Request::builder(Method::Get, target).header("authorization", authorization)).await
-    }
-
-    /// The text of the page, which has to be there. That of a handler without a value is empty.
-    pub async fn read(&self, target: &str) -> String {
-        let reply = self.get(target).await;
-        assert!(is_success(&reply), "{} at {}: {}", reply.status().code(), target, reply.text().unwrap());
-        reply.text().unwrap().to_string()
-    }
-
-    /// The value of the cookie.
-    pub fn cookie(&self, name: &str) -> Option<String> {
-        self.cookies.lock().unwrap().get(name).cloned()
-    }
-
-    /// Forgets the cookie, as a browser does with one whose time is over.
-    pub fn drop_cookie(&self, name: &str) {
-        self.cookies.lock().unwrap().remove(name);
-    }
-
-    /// Sets the cookie by hand, as whoever stole it would.
-    pub fn set_cookie(&self, name: &str, value: &str) {
-        self.cookies.lock().unwrap().insert(name.to_string(), value.to_string());
-    }
-
-    /// Another browser with a copy of the cookies.
-    pub fn copy(&self) -> Browser {
-        Browser { client: self.client.clone(), cookies: Mutex::new(self.cookies.lock().unwrap().clone()) }
-    }
+/// The same with the cookies alone, so that the request says of its page what the test gives it, or nothing, as that of
+/// an old browser.
+pub async fn send_as_it_stands(browser: &Browser, request: RequestBuilder) -> Reply {
+    browser.send_as_it_stands(request).await.unwrap()
 }
 
-/// A request of a browser that is to show the answer.
+/// The reply to a `GET`.
+pub async fn get(browser: &Browser, target: &str) -> Reply {
+    browser.get(target).await.unwrap()
+}
+
+/// The reply to a `POST` of the form.
+pub async fn post(browser: &Browser, target: &str, fields: &[(&str, &str)]) -> Reply {
+    browser.post_form(target, fields).await.unwrap()
+}
+
+/// The reply to a `GET` with the header `authorization`.
+pub async fn get_as(browser: &Browser, target: &str, authorization: &str) -> Reply {
+    send(browser, Request::builder(Method::Get, target).header("authorization", authorization)).await
+}
+
+/// The text of the page, which has to be there. That of a handler without a value is empty.
+pub async fn read(browser: &Browser, target: &str) -> String {
+    let reply = get(browser, target).await;
+    assert!(is_success(&reply), "{} at {}: {}", reply.status().code(), target, reply.text().unwrap());
+    reply.text().unwrap().to_string()
+}
+
+/// A request for a page of `example.com`.
 pub fn visit(method: Method, target: &str) -> RequestBuilder {
-    Request::builder(method, target).header("host", "example.com").header("accept", "text/html,*/*;q=0.8")
+    Request::builder(method, target).header("host", "example.com")
+}
+
+/// The same of a script or a program, which wants JSON.
+pub fn fetch(method: Method, target: &str) -> RequestBuilder {
+    visit(method, target).header("accept", "application/json")
 }
 
 /// Whether the handler answered without an error.
@@ -124,8 +93,7 @@ pub fn is_success(reply: &Reply) -> bool {
 
 /// The values of `set-cookie` in the reply.
 pub fn changes_of(reply: &Reply) -> Vec<String> {
-    let changes = reply.headers().all("set-cookie");
-    changes.iter().map(|change| String::from_utf8(change.to_vec()).unwrap()).collect()
+    texts_of(reply.headers(), "set-cookie")
 }
 
 /// Where a request of a test waits while another one overtakes it. A clone is the same place, and a service.
