@@ -57,12 +57,12 @@ case $1 in
 esac
 `;
 
-// Two packages, the name of one of which starts with that of the other, and two examples.
+// Two packages, the name of one of which starts with that of the other and has two modules of tests, and two examples.
 const checkoutFiles = {
   'packages/hex/rattlebell.json': '{}',
   'packages/hex_text/rattlebell.json': '{}',
   'tests/rattlebell.lock': '{}',
-  'tests/src/main.rt': 'mod hex;\nmod hex_text;\nmod support;\n',
+  'tests/src/main.rt': 'mod hex;\nmod hex_text;\nmod parts_of_hex_text;\nmod support;\n',
   'examples/first/rattlebell.lock': '{}',
   'examples/first/src/main.rt': 'mod first;\n',
   'examples/second/rattlebell.lock': '{}',
@@ -114,7 +114,7 @@ describe('check-verified-build.sh', () =>
     });
   }
 
-  it('checks the packages without their tests, the tests of each alone, and each example, without a cache', async () =>
+  it('checks the packages without tests, each module of tests alone, and each example, without a cache', async () =>
   {
     const { status, stderr, commands } = await checkVerifiedBuild([], checkoutFiles);
 
@@ -123,6 +123,7 @@ describe('check-verified-build.sh', () =>
       'check: support',
       'check: hex support',
       'check: hex_text support',
+      'check: parts_of_hex_text support',
       'check: first',
       'check: second',
     ]);
@@ -139,6 +140,7 @@ describe('check-verified-build.sh', () =>
     assert.deepEqual(commands, [
       'check --timeout 1800: support',
       'check --timeout 1800: hex_text support',
+      'check --timeout 1800: parts_of_hex_text support',
       'check --timeout 1800: first',
     ]);
   });
@@ -173,7 +175,7 @@ describe('check-verified-build.sh', () =>
     });
   }
 
-  it('goes on after each part that fails, names it, and exits with the status of the first', async () =>
+  it('goes on after each check that fails, names it, and exits with the status of the first', async () =>
   {
     const { status, stderr, commands } = await checkVerifiedBuild([], {
       ...checkoutFiles,
@@ -182,10 +184,7 @@ describe('check-verified-build.sh', () =>
     });
 
     assert.equal(status, 2);
-    assert.equal(
-      stderr,
-      'packages/hex: the verified build failed\nexamples/first: the verified build failed\n',
-    );
+    assert.equal(stderr, 'hex: the verified build failed\nexamples/first: the verified build failed\n');
     assert.equal(commands.length, 5);
   });
 
@@ -205,7 +204,12 @@ describe('check-verified-build.sh', () =>
     });
 
     assert.equal(status, 130);
-    assert.deepEqual(commands, ['check: support', 'check: hex support', 'check: hex_text support']);
+    assert.deepEqual(commands, [
+      'check: support',
+      'check: hex support',
+      'check: hex_text support',
+      'check: parts_of_hex_text support',
+    ]);
   });
 
   const jobsUsage = /usage: scripts\/check-verified-build\.sh jobs <limit>$/mu;
