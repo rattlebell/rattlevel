@@ -77,9 +77,11 @@ stores on a server to the promises of those in memory, and have so many modules 
    need none.
 
    **Differs:** a package here has more parts than one of `rattlebell/io`, so its `run` calls one submodule per part,
-   `tests/src/<name>/<part>.rt`. And what a package promises not to compile, such as a comparison of a column with a
-   value of a wrong type, stands in a program in `tests/refused/<name>/`, where the comment `//~ <text>` on a line says
-   which error the compiler gives there. `scripts/check-refused.mjs` holds each program to exactly these errors.
+   `tests/src/<name>/<part>.rt`. A part that needs a verified build of its own, as the doc of `tests/src/main.rt` says,
+   stands beside them as `tests/src/<part>_of_<name>.rt`. And what a package promises not to compile, such as a
+   comparison of a column with a value of a wrong type, stands in a program in `tests/refused/<name>/`, where the
+   comment `//~ <text>` on a line says which error the compiler gives there. `scripts/check-refused.mjs` holds each
+   program to exactly these errors.
 
    **Differs:** `scripts/check-processes.mjs`, which `scripts/check.sh` runs on x86-64 Linux, starts programs as
    processes, sends them signals, answers them on a terminal, and judges their end, since `std` can do none of the
@@ -145,7 +147,8 @@ These have no counterpart in `rattlebell/io`, whose packages stand alone. Here o
 
 CI holds every package, the tests of each package, and each example to `bell check`, the verified build of bell.
 "Checking it on your machine" in the README says how to run it, and the doc of `tests/src/main.rt` what the check of one
-package at a time asks of the test program.
+module of tests at a time asks of the test program. The proof of a module of some 13,000 lines fills the memory of a
+runner of CI, so one that nears that gives a part away.
 
 **Differs:** CI runs the parts of `scripts/check-verified-build.sh`, a package or an example each, in jobs side by side,
 since a framework has more of them than one job can prove in the time between two merges. A new folder under `packages/`

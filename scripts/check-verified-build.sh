@@ -20,10 +20,11 @@
 # BAZEL_DISK_CACHE names a folder in which Bazel keeps the result of each step that passed, under the hash of all the
 # step read, and looks for it before it runs one. The folder is given to the user of the image.
 #
-# The test program is checked a package at a time, each time without the lines of its main.rt that name another package,
-# since the proofs of all its tests at once outgrow the 16 GB of memory a runner of CI has. Before the first one it is
-# checked without the lines of any package, which proves the packages themselves: a proof takes the memory it finds
-# free, so the one of the tests of a large package would run out of it beside the one of that package.
+# The test program is checked a module of tests at a time, each time without the lines of its main.rt that name another
+# one, since the proofs of all its tests at once outgrow the 16 GB of memory a runner of CI has. Most packages have one
+# module, and the doc of main.rt says when a package has more. Before the first one it is checked without the lines of
+# any, which proves the packages themselves: a proof takes the memory it finds free, so the one of the tests of a large
+# package would run out of it beside the one of that package.
 set -eu
 . "$(dirname "$0")/shared.sh"
 
@@ -92,23 +93,29 @@ check_program() {
       cd "project/$PROGRAM"
       bell toolchain install --proof-kit --frozen-lockfile
       bell install --frozen-lockfile
+      # The modules of main.rt with the tests of a package: the one of its name, and each <part>_of_<name>.
+      modules_of() {
+        sed -n "s/^mod \(\([a-z0-9_]*_of_\)\{0,1\}$1\);.*/\1/p" "$HOME/main.rt"
+      }
+      checks=$PROGRAM
       if [ "$PROGRAM" = tests ]; then
         cp src/main.rt "$HOME/main.rt"
-        # The folder of them all is none of them, so its check leaves out the lines of each.
-        PARTS="packages $PARTS"
+        modules=$(for package in ../packages/*/; do modules_of "$(basename "$package")"; done)
+        # No module has the name packages, so this check leaves out the lines of each.
+        checks="packages $(for part in $PARTS; do modules_of "${part#packages/}"; done)"
       fi
       status=0
-      for part in $PARTS; do
-        echo "$part:"
+      for check in $checks; do
+        echo "$check:"
         if [ "$PROGRAM" = tests ]; then
-          for other in ../packages/*/; do
-            [ "$other" = "../$part/" ] || basename "$other"
+          for module in $modules; do
+            [ "$module" = "$check" ] || echo "$module"
           done >"$HOME/others"
           grep -vwFf "$HOME/others" "$HOME/main.rt" >src/main.rt
         fi
         bell check "$@" || {
           status=$((status ? status : $?))
-          echo "$part: the verified build failed" >&2
+          echo "$check: the verified build failed" >&2
         }
       done
       exit "$status"
