@@ -233,8 +233,9 @@ let state = queue.batch(id).await?; // Some(BatchState { total: 20, open: 13, fa
       .connection(Reports, DatabaseQueue::new(databases).on(Reports))
   ```
 
-- `Queue::open` gives every `QueueFault` at once, and so does `Worker::open` for the jobs: two of one name, a name of a
-  wrong form, a name without a store, a queue that nobody declared, a limit of zero.
+- `Queue::open` gives every `QueueFault` at once, and so do `Worker::open` for the jobs and `Runs::open` for the
+  workflows: two of one name, a name of a wrong form, a name without a store, a queue that nobody declared, a limit of
+  zero.
 
 ## The worker
 
@@ -438,7 +439,7 @@ fn jobs() -> Jobs {
 }
 
 async fn open_runs(databases: Databases, queue: Queue, log: Log) -> Result<Runs> {
-    Ok(Runs::open(DatabaseRuns::new(databases), queue, workflows(), log))
+    Ok(Runs::open(DatabaseRuns::new(databases), queue, workflows(), log)?)
 }
 
 let services = services.value(jobs()).single(open_queue).single(open_runs).single(Worker::open);
@@ -602,6 +603,8 @@ Jobs::new().on(send_invoice).join(rattlevel_mail::jobs()).join(shop_search::jobs
 - `wait` is a pause unless a store knows better. `RedisQueue` wakes a worker by a list, to which a push of a due job
   adds an element.
 - A payload in a store may come from anybody: `ClaimOrder::max_payload` says how much of one to give.
+- A claim may give fewer jobs than it was asked for: `claim_limit` says how many of the order fit into an answer of so
+  many bytes, 1,000 at most.
 - `wake` has a job that waits go now, and marks one that runs, so that its next pause is none. The runs of workflows rest
   on it.
 - The runs have a trait of their own, `WorkflowStore`, which `hold_run_store` holds a store to. They need not live where
