@@ -197,7 +197,8 @@ async fn show_form(errors: FieldErrors, flash: Flash) -> Result<Html<String>> {
 `Sessions` can stand around a middleware that makes another answer of a redirect, such as `HandleInertia` of
 `rattlevel_view`, or behind it. Where it stands around one, it learns the target from the `Redirect` in the extensions
 of the response. A middleware that lets the browser load a page anew by an answer of its own puts a `Redirect` to that
-page there, or what waited for the page is gone.
+page there, or what waited for the page is gone. Behind `HandleInertia` what waited for a page of HTML that the client
+of Inertia cannot show is kept for the browser, which loads that page itself.
 
 The old input stands in the session for so long, so wrap a field that nobody may read there in `Secret`, as
 `rattlevel_http` says.
