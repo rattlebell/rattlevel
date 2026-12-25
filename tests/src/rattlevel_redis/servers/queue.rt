@@ -3,17 +3,18 @@
 
 mod batches;
 
+use std::future::Future;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use beasync::{join, join_all, Handle};
 use rattlebell__datetime::{parse_rfc3339, DateTime};
-use rattlebell__rattlevel_app::{Retry, Stopper};
+use rattlebell__rattlevel_app::{Retry, Services, Stopper};
 use rattlebell__rattlevel_http::{Error, Result};
 use rattlebell__rattlevel_queue::{
     queue_names, ClaimOrder, ClaimedJob, Counts, Dispatch, End, Ended, FailedJob, Follower, Followers, Job, JobId,
-    JobKey, Jobs, KeyLife, NewJob, Pushed, Queue, QueueSettings, QueueStore, TestClock, UniqueKey, WorkOrder,
-    WorkerSettings,
+    JobKey, Jobs, KeyLife, MemoryRuns, NewJob, Pushed, Queue, QueueSettings, QueueStore, Run, Runs, TestClock,
+    UniqueKey, Woken, WorkOrder, WorkerSettings, Workflow, Workflows,
 };
 use rattlebell__rattlevel_redis::rattlebell__redis_async::commands::llen;
 use rattlebell__rattlevel_redis::rattlebell__redis_async::{Command, Request};
@@ -57,6 +58,7 @@ pub fn run() {
     with_server(cut_claim);
     with_server(cut_end);
     with_server(worker_wakes);
+    with_server(run_wakes);
     with_server(handed_on);
     with_server(workers_hand_on);
     batches::run();
@@ -210,7 +212,7 @@ async fn too_large(bench: Bench) {
     assert_eq!(shelf.store.forget(&ids[..1_000_000]).await.unwrap(), 1);
 }
 
-/// A server without room for one more byte takes no job, and still gives out, ends, and forgets those it has.
+/// A server without room for one more byte takes no job, and still gives out, wakes, ends, and forgets those it has.
 async fn full(bench: Bench) {
     let shelf = Shelf::open(&bench, "queue-full:").await;
     let store = &shelf.store;
@@ -232,13 +234,17 @@ async fn full(bench: Bench) {
     shelf.end(&claimed[0], &End::Done).await;
     shelf.end(&claimed[1], &fail()).await;
     shelf.end(&claimed[2], &fail()).await;
-    let error = Some(String::from("away"));
-    shelf.end(&claimed[3], &End::Later { due_at: at(0), counts: counts(1, 1), error }).await;
+    let later = End::Later { due_at: at(50), counts: counts(1, 1), error: Some(String::from("away")) };
+    shelf.end(&claimed[3], &later).await;
+    for number in [4, 5] {
+        assert_eq!(store.wake(id(number), at(0)).await.unwrap(), Woken::Goes);
+    }
+    shelf.end(&claimed[4], &later).await;
     assert_eq!(shelf.failed().await.len(), 2);
     assert_eq!(store.retry(&[id(2)], at(0)).await.unwrap(), 1);
     assert_eq!(store.forget(&[id(3)]).await.unwrap(), 1);
-    // The fifth and the sixth one run.
-    assert_eq!(ids_of(&claim_all(store).await), [id(2), id(4), id(7)]);
+    // The sixth one runs.
+    assert_eq!(ids_of(&claim_all(store).await), [id(2), id(4), id(5), id(7)]);
 
     bench.send::<()>("CONFIG SET maxmemory 0").await;
     // A refused push left neither its job nor its key.
@@ -346,6 +352,13 @@ async fn jobs_in_two_queues(bench: Bench) {
     let claimed = shelf.store.claim(&order(9), at(60)).await.unwrap();
     assert_eq!((ids_of(&claimed), claimed[0].counts), (vec![id(3)], counts(2, 0)));
     shelf.end(&claimed[0], &End::Done).await;
+
+    // One that somebody took out of its queue comes back by a wake.
+    shelf.push(&[job(4)]).await;
+    bench.send::<u64>(&format!("DEL {}", shelf.key("due:mail"))).await;
+    assert!(claim_all(&shelf.store).await.is_empty());
+    assert_eq!(shelf.store.wake(id(4), at(0)).await.unwrap(), Woken::Goes);
+    assert_eq!(end_all(&shelf.store).await, 1);
     assert_eq!(shelf.names(&bench).await, ["wake:mail"]);
 }
 
@@ -373,6 +386,7 @@ async fn jobs_that_are_gone(bench: Bench) {
     for gone in &failed[1..] {
         assert_eq!((gone.name.as_str(), gone.error.as_str(), gone.counts), ("", "", counts(0, 0)));
         assert_eq!((gone.dispatched_at, gone.failed_at), (DateTime::UNIX_EPOCH, DateTime::UNIX_EPOCH));
+        assert_eq!(store.wake(gone.id, at(0)).await.unwrap(), Woken::IsGone);
     }
     assert_eq!(store.retry(&[id(4), id(5), id(6)], at(0)).await.unwrap(), 1);
     // The new job of the id has not failed, so nobody forgets it.
@@ -428,6 +442,10 @@ async fn broken_keys(bench: Bench) {
     bench.send::<u64>(&delete("due:mail")).await;
     assert_eq!(store.retry(&[id(3)], at(0)).await.unwrap(), 1);
     assert_eq!(end_all(store).await, 1);
+
+    shelf.push(&[job(4)]).await;
+    bench.send::<()>(&set("due:mail")).await;
+    check(store.wake(id(4), at(0)).await.unwrap_err());
 }
 
 /// A list of failed jobs longer than a page, with texts between them that are no ids.
@@ -537,6 +555,8 @@ async fn spans(bench: Bench) {
     check_spans(&bench, "default", &["EVALSHA claim"]);
     assert!(store.extend(claimed[0].claim, at(90)).await.unwrap());
     check_spans(&bench, "default", &["EVALSHA extend"]);
+    assert_eq!(store.wake(id(1), at(0)).await.unwrap(), Woken::Goes);
+    check_spans(&bench, "default", &["EVALSHA wake"]);
     shelf.end(&claimed[0], &End::Failed { counts: counts(1, 1), error: String::from("secret") }).await;
     check_spans(&bench, "default", &["EVALSHA finish"]);
     assert_eq!(shelf.failed().await.len(), 1);
@@ -577,6 +597,17 @@ async fn woken(bench: Bench) {
     shelf.end(&claim_all(store).await[0], &later(1)).await;
     shelf.push(&[NewJob { due_at: at(1), ..job(3) }]).await;
     assert_eq!(bench.send::<u64>(&wake).await, 0);
+
+    // Unless somebody wakes it, also while it still runs.
+    assert_eq!(store.wake(id(3), at(0)).await.unwrap(), Woken::Goes);
+    waiting("the job that was woken").await;
+    let claimed = claim_all(store).await;
+    assert_eq!(ids_of(&claimed), [id(3)]);
+    assert_eq!(store.wake(id(3), at(0)).await.unwrap(), Woken::Goes);
+    assert_eq!(bench.send::<u64>(&wake).await, 0);
+    shelf.end(&claimed[0], &later(50)).await;
+    waiting("the end of the job that was woken").await;
+    assert_eq!(end_all(store).await, 1);
 
     // A worker whose time was read before a push misses the job, and hears of it all the same.
     push_one(store, NewJob { due_at: at(1), ..job(4) }, 1).await;
@@ -657,13 +688,15 @@ async fn cut_claim(bench: Bench) {
 }
 
 /// An end does not either. Asked again, as a worker does, it is there, whether the first one came through or not. An
-/// extension goes out again by itself.
+/// extension and a wake go out again by themselves.
 async fn cut_end(bench: Bench) {
     let shelf = Shelf::open(&bench, "queue-cut-end:").await;
     shelf.push(&[job(1)]).await;
     let claim = claim_all(&shelf.store).await[0].claim;
     let is_held = bench.cut_during("the extension", shelf.store.extend(claim, at(90))).await;
     assert!(is_held.unwrap());
+    let woken = bench.cut_during("the wake", shelf.store.wake(id(1), at(0))).await;
+    assert_eq!(woken.unwrap(), Woken::Goes);
 
     let is_ended = bench.cut_during("the end", shelf.store.finish(claim, &End::Done, at(0))).await;
     check_error(&is_ended.unwrap_err(), Retry::Later, &["mail", "queue-cut", &id(1).to_string()]);
@@ -686,26 +719,72 @@ async fn note(_: Note, steps: Steps) -> Result<()> {
     Ok(())
 }
 
-/// A worker that looks once an hour runs a job as soon as it is dispatched.
-async fn worker_wakes(bench: Bench) {
-    let shelf = Shelf::open(&bench, "queue-worker:").await;
-    let queue = Queue::open(QueueSettings::new(RedisQueue::new(lasting(&shelf.redis).await))).unwrap();
-    let (steps, settings) = (Steps::new(), WorkerSettings::new().look_every(hour()));
-    let services = worker_services(settings, Jobs::new().on(note), queue.clone()).value(steps.clone());
+/// The services of a worker that looks once an hour.
+fn patient_worker(queue: &Queue, jobs: Jobs) -> Services {
+    worker_services(WorkerSettings::new().look_every(hour()), jobs, queue.clone())
+}
+
+/// Has the worker of the services run until `act` is over.
+async fn work_during(bench: &Bench, services: Services, act: impl Future<Output = ()>) {
     let (started, _, worker) = open_worker(&bench.handle, &Output::new(), services).await;
     let (stopper, order) = (Stopper::new(), WorkOrder::default());
     let stopping = stopper.stopping();
+    let acting = async {
+        act.await;
+        stopper.tell();
+    };
+    let (worked, _) = soon(&bench.handle, "the stop", join(worker.run(&order, &stopping), acting)).await;
+    worked.unwrap();
+    started.stop().await.unwrap();
+}
+
+async fn worker_wakes(bench: Bench) {
+    let shelf = Shelf::open(&bench, "queue-worker:").await;
+    let queue = Queue::open(QueueSettings::new(RedisQueue::new(lasting(&shelf.redis).await))).unwrap();
+    let steps = Steps::new();
     let dispatching = async {
         for count in 1..=3 {
             bench.wait_for_a_held_call().await;
             queue.dispatch(Note {}).await.unwrap();
             until(&bench.handle, "the job", || steps.count() == count).await;
         }
-        stopper.tell();
     };
-    let (worked, _) = soon(&bench.handle, "the stop", join(worker.run(&order, &stopping), dispatching)).await;
-    worked.unwrap();
-    started.stop().await.unwrap();
+    work_during(&bench, patient_worker(&queue, Jobs::new().on(note)).value(steps.clone()), dispatching).await;
+}
+
+/// A workflow that waits for an answer.
+#[derive(Serialize, Deserialize)]
+struct Ask {}
+
+impl Workflow for Ask {
+    const NAME: &'static str = "ask";
+    const VERSION: u32 = 1;
+}
+
+async fn ask(_: Ask, run: Run, steps: Steps) -> Result<bool> {
+    steps.add("looked");
+    let answer = run.signal("answer").await?;
+    steps.add("heard");
+    Ok(answer)
+}
+
+/// The runs of workflows need not live where their jobs do, and a signal has its run go on at once.
+async fn run_wakes(bench: Bench) {
+    let shelf = Shelf::open(&bench, "queue-run:").await;
+    let queue = Queue::open(QueueSettings::new(RedisQueue::new(lasting(&shelf.redis).await))).unwrap();
+    let workflows = || Workflows::new().on(ask);
+    let runs = Runs::open(MemoryRuns::new(), queue.clone(), workflows(), bench.output.logger().log());
+    let steps = Steps::new();
+    let answering = async {
+        let id = runs.start(Ask {}).await.unwrap();
+        until(&bench.handle, "the first turn", || steps.count() == 1).await;
+        bench.wait_for_a_held_call().await;
+        assert!(runs.signal(id, "answer", &true).await.unwrap());
+        until(&bench.handle, "the second turn", || steps.count() == 3).await;
+    };
+    let services = patient_worker(&queue, workflows().jobs()).value(steps.clone()).value(runs.clone());
+    work_during(&bench, services, answering).await;
+    assert_eq!(steps.text(), "looked looked heard");
 }
 
 /// Waits at the shelf for a job of `urgent` or `mail`, for an hour, which a push of the job to `mail` ends.

@@ -263,6 +263,10 @@ async fn open_queue(redis: LastingRedis) -> Result<Queue> {
   that ends in between loses it.
 - **A dispatched job wakes a worker that waits**, at once and whatever its `look_every` is. A worker that has no free
   seat for the job leaves it to the next one.
+- **The jobs that drive workflows can stand here**, while the runs themselves live in the database, by `DatabaseRuns`. A
+  signal then wakes a worker as a dispatch does. A run whose job never came here, since the process ended before that,
+  or whose job the server lost, stays open, and nothing drives it until `workflow:cancel` ends it. Where a run has to
+  begin with a change of the database or not at all, its jobs belong there too.
 - **What comes due by itself wakes nobody**: a job for later, one whose pause is over, and that of a worker that died.
   So a worker that waits still looks into its queues every `look_every` of its settings, a second unless they say more,
   and finds it then. Over a `RedisQueue` a longer `look_every` spares the server these looks, and delays no other jobs
@@ -408,7 +412,7 @@ Each command writes a span to `Application::on_span`, where there is one:
   | the cache              | `EVALSHA read`, `SET`, `UNLINK`, `SCAN`, `EVALSHA count`                                 |
   | the locks              | `SET`, `EVALSHA extend`, `EVALSHA unlock`                                                |
   | the sessions           | `HGETALL`, `EVALSHA save`, `EVALSHA remove`, `EVALSHA list`, `EVALSHA remove_ended`      |
-  | the queue, by a caller | `EVALSHA push`, `EVALSHA failed`, `EVALSHA retry`, `EVALSHA forget`                      |
+  | the queue, by a caller | `EVALSHA push`, `EVALSHA failed`, `EVALSHA retry`, `EVALSHA forget`, `EVALSHA wake`      |
   | the batches of a queue | `EVALSHA batch`, `EVALSHA cancel`, `EVALSHA prune`                                       |
   | the queue, by a worker | `EVALSHA claim`, `EVALSHA extend`, `EVALSHA finish`, and `BLPOP` for as long as it waits |
   | the relay              | `CLIENT INFO`, `SUBSCRIBE`, `PUBLISH`                                                    |
@@ -510,9 +514,8 @@ queue have one slot in any case, by the hash tag `{queue}` in their names, unles
 - No function for each command: the client has them.
 - No pipeline and no transaction in a library yet, as "For packages that build on this one" says.
 - No wake-up for a job at the time it comes due, and no list of the members of a presence channel between processes.
-- Nothing for the workflows that come next into `rattlevel_queue`: neither a store of their runs, nor a way to have a
-  job that waits for a later time go at once, on which the runs rest. Until both are here, the runs and the jobs that
-  drive them belong into the database.
+- No store for the runs of the workflows of `rattlevel_queue`. They belong into the database, also where the jobs that
+  drive them stand in a `RedisQueue`.
 
 ## License
 
