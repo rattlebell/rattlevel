@@ -202,8 +202,11 @@ leaves a crate undecided, and so fails, at forms that `bell build` takes. `rattl
   `Service: Any`: "proofs support an `Any` bound only on a type parameter with no `DynDrop` bound, or an associated
   type". Leave the associated type without a bound, and put the bound on a type parameter that it is set to, such as
   `S: Any, F: AsyncFunction<Args, Output = Result<S>>` in `rattlevel_app`.
-- **A program that spawns the future of a large generic `async fn`**, such as `Application::serve`: "no proof can be
-  generated yet for sending this future". Await or `join` it, and say so in its doc.
+- **An `async fn` that holds a borrow from a value it has taken apart at an `await`**, such as a list of references into
+  `self` after another field of `self` was moved. The function itself is accepted, and whoever spawns its future or
+  awaits it in a hook, a command, or a handler gets "no proof can be generated yet for sending this future". A variable
+  lives to the end of its block, so do what awaits nothing in a plain function, as `Application::prepare` of
+  `rattlevel_app` does with `check`. A test that spawns the future shows the fault, as `served_by_a_task` does.
 - **A function without `#[unconfined]` that drops a value whose `Drop` does IO**, also one it takes by value and passes
   on: `bell build` does not notice it. Mark each function such a value ends in, or hold the value behind a `Box<dyn Fn>`
   that a function with the mark makes, as `rattlevel_view` holds its `Client` of `http_client_async`.
