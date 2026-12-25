@@ -6,17 +6,16 @@ use rattlebell__rattlevel::auth::{AppKeys, Session, SignedIn};
 use rattlebell__rattlevel::cache::{Limit, RateLimiter};
 use rattlebell__rattlevel::database::rules::refuse_taken;
 use rattlebell__rattlevel::database::Databases;
-use rattlebell__rattlevel::http::{DateTime, Extract};
+use rattlebell__rattlevel::http::DateTime;
 use rattlebell__rattlevel::models::FoundIn;
 use rattlebell__rattlevel::prelude::*;
 use rattlebell__rattlevel::query::{Date, Table};
-use rattlebell__rattlevel::queue::{Run, RunId, Runs, Workflow};
-use rattlebell__rattlevel::routing::{Middleware, Next, RequireSignature};
+use rattlebell__rattlevel::queue::{Run, RunId, Runs, StepOptions, Workflow};
 use rattlebell__rattlevel::validation::FaultKind;
 use rattlebell__rattlevel_mail::{Address, MailTemplates, Mailable, Mailer, Message, Record};
 use rattlebell__rattlevel_view::{Head, Inertia};
 
-use crate::accounts::Person;
+use crate::accounts::{Person, ADDRESS_LENGTH};
 use crate::names::{self, Urgent};
 use crate::sheds::member::{admit_keeper, Member, Role};
 use crate::sheds::pages::lead_to_shed;
@@ -25,13 +24,27 @@ use crate::sheds::rows::{Invitation, Membership, Shed};
 /// The signal that ends the run early.
 const JOINED: &str = "joined";
 
+/// How long an invitation is good: its link, its row, and its run.
+const GOOD_FOR_DAYS: u64 = 7;
+
+/// After how many days without an answer the guest is reminded.
+const REMINDED_AFTER_DAYS: u64 = 3;
+
+/// How often the reminder is tried, and how long the run waits behind a try that failed.
+const REMINDER_TRIES: u32 = 3;
+const REMINDER_PAUSE_MINUTES: u64 = 10;
+
+/// How long a step with a mail may take. A mailer gives up on a provider after two minutes, so it ends before that and
+/// says why, also where it asks a second provider.
+const MAIL_MINUTES: u64 = 10;
+
 pub fn days(count: u64) -> Duration {
     Duration::from_hours(24 * count)
 }
 
 input! {
     pub struct Invite by admit_keeper {
-        email: String = [required, email, max_length(254), passes(takes_mail)] then [is_no_guest_yet],
+        email: String = [required, email, max_length(ADDRESS_LENGTH), passes(takes_mail)] then [is_no_guest_yet],
     }
 }
 
@@ -55,8 +68,8 @@ async fn is_no_guest_yet(
 }
 
 /// The row, its run, and the id of the run in the row are there together or not at all. Of two who invite one address
-/// at once, both pass the rule, and the index refuses the second one. Anybody may open a shed and invite whom they like,
-/// so the limit keeps one account from sending mails to the whole world.
+/// at once, both pass the rule, and the index refuses the second one. Anybody may open a shed and invite whom they
+/// like, so the limit keeps one account from sending mails to the whole world.
 pub async fn invite(
     session: Session,
     urls: Urls,
@@ -83,6 +96,8 @@ pub async fn invite(
     lead_to_shed(&urls, shed)
 }
 
+/// The guest may join after the row was read. Then the delete finds none, and the keeper hears so, since the guest
+/// shares the shed.
 pub async fn take_invitation_back(
     session: Session,
     urls: Urls,
@@ -93,7 +108,7 @@ pub async fn take_invitation_back(
     let run = run_of(&invitation)?;
     database
         .transaction(move |database| async move {
-            invitation.delete(&database).await?;
+            remove_open(&database, invitation.id).await?;
             if let Some(run) = run {
                 runs.with(&database).cancel(run).await?;
             }
@@ -106,12 +121,6 @@ pub async fn take_invitation_back(
 
 fn run_of(invitation: &Invitation) -> Result<Option<RunId>> {
     Ok(invitation.run.as_deref().map(str::parse::<RunId>).transpose()?)
-}
-
-/// `RequireSignature` with the key of the application, which is a service and so is known in a request alone.
-pub async fn require_signed_link(mut request: Request, next: Next) -> Result<Response> {
-    let Service(keys) = <Service<AppKeys>>::extract(&mut request).await?;
-    Ok(RequireSignature::new(keys.url_signer()?).handle(request, next).await)
 }
 
 pub async fn show_invitation(
@@ -139,9 +148,7 @@ pub async fn join_shed(
     let theirs = [Membership::shed_id().set(shed.id), Membership::person_id().set(person.id)];
     database
         .transaction(move |database| async move {
-            if Invitation::query().filter(Invitation::id().eq(id)).delete(&database).await? == 0 {
-                return Err(gone());
-            }
+            remove_open(&database, id).await?;
             Membership::first_or_create(&database, theirs, Membership::role().set(Role::Member)).await?;
             Ok(())
         })
@@ -164,6 +171,19 @@ async fn find_own(database: &Database, id: i64, person: &Person) -> Result<(Invi
     Ok((invitation, shed))
 }
 
+/// Ends the invitation, or refuses where somebody else did so first.
+async fn remove_open(database: &Database, id: i64) -> Result<()> {
+    match remove(database, id).await? {
+        0 => Err(gone()),
+        _ => Ok(()),
+    }
+}
+
+/// Removes the row, and gives how many there were.
+async fn remove(database: &Database, id: i64) -> Result<u64> {
+    Invitation::query().filter(Invitation::id().eq(id)).delete(database).await
+}
+
 fn gone() -> Error {
     Error::new(Status::NOT_FOUND, "This invitation is not open any more.")
 }
@@ -179,8 +199,11 @@ impl Workflow for InviteGuest {
     const VERSION: u32 = 1;
 }
 
-/// Invites, reminds after three days, and takes the row away after seven, which is when the link of both mails ends.
-/// Each step looks for the row itself, so it does nothing once the guest joined or a keeper took the row away.
+/// Invites, reminds, and takes the row away once the link of both mails ends. Each step looks for the row itself, so it
+/// does nothing once the guest joined or a keeper took the row away.
+///
+/// The first step does nothing but name what undoes the run. So the row goes also where a later step fails for good,
+/// such as the first mail, without which nobody knows of the invitation.
 pub async fn invite_guest(
     input: InviteGuest,
     run: Run,
@@ -188,27 +211,57 @@ pub async fn invite_guest(
     keys: AppKeys,
     urls: Urls,
     mailer: Mailer,
+    log: Log,
 ) -> Result<bool> {
     let id = input.invitation;
     let links = LinkSender { database: databases.database(), keys, urls, mailer };
+    let database = databases.database();
+    let take_away = StepOptions::new().undo(move || async move { remove(&database, id).await.map(|_| ()) });
+    run.step_with("expect the guest", take_away, || async { Ok(true) }).await?;
     let ends_at = run
-        .step("invite", || async {
-            let ends_at = DateTime::from_system_time(SystemTime::now() + days(7))?.unix_seconds();
+        .step_with("invite", with_mail(), || async {
+            let ends_at = DateTime::from_system_time(SystemTime::now() + days(GOOD_FOR_DAYS))?.unix_seconds();
             links.send(id, ends_at, false).await?;
             Ok(ends_at)
         })
         .await?;
-    if run.signal_within::<bool>(JOINED, days(3)).await?.is_some() {
+    if run.signal_within::<bool>(JOINED, days(REMINDED_AFTER_DAYS)).await?.is_some() {
         return Ok(true);
     }
-    run.step("remind", || links.send(id, ends_at, true)).await?;
-    run.sleep("wait for the end", days(4)).await?;
-    run.step("take away", || async {
-        Invitation::query().filter(Invitation::id().eq(id)).delete(&links.database).await?;
-        Ok(true)
-    })
-    .await?;
+    remind(&run, &links, &log, id, ends_at).await?;
+    run.sleep("wait for the end", days(GOOD_FOR_DAYS - REMINDED_AFTER_DAYS)).await?;
+    run.step("take away", || async { remove(&links.database, id).await.map(|_| true) }).await?;
     Ok(false)
+}
+
+fn with_mail() -> StepOptions {
+    StepOptions::new().deadline(Duration::from_mins(MAIL_MINUTES))
+}
+
+/// Sends the reminder. The guest has the first mail, so the invitation stands without a second one: where every try
+/// fails, that is logged and the run goes on.
+///
+/// A step whose work fails for good ends its run, so each try is a step that gives its error as a value.
+async fn remind(run: &Run, links: &LinkSender, log: &Log, id: i64, ends_at: i64) -> Result<()> {
+    for number in 1..=REMINDER_TRIES {
+        let is_done = run
+            .step_with(&format!("remind {}", number), with_mail(), || async {
+                let Err(error) = links.send(id, ends_at, true).await else { return Ok(true) };
+                let log = log.with_error(&error).with("run", run.id().to_string());
+                match number {
+                    REMINDER_TRIES => log.error("the guest of an invitation is not reminded"),
+                    _ => log.warn("the reminder of an invitation failed, and is tried again"),
+                }
+                Ok(false)
+            })
+            .await?;
+        if is_done || number == REMINDER_TRIES {
+            break;
+        }
+        let pause = Duration::from_mins(REMINDER_PAUSE_MINUTES);
+        run.sleep(&format!("wait to remind again {}", number), pause).await?;
+    }
+    Ok(())
 }
 
 /// What a mail with the link is made of.

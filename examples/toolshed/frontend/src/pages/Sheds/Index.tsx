@@ -1,5 +1,5 @@
-import { Link, useForm } from '@inertiajs/react';
-import type { ReactNode, SubmitEvent } from 'react';
+import { Form, Link } from '@inertiajs/react';
+import type { ReactNode } from 'react';
 
 import { buildShedAddress, SHEDS_ADDRESS } from '../../addresses';
 import { Field } from '../../parts/Field';
@@ -7,27 +7,17 @@ import { Frame } from '../../parts/Frame';
 import type { Pages } from '../../types';
 
 const NewShedForm = (): ReactNode => {
-  const form = useForm({ name: '' });
-
-  const addShed = (event: SubmitEvent<HTMLFormElement>) => {
-    event.preventDefault();
-    form.post(SHEDS_ADDRESS, { preserveScroll: true });
-  };
-
   return (
-    <form onSubmit={addShed}>
-      <Field label="Name of the shed" error={form.errors.name}>
-        {(attributes) => (
-          <input
-            {...attributes}
-            value={form.data.name}
-            onChange={(event) => form.setData('name', event.target.value)}
-            required
-          />
-        )}
-      </Field>
-      <button disabled={form.processing}>Open a shed</button>
-    </form>
+    <Form<{ name: string }> action={SHEDS_ADDRESS} method="post" options={{ preserveScroll: true }}>
+      {({ errors, processing }) => (
+        <>
+          <Field label="Name of the shed" error={errors.name}>
+            {(attributes) => <input {...attributes} name="name" required />}
+          </Field>
+          <button disabled={processing}>Open a shed</button>
+        </>
+      )}
+    </Form>
   );
 };
 

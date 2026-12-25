@@ -1,29 +1,47 @@
 //! The checks of the tools.
 
-use std::path::PathBuf;
-
 use rattlebell__rattlevel::app::Handle;
 use rattlebell__rattlevel::database::driver::{Answer, DriverError};
 use rattlebell__rattlevel::database::FailureKind;
-use rattlebell__rattlevel::http::{DateTime, Method, Upload};
+use rattlebell__rattlevel::http::{Method, RequestBuilder, Upload};
 use rattlebell__rattlevel::prelude::*;
 use rattlebell__rattlevel::query::Value;
-use rattlebell__rattlevel::testing::{Browser, Reply};
+use rattlebell__rattlevel::testing::{Browser, FakeDriver, Reply};
+use rattlebell__rattlevel_broadcast::Channel;
+use rattlebell__rattlevel_view::PageObject;
 
-use crate::accounts::Person;
-use crate::bench::{address_of, fake_driver, Bench};
-use crate::sheds::{open_shed, Membership, Role, Shed};
-use crate::tools::rows::{remove_tool, Kind, Tool};
+use crate::bench::{
+    answer_member, answer_person, answer_role, answer_shed, answer_sign_up, assert_leads_to, assert_refused,
+    check_guests, fake_driver, long_ago, photo_folder, Bench,
+};
+use crate::sheds::checks::share_shed;
+use crate::sheds::{Membership, Role, Shed};
+use crate::tools::rows::{Kind, Tool};
 
 /// What a JPEG starts with, which is all that the kind of a file goes by.
 const JPEG: [u8; 12] = [0xff, 0xd8, 0xff, 0xe0, 0, 16, b'J', b'F', b'I', b'F', 0, 1];
 
+/// The same of a PNG, so that a check tells one photo from the other.
+const PNG: [u8; 8] = [0x89, b'P', b'N', b'G', b'\r', b'\n', 0x1a, b'\n'];
+
 const DRILL: [(&str, &str); 3] = [("name", "Drill"), ("description", "With two batteries."), ("kind", "power")];
+
+/// What a keeper makes of the drill.
+const HAND_DRILL: [(&str, &str); 3] = [("name", "Hand drill"), ("description", "It has a crank."), ("kind", "hand")];
+
+/// What both forms say of a kind that there is not.
+const WRONG_KIND: &str = "This must be one of hand, power, garden.";
 
 /// What holds without a server.
 pub async fn check_without_server(handle: &Handle) -> Result<()> {
-    check_guests(handle).await?;
-    check_lost_row(handle).await
+    let routes = [
+        (Method::Post, "/sheds/1/tools"),
+        (Method::Post, "/sheds/1/tools/1"),
+        (Method::Get, "/sheds/1/tools/1/photo"),
+        (Method::Post, "/broadcasting/auth"),
+    ];
+    check_guests(handle, &routes).await?;
+    check_lost_rows(handle).await
 }
 
 /// What a visitor does, on the server of the bench.
@@ -31,55 +49,55 @@ pub async fn check(bench: &Bench) -> Result<()> {
     check_new_tool(bench).await?;
     check_form(bench).await?;
     check_access(bench).await?;
+    check_changed_tool(bench).await?;
+    check_who_changes(bench).await?;
+    check_who_hears(bench).await?;
     check_removed_tool(bench).await?;
     check_seed(bench).await
 }
 
-async fn check_guests(handle: &Handle) -> Result<()> {
+/// A photo that no row names in the end leaves the folder again, that of a new tool and that of a changed one.
+async fn check_lost_rows(handle: &Handle) -> Result<()> {
     let driver = fake_driver();
     let bench = Bench::over_driver(handle, &driver).await?;
-    for (method, path) in [(Method::Post, "/sheds/1/tools"), (Method::Get, "/sheds/1/tools/1/photo")] {
-        let reply = bench.guest().send(Request::builder(method, path)).await?;
-        assert_eq!((reply.status(), reply.header("location")), (Status::SEE_OTHER, Some("/sign-in")), "{}", path);
-    }
-    assert!(driver.asked().is_empty(), "a guest made the application ask the database");
-    bench.stop().await
-}
-
-/// A photo whose tool was not written leaves the folder again.
-async fn check_lost_row(handle: &Handle) -> Result<()> {
-    let driver = fake_driver();
-    let bench = Bench::over_driver(handle, &driver).await?;
-    let text = |text: &str| Value::Text(text.to_string());
-    let time = Value::Timestamp(DateTime::new(2026, 12, 25, 9, 0, 0, 0)?);
-    let columns = ["id", "name", "email", "password_hash", "stamp", "created_at"];
-    let words = [text("Tool Loser"), text("tool.loser@example.com"), Value::Null, text(""), time.clone()];
-    let person = || Answer::of_rows(&columns, vec![[vec![Value::BigInt(1)], words.to_vec()].concat()]);
-
-    // Nobody has the address, and then the row of the person is written.
-    driver.reply(Ok(Answer::of_rows(&["answer_0"], vec![vec![Value::Bool(false)]])?));
-    driver.reply(Ok(person()?));
+    answer_sign_up(&driver, "Tool Loser")?;
     let keeper = bench.join("Tool Loser").await?;
-
-    driver.reply(Ok(person()?));
-    let shed = vec![Value::BigInt(1), text("Shed"), time.clone()];
-    driver.reply(Ok(Answer::of_rows(&["id", "name", "created_at"], vec![shed])?));
-    let membership = vec![Value::BigInt(1), Value::BigInt(1), Value::BigInt(1), text("keeper"), time];
-    let columns = ["id", "shed_id", "person_id", "role", "created_at"];
-    driver.reply(Ok(Answer::of_rows(&columns, vec![membership])?));
-    driver.reply(Err(DriverError::new(FailureKind::ForeignKeyViolation)));
     let before = count_photos()?;
-    let reply = add_tool(&keeper, 1, &DRILL, Some(photo())).await?;
-    assert_eq!(reply.status(), Status::INTERNAL_SERVER_ERROR);
-    let asked = driver.texts();
-    assert!(asked.iter().any(|text| text.starts_with("insert into \"tools\"")), "the row was not tried: {:?}", asked);
+
+    answer_member(&driver, "Tool Loser", Role::Keeper)?;
+    driver.reply(Err(DriverError::new(FailureKind::ForeignKeyViolation)));
+    let new = add_tool(&keeper, 1, &DRILL, Some(photo())).await?;
+    assert_lost(&driver, &new, "insert into \"tools\"");
     assert_eq!(count_photos()?, before, "the photo of a tool that was not written stays");
+
+    // The tool by its address, then who asks, and then the tool once more to change it.
+    answer_person(&driver, "Tool Loser")?;
+    answer_shed(&driver)?;
+    answer_tool(&driver)?;
+    answer_shed(&driver)?;
+    answer_role(&driver, Role::Keeper)?;
+    answer_tool(&driver)?;
+    driver.reply(Err(DriverError::new(FailureKind::ForeignKeyViolation)));
+    let changed = change_tool(&keeper, "/sheds/1/tools/1", &HAND_DRILL, Some(photo())).await?;
+    assert_lost(&driver, &changed, "update \"tools\"");
+    assert_eq!(count_photos()?, before, "the photo of a change that was not written stays");
     bench.stop().await
 }
 
-/// The folder that `config_with` of the bench names.
-fn photo_folder() -> PathBuf {
-    std::env::temp_dir().join(format!("toolshed-{}", std::process::id()))
+fn answer_tool(driver: &FakeDriver) -> Result<()> {
+    let text = |text: &str| Value::Text(text.to_string());
+    let columns = ["id", "shed_id", "name", "description", "kind", "photo", "created_at", "deleted_at"];
+    let words = [text("Drill"), text(""), text("power"), Value::Null, long_ago()?, Value::Null];
+    let row = [vec![Value::BigInt(1), Value::BigInt(1)], words.to_vec()].concat();
+    driver.reply(Ok(Answer::of_rows(&columns, vec![row])?));
+    Ok(())
+}
+
+/// Holds the reply to an error of the server, after the statement that begins so was tried.
+fn assert_lost(driver: &FakeDriver, reply: &Reply, statement: &str) {
+    let asked = driver.texts();
+    assert!(asked.iter().any(|text| text.starts_with(statement)), "the row was not tried: {:?}", asked);
+    assert_eq!(reply.status(), Status::INTERNAL_SERVER_ERROR);
 }
 
 fn count_photos() -> Result<usize> {
@@ -90,46 +108,41 @@ fn photo() -> Upload {
     Upload::new("drill.html", Some("text/html"), JPEG.to_vec())
 }
 
+/// The form of a tool, for a new one and for one that is there.
+fn tool_form(path: &str, fields: &[(&str, &str)], photo: Option<Upload>) -> RequestBuilder {
+    let files: Vec<(&str, Upload)> = photo.into_iter().map(|photo| ("photo", photo)).collect();
+    Request::builder(Method::Post, path).form_with_files(fields, &files)
+}
+
 async fn add_tool(visitor: &Browser, shed: i64, fields: &[(&str, &str)], photo: Option<Upload>) -> Result<Reply> {
-    let files: Vec<(&str, Upload)> = photo.into_iter().map(|photo| ("photo", photo)).collect();
-    let request = Request::builder(Method::Post, &format!("/sheds/{}/tools", shed));
-    visitor.send(request.form_with_files(fields, &files)).await
+    visitor.send(tool_form(&format!("/sheds/{}/tools", shed), fields, photo)).await
 }
 
-/// The text of the 422 for a client that asks for JSON.
-async fn refuse_tool(visitor: &Browser, shed: i64, fields: &[(&str, &str)], photo: Option<Upload>) -> Result<String> {
-    let files: Vec<(&str, Upload)> = photo.into_iter().map(|photo| ("photo", photo)).collect();
-    let path = format!("/sheds/{}/tools", shed);
-    let request = Request::builder(Method::Post, &path).header("accept", "application/json");
-    let reply = visitor.send(request.form_with_files(fields, &files)).await?;
-    assert_eq!(reply.status(), Status::UNPROCESSABLE_CONTENT, "the form takes {:?}", fields);
-    Ok(reply.text()?.to_string())
+async fn change_tool(
+    visitor: &Browser,
+    path: &str,
+    fields: &[(&str, &str)],
+    photo: Option<Upload>,
+) -> Result<Reply> {
+    visitor.send(tool_form(path, fields, photo)).await
 }
 
-/// A shed of the first person that the second one shares, if there is one.
-async fn share_shed(bench: &Bench, keeper: &str, member: Option<&str>) -> Result<Shed> {
-    let database = bench.database();
-    let find = |name: &str| Person::query().filter(Person::email().eq(address_of(name)));
-    let shed = open_shed(&database, "A shed of tools", find(keeper).one(&database).await?.id).await?;
-    if let Some(member) = member {
-        let row = [
-            Membership::shed_id().set(shed.id),
-            Membership::person_id().set(find(member).one(&database).await?.id),
-            Membership::role().set(Role::Member),
-        ];
-        Membership::create(&database, row).await?;
-    }
-    Ok(shed)
+/// A drill in the shed, with its photo, and the path of its page.
+async fn add_drill(bench: &Bench, keeper: &Browser, shed: &Shed) -> Result<(Tool, String)> {
+    add_tool(keeper, shed.id, &DRILL, Some(photo())).await?;
+    let tool = Tool::of_shed().of(shed).one(&bench.database()).await?;
+    let path = format!("/sheds/{}/tools/{}", shed.id, tool.id);
+    Ok((tool, path))
 }
 
 async fn check_new_tool(bench: &Bench) -> Result<()> {
     let keeper = bench.join("Tool Keeper").await?;
-    let shed = share_shed(bench, "Tool Keeper", None).await?;
+    let (shed, _) = share_shed(bench, "A shed of tools", "Tool Keeper", &[]).await?;
     let told = bench.broadcasts().count();
     let reply = add_tool(&keeper, shed.id, &DRILL, Some(photo())).await?;
     let tool = Tool::of_shed().of(&shed).one(&bench.database()).await?;
     let path = format!("/sheds/{}/tools/{}", shed.id, tool.id);
-    assert_eq!((reply.status(), reply.location()?), (Status::SEE_OTHER, path.as_str()));
+    assert_leads_to(&reply, &path);
     assert_eq!((tool.name.as_str(), tool.description.as_str()), ("Drill", "With two batteries."));
     assert_eq!(tool.kind, Kind::Power);
     assert_eq!(bench.broadcasts().count(), told + 1, "the pages of the shed do not hear of the tool");
@@ -151,17 +164,18 @@ async fn check_new_tool(bench: &Bench) -> Result<()> {
 
 async fn check_form(bench: &Bench) -> Result<()> {
     let keeper = bench.join("Tool Former").await?;
-    let shed = share_shed(bench, "Tool Former", None).await?;
-    let before = count_photos()?;
-    let empty = refuse_tool(&keeper, shed.id, &[("name", ""), ("kind", "kitchen")], None).await?;
-    assert!(empty.contains("\"name\":[\"") && empty.contains("\"kind\":[\""), "the form says {}", empty);
+    let (shed, _) = share_shed(bench, "A shed of tools", "Tool Former", &[]).await?;
+    let (path, before) = (format!("/sheds/{}/tools", shed.id), count_photos()?);
+    let empty = || tool_form(&path, &[("name", ""), ("kind", "kitchen")], None);
+    assert_refused(&keeper, empty(), "name", "This field is required.").await?;
+    assert_refused(&keeper, empty(), "kind", WRONG_KIND).await?;
     let page = Upload::new("drill.jpg", Some("image/jpeg"), b"<script>alert(1)</script>".to_vec());
-    let said = refuse_tool(&keeper, shed.id, &DRILL, Some(page)).await?;
-    assert!(said.contains("\"photo\":[\"The photo has to be a JPEG, PNG, or WebP.\"]"), "the form says {}", said);
+    let said = "The photo has to be a JPEG, PNG, or WebP.";
+    assert_refused(&keeper, tool_form(&path, &DRILL, Some(page)), "photo", said).await?;
     let mut bytes = JPEG.to_vec();
     bytes.resize(5_000_001, 0);
-    let said = refuse_tool(&keeper, shed.id, &DRILL, Some(Upload::new("drill.jpg", None, bytes.clone()))).await?;
-    assert!(said.contains("\"photo\":[\"The photo is larger than 5 MB.\"]"), "the form says {}", said);
+    let too_large = tool_form(&path, &DRILL, Some(Upload::new("drill.jpg", None, bytes.clone())));
+    assert_refused(&keeper, too_large, "photo", "The photo is larger than 5 MB.").await?;
     assert_eq!(count_photos()?, before, "a photo that was refused is in the folder");
     assert!(!Tool::of_shed().of(&shed).exists(&bench.database()).await?, "a form that was refused left a tool");
 
@@ -175,13 +189,12 @@ async fn check_access(bench: &Bench) -> Result<()> {
     let keeper = bench.join("Tool Owner").await?;
     let member = bench.join("Tool Member").await?;
     let stranger = bench.join("Tool Stranger").await?;
-    let shed = share_shed(bench, "Tool Owner", Some("Tool Member")).await?;
-    let other = share_shed(bench, "Tool Stranger", None).await?;
+    let (shed, _) = share_shed(bench, "A shed of tools", "Tool Owner", &["Tool Member"]).await?;
+    let (other, _) = share_shed(bench, "Another shed", "Tool Stranger", &[]).await?;
     assert_eq!(add_tool(&member, shed.id, &DRILL, None).await?.status(), Status::FORBIDDEN, "a member adds a tool");
     assert_eq!(add_tool(&stranger, shed.id, &DRILL, None).await?.status(), Status::NOT_FOUND, "a stranger adds a tool");
-    add_tool(&keeper, shed.id, &DRILL, Some(photo())).await?;
-    let tool = Tool::of_shed().of(&shed).one(&bench.database()).await?;
-    let path = format!("/sheds/{}/tools/{}/photo", shed.id, tool.id);
+    let (tool, path) = add_drill(bench, &keeper, &shed).await?;
+    let path = format!("{}/photo", path);
     assert_eq!(member.get(&path).await?.status(), Status::OK);
     assert_eq!(stranger.get(&path).await?.status(), Status::NOT_FOUND, "a stranger gets the photo");
     let elsewhere = format!("/sheds/{}/tools/{}/photo", other.id, tool.id);
@@ -189,16 +202,114 @@ async fn check_access(bench: &Bench) -> Result<()> {
     Ok(())
 }
 
+/// A keeper changes the text and keeps the photo, and then changes the photo.
+async fn check_changed_tool(bench: &Bench) -> Result<()> {
+    let keeper = bench.join("Tool Changer").await?;
+    let (shed, _) = share_shed(bench, "A shed of tools", "Tool Changer", &[]).await?;
+    let (tool, path) = add_drill(bench, &keeper, &shed).await?;
+    let channel = Channel::private(&format!("sheds.{}", shed.id))?;
+    let count_told = || bench.broadcasts().named("tool.changed").on(&channel).count();
+    let (told, before) = (count_told(), count_photos()?);
+
+    let form = tool_form(&path, &HAND_DRILL, None).header("x-socket-id", "12.34");
+    assert_leads_to(&keeper.send(form).await?, &path);
+    let page = PageObject::read(&keeper.get(&path).await?)?;
+    let words = (page.prop_as::<String>("tool.name")?, page.prop_as::<String>("tool.description")?);
+    assert_eq!(words, ("Hand drill".to_string(), "It has a crank.".to_string()));
+    assert_eq!(page.prop_as::<String>("tool.kind")?, "hand");
+    assert_eq!(page.field("flash").and_then(|flash| flash.get("status")?.as_str()), Some("The tool is changed."));
+    let address: String = page.prop_as("tool.photo_url")?;
+    assert_eq!(keeper.get(&address).await?.bytes()?, JPEG.as_slice(), "the tool lost its photo with its text");
+    assert_eq!(count_told(), told + 1, "the pages of the others do not hear of the change");
+    let last = bench.broadcasts().messages().last().and_then(|message| message.left_out());
+    assert_eq!(last.map(|page| page.to_string()).as_deref(), Some("12.34"), "the page that caused it hears it too");
+
+    let png = Upload::new("drill.png", None, PNG.to_vec());
+    assert_leads_to(&change_tool(&keeper, &path, &HAND_DRILL, Some(png)).await?, &path);
+    let page = PageObject::read(&keeper.get(&path).await?)?;
+    let new_address: String = page.prop_as("tool.photo_url")?;
+    assert_ne!(new_address, address, "a browser goes on to show the photo that it has");
+    assert_eq!(keeper.get(&new_address).await?.bytes()?, PNG.as_slice());
+    assert_eq!(keeper.get(&address).await?.bytes()?, PNG.as_slice(), "the address says which file goes out");
+    let old = tool.photo.ok_or_else(|| Error::internal("the drill has no photo"))?;
+    assert!(!photo_folder().join(old).exists(), "the old photo stays in the folder");
+    assert_eq!(count_photos()?, before, "there is another number of photos");
+    assert_eq!(count_told(), told + 2, "the pages of the others do not hear of the photo");
+    Ok(())
+}
+
+/// Two keepers who send a photo at once leave the one that the row names, and no other.
+async fn check_changes_at_once(bench: &Bench, keeper: &Browser, tool: &Tool, path: &str) -> Result<()> {
+    let (other, before) = (keeper.copy(), count_photos()?);
+    for _ in 0..5 {
+        let png = Upload::new("drill.png", None, PNG.to_vec());
+        let one = change_tool(keeper, path, &DRILL, Some(photo()));
+        let two = change_tool(&other, path, &HAND_DRILL, Some(png));
+        let (one, two) = rattlebell__rattlevel::app::beasync::join(one, two).await;
+        assert_leads_to(&one?, path);
+        assert_leads_to(&two?, path);
+        assert_eq!(count_photos()?, before, "a photo stays that no tool names");
+        let named = Tool::query().filter(Tool::id().eq(tool.id)).one(&bench.database()).await?.photo;
+        assert!(named.is_some_and(|photo| photo_folder().join(photo).exists()), "the tool names no photo");
+    }
+    Ok(())
+}
+
+async fn check_who_changes(bench: &Bench) -> Result<()> {
+    let keeper = bench.join("Tool Warden").await?;
+    let member = bench.join("Tool Borrower").await?;
+    let stranger = bench.join("Tool Passer").await?;
+    let (shed, _) = share_shed(bench, "A shed of tools", "Tool Warden", &["Tool Borrower"]).await?;
+    let (other, _) = share_shed(bench, "Another shed", "Tool Warden", &[]).await?;
+    let (tool, path) = add_drill(bench, &keeper, &shed).await?;
+    let (database, before) = (bench.database(), count_photos()?);
+
+    let elsewhere = format!("/sheds/{}/tools/{}", other.id, tool.id);
+    for (visitor, path, status, who) in [
+        (&member, &path, Status::FORBIDDEN, "a member"),
+        (&stranger, &path, Status::NOT_FOUND, "a stranger"),
+        (&keeper, &elsewhere, Status::NOT_FOUND, "a keeper by another shed"),
+    ] {
+        assert_eq!(change_tool(visitor, path, &HAND_DRILL, Some(photo())).await?.status(), status, "{}", who);
+    }
+    let wrong = tool_form(&path, &[("name", "Drill"), ("kind", "kitchen")], Some(photo()));
+    assert_refused(&keeper, wrong, "kind", WRONG_KIND).await?;
+    let still = Tool::of_shed().of(&shed).one(&database).await?;
+    assert_eq!((still.name.as_str(), still.kind, still.photo), ("Drill", Kind::Power, tool.photo.clone()));
+    assert_eq!(count_photos()?, before, "a photo that was refused is in the folder");
+    check_changes_at_once(bench, &keeper, &tool, &path).await?;
+
+    tool.delete(&database).await?;
+    let gone = change_tool(&keeper, &path, &HAND_DRILL, None).await?;
+    assert_eq!(gone.status(), Status::NOT_FOUND, "a tool that was taken away is changed");
+    Ok(())
+}
+
+/// Whoever shares the shed gets the proof for its channel, and nobody else does.
+async fn check_who_hears(bench: &Bench) -> Result<()> {
+    let _keeper = bench.join("Tool Teller").await?;
+    let member = bench.join("Tool Listener").await?;
+    let stranger = bench.join("Tool Eavesdropper").await?;
+    let (shed, _) = share_shed(bench, "A shed of tools", "Tool Teller", &["Tool Listener"]).await?;
+    let channel = Channel::private(&format!("sheds.{}", shed.id))?.to_string();
+    let fields = [("socket_id", "12.34"), ("channel_name", channel.as_str())];
+    let proof = member.post_form("/broadcasting/auth", &fields).await?;
+    assert_eq!(proof.status(), Status::OK);
+    assert!(proof.text()?.contains("\"auth\":\""), "a member gets no proof: {}", proof.text()?);
+    let refused = stranger.post_form("/broadcasting/auth", &fields).await?;
+    assert_eq!(refused.status(), Status::FORBIDDEN, "a stranger may hear the shed");
+    assert!(!refused.text()?.contains("\"auth\""), "a stranger gets a proof");
+    Ok(())
+}
+
 /// The row and the photo stay, and no page finds them.
 async fn check_removed_tool(bench: &Bench) -> Result<()> {
     let keeper = bench.join("Tool Remover").await?;
-    let shed = share_shed(bench, "Tool Remover", None).await?;
-    add_tool(&keeper, shed.id, &DRILL, Some(photo())).await?;
+    let (shed, _) = share_shed(bench, "A shed of tools", "Tool Remover", &[]).await?;
+    let (tool, path) = add_drill(bench, &keeper, &shed).await?;
     let (database, before) = (bench.database(), count_photos()?);
-    let tool = Tool::of_shed().of(&shed).one(&database).await?;
-    let path = format!("/sheds/{}/tools/{}/photo", shed.id, tool.id);
-    remove_tool(&database, tool).await?;
-    assert_eq!(keeper.get(&path).await?.status(), Status::NOT_FOUND);
+    tool.delete(&database).await?;
+    assert_eq!(keeper.get(&format!("{}/photo", path)).await?.status(), Status::NOT_FOUND);
     assert!(!Tool::of_shed().of(&shed).exists(&database).await?, "a tool that was taken away is still found");
     assert_eq!(Tool::of_shed().of(&shed).with_deleted().count(&database).await?, 1, "the row is gone");
     assert_eq!(count_photos()?, before, "the photo is gone");

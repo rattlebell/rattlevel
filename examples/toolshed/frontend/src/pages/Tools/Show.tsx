@@ -1,5 +1,5 @@
-import { Link, useForm } from '@inertiajs/react';
-import type { ReactNode, SubmitEvent } from 'react';
+import { Form, Link } from '@inertiajs/react';
+import type { ReactNode } from 'react';
 
 import { buildLoansAddress, buildToolAddress, buildToolsAddress } from '../../addresses';
 import { useToolChanges } from '../../live';
@@ -8,45 +8,29 @@ import { DeleteButton } from '../../parts/DeleteButton';
 import { Field } from '../../parts/Field';
 import { Frame } from '../../parts/Frame';
 import { kindLabels } from '../../parts/kinds';
+import { ToolForm } from '../../parts/ToolForm';
 import { ToolPhoto } from '../../parts/ToolPhoto';
 import type { Loan, Pages } from '../../types';
 
 const BorrowForm = ({ address, today }: { address: string; today: string }): ReactNode => {
-  const form = useForm({ due_on: today });
-
-  const borrowTool = (event: SubmitEvent<HTMLFormElement>) => {
-    event.preventDefault();
-    form.post(address, { preserveScroll: true });
-  };
-
   return (
-    <form onSubmit={borrowTool}>
-      <p className="free">Free</p>
-      <Field label="You bring it back on" error={form.errors.due_on}>
-        {(attributes) => (
-          <input
-            {...attributes}
-            type="date"
-            min={today}
-            value={form.data.due_on}
-            onChange={(event) => form.setData('due_on', event.target.value)}
-            required
-          />
-        )}
-      </Field>
-      <button disabled={form.processing}>Borrow it</button>
-    </form>
+    <Form<{ due_on: string }> action={address} method="post" options={{ preserveScroll: true }}>
+      {({ errors, processing }) => (
+        <>
+          <p className="free">Free</p>
+          <Field label="You bring it back on" error={errors.due_on}>
+            {(attributes) => (
+              <input {...attributes} name="due_on" type="date" min={today} defaultValue={today} required />
+            )}
+          </Field>
+          <button disabled={processing}>Borrow it</button>
+        </>
+      )}
+    </Form>
   );
 };
 
 const OpenLoan = ({ address, loan }: { address: string; loan: Loan }): ReactNode => {
-  const form = useForm({});
-
-  const bringToolBack = (event: SubmitEvent<HTMLFormElement>) => {
-    event.preventDefault();
-    form.delete(address, { preserveScroll: true });
-  };
-
   return (
     <>
       <p className={loan.is_late ? 'late' : 'taken'}>
@@ -54,9 +38,9 @@ const OpenLoan = ({ address, loan }: { address: string; loan: Loan }): ReactNode
         {loan.is_late && ', and that day is over'}.
       </p>
       {loan.may_return && (
-        <form onSubmit={bringToolBack}>
-          <button disabled={form.processing}>It is back</button>
-        </form>
+        <Form action={address} method="delete" options={{ preserveScroll: true }}>
+          {({ processing }) => <button disabled={processing}>It is back</button>}
+        </Form>
       )}
     </>
   );
@@ -65,6 +49,7 @@ const OpenLoan = ({ address, loan }: { address: string; loan: Loan }): ReactNode
 const ToolPage = ({ shed, tool, today }: Pages['Tools/Show']): ReactNode => {
   const address = buildToolAddress(shed.id, tool.id);
   const loansAddress = buildLoansAddress(shed.id, tool.id);
+  const isKeeper = shed.role === 'keeper';
   useToolChanges(shed.id, ['tool']);
 
   return (
@@ -79,7 +64,17 @@ const ToolPage = ({ shed, tool, today }: Pages['Tools/Show']): ReactNode => {
           ) : (
             <OpenLoan address={`${loansAddress}/${tool.loan.id}`} loan={tool.loan} />
           )}
-          {shed.role === 'keeper' && tool.loan === null && (
+          {isKeeper && (
+            <section>
+              <details>
+                <summary>Change the tool</summary>
+                <ToolForm address={address} tool={tool} photoLabel="New photo">
+                  Change it
+                </ToolForm>
+              </details>
+            </section>
+          )}
+          {isKeeper && tool.loan === null && (
             <section>
               <DeleteButton address={address} question={`Take ${tool.name} out of the shed for good?`}>
                 Take the tool away

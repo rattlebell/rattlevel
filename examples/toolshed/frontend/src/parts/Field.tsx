@@ -18,7 +18,7 @@ export const Field = ({ label, error, children }: FieldProps): ReactNode => {
   return (
     <div className="field">
       <label htmlFor={id}>{label}</label>
-      {children({ id, 'aria-invalid': hasError, 'aria-describedby': hasError ? errorId : undefined })}
+      {children({ id: id, 'aria-invalid': hasError, 'aria-describedby': hasError ? errorId : undefined })}
       {hasError && (
         <p id={errorId} className="error" role="alert">
           {error}

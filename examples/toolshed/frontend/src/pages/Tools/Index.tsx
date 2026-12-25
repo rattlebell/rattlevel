@@ -1,4 +1,4 @@
-import { Link, router, useForm } from '@inertiajs/react';
+import { Link, router } from '@inertiajs/react';
 import type { ReactNode, SubmitEvent } from 'react';
 import { useEffect, useRef, useState } from 'react';
 
@@ -7,10 +7,12 @@ import { useToolChanges } from '../../live';
 import { Day } from '../../parts/Day';
 import { Field } from '../../parts/Field';
 import { Frame } from '../../parts/Frame';
-import { findKind, kindLabels, kindOptions } from '../../parts/kinds';
+import { KindOptions } from '../../parts/KindOptions';
+import { findKind, kindLabels } from '../../parts/kinds';
 import { PageLinks } from '../../parts/PageLinks';
+import { ToolForm } from '../../parts/ToolForm';
 import { ToolPhoto } from '../../parts/ToolPhoto';
-import type { Kind, Pages, ToolCard, ToolFilter } from '../../types';
+import type { Pages, ToolCard, ToolFilter } from '../../types';
 
 const TYPING_PAUSE_MS = 250;
 
@@ -64,11 +66,7 @@ const FilterFields = ({ address, filter }: { address: string; filter: ToolFilter
             onChange={(event) => applyFilter({ ...chosen, kind: findKind(event.target.value) }, 0)}
           >
             <option value="">All kinds</option>
-            {kindOptions.map(({ kind, label }) => (
-              <option key={kind} value={kind}>
-                {label}
-              </option>
-            ))}
+            <KindOptions />
           </select>
         )}
       </Field>
@@ -80,74 +78,6 @@ const FilterFields = ({ address, filter }: { address: string; filter: ToolFilter
         />{' '}
         Free now
       </label>
-    </form>
-  );
-};
-
-const NewToolForm = ({ address }: { address: string }): ReactNode => {
-  const form = useForm<{ name: string; description: string; kind: Kind; photo: File | null }>({
-    name: '',
-    description: '',
-    kind: 'hand',
-    photo: null,
-  });
-
-  const addTool = (event: SubmitEvent<HTMLFormElement>) => {
-    event.preventDefault();
-    form.post(address, { preserveScroll: true });
-  };
-
-  return (
-    <form onSubmit={addTool}>
-      <Field label="Name" error={form.errors.name}>
-        {(attributes) => (
-          <input
-            {...attributes}
-            value={form.data.name}
-            onChange={(event) => form.setData('name', event.target.value)}
-            required
-          />
-        )}
-      </Field>
-      <Field label="Description" error={form.errors.description}>
-        {(attributes) => (
-          <textarea
-            {...attributes}
-            rows={3}
-            value={form.data.description}
-            onChange={(event) => form.setData('description', event.target.value)}
-          />
-        )}
-      </Field>
-      <Field label="Kind of the tool" error={form.errors.kind}>
-        {(attributes) => (
-          <select
-            {...attributes}
-            value={form.data.kind}
-            onChange={(event) => form.setData('kind', findKind(event.target.value) ?? form.data.kind)}
-          >
-            {kindOptions.map(({ kind, label }) => (
-              <option key={kind} value={kind}>
-                {label}
-              </option>
-            ))}
-          </select>
-        )}
-      </Field>
-      <Field label="Photo, a JPEG, PNG, or WebP of up to 5 MB" error={form.errors.photo}>
-        {(attributes) => (
-          <input
-            {...attributes}
-            type="file"
-            accept="image/jpeg,image/png,image/webp"
-            onChange={(event) => form.setData('photo', event.target.files?.[0] ?? null)}
-          />
-        )}
-      </Field>
-      {form.progress !== null && (
-        <progress aria-label="Upload of the photo" max={100} value={form.progress.percentage ?? 0} />
-      )}
-      <button disabled={form.processing}>Add the tool</button>
     </form>
   );
 };
@@ -178,7 +108,9 @@ const ToolsPage = ({ shed, tools, filter }: Pages['Tools/Index']): ReactNode => 
       {shed.role === 'keeper' && (
         <details>
           <summary>Add a tool</summary>
-          <NewToolForm address={address} />
+          <ToolForm address={address} tool={{ name: '', description: '', kind: 'hand' }} photoLabel="Photo">
+            Add the tool
+          </ToolForm>
         </details>
       )}
       <FilterFields address={address} filter={filter} />
