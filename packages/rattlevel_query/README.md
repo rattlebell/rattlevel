@@ -114,7 +114,7 @@ assert_eq!(raw.build(Dialect::Postgres).unwrap().text(), "votes * $1 > 10 and se
   `@rattlebell/timezone` have. The first five go into a document as their text, which `parse` reads. `Json<T>` holds a
   document in a column and has no form in another document: its content goes there. The package makes no random bytes:
   you bring those of `Uuid::version_4`, and those of `Uuid::version_7` and `Ulid::of_time` with the time by which the
-  keys sort.
+  keys sort. `Date::of(time)` is the day of a `DateTime` in UTC.
 - `BuildError`, `PageError`, `RowError`, `ValueError`, `DecimalError`, `UuidError`, `UlidError`, and
   `schema::PresentTableError`, each a `std::error::Error`. They name tables, columns, features, and types, never a
   value, so their texts may stand in a log.
