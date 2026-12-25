@@ -51,7 +51,7 @@ case $1 in
   check)
     program=$(cat src/main.rt 2>/dev/null || true)
     modules=$(printf '%s\\n' "$program" | sed -n 's/^mod \\(.*\\);.*/\\1/p')
-    echo "$*:" $modules $(cat "$HOME/.bazelrc" 2>/dev/null) >>"$COMMAND_LOG"
+    echo "$*:" \${modules:-no module} $(cat "$HOME/.bazelrc" 2>/dev/null) >>"$COMMAND_LOG"
     exit "$(printf '%s\\n' "$program" | sed -n 's/.*exits with //p' | grep . || echo 0)"
     ;;
 esac
@@ -114,7 +114,7 @@ describe('check-verified-build.sh', () =>
     });
   }
 
-  it('checks the packages without tests, each module of tests alone, and each example, without a cache', async () =>
+  it('checks the packages alone before each module of tests and before each example, without a cache', async () =>
   {
     const { status, stderr, commands } = await checkVerifiedBuild([], checkoutFiles);
 
@@ -124,7 +124,9 @@ describe('check-verified-build.sh', () =>
       'check: hex support',
       'check: hex_text support',
       'check: parts_of_hex_text support',
+      'check: no module',
       'check: first',
+      'check: no module',
       'check: second',
     ]);
   });
@@ -157,6 +159,7 @@ describe('check-verified-build.sh', () =>
       'check --timeout 1800: support',
       'check --timeout 1800: hex_text support',
       'check --timeout 1800: parts_of_hex_text support',
+      'check --timeout 1800: no module',
       'check --timeout 1800: first',
     ]);
   });
@@ -167,7 +170,7 @@ describe('check-verified-build.sh', () =>
     const { status, stderr, commands } = await checkVerifiedBuild(['examples/first', '--timeout', '1800'], files);
 
     assert.deepEqual({ status, stderr }, { status: 0, stderr: '' });
-    assert.deepEqual(commands, ['check --timeout 1800:']);
+    assert.deepEqual(commands, ['check --timeout 1800: no module']);
   });
 
   const cacheCases = [
@@ -201,7 +204,7 @@ describe('check-verified-build.sh', () =>
 
     assert.equal(status, 2);
     assert.equal(stderr, 'hex: the verified build failed\nexamples/first: the verified build failed\n');
-    assert.equal(commands.length, 5);
+    assert.equal(commands.length, 7);
   });
 
   it('fails after an install that fails, and goes on with the next program', async () =>
@@ -210,7 +213,7 @@ describe('check-verified-build.sh', () =>
     const { status, commands } = await checkVerifiedBuild([], files);
 
     assert.equal(status, 1);
-    assert.deepEqual(commands, ['check: first', 'check: second']);
+    assert.deepEqual(commands, ['check: no module', 'check: first', 'check: no module', 'check: second']);
   });
 
   it('starts no other program after Ctrl-C', async () =>
