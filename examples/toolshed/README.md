@@ -35,7 +35,7 @@ names those before it alone: `accounts`, `sheds`, `tools`, `loans`, and `shelf`.
 | pages in React                                   | `frontend/src/pages`                        | `_view` with Inertia        |
 | changes that reach open pages                    | `src/live.rt`, `frontend/src/live.ts`       | `_broadcast`                |
 | the database, by one variable                    | `src/config.rt`                             | `_postgres`, `_mysql`       |
-| what several processes share                     | `src/stores.rt`, `src/relay.rt`             | `_redis`                    |
+| what several processes share                     | `src/stores.rt`, `src/live.rt`              | `_redis`                    |
 
 `_mail` is short for `rattlevel_mail`, and so are the others.
 
@@ -93,8 +93,9 @@ address.
 again after a restart, and the jobs stand in the database, so none is lost.
 
 **Several processes** need a `REDIS_URL`. By it they share the sessions, the limits, and the locks, and a change in one
-reaches the pages that are open at another. The folder of the photos has to be one they all see. Jobs can then have
-processes of their own: `APP_WORKS=false` for the servers, and `queue:work` and `schedule:work` beside them.
+reaches the pages that are open at another. That Redis has the `maxmemory-policy` `noeviction`, or the start refuses it.
+The folder of the photos has to be one they all see. Jobs can then have processes of their own: `APP_WORKS=false` for
+the servers, and `queue:work` and `schedule:work` beside them.
 
 ## The checks
 
