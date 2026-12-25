@@ -45,6 +45,7 @@ added.
 
 - **The packages come one by one.** Of those that ["The packages"](#the-packages) lists, the ones with a link stand,
   though not yet with all that their row names: the README of each says what it holds today.
+  [`examples/toolshed`](examples/toolshed/README.md) is an application that uses all of them, and one command starts it.
   [`examples/tour`](examples/tour/src/main.rt) is the application of the README of `rattlevel`, which lists that package
   alone. [`examples/hello`](examples/hello/src/main.rt) is the smallest one over the core packages themselves, and
   [`examples/notes`](examples/notes/src/main.rt) one with a frontend in React.
