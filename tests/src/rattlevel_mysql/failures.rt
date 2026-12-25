@@ -1,0 +1,139 @@
+//! The failures of MySQL and MariaDB: their numbers for those that every server gives, and what they alone do.
+
+use beasync::Handle;
+use rattlebell__rattlevel_database::FailureKind;
+use rattlebell__rattlevel_mysql::{MySqlConfig, ServerKind};
+use rattlebell__rattlevel_query::schema::{create, integer, text};
+use rattlebell__rattlevel_query::{set, table};
+
+use crate::database_tests::raw;
+use crate::driver_tests::bench::{on_bench_over, on_one_connection, run as run_text, Bench, DATABASE};
+use crate::driver_tests::failures::{describe, read, why_unreachable, ServerFailures, Unreachable};
+use crate::driver_tests::server::TestServer;
+use crate::rattlevel_mysql::connector::Connecting;
+use crate::rattlevel_mysql::server::{login, SLEEP};
+
+pub fn failures(kind: ServerKind) -> ServerFailures {
+    let (check, locked) = match kind {
+        ServerKind::MySql => ("3819", "3572"),
+        // It has no code of its own for a row that nobody waits for.
+        ServerKind::MariaDb => ("4025", "1205"),
+    };
+    ServerFailures {
+        unique: "1062",
+        foreign_key: "1452",
+        check,
+        not_null: "1364",
+        missing_table: "1146",
+        misspelled: "1064",
+        misfit: "1366",
+        locked,
+        cancelled: "1317",
+        primary_key: "PRIMARY",
+        keeps_connection: true,
+        no_server: Unreachable { detail: "nothing answers at the host and the port", code: None },
+        wrong_password: Unreachable { detail: "the server refused the login", code: Some("1045") },
+        missing_database: Unreachable { detail: "the server refused the login", code: Some("1049") },
+    }
+}
+
+pub fn run(server: &TestServer, kind: ServerKind) {
+    on_one_connection(server, |bench| async move {
+        limit_of_the_server(&bench, kind).await;
+        failure_behind_the_rows(&bench).await;
+        rows_behind_a_change(&bench).await;
+    });
+    statement_too_large(server, kind);
+    other_server(server, kind);
+}
+
+/// The server ends a statement that takes longer than a session allows, and the connection goes on.
+async fn limit_of_the_server(bench: &Bench, kind: ServerKind) {
+    let (limit, code) = match kind {
+        ServerKind::MySql => ("set session max_execution_time = 50", "3024"),
+        ServerKind::MariaDb => ("set session max_statement_time = 0.05", "1969"),
+    };
+    let held = bench.database().hold().await.unwrap();
+    let number = bench.number_of(&held).await;
+    run_text(&held, limit).await;
+    let ended = read(held.run(&raw(SLEEP)).await);
+    assert_eq!(describe(&ended), (FailureKind::Cancelled, Some(code), None));
+    assert_eq!(bench.number_of(&held).await, number);
+}
+
+/// A procedure goes on behind its first query, so the end of the rows is not yet the end of the statement.
+async fn failure_behind_the_rows(bench: &Bench) {
+    bench.run("create table known (id integer primary key)").await;
+    bench.run("insert into known values (1)").await;
+    bench.run("create procedure again() begin select 1 as one; insert into known values (1); end").await;
+    let database = bench.database();
+    let due = (FailureKind::UniqueViolation, Some("1062"), Some("PRIMARY"));
+    assert_eq!(describe(&read(database.all::<(i64,)>(&raw("call again()")).await)), due);
+    let mut rows = database.rows::<(i64,)>(&raw("call again()")).await.unwrap();
+    assert_eq!(rows.next().await, Ok(Some((1,))));
+    let behind = rows.next().await;
+    assert!(behind.is_err(), "the failure behind the rows is lost: {:?}", behind);
+    assert_eq!(describe(&read(behind)), due);
+    drop(rows);
+    assert_eq!(database.count(&table("known")).await, Ok(1));
+}
+
+/// A change that stands before the query of a procedure hides no row of it.
+async fn rows_behind_a_change(bench: &Bench) {
+    bench.run("create procedure grow() begin insert into known select max(id) + 1 from known; \
+        select id from known order by id; end").await;
+    let database = bench.database();
+    assert_eq!(database.all::<(i32,)>(&raw("call grow()")).await, Ok(vec![(1,), (2,)]));
+    let mut rows = database.rows::<(i32,)>(&raw("call grow()")).await.unwrap();
+    for id in 1..=3 {
+        assert_eq!(rows.next().await, Ok(Some((id,))));
+    }
+    assert_eq!(rows.next().await, Ok(None));
+}
+
+/// The server never reads a statement above its `max_allowed_packet`, and ends the connection for it, with the
+/// transaction that was open. The limit counts for the connections that come behind its change.
+fn statement_too_large(server: &TestServer, kind: ServerKind) {
+    let due = match kind {
+        ServerKind::MySql => "67108864",
+        ServerKind::MariaDb => "16777216",
+    };
+    let set_limit = |limit: &'static str| {
+        on_one_connection(server, |bench| async move {
+            bench.run(&["set global max_allowed_packet = ", limit].concat()).await;
+        })
+    };
+    on_one_connection(server, |bench| async move {
+        assert_eq!(bench.ask("select concat(@@global.max_allowed_packet)").await, due);
+    });
+    set_limit("1048576");
+    on_one_connection(server, |bench| async move { beyond_the_limit(&bench).await });
+    set_limit(due);
+}
+
+async fn beyond_the_limit(bench: &Bench) {
+    bench.change(&create("letters").add(integer("id")).add(text("words"))).await;
+    let database = bench.database();
+    let letter = |id: i32, length: usize| table("letters").insert([set! { id: id, words: "4711".repeat(length) }]);
+    assert_eq!(database.run(&letter(1, 200_000)).await, Ok(1));
+    let transaction = database.begin().await.unwrap();
+    transaction.run(&letter(2, 1)).await.unwrap();
+    let refused = read(transaction.run(&letter(3, 1_000_000)).await);
+    assert_eq!(describe(&refused), (FailureKind::Other, Some("1153"), None));
+    assert!(refused.detail().unwrap().contains("max_allowed_packet"));
+    assert!(transaction.run(&letter(4, 1)).await.is_err());
+    assert!(transaction.commit().await.is_err());
+    assert_eq!(database.count(&table("letters")).await, Ok(1));
+}
+
+/// The first connection finds out that the configuration names the other server.
+fn other_server(server: &TestServer, kind: ServerKind) {
+    let (other, due) = match kind {
+        ServerKind::MySql => (ServerKind::MariaDb, "the server is a MySQL"),
+        ServerKind::MariaDb => (ServerKind::MySql, "the server is a MariaDB"),
+    };
+    let config = MySqlConfig::new(other, login(&server.host, kind, DATABASE));
+    let connect = |handle: &Handle| config.connection(handle, Connecting);
+    let error = on_bench_over(server, DATABASE, connect, why_unreachable);
+    assert!(error.detail().unwrap().starts_with(due), "{}", error);
+}

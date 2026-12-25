@@ -129,6 +129,22 @@ describe('check-verified-build.sh', () =>
     ]);
   });
 
+  it('keeps a line that names several modules of tests for each of them alone', async () =>
+  {
+    const { status, stderr, commands } = await checkVerifiedBuild(['packages/hex', 'packages/hex_text'], {
+      ...checkoutFiles,
+      'tests/src/main.rt': checkoutFiles['tests/src/main.rt'].concat('mod table; // for hex and parts_of_hex_text\n'),
+    });
+
+    assert.deepEqual({ status, stderr }, { status: 0, stderr: '' });
+    assert.deepEqual(commands, [
+      'check: support',
+      'check: hex support table',
+      'check: hex_text support',
+      'check: parts_of_hex_text support table',
+    ]);
+  });
+
   it('checks only the parts it is given, and hands each other argument to bell', async () =>
   {
     const { status, stderr, commands } = await checkVerifiedBuild(

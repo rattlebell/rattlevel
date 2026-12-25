@@ -1,0 +1,189 @@
+//! What the driver makes of the words of a server, over one that the test plays: its greeting, the numbers and the
+//! texts of its errors, and the way in which a statement comes to it.
+//!
+//! Such a server sends all that it has to say, whatever the driver sends, which reads it answer by answer.
+
+use std::fs;
+
+use rattlebell__rattlevel_database::{DatabaseSettings, FailureKind};
+use rattlebell__rattlevel_mysql::rattlebell__mysql_async::{ServerKey, Settings, SslMode};
+use rattlebell__rattlevel_mysql::{MySqlConfig, ServerKind};
+
+use crate::database_tests::{open, raw};
+use crate::driver_tests::connecting::{ask_by, Asked};
+use crate::rattlevel_mysql::{errors, greetings, texts, verbs};
+use crate::support::peers::Peers;
+use crate::support::{with_runtime, Output};
+
+/// The payload of an answer to a statement that changed nothing.
+const DONE: [u8; 7] = [0, 0, 0, 2, 0, 0, 0];
+
+/// The command of a packet with a statement as a text, and that of one to prepare.
+const QUERY: u8 = 0x03;
+const PREPARE: u8 = 0x16;
+
+pub fn run() {
+    versions();
+    mended_file();
+    numbers_of_errors();
+    names_of_constraints();
+    ways_of_statements();
+}
+
+/// Runs the statement on a server that greets with the version, takes the login, and gives `last` to the first
+/// statement. The server ends the connection behind it.
+fn play(kind: ServerKind, version: &str, last: &[u8], statement: &str) -> Asked {
+    let mut settings = Settings::new("127.0.0.1", "shop");
+    settings.ssl_mode = SslMode::Disabled;
+    let config = MySqlConfig::new(kind, settings);
+    let sent = [begin_session(version).as_slice(), last].concat();
+    ask_by(&sent, raw(statement), |handle, peers| config.connection(handle, peers))
+}
+
+/// The first packet of a server, which names its version and says whether it offers TLS.
+pub fn greeting(version: &str, has_tls: bool) -> Vec<u8> {
+    // The low half of what the server can, whose bit 0x0800 stands for TLS.
+    let abilities: u16 = if has_tls { 0xffff } else { 0xf7ff };
+    let payload = [
+        b"\x0a",
+        version.as_bytes(),
+        b"\0\x19\0\0\0abcdefgh\0",
+        &abilities.to_le_bytes(),
+        b"\xff\x02\0\xff\xdf\x15\0\0\0\0\0\0\0\0\0\0",
+        b"0123456789+-\0caching_sha2_password\0",
+    ];
+    packet(0, &payload.concat())
+}
+
+/// What a server sends up to the first statement of a caller: its greeting, and the answers to the login and to the
+/// statements by which the session comes into its known state.
+fn begin_session(version: &str) -> Vec<u8> {
+    let mut packets = vec![greeting(version, false), packet(2, &DONE), packet(1, &DONE)];
+    // The database, the role, and the account, which the client asks for.
+    packets.push(packet(1, &[3]));
+    packets.extend((2..5).map(|number| packet(number, &text_column())));
+    packets.push(packet(5, &[0xfb, 0xfb, 1, b'x']));
+    packets.push(packet(6, &[&[0xfe], &DONE[1..]].concat()));
+    packets.push(packet(1, &DONE));
+    packets.concat()
+}
+
+fn packet(number: u8, payload: &[u8]) -> Vec<u8> {
+    let length = (payload.len() as u32).to_le_bytes();
+    [&length[..3], &[number], payload].concat()
+}
+
+/// The definition of a column of texts without a name.
+fn text_column() -> Vec<u8> {
+    [&[3], b"def".as_slice(), &[0; 5], &[12, 45, 0, 255, 0, 0, 0, 253, 0, 0, 0, 0, 0]].concat()
+}
+
+fn error_payload(code: u16, text: &str) -> Vec<u8> {
+    [&[0xff], &code.to_le_bytes()[..], b"#HY000", text.as_bytes()].concat()
+}
+
+/// The answer to a statement that the server refuses.
+fn refusal(code: u16, text: &str) -> Vec<u8> {
+    packet(1, &error_payload(code, text))
+}
+
+/// The error by which the server ends the connection. It belongs to no statement, so its number is out of turn.
+fn farewell(code: u16) -> Vec<u8> {
+    packet(0, &error_payload(code, "x"))
+}
+
+fn version_of(kind: ServerKind) -> &'static str {
+    match kind {
+        ServerKind::MySql => "8.4.13",
+        ServerKind::MariaDb => "11.8.10-MariaDB-ubu2404",
+    }
+}
+
+fn versions() {
+    for (version, kind) in greetings::supported() {
+        let error = play(kind, version, &refusal(1146, "x"), "select 1").error;
+        assert!(error.contains(r#"code "1146""#), "{}: {}", version, error);
+    }
+    for (version, kind, reason) in greetings::refused() {
+        let Asked { error, sent, .. } = play(kind, version, &refusal(1146, "x"), "select 1");
+        assert!(error.contains(reason), "{}: {}", version, error);
+        assert!(!holds(&sent, b"select 1"), "{}", version);
+    }
+    for version in greetings::unreadable() {
+        for kind in [ServerKind::MySql, ServerKind::MariaDb] {
+            let error = play(kind, version, &[], "select 1").error;
+            assert!(error.contains("the server greets with no version"), "{:?}: {}", version, error);
+        }
+    }
+}
+
+/// The files that the settings name are read at the first connect. A fault in one is told there, and each connect
+/// behind it reads them anew.
+fn mended_file() {
+    let path = std::env::temp_dir().join(format!("rattlevel-played-{}.pem", std::process::id()));
+    let (peers, connections) = Peers::new(&begin_session("8.4.13"));
+    let mut settings = Settings::new("127.0.0.1", "shop");
+    settings.ssl_mode = SslMode::Disabled;
+    settings.server_key = ServerKey::File(path.clone());
+    let config = MySqlConfig::new(ServerKind::MySql, settings);
+    let (missing, broken) = with_runtime(|handle| async move {
+        let settings = DatabaseSettings::new(config.connection(&handle, peers));
+        let database = open(&handle, &Output::new(), settings).database();
+        let missing = database.run(&raw("select 1")).await.unwrap_err().to_string();
+        fs::write(&path, "no key").unwrap();
+        let broken = database.run(&raw("select 1")).await.unwrap_err().to_string();
+        fs::remove_file(&path).unwrap();
+        (missing, broken)
+    });
+    assert!(missing.contains("the file with the key of the server cannot be read"), "{}", missing);
+    assert!(broken.contains("the key of the server is no RSA key"), "{}", broken);
+    assert!(connections.lock().unwrap().is_empty());
+}
+
+fn numbers_of_errors() {
+    let check = |kind: ServerKind, code: u16, due: FailureKind, last: &[u8]| {
+        let error = play(kind, version_of(kind), last, "select 1").error;
+        let is_told = error.contains(&due.to_string()) && error.contains(&format!("code \"{}\"", code));
+        assert!(is_told, "{:?} {}: {}", kind, code, error);
+    };
+    for (kind, code, due) in errors::refused_statements() {
+        check(kind, code, due, &refusal(code, "x"));
+    }
+    for (kind, code, due) in errors::ended_connections() {
+        check(kind, code, due, &farewell(code));
+    }
+}
+
+fn names_of_constraints() {
+    let error_of = |kind: ServerKind, code: u16, text: &str| {
+        play(kind, version_of(kind), &refusal(code, text), "select 1").error
+    };
+    for (kind, code, text, constraint) in texts::constraint_texts() {
+        let error = error_of(kind, code, text);
+        match constraint {
+            Some(name) => assert!(error.contains(&format!("constraint {:?}", name)), "{}: {}", text, error),
+            None => assert!(!error.contains("constraint "), "{}: {}", text, error),
+        }
+        // The value that the server repeats.
+        assert!(!error.contains("4711"), "{}", error);
+    }
+    for (kind, code, text) in texts::broken_texts() {
+        let error = error_of(kind, code, &text);
+        assert!(!error.contains("constraint "), "{}: {}", text, error);
+    }
+}
+
+fn ways_of_statements() {
+    let ways = [(PREPARE, QUERY, verbs::prepared()), (QUERY, PREPARE, verbs::as_text())];
+    for (due, other, statements) in ways {
+        for statement in statements {
+            let sent = play(ServerKind::MySql, "8.4.13", &refusal(1064, "x"), statement).sent;
+            let comes_by = |command: u8| holds(&sent, &[&[command], statement.as_bytes()].concat());
+            assert!(comes_by(due) && !comes_by(other), "{}", statement);
+        }
+    }
+}
+
+fn holds(bytes: &[u8], part: &[u8]) -> bool {
+    bytes.windows(part.len()).any(|window| window == part)
+}

@@ -1,0 +1,187 @@
+#![dialect(Rust)]
+
+//! The values of `rattlevel_query` as those of the client, and back.
+
+use rattlebell__mysql_async as client;
+use rattlebell__rattlevel_database::driver::DriverError;
+use rattlebell__rattlevel_query::{
+    Columns, Date, Decimal, FromValue, MySqlParameter, Parameters, Row, Statement, Time, Value,
+};
+use rattlebell__timezone::LocalDateTime;
+
+/// The numbers that the protocol gives the types whose values the client leaves in a wider case.
+const TINY: u8 = 1;
+const SMALL: u8 = 2;
+const INT: u8 = 3;
+const FLOAT: u8 = 4;
+const TIMESTAMP: u8 = 7;
+const BIG: u8 = 8;
+const MEDIUM: u8 = 9;
+const YEAR: u8 = 13;
+const BIT: u8 = 16;
+
+/// The most digits of a fraction of a second.
+const FRACTION_DIGITS: usize = 6;
+const NANOSECONDS_PER_MICROSECOND: u32 = 1_000;
+
+/// The values a statement binds.
+pub(crate) fn read_parameters(statement: &Statement) -> Result<Vec<client::Value>, DriverError> {
+    let Parameters::MySql(parameters) = statement.parameters() else {
+        return Err(DriverError::for_another_database());
+    };
+    parameters.iter().map(|parameter| write_value(parameter).ok_or_else(DriverError::unfit)).collect()
+}
+
+/// The parameter as a value of the client. `None` is one that its type does not hold.
+fn write_value(parameter: &MySqlParameter) -> Option<client::Value> {
+    Some(match parameter {
+        MySqlParameter::Null => client::Value::Null,
+        MySqlParameter::Int(value) => client::Value::Int(*value),
+        MySqlParameter::UInt(value) => client::Value::UInt(*value),
+        MySqlParameter::Double(value) => client::Value::Double(*value),
+        MySqlParameter::Decimal(value) => client::Value::Decimal(client::Decimal::parse(&value.to_string()).ok()?),
+        MySqlParameter::Text(value) => client::Value::Text(value.clone()),
+        MySqlParameter::Bytes(value) => client::Value::Bytes(value.clone()),
+        MySqlParameter::Date(value) => {
+            client::Value::Date(client::Date::new(value.year(), value.month(), value.day()).ok()?)
+        }
+        MySqlParameter::Time(value) => client::Value::Time(write_time(value)?),
+        MySqlParameter::DateTime(value) => client::Value::DateTime(write_local(value)?),
+    })
+}
+
+fn write_time(time: &Time) -> Option<client::Time> {
+    let microsecond = time.nanosecond() / NANOSECONDS_PER_MICROSECOND;
+    client::Time::new(false, u16::from(time.hour()), time.minute(), time.second(), microsecond).ok()
+}
+
+fn write_local(local: &LocalDateTime) -> Option<client::DateTime> {
+    let date = client::Date::new(local.year(), local.month(), local.day()).ok()?;
+    let microsecond = local.nanosecond() / NANOSECONDS_PER_MICROSECOND;
+    client::DateTime::new(date, local.hour(), local.minute(), local.second(), microsecond).ok()
+}
+
+/// Reads the rows of one answer, which share their columns.
+pub(crate) struct RowReader {
+    columns: Columns,
+    types: Vec<ColumnType>,
+}
+
+/// What of a column decides how its values are read.
+struct ColumnType {
+    code: u8,
+    /// How many digits the server writes of a fraction of a second.
+    decimals: u8,
+}
+
+impl RowReader {
+    pub(crate) fn new(columns: &[client::Column]) -> RowReader {
+        let names = columns.iter().map(|column| column.name.clone()).collect();
+        let types = columns.iter().map(|column| ColumnType { code: column.type_code, decimals: column.decimals });
+        RowReader { columns: Columns::new(names), types: types.collect() }
+    }
+
+    pub(crate) fn read(&self, row: client::Row) -> Result<Row, DriverError> {
+        let values = row.into_values();
+        if values.len() != self.types.len() {
+            return Err(DriverError::unreadable());
+        }
+        let read = values.into_iter().zip(&self.types).map(|(value, column)| read_value(value, column));
+        let values = read.collect::<Option<Vec<Value>>>().ok_or_else(DriverError::unreadable)?;
+        Row::new(self.columns.clone(), values).map_err(|_| DriverError::unreadable())
+    }
+}
+
+/// The value of a column of the type. What `Value` has no case for is the text that the server writes for it, as
+/// `rattlevel_query` says: a date with a month or a day of 0, and a time that is no time of day. `None` is a value that
+/// its column cannot hold.
+fn read_value(value: client::Value, column: &ColumnType) -> Option<Value> {
+    Some(match value {
+        client::Value::Null => Value::Null,
+        client::Value::Int(value) => read_signed(value, column.code)?,
+        client::Value::UInt(value) => read_unsigned(value, column.code)?,
+        // The client widens it, which loses nothing, so the way back gives what the column holds.
+        client::Value::Double(value) if column.code == FLOAT => Value::Real(value as f32),
+        client::Value::Double(value) => Value::Double(value),
+        client::Value::Decimal(value) => Value::Decimal(Decimal::parse(value.as_str()).ok()?),
+        client::Value::Text(text) => Value::Text(text),
+        client::Value::Bytes(bytes) if column.code == BIT => Value::UnsignedBigInt(read_bits(&bytes)?),
+        client::Value::Bytes(bytes) => Value::Bytes(bytes),
+        client::Value::Json(text) => Value::Json(text),
+        client::Value::Date(date) => read_date(date).map_or_else(|| Value::Text(date.to_string()), Value::Date),
+        client::Value::Time(time) => {
+            let read = read_time(time).map(Value::Time);
+            read.unwrap_or_else(|| write_clock(&time.to_string(), time.microseconds(), column.decimals))
+        }
+        client::Value::DateTime(value) => {
+            let read = read_local(value).and_then(|local| match column.code {
+                TIMESTAMP => read_instant(local),
+                _ => Some(Value::LocalDateTime(local)),
+            });
+            read.unwrap_or_else(|| write_clock(&value.to_string(), value.microsecond(), column.decimals))
+        }
+    })
+}
+
+fn read_signed(value: i64, code: u8) -> Option<Value> {
+    match code {
+        TINY | SMALL => i16::try_from(value).ok().map(Value::SmallInt),
+        INT | MEDIUM => i32::try_from(value).ok().map(Value::Int),
+        BIG => Some(Value::BigInt(value)),
+        _ => None,
+    }
+}
+
+/// Each type but the widest fits into the next wider one with a sign, which every reader of an integer takes.
+fn read_unsigned(value: u64, code: u8) -> Option<Value> {
+    match code {
+        TINY | YEAR => i16::try_from(value).ok().map(Value::SmallInt),
+        SMALL | MEDIUM => i32::try_from(value).ok().map(Value::Int),
+        INT => i64::try_from(value).ok().map(Value::BigInt),
+        BIG => Some(Value::UnsignedBigInt(value)),
+        _ => None,
+    }
+}
+
+/// The number of a `BIT`, whose bytes come with the highest first. It has at most 64 bits.
+fn read_bits(bytes: &[u8]) -> Option<u64> {
+    if bytes.len() > size_of::<u64>() {
+        return None;
+    }
+    Some(bytes.iter().fold(0, |number, byte| number << 8 | u64::from(*byte)))
+}
+
+fn read_date(date: client::Date) -> Option<Date> {
+    Date::new(date.year(), date.month(), date.day()).ok()
+}
+
+fn read_time(time: client::Time) -> Option<Time> {
+    if time.is_negative() {
+        return None;
+    }
+    let nanosecond = time.microseconds() * NANOSECONDS_PER_MICROSECOND;
+    Time::new(u8::try_from(time.hours()).ok()?, time.minutes(), time.seconds(), nanosecond).ok()
+}
+
+fn read_local(value: client::DateTime) -> Option<LocalDateTime> {
+    let date = value.date();
+    let nanosecond = value.microsecond() * NANOSECONDS_PER_MICROSECOND;
+    let (hour, minute, second) = (value.hour(), value.minute(), value.second());
+    LocalDateTime::new(date.year(), date.month(), date.day(), hour, minute, second, nanosecond).ok()
+}
+
+/// The instant of a `TIMESTAMP`, which a session in UTC reads as that of its clock.
+fn read_instant(local: LocalDateTime) -> Option<Value> {
+    FromValue::from_value(&Value::LocalDateTime(local)).ok().map(Value::Timestamp)
+}
+
+/// The text of the server for what the client writes as `text`: it writes as many digits of the fraction as the column
+/// has, also zeros, where the client writes all six or none.
+fn write_clock(text: &str, microseconds: u32, decimals: u8) -> Value {
+    let whole = text.split_once('.').map_or(text, |(whole, _)| whole);
+    let digits = format!("{:06}", microseconds);
+    Value::Text(match digits.get(..usize::from(decimals).min(FRACTION_DIGITS)) {
+        None | Some("") => whole.to_string(),
+        Some(fraction) => [whole, ".", fraction].concat(),
+    })
+}
