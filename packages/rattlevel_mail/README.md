@@ -10,19 +10,20 @@ version may break the API.
 ## Example
 
 ```rust
-use beasync::Handle;
 use rattlebell__http_client_async::{Client, Settings};
-use rattlebell__rattlevel_app::{config, sockets, Application, Env, FromEnv, Log, Service, Services};
+use rattlebell__rattlevel_app::{
+    config, connector, sockets, Application, Env, FromEnv, Handle, Log, ServerAddress, Service, Services,
+};
 use rattlebell__rattlevel_http::{Json, Result, Router, Routes, Status};
 use rattlebell__rattlevel_mail::{Address, MailConfig, MailTemplates, Mailable, Mailer, Message, Record};
 use rattlebell__serialize::Deserialize;
 
 sockets!(Listening, Stream);
-rattlebell__http_client_async::beasync_connector!(Connecting, Stream);
+connector!(Connecting, Stream);
 
 config! {
     pub struct AppConfig {
-        pub address: String = "APP_ADDRESS" or "127.0.0.1:8000".to_string(),
+        pub address: ServerAddress,
         pub mail: MailConfig,
     }
 }
@@ -76,7 +77,7 @@ fn build_application(config: &AppConfig) -> Application {
 
 fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
     let config = AppConfig::from_env(&Env::load()?)?;
-    build_application(&config).run::<Listening>(config.address.parse()?)?;
+    build_application(&config).run::<Listening>(config.address.socket())?;
     Ok(())
 }
 ```

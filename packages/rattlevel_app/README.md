@@ -11,14 +11,14 @@ version may break the API.
 ## Example
 
 ```rust
-use rattlebell__rattlevel_app::{config, sockets, Application, Env, FromEnv, Service, Services};
+use rattlebell__rattlevel_app::{config, sockets, Application, Env, FromEnv, ServerAddress, Service, Services};
 use rattlebell__rattlevel_http::{Path, Router, Routes};
 
 sockets!(Listening, Stream);
 
 config! {
     pub struct AppConfig {
-        pub address: String = "APP_ADDRESS" or "127.0.0.1:8000".to_string(),
+        pub address: ServerAddress,
         pub greeting: String = "APP_GREETING" or "Hello".to_string(),
     }
 }
@@ -41,14 +41,27 @@ fn build_application(config: &AppConfig) -> Application {
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let config = AppConfig::from_env(&Env::load()?)?;
-    build_application(&config).run::<Listening>(config.address.parse()?)?;
+    build_application(&config).run::<Listening>(config.address.socket())?;
     Ok(())
 }
 ```
 
-[`examples/hello`][hello] is a whole small application, with a page, a form, a middleware, and its test. A program names
-`beasync` among its own dependencies, since `sockets!` writes the sockets of `beasync` into it. The `Stream` is a socket
-of [`net_async`][net_async], so a client over that package takes it as well, by `beasync_connector!(Connecting, Stream)`.
+[`examples/hello`][hello] is a whole small application, with a page, a form, a middleware, and its test.
+
+`sockets!` writes the sockets of `beasync` into the program, and `connector!` what opens those of its clients, such as
+the one of a mail server. Both are types of [`net_async`][net_async], which each client of rattlebell takes:
+
+```rust
+sockets!(Listening, Stream);
+connector!(Connecting, Stream);
+
+async fn open_client(handle: Handle) -> Result<Client> {
+    Ok(Client::new(&handle, Connecting, Settings::default())?)
+}
+```
+
+A program that serves nothing declares the socket alone, by `sockets!(Stream)`. The macros reach `beasync` through this
+package, which gives it on with its `Handle`, so a program need not list it.
 
 ## Configuration
 
@@ -64,6 +77,7 @@ config! {
         pub key: Secret<String> = "APP_KEY",
         pub name: Option<String> = "APP_NAME",
         pub mail: MailConfig,
+        pub search: Option<SearchConfig>,
     }
 }
 ```
@@ -73,6 +87,10 @@ config! {
   hands it on as an argument.
 - A section with a rule over several variables writes its `FromEnv` by hand. A `FieldReader` reads them and keeps what
   the variables and the rule have wrong, so that these faults come at once too.
+- A section with the trait `OptionalSection` may be left out, as an `Option` of it. It says by `is_set` whether one of
+  its variables is set. Where none is, the field is `None`, and where one is, every fault of the section is told.
+- `ServerAddress` is the section for where the application listens: an IP address with its port, as `APP_ADDRESS` says,
+  or `127.0.0.1:8000`, which this machine alone reaches. `socket` gives it for `run` and `main`.
 - `Env::load` reads the variables of the process and below them those of the file `.env` in the folder the process runs
   in. The process wins. An empty variable counts as one that is not set.
 - In a `.env` file nothing is expanded: a `$` stands for itself. Its faulty lines come at once too, by their numbers,
@@ -118,10 +136,25 @@ none is a fault of the start, and all of them come at once with the faults of th
 A service is a plain struct with a `Clone`, without type parameters, as a value of the state is. It is cloned for each
 use, so it holds what is shared behind an `Arc`.
 
-Nine are there without a word: the `Handle` of the runtime, the `Log`, the `Background`, the `Events`, the `Caller`,
-`Stopping`, the `Tracer`, and in a request its `Context` and its `RequestParts`. Those are the head of the request, with
-its headers and with what the middleware put into its extensions until the service is made, such as who signed in. A
-command has its `Console` beside them.
+Ten are there without a word: the `Handle` of the runtime, the `Log`, the `Background`, the `Events`, the `Caller`,
+`Stopping`, the `Tracer`, the `Urls` of the router, and in a request its `Context` and its `RequestParts`. Those are the
+head of the request, with its headers and with what the middleware put into its extensions until the service is made,
+such as who signed in. A command has its `Console` beside them. By the `Urls` a job, a command, or a hook writes the
+link of a mail as a handler does.
+
+`services`, `commands`, and `listeners` of an `Application` add to what earlier calls gave, and each of the three lists
+takes another one by `join`. So every part of an application can give its own:
+
+```rust
+Application::new(router)
+    .services(Services::new().single(connect).join(guests::services()))
+    .commands(guests::commands())
+    .listeners(guests::listeners())
+    .services(orders::services())
+```
+
+The order of the services never counts. That of the commands is the one of the help, and listeners of one event run in
+theirs. A service that two lists give is a fault of the start, and so is a command.
 
 ## The log
 
@@ -468,7 +501,7 @@ let application = Application::new(router).services(services).commands(commands)
 
 fn main() -> Result<ExitCode, Box<dyn Error>> {
     let config = AppConfig::from_env(&Env::load()?)?;
-    Ok(build_application(&config).main::<Listening>(config.address.parse()?))
+    Ok(build_application(&config).main::<Listening>(config.address.socket()))
 }
 ```
 
@@ -510,12 +543,42 @@ let ran = build_application(&config).command(&handle, &["guests:prune", "red"], 
 assert_eq!((ran.code(), ran.output()), (0, "name\nAda\n"));
 ```
 
-### Commands of other packages
+### Commands without the application
 
-A package gives its commands as `Commands`, such as `migrate` or `queue:work`, and an application adds them by `join`:
+Some commands have to run where the application cannot start, such as one that makes the key which its configuration
+lacks, or one that checks the program itself. `run_alone` runs them before anything else is read:
 
 ```rust
-Commands::new().add("guests:count", "Counts the guests.", count_guests).join(rattlevel_database::commands())
+/// Both calls below ask it, so the two lists are one.
+fn lone_commands() -> Commands {
+    Commands::new().add("test", "Checks the application.", check).add("make-key", "Makes a key.", make_key)
+}
+
+fn build_application(config: &AppConfig) -> Application {
+    Application::new(router).services(services).commands(commands).commands(lone_commands())
+}
+
+fn main() -> Result<ExitCode, Box<dyn Error>> {
+    if let Some(code) = lone_commands().run_alone() {
+        return Ok(code);
+    }
+    let config = AppConfig::from_env(&Env::load()?)?;
+    Ok(build_application(&config).main::<Listening>(config.address.socket()))
+}
+```
+
+- It is `None` where the first word of the process names none of them, and checks nothing then. By the second call
+  `help` shows them, and each start checks them.
+- Such a command has the `Console` and the services that this package gives, and no other. Its `Urls` know no route.
+- Its exit code, its signals, and its faults are those of `main`. What a command of the list lacks and two of one name
+  are told together, with the exit code 1, before any of them runs.
+
+### Commands of other packages
+
+A package gives its commands as `Commands`, such as `queue:work`, and an application adds them by `join`:
+
+```rust
+Commands::new().add("guests:count", "Counts the guests.", count_guests).join(rattlevel_queue::commands(&jobs()))
 ```
 
 - A name is ASCII letters, digits, `-`, `_`, and `:`, so those of a package share a first part. Two of one name are a
@@ -620,14 +683,28 @@ assert_eq!(client.get("/hello/Ada").await?.text()?, "Hi, Ada!");
 started.stop().await?;
 ```
 
+`replace` puts a value in the place of a service, for a test that takes the application as it is, but for its database
+or its mailer:
+
+```rust
+let mailer = Mailers::new("test").with("test", outbox.clone()).from(sender).build(&log)?;
+let application = build_application(&config).replace(mailer);
+```
+
+- The factory of that service does not run. What it needs is still built and still has to be there, so an application
+  that lacks something fails in the test as it does at work.
+- A scoped service is replaced in each request. What asks for it outside of one stays a fault.
+- A type that nobody registered, a second value for one type, and a service that this package gives itself are faults
+  of the start. A test reads the log by a `Logger` of its own, and the events by `record_events`.
+
 ## What an application has to know
 
 - **A panic ends the process**, with every request in it. `rattlevel_http` says what that means for a handler, and it
   holds for every function and every future that the application hands to this package.
 - A handler that blocks its thread holds up every request of that thread. Give such work to `handle.spawn_blocking`.
-- `Application::run` and `Application::main` are the last call of a program: they take the signals before they start a
-  thread, and fail where the program has started one before. The application runs and is dropped on threads of its own,
-  never on that of the program's `main`.
+- `Application::run`, `Application::main`, and a `Commands::run_alone` that gives a code are the last call of a program:
+  they take the signals before they start a thread, and fail where the program has started one before. The application
+  runs and is dropped on threads of its own, never on that of the program's `main`.
 - `sockets!(Listening, Stream)` stands once in the program, since the verified build of bell refuses a library that
   names a socket of `beasync`.
 - The line of a request is written when its handler has answered. A body that streams and breaks later cuts the

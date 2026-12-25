@@ -10,12 +10,14 @@ use std::process::ExitCode;
 use std::signal::Signal;
 use std::sync::mpsc;
 use std::thread;
+use std::time::Duration;
 
 use beasync::{block_on, Handle, Runtime};
+use rattlebell__rattlevel_http::{Boxed, Router};
 
 use crate::application::{Application, Prepared, RunError, StartFault};
 use crate::command_line::Instead;
-use crate::commands::Call;
+use crate::commands::{Call, Commands};
 use crate::console::{Answers, Console, Outlets};
 use crate::exit::Exit;
 use crate::ran::{Buffer, Ran};
@@ -23,16 +25,10 @@ use crate::shutdown::Shutdown;
 use crate::sockets::AppListener;
 use crate::stream::Stream;
 
-/// What a process does.
-enum Work {
-    Serve(SocketAddr),
-    Command(Call, Outlets),
-}
-
-/// What `Application::drive` waits for.
-enum Progress {
+/// What `drive` waits for.
+enum Progress<T> {
     /// The application stopped or did not start, and its runtime still stands.
-    Ended(Result<Exit, RunError>),
+    Ended(Result<T, RunError>),
     /// The runtime is dropped, and with it every task.
     Released,
     /// The second signal came, which is this one.
@@ -56,7 +52,8 @@ impl Application {
     /// and is dropped on threads of its own, never on the one that calls this.
     #[unconfined]
     pub fn run<L: AppListener>(self, address: SocketAddr) -> Result<(), RunError> {
-        self.drive::<L>(Work::Serve(address)).map(|_| ())
+        let patience = self.settings.deadlines.stop;
+        drive(patience, move |handle, stop| block_on(self.serve_on::<L, _>(handle, address, stop)))
     }
 
     /// Does what the words of the process ask for: the server, as `run` serves it, for `serve` and for no word at all,
@@ -65,7 +62,7 @@ impl Application {
     /// ```
     /// fn main() -> Result<ExitCode, Box<dyn Error>> {
     ///     let config = AppConfig::from_env(&Env::load()?)?;
-    ///     Ok(build_application(&config).main::<Listening>(config.address()))
+    ///     Ok(build_application(&config).main::<Listening>(config.address.socket()))
     /// }
     /// ```
     ///
@@ -80,16 +77,12 @@ impl Application {
     #[unconfined]
     pub fn main<L: AppListener>(self, address: SocketAddr) -> ExitCode {
         let outlets = Outlets::of_process();
-        let read = match env::try_args() {
-            Ok(words) => self.commands.read(words.skip(1).collect()),
-            Err(_) => Err(Instead::refusal("a word is no UTF-8".to_string())),
-        };
-        let outcome = match read {
-            Ok(call) => self.drive::<L>(Work::Command(call, outlets.clone())),
-            Err(Instead::Serve) => self.drive::<L>(Work::Serve(address)),
+        let outcome = match read_process_words(&self.commands) {
+            Ok(call) => self.drive_command(call, outlets.clone()),
+            Err(Instead::Serve) => self.run::<L>(address).map(Exit::from),
             Err(Instead::Say { text, exit }) => Ok(outlets.say(&text, exit)),
         };
-        ExitCode::from(outcome.unwrap_or_else(|error| outlets.fail(&error, error.exit())).code())
+        end_with(outcome, &outlets)
     }
 
     /// Runs the command that the words name, as `main` does it, without a process, for a test. `answers` are the lines
@@ -141,45 +134,13 @@ impl Application {
         Ok(exit)
     }
 
-    /// Does the work on a thread of its own, with a runtime and the signals.
+    /// Runs the command as what the process does.
     #[unconfined]
-    fn drive<L: AppListener>(self, work: Work) -> Result<Exit, RunError> {
-        let refuse = |error: io::Error| RunError::Runtime(error.kind());
+    fn drive_command(self, call: Call, outlets: Outlets) -> Result<Exit, RunError> {
         let patience = self.settings.deadlines.stop;
-        let shutdown = Shutdown::subscribe().map_err(refuse)?;
-        let (progress, steps) = mpsc::channel::<Progress>();
-        let cut = progress.clone();
-        let stop = shutdown
-            .watch(move |signal| {
-                let _ = cut.send(Progress::Cut(signal));
-            })
-            .map_err(refuse)?;
-        let runtime = Runtime::new().map_err(refuse)?;
-        // Nobody joins it, since a factory, a hook, or the drop of the runtime can hold it for ever.
-        thread::Builder::new()
-            .spawn(move || {
-                let handle = runtime.handle();
-                let outcome = match work {
-                    Work::Serve(address) => block_on(self.serve_on::<L, _>(handle, address, stop)).map(Exit::from),
-                    Work::Command(call, outlets) => {
-                        block_on(self.run_command(handle, call, outlets, stop)).map_err(RunError::Start)
-                    }
-                };
-                let _ = progress.send(Progress::Ended(outcome));
-                drop(runtime);
-                let _ = progress.send(Progress::Released);
-            })
-            .map_err(refuse)?;
-        let outcome = match steps.recv() {
-            Ok(Progress::Ended(outcome)) => outcome,
-            Ok(Progress::Cut(signal)) => return Err(RunError::Cut { signal }),
-            // The thread of the application tells its outcome first, in any case.
-            Ok(Progress::Released) | Err(_) => return Err(RunError::Runtime(io::ErrorKind::BrokenPipe)),
-        };
-        match steps.recv_timeout(patience) {
-            Ok(Progress::Cut(signal)) => outcome.and(Err(RunError::Cut { signal })),
-            _ => outcome,
-        }
+        drive(patience, move |handle, stop| {
+            block_on(self.run_command(handle, call, outlets, stop)).map_err(RunError::Start)
+        })
     }
 
     #[unconfined]
@@ -198,5 +159,96 @@ impl Application {
                 Err(RunError::Bind { address, kind: error.kind() })
             }
         }
+    }
+}
+
+impl Commands {
+    /// Runs the command that the first word of the process names, and gives the exit code of the process, or `None`
+    /// where that word names none of these. It is for what has to run without the configuration and the services of the
+    /// application, such as a command that makes a key which the configuration lacks:
+    ///
+    /// ```
+    /// fn main() -> Result<ExitCode, Box<dyn Error>> {
+    ///     if let Some(code) = lone_commands().run_alone() {
+    ///         return Ok(code);
+    ///     }
+    ///     let config = AppConfig::from_env(&Env::load()?)?;
+    ///     Ok(build_application(&config).main::<Listening>(config.address.socket()))
+    /// }
+    /// ```
+    ///
+    /// Such a command goes before one of its name in the application. It has the `Console` and the single services that
+    /// the package gives, whose `Urls` know no route. The code, the signals, and the faults are those of
+    /// `Application::main`: a service that a command of the list lacks and two commands of one name end the process
+    /// with the code 1 before any command runs. For any other word, `serve` and `help` among them, nothing is checked.
+    /// So an application gives the same list to `Application::commands`, by which the help shows it and each start
+    /// checks it.
+    ///
+    /// Where it gives a code it is the last call of its `main`, and the process must not have started a thread before.
+    #[unconfined]
+    pub fn run_alone(self) -> Option<ExitCode> {
+        let word = env::args_os().nth(1)?;
+        if !self.are_called_by(word.to_str()?) {
+            return None;
+        }
+        let outlets = Outlets::of_process();
+        let outcome = match read_process_words(&self) {
+            Ok(call) => Application::new(Router::new()).commands(self).drive_command(call, outlets.clone()),
+            Err(Instead::Serve) => return None,
+            Err(Instead::Say { text, exit }) => Ok(outlets.say(&text, exit)),
+        };
+        Some(end_with(outcome, &outlets))
+    }
+}
+
+/// What the words of the process ask for.
+#[unconfined]
+fn read_process_words(commands: &Commands) -> Result<Call, Instead> {
+    match env::try_args() {
+        Ok(words) => commands.read(words.skip(1).collect()),
+        Err(_) => Err(Instead::refusal("a word is no UTF-8".to_string())),
+    }
+}
+
+/// The code of the process, whose fault goes to the standard error.
+#[unconfined]
+fn end_with(outcome: Result<Exit, RunError>, outlets: &Outlets) -> ExitCode {
+    ExitCode::from(outcome.unwrap_or_else(|error| outlets.fail(&error, error.exit())).code())
+}
+
+/// Does the work on a thread of its own, with the handle of a runtime and the first signal as a future. Once it is
+/// done, its tasks have the time of `patience` to give their workers back.
+#[unconfined]
+fn drive<T: Send + 'static>(
+    patience: Duration,
+    work: impl FnOnce(&Handle, Boxed<Signal>) -> Result<T, RunError> + Send + 'static,
+) -> Result<T, RunError> {
+    let refuse = |error: io::Error| RunError::Runtime(error.kind());
+    let shutdown = Shutdown::subscribe().map_err(refuse)?;
+    let (progress, steps) = mpsc::channel::<Progress<T>>();
+    let cut = progress.clone();
+    let stop = shutdown
+        .watch(move |signal| {
+            let _ = cut.send(Progress::Cut(signal));
+        })
+        .map_err(refuse)?;
+    let runtime = Runtime::new().map_err(refuse)?;
+    // Nobody joins it, since a factory, a hook, or the drop of the runtime can hold it for ever.
+    thread::Builder::new()
+        .spawn(move || {
+            let _ = progress.send(Progress::Ended(work(runtime.handle(), Box::pin(stop))));
+            drop(runtime);
+            let _ = progress.send(Progress::Released);
+        })
+        .map_err(refuse)?;
+    let outcome = match steps.recv() {
+        Ok(Progress::Ended(outcome)) => outcome,
+        Ok(Progress::Cut(signal)) => return Err(RunError::Cut { signal }),
+        // The thread of the work tells its outcome first, in any case.
+        Ok(Progress::Released) | Err(_) => return Err(RunError::Runtime(io::ErrorKind::BrokenPipe)),
+    };
+    match steps.recv_timeout(patience) {
+        Ok(Progress::Cut(signal)) => outcome.and(Err(RunError::Cut { signal })),
+        _ => outcome,
     }
 }
