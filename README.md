@@ -67,10 +67,9 @@ run `bell install` in.
 
 A package that builds on `beasync` needs the name `beasync` in that list too while the version it pins is as young.
 
-**Until the platform accepted it.** rattlebell.com builds each published version itself with `bell check`. Once the
-registry checks a package, bell installs a version of it only after the platform accepted that version. To take a
-version the platform has not answered for yet, add the package with `--unsafe`, which lists it in
-`unsafeDependencies`:
+**Until the platform accepted it.** rattlebell.com builds each published version itself with `bell check`. bell installs
+a version only after the platform accepted it, and none of a package that the registry does not check yet. To take a
+version the platform has not answered for, add the package with `--unsafe`, which lists it in `unsafeDependencies`:
 
 ```sh
 bell add @rattlebell/<name> --unsafe
@@ -102,15 +101,15 @@ hold applies to it here. What a package takes from the registry is held, which r
 | `scripts/check-redis.sh`          | the tests of `rattlevel_redis` and `toolshed` that need a server, also in CI           |
 | `scripts/servers.sh`              | how these two get their servers: those of CI, or containers they start themselves      |
 | `scripts/check-verified-build.sh` | the verified build of each package, its tests, and each example, on a machine as in CI |
-| `scripts/check-modules.mjs`       | the check that refuses a circle of modules in a package, with its test                |
+| `scripts/check-modules.mjs`       | the check of the dialect, of `unsafe`, and of circles in the modules, with its test    |
 | `scripts/check-given-on.mjs`      | the check that `rattlevel` gives on what the core packages show, with its test         |
 | `scripts/check-readme-code.mjs`   | the check that a source holds the Rust code in the README of `rattlevel`, with its test |
 | `scripts/root-check.mjs`          | what these three and `check-refused.mjs` share: the root, its files, and the faults   |
 | `scripts/check-processes.mjs`     | the check of how a process with an application starts, and ends by a signal           |
 | `scripts/drive-pusher.mjs`        | the part of that check which visits an application with the published Pusher clients   |
-| `scripts/shared.sh`               | what the shell scripts share, such as how one fails and how it waits for a server      |
+| `scripts/shared.sh`               | what the shell scripts share, such as how one fails and how it finds the pinned bell   |
 | `scripts/release`                 | the changelog and the title check of a pull request, with their tests                  |
-| `package.json`                    | pins the bell that builds, tests, and publishes, and the clients of the broadcasts     |
+| `package.json`                    | pins the bell that builds, proves, and publishes, and the clients of the broadcasts    |
 | `.tool-versions`                  | pins Node.js and pnpm                                                                  |
 
 `tests/rattlebell.json` pins the Rattle toolchain of the whole repository, and `tests/rattlebell.lock` its integrity.

@@ -167,17 +167,20 @@ since a framework has more of them than one job can prove in the time between tw
 or `examples/` joins by itself. The check to wait for is `verified-build`, which passes once every part did. The
 comments of `.github/workflows/ci.yml` say how the parts share the jobs, and what a run takes from the cache.
 
-A library that is accepted can still leave each program that uses it without a verdict, since the build follows a
-program into every function it can reach. So a new form counts as accepted only once a program that calls it is.
+A library that is accepted can still fail each program that uses it, since the build follows a program into every
+function it can reach. So a new form counts as accepted only once a program that calls it is.
 
-With the bell of the image `scripts/check-verified-build.sh` runs in, which calls itself 0.3.0, the verified build
-leaves a crate undecided, and so fails, at forms that `bell build` takes. `rattlebell/io` found the first two:
+With the bell and the toolchain this repository pins, the verified build fails at forms that `bell build` takes. It
+calls the crate refused where Rattle names a place in it, or what nothing proves, and undecided where Rattle names
+neither or calls the fault a compiler bug. Whoever raises one of the two pins probes the forms again. An entry tells
+what failed in the package it came from, so a small case of the same form can pass. `rattlebell/io` found the first two:
 
-- **A constant in four forms**: a `const` whose value calls a `const fn`, a `const` table whose rows name another
-  `const`, a `const` whose value is that of a trait, as `<Member as Named>::NAME`, and a `const` of the type
-  `RangeInclusive`. The log shows the fault as "the codegen interfaces don't describe" a generated name, or the type.
-  Write such a value out and hold it by a test, and a range as its two ends. A `const` whose value is that of a module
-  or of a type, as `Member::NAME`, is accepted.
+- **A constant in four forms**: a `const` whose value calls a `const fn`, a `const` reference to a table whose rows hold
+  a reference and name another `const`, such as `&[ROW]` with a `&str` in `ROW`, a `const` whose value is that of a
+  trait, as `<Member as Named>::NAME`, and a `const` of the type `RangeInclusive`. The log shows the fault as "the
+  codegen interfaces don't describe" a generated name, or the type. Write such a value out and hold it by a test, and a
+  range as its two ends. A `const` array whose items name another `const` is accepted, and so is a `const` whose value
+  is that of a module or of a type, as `Member::NAME`.
 - **A variable that keeps a reference to a `const` table**, as `let call = send(&FIELDS);` does for the call to await
   later. The compiler makes a constant of the reference, and the log shows the fault above at the function around it.
   Await the call where it is written, or hand it on there, as to `join(send(&FIELDS), send(&OTHERS))`.
@@ -287,9 +290,9 @@ leaves a crate undecided, and so fails, at forms that `bell build` takes. `rattl
   that takes `begin`, and then `commit` or `roll_back`, as `models/model/write.rt` of `rattlevel_database` does with
   `end_by`, which chooses between the two.
 - **An `async fn extract` in an impl over two type parameters that each name a model by an associated type**, such as
-  `P: PathModel` and `C: PathModel`: it stays undecided, and its log begins "compared part by part, the two types first
-  differ where one has `RattleDescriptions.Function.lasts_the_call`". Bound the parameters by the models themselves, as
-  `P: Model` and `C: Model`.
+  `P: PathModel` and `C: PathModel`: the log begins "compared part by part, the two types first differ where one has
+  `RattleDescriptions.Function.lasts_the_call`". Bound the parameters by the models themselves, as `P: Model` and
+  `C: Model`.
 - **A bound on the parameter of a trait that leads back to that trait**, such as `trait LoadKinds<K: KindName>` beside a
   `KindName` whose associated type is a `LoadKinds<Self>`, also over a third trait between the two: "proofs can't yet use
   a bound on a trait's parameter that leads back to that trait", or "the bounds here lead back to themselves" where a

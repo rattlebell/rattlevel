@@ -23,8 +23,8 @@ member add one, and tells the others by mail. You need to know the web and a lit
 
 ## Install
 
-bell is the package manager of Rattle: it fetches packages and the compiler, and builds the program. It needs
-[Node.js](https://nodejs.org) 24.15 or newer.
+bell is the package manager of Rattle: it fetches packages and the compiler, and builds the program. It needs Node.js in
+a version that [Install the CLI](https://rattlebell.com/docs/install-the-cli) names.
 
 ```sh
 npm install --global rattlebell
