@@ -178,6 +178,9 @@ leaves a crate undecided, and so fails, at forms that `bell build` takes. `rattl
   `RangeInclusive`. The log shows the fault as "the codegen interfaces don't describe" a generated name, or the type.
   Write such a value out and hold it by a test, and a range as its two ends. A `const` whose value is that of a module
   or of a type, as `Member::NAME`, is accepted.
+- **A variable that keeps a reference to a `const` table**, as `let call = send(&FIELDS);` does for the call to await
+  later. The compiler makes a constant of the reference, and the log shows the fault above at the function around it.
+  Await the call where it is written, or hand it on there, as to `join(send(&FIELDS), send(&OTHERS))`.
 - **A library that names a socket future of `beasync`**, the one of `TcpStream::read`, `write`, and what calls them, and
   of `TcpListener::accept`. The log says "the MIR of" the crate "fails its type check". A program that names the same
   future is accepted. So a package that needs sockets is generic over the traits `Listener`, `Connector`, and `Socket`
