@@ -9,17 +9,9 @@
 # two builds in one folder would run into each other.
 set -eu
 . "$(dirname "$0")/shared.sh"
-bell="$root/node_modules/.bin/bell"
-
-# The distroless image bell builds in: COMPILER_CONTAINER_IMAGE in apps/cli/src/toolchain/container.ts of
-# rattlebell/rattlebell at the bell version package.json pins. No command of bell prints it, so the check below
-# holds it to the copy in node_modules of that bell.
-runner_image="gcr.io/distroless/static-debian13@sha256:7f8dc7b7524fd10b4b855490a1837aacb4fb0be153f80e181c56902210f6a94f"
 
 [ "$#" -gt 0 ] || fail "usage: scripts/run-program.sh <folder> [<argument> ...]"
-[ -x "$bell" ] || fail "no bell at node_modules/.bin/bell: run pnpm install --frozen-lockfile"
-grep -Fq "$runner_image" "$root/node_modules/rattlebell/dist/bell.mjs" ||
-  fail "runner_image is not COMPILER_CONTAINER_IMAGE of node_modules/rattlebell/dist/bell.mjs: copy that constant into it"
+find_bell
 
 program="$root/$1"
 shift
@@ -38,6 +30,8 @@ name=$(node -p 'require(process.argv[1]).name' "$program/rattlebell.json")
 if [ -z "${SERVER_CONTAINER:-}" ] && [ "$(uname -s)" = Linux ] && [ "$(uname -m)" = x86_64 ]; then
   "$build/$name" "$@"
 else
+  # The distroless image in which bell itself builds a program on such a machine.
+  runner_image=$(read_image_of_bell COMPILER_CONTAINER_IMAGE)
   network=${SERVER_CONTAINER:+container:$SERVER_CONTAINER}
   docker run --rm --platform linux/amd64 --network "${network:-none}" \
     --volume "$program:/program:ro" --workdir /program \

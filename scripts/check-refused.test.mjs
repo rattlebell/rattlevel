@@ -36,7 +36,7 @@ const checkProgram = async (program) =>
 {
   const packages = { rattlebell__hex: { path: '../packages/hex' } };
   const files = {
-    'node_modules/.bin/bell': bell,
+    'bin/bell': bell,
     'packages/hex/rattlebell.json': '{}',
     'tests/rattlebell.json': JSON.stringify({ dependencies: packages }),
     'tests/rattlebell.lock': JSON.stringify({ packages: packages }),
@@ -45,7 +45,7 @@ const checkProgram = async (program) =>
 
   const { status, stderr } = await withTestScript(
     files,
-    [process.execPath, 'scripts/check-refused.mjs'],
+    [process.execPath, 'scripts/check-refused.mjs', 'bin/bell'],
     {},
     ({ waitForExit }) => waitForExit(),
   );

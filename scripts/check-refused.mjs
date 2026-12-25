@@ -1,13 +1,22 @@
-// Holds each program in tests/refused to the errors its comments name, with no argument: a line that ends in
-// `//~ <text>` is refused, by errors that all hold the text, and no other line is refused. So what a type of a package
-// keeps out stays out. Each program builds in place of src/main.rt, with the manifest and the lock of the test program,
-// in the folder .rattlebell of the root, which no commit holds. Exit 0 is a pass.
+// Holds each program in tests/refused to the errors its comments name, with the path of bell as its argument: a line
+// that ends in `//~ <text>` is refused, by errors that all hold the text, and no other line is refused. So what a type
+// of a package keeps out stays out. Each program builds in place of src/main.rt, with the manifest and the lock of the
+// test program, in the folder .rattlebell of the root, which no commit holds. Exit 0 is a pass.
 import { spawnSync } from 'node:child_process';
 import { copyFileSync, globSync, mkdirSync, readFileSync, rmSync } from 'node:fs';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
 
 import { reportFaults, root } from './root-check.mjs';
 
+const [bellArgument] = process.argv.slice(2);
+
+if (bellArgument === undefined)
+{
+  throw new Error('usage: node scripts/check-refused.mjs <bell>');
+}
+
+// Bell runs in the folder of the project, where a relative path of the caller would lead elsewhere.
+const bellPath = resolve(bellArgument);
 const testsFolder = join(root, 'tests');
 // Beside tests/, so that the paths of the manifest and the lock lead to the packages from here too.
 const projectFolder = join(root, '.rattlebell');
@@ -15,10 +24,7 @@ const programPath = join(projectFolder, 'src', 'main.rt');
 
 const runBell = (...bellArguments) =>
 {
-  const run = spawnSync(join(root, 'node_modules', '.bin', 'bell'), bellArguments, {
-    cwd: projectFolder,
-    encoding: 'utf8',
-  });
+  const run = spawnSync(bellPath, bellArguments, { cwd: projectFolder, encoding: 'utf8' });
 
   if (run.error)
   {

@@ -15,3 +15,22 @@ test_modules_of() {
   local IFS='|'
   sed -nE "s/^mod (([a-z0-9_]+_of_)?($*));.*/\1/p" "$root/tests/src/main.rt"
 }
+
+# Sets bell to the bell that package.json pins, and fails unless node_modules holds exactly that version.
+find_bell() {
+  bell="$root/node_modules/.bin/bell"
+  [ -x "$bell" ] || fail "no bell at node_modules/.bin/bell: run pnpm install --frozen-lockfile"
+  local pinned installed
+  pinned=$(node -p 'require(process.argv[1]).devDependencies.rattlebell' "$root/package.json")
+  installed=$(node -p 'require(process.argv[1]).version' "$root/node_modules/rattlebell/package.json")
+  [ "$installed" = "$pinned" ] ||
+    fail "bell $installed is installed, but package.json pins $pinned: run pnpm install --frozen-lockfile"
+}
+
+# Prints the image that the constant $1 in the code of the installed bell names. No command of bell prints it.
+read_image_of_bell() {
+  local image
+  image=$(sed -nE "s/^[[:space:]]*$1 = \"(.*)\";\$/\1/p" "$root/node_modules/rattlebell/dist/bell.mjs")
+  [ -n "$image" ] || fail "the installed bell names no $1"
+  echo "$image"
+}

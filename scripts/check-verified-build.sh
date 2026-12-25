@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
-# The verified build of every package, of the tests of each package, and of each example: bell check in the image
-# rattlebell.com checks a published version in, with the bell and the Bazel of that image and the toolchain each
-# program pins. The checkout is mounted read-only: the build runs on a copy inside the container, with each
-# rattlebell.lock as it stands.
+# The verified build of every package, of the tests of each package, and of each example: bell check with the bell
+# package.json pins, the image that bell names for a check, its Bazel, and the toolchain each program pins.
+# rattlebell.com checks a published version in such an image too, but with the bell of the image, which may be older or
+# newer: a pass here is no promise that the platform accepts. The checkout is mounted read-only: the build runs on a
+# copy inside the container, with each rattlebell.lock as it stands.
 #
 #   scripts/check-verified-build.sh [<part>...] [<argument of bell check>...]
 #   scripts/check-verified-build.sh jobs <limit>
@@ -28,11 +29,6 @@
 # package.
 set -eu
 . "$(dirname "$0")/shared.sh"
-
-# The digest the tag 0.1.2 of ghcr.io/rattlebell/checker names, as docker pull ghcr.io/rattlebell/checker:0.1.2 prints
-# it. No page names the digest the registry pins, so this copy can lag the image of the platform: renew it with each
-# newer tag of the image, and read "The verified build" in CONTRIBUTING.md again with the bell that tag brings.
-checker_image="ghcr.io/rattlebell/checker@sha256:9f3c6e2e066d06b8dfd6108c7b5e5af178d397ad81385ded93b2f3f54484b47c"
 
 # Docker takes a relative path for the name of a volume, so the folder of the cache goes there with that of the caller.
 cache_folder=${BAZEL_DISK_CACHE:-}
@@ -63,6 +59,10 @@ while [[ ${1:-} == packages/* || ${1:-} == examples/* ]]; do
 done
 [ "${#asked[@]}" -eq 0 ] || parts=("${asked[@]}")
 
+# Behind jobs, which CI asks for before it installs anything.
+find_bell
+checker_image=$(read_image_of_bell BAZEL_CONTAINER_IMAGE)
+
 cache_mount=()
 if [ -n "$cache_folder" ]; then
   cache_mount=(--volume "$cache_folder:/bazel-disk-cache")
@@ -81,7 +81,8 @@ check_program() {
   # TINI_KILL_PROCESS_GROUP makes the init of --init pass Ctrl-C on to bell below the shell, so it still reports what it
   # decided.
   docker run --rm --init --platform linux/amd64 --user checker --env HOME=/home/checker \
-    --env TINI_KILL_PROCESS_GROUP=1 --env PROGRAM="$program" --env CHECKS="$checks" --env MODULES="${modules:-}" \
+    --env TINI_KILL_PROCESS_GROUP=1 --env BELL="/checkout/${bell#"$root/"}" \
+    --env PROGRAM="$program" --env CHECKS="$checks" --env MODULES="${modules:-}" \
     --volume "$root:/checkout:ro" ${cache_mount[@]+"${cache_mount[@]}"} --workdir /home/checker \
     --entrypoint sh "$checker_image" -euc '
       mkdir project
@@ -92,8 +93,8 @@ check_program() {
       # bell hands Bazel no cache, and Bazel reads this file beside what bell hands it.
       [ ! -d /bazel-disk-cache ] || echo "common --disk_cache=/bazel-disk-cache" >"$HOME/.bazelrc"
       cd "project/$PROGRAM"
-      bell toolchain install --proof-kit --frozen-lockfile
-      bell install --frozen-lockfile
+      "$BELL" toolchain install --proof-kit --frozen-lockfile
+      "$BELL" install --frozen-lockfile
       [ "$PROGRAM" != tests ] || cp src/main.rt "$HOME/main.rt"
       status=0
       for check in $CHECKS; do
@@ -108,7 +109,7 @@ check_program() {
             grep -nwF "$check" "$HOME/main.rt" || true
           } | sort -nu | cut -d: -f2- >src/main.rt
         fi
-        bell check "$@" || {
+        "$BELL" check "$@" || {
           status=$((status ? status : $?))
           echo "$check: the verified build failed" >&2
         }
