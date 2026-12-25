@@ -1,0 +1,262 @@
+#![dialect(Rust)]
+
+//! What the runs of workflows ask of the store that keeps them.
+
+use std::fmt;
+use std::lang::rust::native::{Eq, Hash, Ord, PartialEq, PartialOrd};
+use std::sync::Arc;
+
+use rattlebell__datetime::DateTime;
+use rattlebell__rattlevel_app::StoreFuture;
+use rattlebell__rattlevel_database::Database;
+use rattlebell__rattlevel_http::impl_debug;
+
+use crate::id::JobId;
+use crate::tries::Counts;
+
+/// Keeps the runs of workflows, with the results of their steps and the signals they got.
+///
+/// Each method is one step that happens whole or not at all, and takes all it needs as arguments, as those of a
+/// `QueueStore`. A job of the queue drives each run, and the run has its id. So a store wakes nobody and knows no due
+/// time of a run.
+///
+/// The turns of a run have numbers that rise. A write of a turn names it, and changes nothing where a later one has
+/// begun: a worker that lost the job of a run can keep nothing any more.
+///
+/// A run is bounded, so that a turn can always begin with all of it. The name of a workflow has 1 to 100 bytes, and
+/// that of a step or a signal 1 to 200. A result, the value of a signal, and an output have a mebibyte at most. A run
+/// has at most 1000 steps and 1000 signals, and all that these hold has at most 32 MiB. A write past one of these
+/// limits is an `Err` that names the limit, and changes nothing. Of an error the first 4000 bytes are kept.
+///
+/// A run that has used up its room can still be undone. While it is `Undoing`, `keep_step` lets it have 1000 steps
+/// more, and 8 MiB more, and a turn begins with all of these. A signal gets nothing of that room.
+///
+/// What a store holds may have been written by somebody else. What does not read there, or is past a limit, is an `Err`
+/// that names the run and the step, and no value, save that `open_turn` and `find` may give `RunState::Broken` for the
+/// state. `list` and `undo` alone take such a run as it is, so that somebody sees it and can end it.
+pub trait WorkflowStore: Send + Sync + 'static {
+    /// The same store within the transaction that the database is in, where it lives on that connection. `None` for a
+    /// store that lives elsewhere.
+    #[unconfined]
+    fn within(&self, _database: &Database) -> Option<Arc<dyn WorkflowStore>> {
+        None
+    }
+
+    /// Keeps a run that has begun. One that is there already stays as it is.
+    #[unconfined]
+    fn begin<'a>(&'a self, run: &'a NewRun) -> StoreFuture<'a, ()>;
+
+    /// Begins the next turn of the run, and gives all that the run has so far. One that has ended begins no turn: it
+    /// gives its last one, and neither steps nor signals. `None` says that there is no run of the id, such as after a
+    /// prune, and begins none. One whose state does not read is an `Err`, or `RunState::Broken` where the rest reads.
+    #[unconfined]
+    fn open_turn(&self, id: JobId) -> StoreFuture<'_, Option<OpenTurn>>;
+
+    /// Keeps what became of a step, in place of what stood there of the same name, and gives `false`, and keeps
+    /// nothing, where the turn is not the last one of its run or the run has ended.
+    #[unconfined]
+    fn keep_step<'a>(&'a self, turn: Turn, step: &'a KeptStep) -> StoreFuture<'a, bool>;
+
+    /// Keeps a signal for the run. The first one of a name counts, and each further one changes nothing. It gives
+    /// `false` where the run has ended or was never there.
+    #[unconfined]
+    fn signal<'a>(&'a self, id: JobId, signal: &'a KeptSignal) -> StoreFuture<'a, bool>;
+
+    /// Has the run undone, for the reason, where it is `Running`, and leaves one alone that is `Undoing` already. The
+    /// number of its turn stays, so a turn that runs at this moment still keeps the step it is at. It gives the last
+    /// turn of a run that is `Undoing` now, and `None` where the run has ended or was never there.
+    ///
+    /// It mends a run that somebody broke as far as the end of it needs: where the state does not read, the run is taken
+    /// for one that is `Running`, and where the number of its turn does not, for one that had none.
+    #[unconfined]
+    fn undo<'a>(&'a self, id: JobId, reason: &'a UndoReason) -> StoreFuture<'a, Option<Turn>>;
+
+    /// Ends the run, and gives `false`, and changes nothing, where the turn is not the last one of its run, where the
+    /// run has ended, or where it is to be `Done` and is `Undoing` by now.
+    #[unconfined]
+    fn end<'a>(&'a self, turn: Turn, end: &'a RunEnd, now: DateTime) -> StoreFuture<'a, bool>;
+
+    /// The run, or `None` where there is none of the id. One whose state does not read is as for `open_turn`.
+    #[unconfined]
+    fn find<'a>(&'a self, id: JobId) -> StoreFuture<'a, Option<KeptRun>>;
+
+    /// The runs, the last one that began first, and only those whose id is below `before`, where one is given.
+    ///
+    /// It may give fewer than the limit while there are more, such as for the size of its answer. None at all says that
+    /// there is none. What does not read of a run is shown as `RunState::Broken` for its state, and else as an empty
+    /// text, as 0, or as the start of 1970.
+    #[unconfined]
+    fn list<'a>(&'a self, before: Option<JobId>, limit: u32) -> StoreFuture<'a, Vec<KeptRun>>;
+
+    /// Deletes the runs that ended before the time, with their steps and signals, and tells how many. Each run goes
+    /// whole, but not all of them at once: where an `Err` ends the call, some may be gone.
+    #[unconfined]
+    fn prune<'a>(&'a self, before: DateTime) -> StoreFuture<'a, u64>;
+}
+
+/// A run as it begins.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct NewRun {
+    /// The id of the job that drives it.
+    pub id: JobId,
+    /// The name of its workflow, at most 100 bytes.
+    pub name: String,
+    /// The version of its workflow, which it keeps.
+    pub version: u32,
+    /// When it began.
+    pub started_at: DateTime,
+}
+
+/// One turn of a run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Turn {
+    /// The id of the run.
+    pub run: JobId,
+    /// Its number, 1 for the first one, and 0 for a run that had none yet.
+    pub number: u32,
+}
+
+/// What a turn begins with.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct OpenTurn {
+    /// The turn.
+    pub turn: Turn,
+    /// The run as it began.
+    pub begun: NewRun,
+    /// Where the run is. One that has ended has nothing left to do.
+    pub state: RunState,
+    /// Every step it has met so far, in the order in which each was met first.
+    pub steps: Vec<KeptStep>,
+    /// Every signal it has got, the first one that was sent first.
+    pub signals: Vec<KeptSignal>,
+}
+
+/// A step that a run has met.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct KeptStep {
+    /// Its name, at most 200 bytes and once in each run.
+    pub name: String,
+    /// How often it was tried.
+    pub counts: Counts,
+    /// What became of it.
+    pub state: StepState,
+}
+
+/// What became of a step. Its `Debug` leaves the result out, which can be personal.
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum StepState {
+    /// It is over, with its result as JSON, which every later turn takes in its place.
+    Over(String),
+    /// It waits for a time or a signal since the first time, and up to the second one where that has an end.
+    Waits {
+        /// When it was met.
+        since: DateTime,
+        /// When it stops waiting.
+        until: Option<DateTime>,
+    },
+    /// Its last attempt failed, and it is to be tried again.
+    Retries {
+        /// The reason, which a log may tell.
+        error: String,
+        /// When the next attempt may begin.
+        until: DateTime,
+    },
+    /// It failed for good, so no turn tries it again.
+    Failed {
+        /// The reason, which a log may tell.
+        error: String,
+    },
+}
+
+impl fmt::Debug for StepState {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            StepState::Over(_) => f.write_str("Over(..)"),
+            StepState::Waits { since, until } => {
+                f.debug_struct("Waits").field("since", since).field("until", until).finish()
+            }
+            StepState::Retries { error, until } => {
+                f.debug_struct("Retries").field("error", error).field("until", until).finish()
+            }
+            StepState::Failed { error } => f.debug_struct("Failed").field("error", error).finish(),
+        }
+    }
+}
+
+/// A signal that a run got. Its `Debug` leaves the value out, which can be personal.
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct KeptSignal {
+    /// Its name, at most 200 bytes.
+    pub name: String,
+    /// Its value as JSON.
+    pub value: String,
+    /// When it came.
+    pub sent_at: DateTime,
+}
+
+impl_debug!(KeptSignal { name, sent_at });
+
+/// Why a run is undone.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum UndoReason {
+    /// Somebody cancelled it.
+    Cancelled,
+    /// It failed for good, for the reason that a log may tell.
+    Failed(String),
+}
+
+/// Where a run is.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum RunState {
+    /// It goes on, or waits.
+    Running,
+    /// Its finished steps are undone.
+    Undoing(UndoReason),
+    /// Nothing of it changes any more.
+    Ended {
+        /// How it ended.
+        end: RunEnd,
+        /// When it did.
+        at: DateTime,
+    },
+    /// Nobody can read where it is, for the reason, which shows nothing of what stands there. Somebody else has changed
+    /// such a run in the store. A list shows it, and its job fails for good, but it can be cancelled.
+    Broken(String),
+}
+
+impl RunState {
+    /// Whether nothing of the run changes any more.
+    pub(crate) fn has_ended(&self) -> bool {
+        matches!(self, RunState::Ended { .. })
+    }
+}
+
+/// How a run ends. Its `Debug` leaves the output out, which can be personal.
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum RunEnd {
+    /// It is done, with its output as JSON.
+    Done(String),
+    /// It failed, for the reason that a log may tell.
+    Failed(String),
+    /// It was cancelled, and its finished steps are undone.
+    Cancelled,
+}
+
+impl fmt::Debug for RunEnd {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            RunEnd::Done(_) => f.write_str("Done(..)"),
+            RunEnd::Failed(error) => f.debug_tuple("Failed").field(error).finish(),
+            RunEnd::Cancelled => f.write_str("Cancelled"),
+        }
+    }
+}
+
+/// A run as the store has it.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct KeptRun {
+    /// The run as it began.
+    pub begun: NewRun,
+    /// Where it is.
+    pub state: RunState,
+}

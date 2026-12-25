@@ -1,0 +1,156 @@
+#![dialect(Rust)]
+
+//! What one turn keeps of the steps of its run, always before it goes on.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use rattlebell__datetime::DateTime;
+use rattlebell__rattlevel_app::{Log, Retry};
+use rattlebell__rattlevel_http::{Error, Result};
+
+use crate::clock::between;
+use crate::id::JobId;
+use crate::outcome::Outcome;
+use crate::queue::Queue;
+use crate::store::End;
+use crate::tries::{Counts, Tries};
+use crate::verdict::{judge, Attempted};
+use crate::workflow::replay::is_turn_over;
+use crate::workflow::store::{KeptStep, RunState, StepState, Turn, WorkflowStore};
+
+/// Why a turn ends before its function does.
+pub(crate) enum Word {
+    /// The run goes on after the pause.
+    GoOn(Duration),
+    /// A step failed for good, for the reason.
+    Failed(String),
+    /// The run is undone, and the function met what it had not finished.
+    Stopped,
+    /// The run has another turn by now, or has ended.
+    Lost,
+    /// Nobody knows what was kept, so the job of the run is to be tried again.
+    Erred(Error),
+}
+
+impl Word {
+    /// The word of a step that failed for good, in the turn that saw it fail and in one that finds it so.
+    pub(crate) fn of_failed_step(name: &str, error: &str) -> Word {
+        Word::Failed(format!("the step {:?} failed: {}", name, error))
+    }
+
+    /// The word of a write that gave the error. Where the store would refuse the same at each further try, such as a
+    /// result past its limits, the run fails.
+    pub(crate) fn of_refused_write(error: Error) -> Word {
+        if matches!(error.extensions().get::<Retry>(), Some(Retry::Never)) {
+            return Word::Failed(error.log_text().to_string());
+        }
+        Word::Erred(error)
+    }
+}
+
+/// The error of a run whose state the store could not read, which no later try could do better.
+pub(crate) fn unread_run(run: JobId, reason: &str) -> Error {
+    Error::internal(&format!("the run {} cannot be read: {}", run, reason)).with_extension(Retry::Never)
+}
+
+/// The turn, and where it keeps its steps.
+pub(crate) struct Keeper {
+    pub store: Arc<dyn WorkflowStore>,
+    /// Its clock is that of the run.
+    pub queue: Queue,
+    pub log: Log,
+    pub turn: Turn,
+    /// Read before the turn was opened, so the turn has every signal that came before this time.
+    pub began_at: DateTime,
+}
+
+impl Keeper {
+    #[unconfined]
+    pub(crate) fn now(&self) -> Result<DateTime, Word> {
+        self.queue.now().map_err(Word::Erred)
+    }
+
+    /// Lets work begin only where nobody cancelled the run since the turn began. So a cancelled run does no more than
+    /// the step it is at.
+    #[unconfined]
+    pub(crate) async fn check_open(&self) -> Result<(), Word> {
+        match self.store.find(self.turn.run).await.map_err(Word::Erred)?.map(|run| run.state) {
+            Some(RunState::Running) => Ok(()),
+            Some(RunState::Undoing(_)) => Err(Word::GoOn(Duration::ZERO)),
+            Some(RunState::Broken(reason)) => Err(Word::Erred(unread_run(self.turn.run, &reason))),
+            Some(RunState::Ended { .. }) | None => Err(Word::Lost),
+        }
+    }
+
+    /// Keeps what became of the attempt that these counts have, and gives the result of one that went well. Where the
+    /// store refuses that result for good, the step has failed for good.
+    #[unconfined]
+    pub(crate) async fn settle(
+        &self,
+        name: &str,
+        tries: &Tries,
+        counts: Counts,
+        attempted: Result<String, Attempted>,
+    ) -> Result<String, Word> {
+        let now = self.now()?;
+        let attempted = match attempted {
+            Ok(result) => match self.keep_over(name, counts, result.clone(), now).await {
+                Ok(()) => return Ok(result),
+                Err(Word::Failed(text)) => Attempted::Erred { text, retry: Some(Retry::Never) },
+                Err(word) => return Err(word),
+            },
+            Err(attempted) => attempted,
+        };
+        match judge(attempted, counts, now, tries, now) {
+            End::Later { due_at, counts, error } => {
+                let error = error.unwrap_or_default();
+                self.keep(name, counts, StepState::Retries { error: error.clone(), until: due_at }).await?;
+                self.log.with("step", name).with("error", error).warn("a step failed, and is tried again");
+                Err(Word::GoOn(between(now, due_at)))
+            }
+            End::Failed { counts, error } => {
+                let word = Word::of_failed_step(name, &error);
+                match self.keep(name, counts, StepState::Failed { error }).await {
+                    // A run that is full has no room for the error either, and the step failed all the same.
+                    Ok(()) | Err(Word::Failed(_)) => Err(word),
+                    Err(other) => Err(other),
+                }
+            }
+            // An error is never judged so.
+            End::Done => Err(Word::Failed(format!("the step {:?} has no result", name))),
+        }
+    }
+
+    /// Keeps that a wait is over, for `meet_wait`.
+    #[unconfined]
+    pub(crate) async fn end_wait(&self, name: &str, is_signalled: bool, now: DateTime) -> Result<(), Word> {
+        self.keep_over(name, Counts::default(), is_signalled.to_string(), now).await
+    }
+
+    /// Keeps that a wait has begun.
+    #[unconfined]
+    pub(crate) async fn begin_wait(&self, name: &str, since: DateTime, until: Option<DateTime>) -> Result<(), Word> {
+        self.keep(name, Counts::default(), StepState::Waits { since, until }).await
+    }
+
+    /// Keeps the result, behind which the turn ends where it has gone on for long enough.
+    #[unconfined]
+    async fn keep_over(&self, name: &str, counts: Counts, result: String, now: DateTime) -> Result<(), Word> {
+        self.keep(name, counts, StepState::Over(result)).await?;
+        if is_turn_over(self.began_at, now) {
+            return Err(Word::GoOn(Duration::ZERO));
+        }
+        Ok(())
+    }
+
+    #[unconfined]
+    async fn keep(&self, name: &str, counts: Counts, state: StepState) -> Result<(), Word> {
+        let step = KeptStep { name: name.to_string(), counts, state };
+        match self.store.keep_step(self.turn, &step).await {
+            Ok(true) => Ok(()),
+            Ok(false) => Err(Word::Lost),
+            Err(error) => Err(Word::of_refused_write(error)),
+        }
+    }
+}

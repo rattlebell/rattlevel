@@ -1,19 +1,17 @@
 #![dialect(Rust)]
 
-//! The statements of the store, from their values alone.
-//!
-//! What a row holds may have been written by somebody else. So the length of each text is bounded where it is read, in
-//! bytes, and on SQLite, which keeps a value of any type in any column, that of each other column too.
+//! The statements of the store, from their values alone. Each column is bounded where it is read, by `columns`.
 
 pub(crate) mod batches;
 
 use rattlebell__datetime::DateTime;
 use rattlebell__rattlevel_http::Result;
 use rattlebell__rattlevel_query::{
-    case_when, col, set, sql, table, Assignments, Delete, Dialect, Expr, Feature, Insert, Query, Raw, RowLock,
-    Selected, Statement, Update, Uuid, Value,
+    case_when, col, set, table, Assignments, Delete, Dialect, Expr, Insert, Query, RowLock, Selected, Statement,
+    Update, Uuid, Value,
 };
 
+use crate::database::columns::{as_it_is, handle, locked, page_before, plain, start_of, storable, unindexed, within};
 use crate::database::tables::{JOBS, KEYS, KEY_LENGTH};
 use crate::follow::{FollowerLists, Followers, MAX_TEXT_BYTES};
 use crate::id::JobId;
@@ -24,15 +22,8 @@ use crate::unique::KeyLife;
 /// How many characters of an error the list of the failed jobs shows.
 const SHOWN_ERROR_CHARS: i32 = 8_192;
 
-/// The most bytes that a number, a time, and an id take as a text of SQLite.
-const MAX_PLAIN_BYTES: u32 = 64;
-
 /// How many ended keys go at once.
 pub(crate) const KEYS_AT_ONCE: u64 = 1_000;
-
-/// Whether the id of a job is one, for MySQL and MariaDB. The column alone would take `A` for `a`.
-const IS_ID: &str =
-    "convert(`id` using utf8mb4) collate utf8mb4_bin regexp '^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$'";
 
 pub(crate) fn jobs() -> Query {
     table(JOBS)
@@ -46,31 +37,9 @@ fn jobs_among(ids: &[JobId]) -> Query {
     jobs().filter(col("id").is_in(ids.iter().map(JobId::uuid)))
 }
 
-/// The column that names a row whatever it holds. The key of a table is a value like others to SQLite, so there it is
-/// the number that the database itself gives each row.
-pub(crate) fn handle(key: &'static str, dialect: Dialect) -> &'static str {
-    if dialect == Dialect::Sqlite { "rowid" } else { key }
-}
-
 /// The jobs in the rows of these handles.
 pub(crate) fn at(rows: Vec<Value>, dialect: Dialect) -> Query {
     jobs().filter(col(handle("id", dialect)).is_in(rows))
-}
-
-/// The column, or NULL where it takes more bytes. The database counts them without a look into the text.
-pub(crate) fn within(column: &str, bytes: u32) -> Expr {
-    let size: Expr<i64> = sql!("octet_length(" {col(column)} ")").as_expr();
-    case_when(size.le(i64::from(bytes)), col(column)).end()
-}
-
-/// A column that is no text, whose type bounds it on each database but SQLite.
-pub(crate) fn plain(column: &str, dialect: Dialect) -> Expr {
-    if dialect == Dialect::Sqlite { within(column, MAX_PLAIN_BYTES) } else { col(column) }
-}
-
-/// The first characters of a text.
-pub(crate) fn start_of(column: &str, characters: i32) -> Expr {
-    sql!("substr(" {col(column)} ", 1, " {characters} ")").as_expr()
 }
 
 /// Whether anything follows the job or the batch, beside `followers`, which has no text where that is too large.
@@ -80,12 +49,7 @@ pub(crate) fn follows() -> Selected {
 
 /// The text of what follows the job or the batch.
 pub(crate) fn followers() -> Selected {
-    within("followers", MAX_TEXT_BYTES).alias("followers")
-}
-
-/// The query with a lock on its rows. SQLite needs none, since a transaction there has the database for itself.
-pub(crate) fn locked(query: Query, lock: RowLock, dialect: Dialect) -> Query {
-    query.when(dialect.supports(Feature::RowLock), |query| query.lock(lock))
+    within("followers", MAX_TEXT_BYTES)
 }
 
 /// A row of the table with the text of what follows the job, which the caller has made already.
@@ -138,12 +102,11 @@ pub(crate) fn take_ended_key(key: &str, id: JobId, life: KeyLife, now: DateTime)
 
 /// Whether the job itself has the key, and no row where nobody has it any more.
 ///
-/// MySQL and MariaDB have locked the row at the insert that found it. The lock here has them read it as it is, and not
-/// as it was when the transaction around it began. PostgreSQL has not, and a lock would keep the end of the job that
-/// has the key waiting for that transaction.
+/// MySQL and MariaDB have locked the row at the insert that found it. PostgreSQL has not, and a lock would keep the end
+/// of the job that has the key waiting for that transaction.
 pub(crate) fn is_own_key(key: &str, id: JobId, dialect: Dialect) -> Query {
     let holder = keys().filter(col("key").eq(key)).select(col("job_id").eq(id.uuid()).alias("is_own"));
-    holder.when(matches!(dialect, Dialect::MySql | Dialect::MariaDb), |query| query.lock(RowLock::for_update()))
+    as_it_is(holder, dialect)
 }
 
 fn end_of(life: KeyLife) -> Option<DateTime> {
@@ -173,33 +136,55 @@ pub(crate) fn has_due(order: &ClaimOrder, now: DateTime) -> Query {
 pub(crate) fn find_due(order: &ClaimOrder, limit: u64, now: DateTime, dialect: Dialect) -> Query {
     let found = due(&order.queue, now).select((
         col(handle("id", dialect)).alias("handle"),
-        plain("id", dialect).alias("id"),
-        within("name", u32::from(MAX_NAME_BYTES)).alias("name"),
-        within("payload", order.max_payload).alias("payload"),
-        plain("attempts", dialect).alias("attempts"),
-        plain("errors", dialect).alias("errors"),
-        plain("dispatched_at", dialect).alias("dispatched_at"),
-        plain("batch_id", dialect).alias("batch_id"),
+        plain("id", dialect),
+        within("name", u32::from(MAX_NAME_BYTES)),
+        within("payload", order.max_payload),
+        plain("attempts", dialect),
+        plain("errors", dialect),
+        plain("dispatched_at", dialect),
+        plain("batch_id", dialect),
     ));
     // With the table before them they are the columns, and not what the query calls by these names.
     let ordered = found.order_by((col([JOBS, "due_at"]), col([JOBS, "id"]))).limit(limit);
     locked(ordered, RowLock::for_update().skip_locked(), dialect)
 }
 
+/// Those of the rows that a look found as due, and that still are. Each is found by its key, since MySQL and MariaDB
+/// keep the lock on an entry of another index even where they pass over its row.
+pub(crate) fn still_due(rows: Vec<Value>, now: DateTime, dialect: Dialect) -> Query {
+    at(rows, dialect).filter(unindexed(col("due_at").le(now)))
+}
+
 /// Gives the jobs to the worker of the order.
 pub(crate) fn lease(ids: &[JobId], order: &ClaimOrder) -> Update {
     jobs_among(ids).update(set! {
         token: order.token.uuid(),
+        is_woken: false,
         due_at: order.lease_end,
         attempts: col("attempts") + 1,
     })
 }
 
-/// Whether the job has no batch, in a form that no index answers. While the table is small, MariaDB 10.11 looks the
-/// plain question up in the index of the batches, which has no id in it, and not the job by its id. That locks each job
-/// without a batch, and two calls that end jobs at once can meet in a deadlock.
+/// Marks the job, and makes it due where it waits for a later time. Both go in one statement, since the job can be
+/// claimed or end at any moment.
+pub(crate) fn wake(id: JobId, now: DateTime) -> Update {
+    let waits = col("token").is_null() & col("due_at").gt(now);
+    let not_failed = jobs_among(&[id]).filter(col("due_at").is_not_null());
+    not_failed.update(set! {
+        is_woken: true,
+        due_at: case_when(waits, now).otherwise(col("due_at")),
+    })
+}
+
+/// Whether the job has failed, and no row where it is not there.
+pub(crate) fn has_failed(id: JobId, dialect: Dialect) -> Query {
+    as_it_is(jobs_among(&[id]).select(col("due_at").is_null().alias("has_failed")), dialect)
+}
+
+/// Whether the job has no batch. While the table is small, MariaDB 10.11 would look that up in the index of the batches,
+/// which has no id in it, and not the job by its id, and so lock each job without a batch.
 fn has_no_batch() -> Expr<bool> {
-    col("batch_id").is_null().eq(true)
+    unindexed(col("batch_id").is_null())
 }
 
 /// The job, as long as it belongs to the claim.
@@ -221,11 +206,11 @@ pub(crate) fn held_alone(claim: Claim) -> Query {
 pub(crate) fn lock_ending(job: Query, dialect: Dialect) -> Query {
     let ending = job.select((
         col(handle("id", dialect)).alias("handle"),
-        plain("attempts", dialect).alias("attempts"),
-        plain("errors", dialect).alias("errors"),
-        plain("frees_key", dialect).alias("frees_key"),
-        plain("batch_id", dialect).alias("batch_id"),
-        plain("weight", dialect).alias("weight"),
+        plain("attempts", dialect),
+        plain("errors", dialect),
+        plain("frees_key", dialect),
+        plain("batch_id", dialect),
+        plain("weight", dialect),
         follows(),
         followers(),
     ));
@@ -249,27 +234,25 @@ pub(crate) fn end(
         End::Later { due_at, counts, error } => (Some(*due_at), None, counts, error.as_deref()),
         End::Failed { counts, error } => (None, Some(now), counts, Some(error.as_str())),
     };
-    let mut change = set! {
-        due_at: due_at,
-        token: None::<Uuid>,
-        attempts: counts.attempts,
-        errors: counts.errors,
-        failed_at: failed_at,
-        error: error.map(storable),
+    let change = match due_at {
+        // One that was woken under way comes at once.
+        Some(at) => set! { due_at: case_when(col("is_woken").eq(true), now.min(at)).otherwise(at) },
+        None => set! { due_at: None::<DateTime> },
     };
+    let mut change = change
+        .set("token", None::<Uuid>)
+        .set("attempts", counts.attempts)
+        .set("errors", counts.errors)
+        .set("failed_at", failed_at)
+        .set("error", error.map(storable));
     if let Some(kept) = kept {
         change = change.set("followers", kept.text()?);
     }
     Ok(job.update(change).build(dialect)?)
 }
 
-/// PostgreSQL keeps no zero byte in a text, and a job whose error has one has to end all the same.
-fn storable(error: &str) -> String {
-    error.replace('\0', "\u{FFFD}")
-}
-
 /// The failed ones of the query.
-fn failed_of(jobs: Query) -> Query {
+pub(crate) fn failed_of(jobs: Query) -> Query {
     jobs.filter(col("due_at").is_null())
 }
 
@@ -279,40 +262,20 @@ pub(crate) fn list_failed(before: Option<JobId>, limit: u32, dialect: Dialect) -
     let name_length = i32::from(MAX_NAME_BYTES);
     let mut found = failed_of(jobs()).select((
         col("id"),
-        start_of("name", name_length).alias("name"),
-        start_of("queue", name_length).alias("queue"),
-        plain("attempts", dialect).alias("attempts"),
-        plain("errors", dialect).alias("errors"),
-        start_of("error", SHOWN_ERROR_CHARS).alias("error"),
-        plain("dispatched_at", dialect).alias("dispatched_at"),
-        plain("failed_at", dialect).alias("failed_at"),
+        start_of("name", name_length),
+        start_of("queue", name_length),
+        plain("attempts", dialect),
+        plain("errors", dialect),
+        start_of("error", SHOWN_ERROR_CHARS),
+        plain("dispatched_at", dialect),
+        plain("failed_at", dialect),
     ));
-    if let Some(is_id) = is_id(dialect) {
-        found = found.filter(is_id);
-    }
-    if let Some(before) = before {
-        found = found.filter(col("id").lt(before.uuid()));
-    }
     // All of them lack the time by which the index begins. PostgreSQL reads the index in its order only where the query
     // names that time too, and MySQL and MariaDB only where it does not.
     if dialect == Dialect::Postgres {
         found = found.order_by(col("due_at").desc());
     }
-    found.order_by(col([JOBS, "id"]).desc()).limit(u64::from(limit))
-}
-
-/// Whether the id of a row is one, where its column takes other texts too. Without it a page of others would look like
-/// the last one.
-fn is_id(dialect: Dialect) -> Option<Raw> {
-    match dialect {
-        Dialect::Postgres => None,
-        Dialect::MySql | Dialect::MariaDb => Some(Raw::from_trusted(IS_ID)),
-        Dialect::Sqlite => {
-            let digits = |count: usize| "[0-9a-f]".repeat(count);
-            let pattern = [8, 4, 4, 4, 12].map(digits).join("-");
-            Some(Raw::from_trusted(["typeof(`id`) = 'text' and `id` glob '", &pattern, "'"].concat()))
-        }
-    }
+    page_before(found, JOBS, before, limit, dialect)
 }
 
 /// Makes the failed ones among the jobs due, but for those that `find_bound` finds.
@@ -345,24 +308,16 @@ pub(crate) fn find_bound(ids: &[JobId], dialect: Dialect) -> Query {
     let bound = failed_of(jobs_among(ids)).filter(col("frees_key").eq(true) | col("batch_id").is_not_null());
     let bound = bound.select((
         col("id"),
-        plain("frees_key", dialect).alias("frees_key"),
-        within("unique_key", KEY_LENGTH).alias("unique_key"),
-        plain("batch_id", dialect).alias("batch_id"),
-        plain("weight", dialect).alias("weight"),
+        plain("frees_key", dialect),
+        within("unique_key", KEY_LENGTH),
+        plain("batch_id", dialect),
+        plain("weight", dialect),
     ));
     locked(bound, RowLock::for_update(), dialect)
-}
-
-pub(crate) fn forget(ids: &[JobId]) -> Delete {
-    failed_of(jobs_among(ids)).delete()
 }
 
 /// The keys whose time is over, but for those that somebody takes at this moment.
 pub(crate) fn find_ended_keys(now: DateTime, dialect: Dialect) -> Query {
     let ended = keys().filter(col("ends_at").le(now)).select([handle("key", dialect)]);
     locked(ended.order_by("ends_at").limit(KEYS_AT_ONCE), RowLock::for_update().skip_locked(), dialect)
-}
-
-pub(crate) fn delete_keys(handles: Vec<Value>, dialect: Dialect) -> Delete {
-    keys().filter(col(handle("key", dialect)).is_in(handles)).delete()
 }

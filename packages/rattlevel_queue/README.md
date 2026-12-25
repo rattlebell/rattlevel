@@ -1,9 +1,10 @@
 # @rattlebell/rattlevel_queue
 
 Work in the background for the web framework rattlevel: jobs that outlive the request that asked for them, alone, one
-after the other, or counted together, the worker that runs them, and a schedule of what is to happen at set times. A job
-is a value that a store keeps until a worker hands it to a function of the application. The store is a trait: one over
-the database comes with the package, and so do one in memory for tests and one that runs each job at once.
+after the other, or counted together, the worker that runs them, a schedule of what is to happen at set times, and
+workflows that go on over days. A job is a value that a store keeps until a worker hands it to a function of the
+application. The store is a trait: one over the database comes with the package, and so do one in memory for tests and
+one that runs each job at once.
 
 Built without proofs so far: its functions are partial, so a `#[total]` caller cannot call them yet. Under 0.x a minor
 version may break the API.
@@ -168,6 +169,9 @@ database.transaction(|database| async move {
 - Any other store gets it after the commit, which is `Dispatched::AfterCommit`. It can still be lost where the process
   ends in between or the store fails then, which the log alone tells.
 - Without `with` a job is there at once, and a worker may run it before the commit, when it finds nothing of the change.
+- MariaDB from 11.6 on ends a transaction at repeatable read, its default, that asks for a unique key, a batch, or the
+  run of a workflow which another one changed since it began to read. `database.retry_transaction` begins it anew, and
+  at `IsolationLevel::ReadCommitted` it goes on.
 
 **An event becomes a job** by `Listeners::new().on(queued(|event: &OrderPaid| SendInvoice { order: event.order }))`. The
 listener dispatches at once, also within a transaction it does not know of, so fire such an event by `after_commit`.
@@ -246,6 +250,7 @@ number of them share a store.
 | --- | --- |
 | gave `Ok(())` or `Outcome::Done` | is done, and leaves the store |
 | gave `Outcome::Again(pause)` | comes again after the pause, and the attempt counts, but no error |
+| gave `Outcome::GoOn(pause)` | comes again after the pause for its next part, with its attempts and errors from anew |
 | gave `Outcome::NotNow(pause)` | comes again after the pause, as if there had been no attempt |
 | gave an `Err` | comes again after the pause of its options, and counts as an error |
 | gave an `Err` with a `Retry` | the same, no sooner than after the pause that it names, or fails at once by `Retry::Never` |
@@ -393,6 +398,122 @@ application
 `schedule:work` runs the schedule until the process is told to stop, and `schedule:list` shows each entry with its next
 time in its zone. At the stop no entry begins, and those that run have half a minute.
 
+## Workflows
+
+A workflow is work in several steps that waits in between, for days or for somebody, and goes on where it stopped:
+
+```rust
+#[derive(Serialize, Deserialize)]
+struct CheckOut {
+    cart: u64,
+}
+
+impl Workflow for CheckOut {
+    const NAME: &'static str = "check-out";
+    const VERSION: u32 = 1;
+}
+
+async fn check_out(input: CheckOut, run: Run, payments: Payments, mailer: Mailer) -> Result<Receipt> {
+    let key = run.id();
+    let refunds = payments.clone();
+    let charge = StepOptions::new().attempts(5).undo(move || async move { refunds.refund(key).await });
+    let receipt = run.step_with("charge", charge, || async { payments.charge(key, input.cart).await }).await?;
+    if run.signal_within::<Approval>("approved", Duration::from_secs(3 * 86_400)).await?.is_none() {
+        return Err(Error::internal("nobody approved the order"));
+    }
+    run.step("confirm", || async { mailer.confirm(key, input.cart).await.map(|()| true) }).await?;
+    Ok(receipt)
+}
+
+fn workflows() -> Workflows {
+    Workflows::new().on(check_out)
+}
+
+fn jobs() -> Jobs {
+    Jobs::new().on(send_invoice).join(workflows().jobs())
+}
+
+async fn open_runs(databases: Databases, queue: Queue, log: Log) -> Result<Runs> {
+    Ok(Runs::open(DatabaseRuns::new(databases), queue, workflows(), log))
+}
+
+let services = services.value(jobs()).single(open_queue).single(open_runs).single(Worker::open);
+let commands = commands(&jobs()).join(Runs::commands());
+
+let id = runs.with(&database).start(CheckOut { cart }).await?;
+runs.signal(id, "approved", &Approval { by }).await?;
+```
+
+A job drives each run, and the run has its id. So it needs a worker, and an `AtOnceQueue` cannot run it. The function
+begins anew in each turn: behind a wait, behind a step that is tried again, and after half a minute of work.
+
+| What | How often it runs |
+| --- | --- |
+| a step whose result is kept | never again: each later turn gets the result in its place |
+| a step whose process dies before that | again, so **a step runs at least once**, as a job does |
+| whatever stands outside of a step | in each turn, so it has to come out the same each time |
+
+- **What changes belongs into a step**: the time, a random number, a look into the database, a call of a service.
+- **A step that calls something outside gives it a key** that is the same each time, such as `run.id()` with the name of
+  the step. The service then charges once, though the step may run twice. One that takes no key is asked first whether it
+  is done already.
+- **A step has a name**, which stands once in a run, so a loop puts its number into it. One step runs at a time. Its
+  result is kept as JSON, a mebibyte at most, and what is larger belongs into a file. `()` has no form as JSON, so work
+  without a result gives something small, such as `Ok(true)`.
+- **A step that fails is tried again** by its `StepOptions`, 3 attempts of a minute each unless they say otherwise, and
+  holds no worker in its pauses. After the last one, or by `Retry::Never`, the run fails. The function does not see that
+  error, so work that may take another way gives it as a value.
+- **`run.sleep(name, duration)` and `run.sleep_until(name, time)`** wait by the clock of the queue, and hold no worker
+  either. The time counts from the first turn that came there.
+- **`run.signal::<T>(name)`** waits for what `runs.signal(id, name, &value)` sends, and `signal_within` for so long at
+  most. A signal that comes before its wait is there at once. The first one of a name counts, and each further one
+  changes nothing, so it can be sent again after an `Err`. The answer of a wait is kept, so a signal that comes after a
+  `None` changes nothing.
+- **A run holds up to 1000 steps and 1000 signals**, and 32 MiB in all of them.
+
+**A run keeps its version.** A change of the order, the names, or the number of the steps would mislead the runs that
+are open. So the changed function is another type with the same `NAME` and the next `VERSION`, and the one before stays
+in `workflows()` until `workflow:list` shows none of its runs that is open. Where a function is missing, the job
+`workflow.check-out.1` fails and the run stays open. It goes on by `queue:retry` once the function is back.
+
+**An `Err` of the function, or a step that failed for good, undoes the run**, and so does `runs.cancel(id)`. The undo of
+each finished step runs, the last step first, as a step `undo <name>` with three attempts at least. Then the run ends as
+`Failed` with the error, or as `Cancelled`. This is what it does not do:
+
+- It undoes no step that failed, or whose process died before the result was kept, though that may have done a part. A
+  step takes back by itself what it did before its `Err`. What nobody can know, such as whether a charge went through
+  whose answer never came, is undone by a step that stands before it, does nothing, and names the undo. That one then
+  runs also where there is nothing to take back:
+
+  ```rust
+  run.step_with("expect a charge", StepOptions::new().undo(refund), || async { Ok(true) }).await?;
+  let receipt = run.step("charge", || async { payments.charge(key, input.cart).await }).await?;
+  ```
+
+- An undo knows nothing of the result of its step, so both go by a key that was there before.
+- An undo that fails for good ends the run as `Failed` with both errors, and the steps before that one stay as they are.
+- A cancel drops nothing: the step that runs goes on to its end, and is undone then.
+
+`runs.find(id)` tells where a run is: `Running`, `Undoing` with the reason, or `Ended` with how and when it did.
+`runs.list(before, limit)` gives them page by page. In a transaction, by `runs.with(&database)`, a run begins with it or
+not at all, as a job does. Where `runs.start` gives an `Err`, a run that is there already ends as `Failed`, and of one in
+a transaction nothing is left.
+
+| Command | Does |
+| --- | --- |
+| `workflow:list --limit 50` | shows the runs with their states and errors, the last one first |
+| `workflow:cancel ID…` | cancels runs |
+| `workflow:prune --before 2026-12-23` | deletes the runs that ended before, which belongs into the schedule |
+
+- **A run whose job has failed stays open**: `queue:failed` shows the job, `queue:retry` lets the run go on, and
+  `workflow:cancel` has it undone, for which it runs the job again.
+- **A run without a job stays open too, and nothing drives it**, such as where the process died in the middle of
+  `runs.start`, or after `queue:forget`. `workflow:cancel` ends it as `Failed`, and undoes nothing.
+- **A run that nothing can bring to its end**, such as one whose row somebody broke, ends without its undoing:
+  `queue:forget` with its id, and then `workflow:cancel`.
+- The errors of a run show no input, no result, and no signal. Those that a step gives stand there as they are, so a step
+  puts nothing personal into one.
+
 ## In a test
 
 ```rust
@@ -412,6 +533,8 @@ assert_eq!(worker.run_until_empty().await?.done(), 1);
 - `Worker::run_until_empty` runs what is due, and what becomes due by that, and gives a `Worked` with the counts. Jobs
   that wait for a time are due once the `TestClock` was moved, on which the pauses between attempts go too. Deadlines and
   leases go by the clock of the machine.
+- `MemoryRuns` keeps the runs of workflows beside it. A run over days takes a few calls: `run_until_empty`, move the
+  clock, and again. A cancel or a signal makes the run due at once.
 - `AtOnceQueue` runs each job within its dispatch, for an application in development without a worker. It makes one
   attempt, whose error is that of the dispatch. It keeps no job, so one that is dispatched again with its id runs again.
 - In a transaction of a test, `queue.with(&database)` over a `DatabaseQueue` leaves nothing behind either.
@@ -473,19 +596,26 @@ Jobs::new().on(send_invoice).join(rattlevel_mail::jobs()).join(shop_search::jobs
 - `within` gives the same store in the transaction of a `Database`, for one that lives there. Any other leaves it out.
 - `wait` is a pause unless a store knows better, such as by a list of Redis that wakes who waits.
 - A payload in a store may come from anybody: `ClaimOrder::max_payload` says how much of one to give.
+- `wake` has a job that waits go now, and marks one that runs, so that its next pause is none. The runs of workflows rest
+  on it.
+- The runs have a trait of their own, `WorkflowStore`, which `hold_run_store` holds a store to. They need not live where
+  the jobs do.
 
 `Queue`, `QueueSettings`, `Jobs`, `JobHandler`, `Queued`, `Worker`, `Dispatch`, `Batch`, `Schedule`, `Entry`,
-`Scheduler`, the stores, and `TestClock` hold closures, connections, an error, or what a test changes, so they are no
-values and have neither a comparison nor a `Debug`. Neither have `NoOverlap`, `RateLimited`, and `PauseAfterErrors`,
-which hold the closure they were given, and `Next`, which holds the run of the handler. The `Debug` of `NewJob`,
-`ClaimedJob`, and `Follower` leaves the payload out, also within another record, so a test that has to show one prints
-the field.
+`Scheduler`, `Workflows`, `Runs`, `Run`, `StepOptions`, the stores, and `TestClock` hold closures, connections, an
+error, or what a test changes, so they are no values and have neither a comparison nor a `Debug`. Neither have
+`NoOverlap`, `RateLimited`, and `PauseAfterErrors`, which hold the closure they were given, and `Next`, which holds the
+run of the handler. The `Debug` of a record leaves out what can be personal: the payload of a `NewJob`, a `ClaimedJob`,
+or a `Follower`, and of a run the results of its steps, the values of its signals, and its output. So a test that has to
+show one prints the field.
 
 ## The tables
 
 `jobs` holds a row for each job that waits, runs, or has failed, with those that follow it, `job_keys` one for each
 unique key, as the SHA-256 of the job and its key, and `job_batches` one for each batch. A job that is done is gone.
-Times are in UTC, so a developer can read when a job is due. It works on every dialect of `rattlevel_query`:
+`workflow_runs`, `workflow_steps`, and `workflow_signals` hold the runs of workflows until they are pruned, with the
+results and the signals as readable text. Times are in UTC, so a developer can read when a job is due. It works on every
+dialect of `rattlevel_query`:
 
 - On PostgreSQL, MySQL, and MariaDB a claim passes over the rows that another worker takes at that moment, by
   `skip locked`.
@@ -498,7 +628,7 @@ Times are in UTC, so a developer can read when a job is due. It works on every d
 ## Not here
 
 - No store over Redis: it comes with `rattlevel_redis`.
-- No workflows yet: they come next into this package.
+- No steps of one run at the same time, no run within a run, and no second wait for one signal.
 - No chain within a chain, and no batch within a batch or a chain.
 - No list of the jobs that are done, no metrics, no command that shows how much waits, and no events of the queue.
 - No jitter in the pauses, and no job that puts off what was dispatched before it.

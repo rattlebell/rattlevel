@@ -1,0 +1,340 @@
+//! What the tests of the runs share: a workflow that does what its text says, and a worker that drives its runs over
+//! stores in memory, by a clock that stands still.
+
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use beasync::{join, Handle};
+use rattlebell__datetime::DateTime;
+use rattlebell__rattlevel_app::{Log, Retry, Services, StoreFuture};
+use rattlebell__rattlevel_http::{BoxedIn, Error, Result};
+use rattlebell__rattlevel_queue::{
+    JobId, Jobs, KeptRun, KeptSignal, KeptStep, MemoryRuns, NewRun, OpenTurn, Queue, Run, RunEnd, RunId, RunState,
+    Runs, StepOptions, TestClock, Turn, UndoReason, WorkerSettings, Workflow, WorkflowStore, Workflows,
+};
+use rattlebell__serialize::{Deserialize, Serialize};
+
+use crate::queue_tests::start;
+use crate::rattlevel_queue::workplace::{Moody, Place, Stage};
+use crate::support::{service_of, until, wait_for_ever};
+
+/// A workflow that does what its acts say, each a word, a name, and a number, such as `sleep night 3600`. Its output is
+/// what its steps gave, with a blank between them.
+#[derive(Serialize, Deserialize)]
+pub struct Script {
+    pub acts: Vec<String>,
+}
+
+impl Workflow for Script {
+    const NAME: &'static str = "script";
+    const VERSION: u32 = 2;
+}
+
+/// The step: it leaves its name on the stage and gives it, but for so many times at first.
+async fn act(stage: Stage, name: String, failures: usize) -> Result<String> {
+    stage.steps.add(&name);
+    if stage.steps.text().split(' ').filter(|step| *step == name).count() <= failures {
+        return Err(Error::internal("the mail server is away"));
+    }
+    Ok(name)
+}
+
+async fn undo(stage: Stage, name: String, failures: usize) -> Result<()> {
+    act(stage, format!("undo-{}", name), failures).await.map(|_| ())
+}
+
+pub async fn play_script(
+    script: Script,
+    run: Run,
+    stage: Stage,
+    clock: TestClock,
+    runs: Runs,
+    store: Wavering,
+) -> Result<String> {
+    let mut told = Vec::new();
+    for line in &script.acts {
+        let words: Vec<&str> = line.split(' ').collect();
+        let (name, count) = (words[1], words.get(2).map_or(0, |count| count.parse::<u64>().unwrap()));
+        let (seconds, plain) = (Duration::from_secs(count), || act(stage.clone(), name.to_string(), 0));
+        let gone = |retry| {
+            stage.steps.add(name);
+            Err::<String, Error>(Error::internal("the shop is gone").with_extension(retry))
+        };
+        match words[0] {
+            "out" => stage.steps.add(&format!("out-{}", name)),
+            "do" => told.push(run.step(name, plain).await?),
+            "flaky" => told.push(run.step(name, || act(stage.clone(), name.to_string(), count as usize)).await?),
+            "undoable" | "stubborn" => {
+                let (held, own) = (stage.clone(), name.to_string());
+                let failures = if words[0] == "stubborn" { usize::MAX } else { count as usize };
+                let options = StepOptions::new().attempts(1).undo(move || undo(held, own, failures));
+                told.push(run.step_with(name, options, plain).await?);
+            }
+            "fail" => told.push(run.step(name, || async { gone(Retry::Never) }).await?),
+            "fail-after" => told.push(run.step(name, || async { gone(Retry::After(seconds)) }).await?),
+            "hang" => {
+                let options = StepOptions::new().attempts(1).deadline(Duration::from_millis(20));
+                let hang = || async {
+                    wait_for_ever(&stage.steps, "dropped").await;
+                    Ok(true)
+                };
+                run.step_with(name, options, hang).await?;
+            }
+            "gate" => {
+                run.step(name, || async { stage.gate.pass(&stage.steps).await.map(|()| true) }).await?;
+            }
+            "late" => {
+                let move_clock = || async {
+                    clock.move_by(seconds);
+                    Ok(true)
+                };
+                run.step(name, move_clock).await?;
+            }
+            // Outside of a step, so in each turn. In the second one the time passes, and the signal comes.
+            "slip" => {
+                stage.steps.add("slip");
+                if stage.steps.count() == 2 {
+                    clock.move_by(seconds);
+                    runs.signal(run.id(), name, &String::from("slipped")).await?;
+                }
+            }
+            "cancel" => {
+                let (held, own) = (stage.clone(), name.to_string());
+                let options = StepOptions::new().undo(move || undo(held, own, 0));
+                run.step_with(name, options, || async { runs.cancel(run.id()).await }).await?;
+            }
+            // As a worker that lost the job can, but once alone.
+            "steal" => {
+                let steal = || async {
+                    stage.steps.add(name);
+                    Ok(stage.steps.count() == 1 && store.memory.open_turn(run.id()).await?.is_some())
+                };
+                run.step(name, steal).await?;
+            }
+            "big" => {
+                run.step(name, || async { plain().await.map(|_| "a".repeat(1 << 20)) }).await?;
+            }
+            "sleep" => run.sleep(name, seconds).await?,
+            "until" => run.sleep_until(name, after(count)).await?,
+            "past" => {
+                let time = after(count);
+                let past = DateTime::from_unix(time.unix_seconds(), time.nanosecond() + 500).unwrap();
+                run.sleep_until(name, past).await?;
+            }
+            "signal" => told.push(run.signal::<String>(name).await?),
+            "number" => told.push(run.signal::<u64>(name).await?.to_string()),
+            "within" => {
+                let value = run.signal_within::<String>(name, seconds).await?;
+                told.push(value.unwrap_or_else(|| String::from("nobody")));
+            }
+            "both" => {
+                let other = format!("{}-too", name);
+                let gate = || async { stage.gate.pass(&stage.steps).await.map(|()| true) };
+                let (first, second) = join(run.step(name, gate), run.step(&other, plain)).await;
+                first?;
+                told.push(second?);
+            }
+            "give-up" => return Err(Error::internal("the guest is away")),
+            other => panic!("no act is called {}", other),
+        }
+    }
+    Ok(told.join(" "))
+}
+
+/// The time so many seconds after the clocks begin.
+pub fn after(seconds: u64) -> DateTime {
+    let clock = TestClock::at(start());
+    clock.move_by(Duration::from_secs(seconds));
+    clock.now()
+}
+
+/// A call that a `Wavering` can refuse.
+#[derive(Clone, Copy, PartialEq)]
+pub enum Call {
+    Begin,
+    /// The turn has a state that nobody can read, as one of a store can that somebody else wrote.
+    ReadState,
+    KeepStep,
+    Undo,
+    End,
+}
+
+/// A `MemoryRuns` that refuses the next call of a kind where a test says so. A step is refused behind its work.
+#[derive(Clone)]
+pub struct Wavering {
+    pub memory: MemoryRuns,
+    refused: Arc<Mutex<Vec<Call>>>,
+}
+
+impl Wavering {
+    pub fn new() -> Wavering {
+        Wavering { memory: MemoryRuns::new(), refused: Arc::new(Mutex::new(Vec::new())) }
+    }
+
+    pub fn refuse(&self, call: Call) {
+        self.refused.lock().unwrap().push(call);
+    }
+
+    fn check(&self, call: Call) -> Result<()> {
+        let mut refused = self.refused.lock().unwrap();
+        match refused.iter().position(|other| *other == call) {
+            Some(index) => {
+                refused.remove(index);
+                Err(Error::internal("the store of the runs is away"))
+            }
+            None => Ok(()),
+        }
+    }
+}
+
+impl WorkflowStore for Wavering {
+    fn begin<'a>(&'a self, run: &'a NewRun) -> StoreFuture<'a, ()> {
+        Box::pin(async move {
+            self.check(Call::Begin)?;
+            self.memory.begin(run).await
+        })
+    }
+
+    fn open_turn(&self, id: JobId) -> StoreFuture<'_, Option<OpenTurn>> {
+        Box::pin(async move {
+            let opened = self.memory.open_turn(id).await?;
+            let Err(error) = self.check(Call::ReadState) else {
+                return Ok(opened);
+            };
+            Ok(opened.map(|turn| OpenTurn { state: RunState::Broken(error.log_text().to_string()), ..turn }))
+        })
+    }
+
+    fn keep_step<'a>(&'a self, turn: Turn, step: &'a KeptStep) -> StoreFuture<'a, bool> {
+        Box::pin(async move {
+            self.check(Call::KeepStep)?;
+            self.memory.keep_step(turn, step).await
+        })
+    }
+
+    fn signal<'a>(&'a self, id: JobId, signal: &'a KeptSignal) -> StoreFuture<'a, bool> {
+        self.memory.signal(id, signal)
+    }
+
+    fn undo<'a>(&'a self, id: JobId, reason: &'a UndoReason) -> StoreFuture<'a, Option<Turn>> {
+        Box::pin(async move {
+            self.check(Call::Undo)?;
+            self.memory.undo(id, reason).await
+        })
+    }
+
+    fn end<'a>(&'a self, turn: Turn, end: &'a RunEnd, now: DateTime) -> StoreFuture<'a, bool> {
+        Box::pin(async move {
+            self.check(Call::End)?;
+            self.memory.end(turn, end, now).await
+        })
+    }
+
+    fn find<'a>(&'a self, id: JobId) -> StoreFuture<'a, Option<KeptRun>> {
+        self.memory.find(id)
+    }
+
+    fn list<'a>(&'a self, before: Option<JobId>, limit: u32) -> StoreFuture<'a, Vec<KeptRun>> {
+        self.memory.list(before, limit)
+    }
+
+    fn prune<'a>(&'a self, before: DateTime) -> StoreFuture<'a, u64> {
+        self.memory.prune(before)
+    }
+}
+
+pub fn workflows() -> Workflows {
+    Workflows::new().on(play_script)
+}
+
+pub async fn open_runs(store: Wavering, queue: Queue, log: Log) -> Result<Runs> {
+    Ok(Runs::open(store, queue, workflows(), log))
+}
+
+/// A place whose worker drives the runs of the script.
+pub struct Hall {
+    pub place: Place,
+    pub store: Wavering,
+    pub runs: Runs,
+    /// How much of the text of the stage a test has seen.
+    seen: Mutex<usize>,
+}
+
+impl Hall {
+    pub async fn open(handle: &Handle) -> Hall {
+        Hall::open_over(handle, workflows().jobs(), Hall::queue(), Wavering::new()).await
+    }
+
+    /// A store without jobs, for `open_over`.
+    pub fn queue() -> Moody {
+        Moody::new(TestClock::at(start()))
+    }
+
+    /// The same for these jobs, over stores that another hall may have used.
+    pub async fn open_over(handle: &Handle, jobs: Jobs, queue: Moody, store: Wavering) -> Hall {
+        let (clock, own) = (queue.clock(), store.clone());
+        let add = move |services: Services| services.value(clock).value(own).single(open_runs);
+        let place = Place::open_over(handle, WorkerSettings::new(), jobs, queue, add).await;
+        let runs = service_of::<Runs>(&place.caller);
+        Hall { place, store, runs, seen: Mutex::new(0) }
+    }
+
+    pub async fn start(&self, acts: &[&str]) -> RunId {
+        self.runs.start(Script { acts: acts.iter().map(|act| act.to_string()).collect() }).await.unwrap()
+    }
+
+    /// Runs the turns that are due, and gives what the steps left on the stage since the last such call. The stage keeps
+    /// it, since a step looks there how often it was tried.
+    pub async fn work(&self) -> String {
+        self.place.run_until_empty().await;
+        self.news()
+    }
+
+    pub fn news(&self) -> String {
+        let (text, mut seen) = (self.place.steps.text(), self.seen.lock().unwrap());
+        let news = text[*seen..].trim().to_string();
+        *seen = text.len();
+        news
+    }
+
+    /// The same once so many seconds have passed.
+    pub async fn work_after(&self, seconds: u64) -> String {
+        self.place.clock.move_by(Duration::from_secs(seconds));
+        self.work().await
+    }
+
+    /// Works until the one run that has begun is over, and awaits the future while its first step stands at the gate.
+    pub async fn work_through_gate(&self, meanwhile: BoxedIn<'_, ()>) {
+        let (place, working) = (&self.place, self.place.work());
+        until(&place.handle, "the step at the gate", || place.steps.count() == 1).await;
+        meanwhile.await;
+        place.gate.open(1);
+        until(&place.handle, "the end of the run", || !place.lines_with("the job is done").is_empty()).await;
+        place.stop(working).await;
+    }
+
+    pub async fn state(&self, id: RunId) -> RunState {
+        self.runs.find(id).await.unwrap().unwrap()
+    }
+
+    /// How the run ended.
+    pub async fn end(&self, id: RunId) -> RunEnd {
+        match self.state(id).await {
+            RunState::Ended { end, .. } => end,
+            other => panic!("the run has not ended: {:?}", other),
+        }
+    }
+
+    /// The error of a run that failed, with `ID` for its id.
+    pub async fn error(&self, id: RunId) -> String {
+        match self.end(id).await {
+            RunEnd::Failed(error) => error.replace(&id.to_string(), "ID"),
+            other => panic!("the run has not failed: {:?}", other),
+        }
+    }
+}
+
+/// The end of a run whose steps gave this.
+pub fn done(output: &str) -> RunEnd {
+    RunEnd::Done(format!("{:?}", output))
+}

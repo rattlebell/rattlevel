@@ -2,17 +2,18 @@
 
 //! The claim of due jobs.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use rattlebell__datetime::DateTime;
 use rattlebell__rattlevel_app::StoreFuture;
 use rattlebell__rattlevel_database::Database;
 use rattlebell__rattlevel_http::Result;
+use rattlebell__rattlevel_query::Value;
 
 use crate::database::batches::{find_cancelled, DroppedJobs, LockedBatches};
 use crate::database::finish::{fail_row, find_broken};
-use crate::database::rows::{read_claimed, BrokenRow, EndingRow};
-use crate::database::site::{rows, Site};
+use crate::database::rows::{read_claimed, read_handle, BrokenRow, EndingRow};
+use crate::database::site::{rows, rows_per_wait, Site};
 use crate::database::statements::{find_due, has_due, lease};
 use crate::id::{BatchId, JobId};
 use crate::store::{ClaimOrder, ClaimedJob};
@@ -26,10 +27,19 @@ const MAX_JOBS: u32 = 1_000;
 const MAX_BYTES: u32 = 33_554_432;
 
 /// What a look at the due rows gave.
-struct Taken {
-    jobs: Vec<ClaimedJob>,
-    /// How many rows are over by now, since they were no job or their batch is cancelled.
-    over: usize,
+enum Taken {
+    /// They belong to the worker by now.
+    Jobs(Vec<ClaimedJob>),
+    /// Rows that nobody gets stand among the jobs. None of those is taken before these are gone.
+    Leftovers(Leftovers),
+}
+
+/// Due rows that nobody gets.
+struct Leftovers {
+    /// The jobs of cancelled batches, by what the database finds them.
+    cancelled: BTreeMap<BatchId, Vec<Value>>,
+    /// Those that are no jobs.
+    broken: Vec<BrokenRow>,
 }
 
 /// Gives the worker of the order the first jobs that are due.
@@ -43,10 +53,10 @@ pub(crate) async fn claim(site: &Site, order: &ClaimOrder, now: DateTime) -> Res
     }
     let look = has_due(order, now).build(site.database.dialect())?;
     while site.database.value::<bool>(&look).await? == Some(true) {
-        let taken = site.whole(|database| take(database, order, limit, now)).await?;
-        // Rows that nobody gets may stand before those of others, and would look like an empty queue.
-        if !taken.jobs.is_empty() || taken.over == 0 {
-            return Ok(taken.jobs);
+        match site.whole(|database| take(database, order, limit, now)).await? {
+            Taken::Jobs(jobs) => return Ok(jobs),
+            // They may stand before the jobs, and would look like an empty queue.
+            Taken::Leftovers(leftovers) => site.whole(|database| clear_away(database, &leftovers, now)).await?,
         }
     }
     Ok(Vec::new())
@@ -61,67 +71,69 @@ fn limit_of(order: &ClaimOrder) -> u32 {
 #[unconfined]
 fn take<'a>(database: Database, order: &'a ClaimOrder, limit: u32, now: DateTime) -> StoreFuture<'a, Taken> {
     Box::pin(async move {
-        let dialect = database.dialect();
-        let mut taken = Taken { jobs: Vec::new(), over: 0 };
-        let mut broken = Vec::new();
-        for row in rows(&database, &find_due(order, u64::from(limit), now, dialect)).await? {
+        let mut jobs: Vec<ClaimedJob> = Vec::new();
+        let mut broken: Vec<BrokenRow> = Vec::new();
+        let mut cancelled: BTreeMap<BatchId, Vec<Value>> = BTreeMap::new();
+        for row in rows(&database, &find_due(order, u64::from(limit), now, database.dialect())).await? {
             match read_claimed(&row, order) {
-                Ok(job) => taken.jobs.push(job),
+                Ok(job) => {
+                    if let Some(batch) = job.batch {
+                        cancelled.entry(batch).or_default().push(read_handle(&row));
+                    }
+                    jobs.push(job);
+                }
                 Err(row) => broken.push(row),
             }
         }
-        let batches: BTreeSet<BatchId> = taken.jobs.iter().filter_map(|job| job.batch).collect();
-        let cancelled = find_cancelled(&database, batches.into_iter().collect()).await?;
-        taken.jobs.retain(|job| job.batch.is_none_or(|batch| !cancelled.contains(&batch)));
-        taken.over = clear_away(&database, cancelled, broken, now).await?;
-        if !taken.jobs.is_empty() {
-            let ids: Vec<JobId> = taken.jobs.iter().map(|job| job.claim.id).collect();
-            database.run(&lease(&ids, order)).await?;
+        let batches = find_cancelled(&database, cancelled.keys().copied().collect()).await?;
+        cancelled.retain(|batch, _| batches.contains(batch));
+        if !cancelled.is_empty() || !broken.is_empty() {
+            return Ok(Taken::Leftovers(Leftovers { cancelled, broken }));
         }
-        Ok(taken)
+        let ids: Vec<JobId> = jobs.iter().map(|job| job.claim.id).collect();
+        for ids in ids.chunks(rows_per_wait(database.dialect())) {
+            database.run(&lease(ids, order)).await?;
+        }
+        Ok(Taken::Jobs(jobs))
     })
 }
 
-/// Drops the jobs of the cancelled batches that are due, and lets the broken rows fail. It tells how many rows are over
-/// by that.
+/// Drops the jobs of the cancelled batches that are due, and lets the broken rows fail, but for what another claim has
+/// done by then.
 ///
 /// It locks every job before the first batch, and every batch before the first key, so that two claims never wait for
-/// each other.
+/// each other. It is a transaction of its own, since the look that found the rows went by an index. Where such a look
+/// passes over a row, as that of a running job, MySQL and MariaDB keep the lock on its entry of the index. The end of
+/// that job locks its batch and then waits for the entry, while a claim that still had it would wait for the batch.
 #[unconfined]
-async fn clear_away(
-    database: &Database,
-    cancelled: Vec<BatchId>,
-    broken: Vec<BrokenRow>,
-    now: DateTime,
-) -> Result<usize> {
-    let mut over = broken.len();
-    let mut batches: BTreeSet<BatchId> = BTreeSet::new();
-    let mut dropped: Vec<DroppedJobs> = Vec::new();
-    for batch in cancelled {
-        // Those behind it go too, since a batch can have far more jobs than a worker has seats.
-        let jobs = DroppedJobs::take_out(database, batch, now).await?;
-        if jobs.count() > 0 {
-            over = over.saturating_add(jobs.count());
-            batches.insert(batch);
-            dropped.push(jobs);
+fn clear_away<'a>(database: Database, leftovers: &'a Leftovers, now: DateTime) -> StoreFuture<'a, ()> {
+    Box::pin(async move {
+        let mut batches: BTreeSet<BatchId> = BTreeSet::new();
+        let mut dropped: Vec<DroppedJobs> = Vec::new();
+        for (batch, found) in &leftovers.cancelled {
+            // Those behind them go too, since a batch can have far more jobs than a worker has seats.
+            let jobs = DroppedJobs::take_out(&database, *batch, found.clone(), now).await?;
+            if !jobs.is_empty() {
+                batches.insert(*batch);
+                dropped.push(jobs);
+            }
         }
-    }
-    let mut failing: Vec<(EndingRow, String)> = Vec::new();
-    for BrokenRow { handle, reason } in broken {
-        // It is gone where it was one of those that were dropped.
-        if let Some(row) = find_broken(database, handle).await? {
-            batches.extend(row.batch);
-            failing.push((row, reason));
+        let mut failing: Vec<(EndingRow, String)> = Vec::new();
+        for BrokenRow { handle, reason } in &leftovers.broken {
+            if let Some(row) = find_broken(&database, handle.clone(), now).await? {
+                batches.extend(row.batch);
+                failing.push((row, reason.clone()));
+            }
         }
-    }
-    let mut locked = LockedBatches::lock(database, batches).await?;
-    for jobs in &dropped {
-        jobs.free_keys(database).await?;
-        locked.add(jobs.batch, jobs.weight());
-    }
-    locked.with_weight().change(database, Change::Dropped, now).await?;
-    for (row, reason) in failing {
-        fail_row(database, row, reason, now).await?;
-    }
-    Ok(over)
+        let mut locked = LockedBatches::lock(&database, batches).await?;
+        for jobs in &dropped {
+            jobs.free_keys(&database).await?;
+            locked.add(jobs.batch, jobs.weight());
+        }
+        locked.with_weight().change(&database, Change::Dropped, now).await?;
+        for (row, reason) in failing {
+            fail_row(&database, row, reason, now).await?;
+        }
+        Ok(())
+    })
 }

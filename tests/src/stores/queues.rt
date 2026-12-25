@@ -11,8 +11,13 @@ use rattlebell__datetime::DateTime;
 use rattlebell__rattlevel_query::Uuid;
 use rattlebell__rattlevel_queue::{
     BatchFollowers, BatchId, BatchState, Claim, ClaimOrder, ClaimToken, ClaimedJob, Counts, End, Ended, FailedJob,
-    Follower, Followers, JobId, JobKey, KeyLife, NewBatch, NewJob, Push, Pushed, QueueStore, Start, UniqueKey,
+    Follower, Followers, JobId, JobKey, KeyLife, NewBatch, NewJob, Push, Pushed, QueueStore, Start, UniqueKey, Woken,
 };
+
+pub type Store = Arc<dyn QueueStore>;
+
+/// How many workers meet at once in a race.
+pub const WORKERS: u8 = 8;
 
 /// The time so many seconds after the start of a case, with a fraction as fine as a store has to keep.
 pub fn at(seconds: i64) -> DateTime {
@@ -21,6 +26,11 @@ pub fn at(seconds: i64) -> DateTime {
 
 pub fn id(number: u8) -> JobId {
     JobId::from_uuid(Uuid::from_bytes([number; 16]))
+}
+
+/// The same for more jobs than a `u8` counts, whose ids sort by their numbers.
+pub fn numbered(number: u32) -> JobId {
+    JobId::from_uuid(Uuid::from_bytes(u128::from(number).to_be_bytes()))
 }
 
 pub fn token(number: u8) -> ClaimToken {
@@ -65,10 +75,20 @@ pub fn batch_id(number: u8) -> BatchId {
     BatchId::from_uuid(Uuid::from_bytes([number; 16]))
 }
 
+/// The job as one of the batch.
+pub fn within(batch: BatchId, job: NewJob) -> NewJob {
+    NewJob { batch: Some(batch), ..job }
+}
+
 /// The job of the number as one that follows, which may begin at once.
 pub fn follower(number: u8) -> Follower {
     let NewJob { id, name, queue, payload, .. } = job(number);
     Follower { id, name, queue, payload, start: Start::After(Duration::ZERO) }
+}
+
+/// Those that follow a job that is done, one after the other, and none for its failure.
+pub fn chain_of(next: impl Into<Vec<Follower>>) -> Followers {
+    Followers { next: next.into(), when_failed: Vec::new() }
 }
 
 /// A job behind each end of a batch, whose name says which end started it.
@@ -97,9 +117,25 @@ pub fn ids_of(claimed: &[ClaimedJob]) -> Vec<JobId> {
     claimed.iter().map(|job| job.claim.id).collect()
 }
 
+/// Claims by the order and ends each job as `end` says, until a claim finds none, and gives the jobs in their order.
+/// All of it happens at the start.
+pub async fn work_off(store: &Store, order: &ClaimOrder, mut end: impl FnMut(&ClaimedJob) -> End) -> Vec<ClaimedJob> {
+    let mut ended: Vec<ClaimedJob> = Vec::new();
+    loop {
+        let claimed = store.claim(order, at(0)).await.unwrap();
+        if claimed.is_empty() {
+            return ended;
+        }
+        for job in &claimed {
+            assert!(store.finish(job.claim, &end(job), at(0)).await.unwrap().is_some());
+        }
+        ended.extend(claimed);
+    }
+}
+
 /// Holds the store to each promise of `QueueStore`. It has no failed job before, and afterwards it holds nothing of the
 /// cases but keys that are held for a time. So it can be held again, and beside other jobs.
-pub async fn hold_queue_store(store: Arc<dyn QueueStore>) {
+pub async fn hold_queue_store(store: Store) {
     let bench = Bench::new(store);
     nothing(&bench).await;
     claimed_in_order(&bench).await;
@@ -114,18 +150,19 @@ pub async fn hold_queue_store(store: Arc<dyn QueueStore>) {
     held_until_over(&bench).await;
     held_for_a_time(&bench).await;
     key_of_a_failed_job(&bench).await;
+    woken(&bench).await;
     chains::hold(&bench).await;
     batches::hold(&bench).await;
 }
 
 /// The store, with names that no run before had.
 struct Bench {
-    store: Arc<dyn QueueStore>,
+    store: Store,
     run: u64,
 }
 
 impl Bench {
-    fn new(store: Arc<dyn QueueStore>) -> Bench {
+    fn new(store: Store) -> Bench {
         let since = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
         Bench { store, run: u64::try_from(since.as_micros()).unwrap() }
     }
@@ -225,6 +262,13 @@ impl Bench {
 
     async fn forget(&self, ids: &[JobId]) -> u64 {
         self.store.forget(ids).await.unwrap()
+    }
+
+    /// Wakes the job twice, as by a call that is sent again, which has to meet the same.
+    async fn wake(&self, number: u8, seconds: i64) -> Woken {
+        let woken = self.store.wake(self.id(number), at(seconds)).await.unwrap();
+        assert_eq!(self.store.wake(self.id(number), at(seconds)).await.unwrap(), woken);
+        woken
     }
 }
 
@@ -484,4 +528,38 @@ async fn key_of_a_failed_job(bench: &Bench) {
     bench.end_one("taken for a time", 1, fail("away"), 2).await;
     assert_eq!(bench.retry(&[bench.id(4)], 3).await, 1);
     bench.end_one("taken for a time", 1, End::Done, 3).await;
+}
+
+/// One that waits is due by then, and one that runs comes again at once, whatever time its worker names.
+async fn woken(bench: &Bench) {
+    assert_eq!(bench.wake(1, 0).await, Woken::IsGone);
+    let later = |seconds: i64| End::Later { due_at: at(seconds), counts: counts(1, 0), error: None };
+    bench.push(&[NewJob { due_at: at(50), ..bench.job(1, "woken") }], 0).await;
+    assert_eq!(bench.wake(1, 5).await, Woken::Goes);
+    assert!(bench.is_empty("woken", 4).await);
+    // The claim takes the mark away, so the job waits as its worker says.
+    bench.end_one("woken", 1, later(60), 5).await;
+    assert!(bench.is_empty("woken", 59).await);
+
+    // A wake puts no job off that is due.
+    assert_eq!(bench.wake(1, 70).await, Woken::Goes);
+    let claimed = bench.claim_one("woken", 1, 60).await.claim;
+    assert_eq!(bench.wake(1, 61).await, Woken::Goes);
+    assert!(bench.is_empty("woken", 69).await);
+    assert!(bench.finish(claimed, later(1_000), 62).await);
+    let claimed = bench.claim_one("woken", 1, 62).await;
+    assert_eq!(claimed.counts, counts(2, 0));
+    assert!(bench.finish(claimed.claim, later(63), 62).await);
+    assert!(bench.is_empty("woken", 62).await);
+
+    // A mark holds up no other end.
+    let claimed = bench.claim_one("woken", 1, 63).await.claim;
+    assert_eq!(bench.wake(1, 63).await, Woken::Goes);
+    assert!(bench.finish(claimed, fail("away"), 63).await);
+    assert_eq!(bench.wake(1, 64).await, Woken::HasFailed);
+    assert!(bench.is_empty("woken", 1_000).await);
+    assert_eq!(bench.failed(None, 10).await.len(), 1);
+    assert_eq!(bench.retry(&[bench.id(1)], 65).await, 1);
+    bench.end_one("woken", 1, End::Done, 65).await;
+    assert_eq!(bench.wake(1, 66).await, Woken::IsGone);
 }

@@ -1,0 +1,374 @@
+//! The service `Runs`: how a run begins and is cancelled, what becomes of one whose job cannot drive it, and its
+//! commands.
+
+use std::time::Duration;
+
+use beasync::block_on;
+use rattlebell__rattlevel_app::Ran;
+use rattlebell__rattlevel_database::driver::DriverError;
+use rattlebell__rattlevel_database::{Databases, FailureKind, FakeDriver};
+use rattlebell__rattlevel_query::Dialect;
+use rattlebell__rattlevel_queue::{
+    commands, DatabaseQueue, DatabaseRuns, End, JobId, Jobs, NewJob, NewRun, Queue, QueueSettings, QueueStore,
+    RunEnd, RunState, Runs, TestClock, Turn, UndoReason, WorkerSettings, Workflow, WorkflowStore,
+};
+use rattlebell__serialize::{Deserialize, Serialize};
+
+use crate::database_tests::{answering, changed, open_over, open_willing};
+use crate::queue_tests::{start, worker_services, Bench, Urgent};
+use crate::rattlevel_queue::workflow::hall::{done, open_runs, play_script, workflows, Call, Hall, Script, Wavering};
+use crate::rattlevel_queue::workplace::{Mood, Stage};
+use crate::stores::queues::{job, push_of};
+use crate::stores::runs::over;
+use crate::support::{bare_application, refuse, run_command, with_runtime, Output};
+
+pub fn run() {
+    begins();
+    begins_not();
+    pruned();
+    refused_starts();
+    behind_a_commit();
+    within_a_transaction();
+    both_or_none();
+    cancelled();
+    cancelled_under_way();
+    result_that_does_not_read();
+    job_that_failed();
+    job_that_is_gone();
+    another_version();
+    says_what_it_does();
+    services_of_the_functions();
+}
+
+fn begins() {
+    with_runtime(|handle| async move {
+        let hall = Hall::open(&handle).await;
+        assert_eq!(hall.runs.find(hall.place.queue.draw_id().unwrap()).await.unwrap(), None);
+        let id = hall.start(&["do a"]).await;
+        assert_eq!(hall.state(id).await, RunState::Running);
+        hall.work().await;
+        assert_eq!(hall.end(id).await, done("a"));
+        // It goes to the queue that the service names, and stays there.
+        let id = hall.runs.on_queue(Urgent).start(Script { acts: vec![String::from("sleep s 60")] }).await.unwrap();
+        hall.work().await;
+        hall.work_after(60).await;
+        assert_eq!(hall.end(id).await, done(""));
+        let queues = hall.place.lines_with("the job comes again");
+        assert!(queues.len() == 1 && queues[0].contains("queue=urgent"), "{:?}", queues);
+    });
+}
+
+/// Who gets an `Err` has no run that goes on, whichever of the two stores gave it.
+fn begins_not() {
+    with_runtime(|handle| async move {
+        let hall = Hall::open(&handle).await;
+        let script = || Script { acts: vec![String::from("do a")] };
+        hall.store.refuse(Call::Begin);
+        let error = hall.runs.start(script()).await.unwrap_err();
+        assert_eq!(error.log_text(), "the store of the runs is away");
+        assert_eq!((hall.work().await.as_str(), hall.runs.list(None, 9).await.unwrap()), ("", vec![]));
+        assert!(hall.place.store.ends().is_empty());
+        // The job of the second one is there, though nobody learnt so.
+        for (mood, jobs) in [(Mood::Fails, 0), (Mood::LosesAnswer, 1)] {
+            hall.place.store.pushes(&[mood]);
+            let error = hall.runs.start(script()).await.unwrap_err();
+            assert_eq!(error.log_text(), "the store is gone");
+            let id = hall.runs.list(None, 1).await.unwrap()[0].begun.id;
+            assert_eq!((hall.work().await.as_str(), hall.place.store.ends().len()), ("", jobs));
+            assert_eq!(hall.error(id).await, "its job could not be queued");
+        }
+        // The log tells of a row that could not be ended.
+        hall.place.store.pushes(&[Mood::Fails]);
+        hall.store.refuse(Call::End);
+        assert_eq!(hall.runs.start(script()).await.unwrap_err().log_text(), "the store is gone");
+        assert_eq!(hall.place.lines_with("the store of the runs is away").len(), 1);
+    });
+}
+
+/// Its job is there still, such as where the worker died between the end of the run and that of the job.
+fn pruned() {
+    with_runtime(|handle| async move {
+        let hall = Hall::open(&handle).await;
+        let id = hall.start(&["do a"]).await;
+        let (turn, end) = (Turn { run: id, number: 0 }, RunEnd::Done(String::from("\"a\"")));
+        assert!(hall.store.memory.end(turn, &end, start()).await.unwrap());
+        hall.place.clock.move_by(Duration::from_secs(1));
+        assert_eq!(hall.runs.prune(hall.place.clock.now()).await.unwrap(), 1);
+        assert_eq!((hall.work().await.as_str(), hall.runs.find(id).await.unwrap()), ("", None));
+        assert_eq!(hall.place.store.ends(), [End::Done]);
+        let lines = hall.place.lines_with("the run is gone");
+        assert!(lines.len() == 1 && lines[0].contains(&id.to_string()), "{:?}", lines);
+    });
+}
+
+/// A workflow that nobody listed.
+#[derive(Serialize, Deserialize)]
+struct Unlisted {}
+
+impl Workflow for Unlisted {
+    const NAME: &'static str = "script";
+    const VERSION: u32 = 3;
+}
+
+fn refused_starts() {
+    with_runtime(|handle| async move {
+        let hall = Hall::open(&handle).await;
+        let error = hall.runs.start(Unlisted {}).await.unwrap_err();
+        assert_eq!(error.log_text(), "the workflow \"script\" of version 3 is not in the list of `Runs`");
+        let error = hall.runs.start(Script { acts: vec!["a".repeat(1_000)] }).await.unwrap_err();
+        assert!(error.log_text().starts_with("the job workflow.script.2 cannot be dispatched"), "{}", error.log_text());
+        assert_eq!(hall.runs.list(None, 9).await.unwrap(), []);
+    });
+}
+
+/// Stores that live elsewhere get the run once the transaction is committed.
+fn behind_a_commit() {
+    with_runtime(|handle| async move {
+        let hall = Hall::open(&handle).await;
+        let databases = open_willing(&handle, &Output::new());
+        let script = || Script { acts: vec![String::from("do a")] };
+        for is_kept in [false, true] {
+            let transaction = databases.database().begin().await.unwrap();
+            let id = hall.runs.with(&transaction).start(script()).await.unwrap();
+            assert_eq!((hall.work().await.as_str(), hall.runs.find(id).await.unwrap()), ("", None));
+            if is_kept {
+                transaction.commit().await.unwrap();
+                assert_eq!((hall.state(id).await, hall.work().await), (RunState::Running, String::from("a")));
+            } else {
+                transaction.roll_back().await.unwrap();
+                assert_eq!((hall.work().await.as_str(), hall.runs.find(id).await.unwrap()), ("", None));
+            }
+        }
+        // Outside of a transaction the caller learns what became of it.
+        let outside = hall.runs.with(&databases.database());
+        let id = outside.start(script()).await.unwrap();
+        assert_eq!(hall.state(id).await, RunState::Running);
+        hall.place.store.pushes(&[Mood::Fails]);
+        assert_eq!(outside.start(script()).await.unwrap_err().log_text(), "the store is gone");
+    });
+}
+
+/// Runs that live on the connection of the databases, as their jobs do.
+fn runs_on(databases: &Databases) -> Runs {
+    let queue = Queue::open(QueueSettings::new(DatabaseQueue::new(databases.clone()))).unwrap();
+    Runs::open(DatabaseRuns::new(databases.clone()), queue, workflows(), Output::new().logger().log())
+}
+
+/// Stores that live there take part in it.
+fn within_a_transaction() {
+    let fake = answering(Dialect::Postgres, [changed(1), changed(1)]);
+    let driver = fake.clone();
+    with_runtime(|handle| async move {
+        let databases = open_over(&handle, &driver);
+        let transaction = databases.database().begin().await.unwrap();
+        runs_on(&databases).with(&transaction).start(Script { acts: Vec::new() }).await.unwrap();
+        transaction.commit().await.unwrap();
+    });
+    let place_of = |text: &str| fake.texts().iter().position(|other| other.contains(text)).unwrap();
+    let (job, run, commit) = (place_of("into \"jobs\""), place_of("into \"workflow_runs\""), place_of("commit"));
+    assert!(run < job && job < commit, "{:?}", fake.texts());
+}
+
+/// Outside of a transaction a start takes one of its own, so no run is there without its job.
+fn both_or_none() {
+    let fake = answering(Dialect::Postgres, [changed(1), Err(DriverError::new(FailureKind::Other))]);
+    let driver = fake.clone();
+    with_runtime(|handle| async move {
+        let databases = open_over(&handle, &driver);
+        let runs = runs_on(&databases).with(&databases.database());
+        assert!(runs.start(Script { acts: Vec::new() }).await.is_err());
+    });
+    let texts = fake.texts();
+    let words: Vec<&str> = texts.iter().map(|text| text.split(' ').next().unwrap()).collect();
+    assert_eq!(words, ["begin", "insert", "insert", "rollback"], "{:?}", texts);
+}
+
+fn cancelled() {
+    with_runtime(|handle| async move {
+        let hall = Hall::open(&handle).await;
+        let id = hall.start(&["undoable a", "undoable b", "sleep s 86400", "do c"]).await;
+        assert_eq!(hall.work().await, "a b");
+        assert!(hall.runs.cancel(id).await.unwrap());
+        assert_eq!(hall.state(id).await, RunState::Undoing(UndoReason::Cancelled));
+        assert_eq!(hall.work().await, "undo-b undo-a");
+        assert_eq!(hall.end(id).await, RunEnd::Cancelled);
+        assert!(!hall.runs.cancel(id).await.unwrap());
+        assert!(!hall.runs.signal(id, "approved", &1u8).await.unwrap());
+        // Before its first turn, and one that nobody knows.
+        let id = hall.start(&["undoable a"]).await;
+        assert!(hall.runs.cancel(id).await.unwrap());
+        assert_eq!((hall.work().await.as_str(), hall.end(id).await), ("", RunEnd::Cancelled));
+        let unknown = hall.place.queue.draw_id().unwrap();
+        assert!(!hall.runs.cancel(unknown).await.unwrap());
+        assert!(!hall.runs.signal(unknown, "approved", &1u8).await.unwrap());
+        // One whose undoing fails says why it was undone.
+        let id = hall.start(&["stubborn a", "sleep s 60"]).await;
+        hall.work().await;
+        assert!(hall.runs.cancel(id).await.unwrap());
+        hall.work().await;
+        hall.work_after(10).await;
+        hall.work_after(20).await;
+        let error = hall.error(id).await;
+        assert!(error.starts_with("it was cancelled; the step \"undo a\" failed"), "{}", error);
+    });
+}
+
+/// The step that runs comes to its end and is undone too, and no other one begins.
+fn cancelled_under_way() {
+    with_runtime(|handle| async move {
+        for acts in [vec!["undoable a", "cancel b", "undoable c"], vec!["undoable a", "cancel b"]] {
+            let hall = Hall::open(&handle).await;
+            let id = hall.start(&acts).await;
+            assert_eq!(hall.work().await, "a undo-b undo-a");
+            assert_eq!(hall.end(id).await, RunEnd::Cancelled);
+        }
+        let hall = Hall::open(&handle).await;
+        let id = hall.start(&["gate a", "do b"]).await;
+        hall.work_through_gate(Box::pin(async { assert!(hall.runs.cancel(id).await.unwrap()) })).await;
+        assert_eq!((hall.news().as_str(), hall.end(id).await), ("begin end", RunEnd::Cancelled));
+    });
+}
+
+/// Somebody else wrote it. What the function told by then is undone, and the error has nothing of the result.
+fn result_that_does_not_read() {
+    with_runtime(|handle| async move {
+        let hall = Hall::open(&handle).await;
+        let id = hall.start(&["undoable a", "undoable b", "undoable c", "sleep s 60"]).await;
+        assert_eq!(hall.work().await, "a b c");
+        let secret = over("b", "[\"secret\"]");
+        assert!(hall.store.memory.keep_step(Turn { run: id, number: 1 }, &secret).await.unwrap());
+        assert_eq!(hall.work_after(60).await, "undo-b undo-a");
+        let fault = "the result of the step \"b\" of the run ID does not fit its type";
+        assert_eq!(hall.error(id).await, format!("{}; {}, so no step behind it was undone", fault, fault));
+        assert!(hall.place.lines_with("secret").is_empty());
+    });
+}
+
+/// Without the function of its version the job of a run fails, and the run goes on once that is back.
+fn job_that_failed() {
+    with_runtime(|handle| async move {
+        let gone = Hall::open_over(&handle, Jobs::new(), Hall::queue(), Wavering::new()).await;
+        let (queue, store) = (gone.place.store.clone(), gone.store.clone());
+        let back = Hall::open_over(&handle, workflows().jobs(), queue, store).await;
+        let id = gone.start(&["undoable a", "signal approved"]).await;
+        let other = gone.start(&["do b"]).await;
+        assert_eq!(gone.work().await, "");
+        let failed = gone.place.queue.failed(None, 9).await.unwrap();
+        assert_eq!(failed.len(), 2);
+        assert_eq!(failed[0].error, "the job \"workflow.script.2\" has no handler here");
+        assert_eq!(gone.state(id).await, RunState::Running);
+        // A signal is kept, and leaves the job failed.
+        assert!(gone.runs.signal(id, "approved", &String::from("yes")).await.unwrap());
+        assert_eq!(gone.place.lines_with("a run got a signal, and its job has failed").len(), 1);
+        assert_eq!(back.work().await, "");
+        assert_eq!(back.place.queue.retry(&[id]).await.unwrap(), 1);
+        assert_eq!((back.work().await.as_str(), back.end(id).await), ("a", done("a yes")));
+        // A cancel runs the job again, each time it is called.
+        assert!(gone.runs.cancel(other).await.unwrap());
+        gone.work().await;
+        assert_eq!(gone.state(other).await, RunState::Undoing(UndoReason::Cancelled));
+        assert!(back.runs.cancel(other).await.unwrap());
+        assert_eq!((back.work().await.as_str(), back.end(other).await), ("", RunEnd::Cancelled));
+    });
+}
+
+/// Nothing drives a run whose job was forgotten, so a cancel is its end.
+fn job_that_is_gone() {
+    with_runtime(|handle| async move {
+        let hall = Hall::open_over(&handle, Jobs::new(), Hall::queue(), Wavering::new()).await;
+        let id = hall.start(&["do a"]).await;
+        hall.work().await;
+        assert_eq!(hall.place.queue.forget(&[id]).await.unwrap(), 1);
+        assert!(hall.runs.signal(id, "approved", &1u8).await.unwrap());
+        assert_eq!(hall.place.lines_with("a run got a signal, and its job is gone").len(), 1);
+        assert!(hall.runs.cancel(id).await.unwrap());
+        let reason = "it was cancelled, and its job is gone, so its finished steps were not undone";
+        assert_eq!((hall.error(id).await.as_str(), hall.place.lines_with(reason).len()), (reason, 1));
+        assert!(!hall.runs.cancel(id).await.unwrap());
+    });
+}
+
+/// The row says another version than the job, so somebody changed one of them.
+fn another_version() {
+    with_runtime(|handle| async move {
+        let hall = Hall::open(&handle).await;
+        let id = hall.place.queue.draw_id().unwrap();
+        let begun = NewRun { id, name: String::from("script"), version: 1, started_at: start() };
+        hall.store.memory.begin(&begun).await.unwrap();
+        let (name, payload) = (String::from("workflow.script.2"), String::from("{\"acts\":[\"do a\"]}"));
+        let driver = NewJob { id, name, payload, queue: String::from("default"), due_at: start(), ..job(1) };
+        hall.place.store.memory.push(&push_of([driver]), start()).await.unwrap();
+        assert_eq!(hall.work().await, "");
+        let failed = hall.place.queue.failed(None, 9).await.unwrap().pop().unwrap();
+        let versions = "began as version 1 of the workflow \"script\", and its job is for version 2 of \"script\"";
+        assert_eq!(failed.error, format!("the run {} {}", id, versions));
+        assert_eq!(hall.state(id).await, RunState::Running);
+    });
+}
+
+/// What the command says, which has to go well where it says no error.
+fn command(runs: &Wavering, words: &[&str]) -> Ran {
+    let bench = Bench::new();
+    let services = worker_services(WorkerSettings::new(), Jobs::new(), bench.queue).value(runs.clone());
+    let application = bare_application(&Output::new()).services(services.single(open_runs));
+    run_command(application.commands(Runs::commands()), words, &[])
+}
+
+fn says_what_it_does() {
+    let runs = Wavering::new();
+    assert_eq!(command(&runs, &["workflow:list"]).output(), "Runs shown: 0\n");
+    let queue = Bench::new().queue;
+    let mut ids: Vec<JobId> = (0..3).map(|_| queue.draw_id().unwrap()).collect();
+    ids.sort();
+    block_on(async {
+        for id in &ids {
+            let begun = NewRun { id: *id, name: String::from("script"), version: 2, started_at: start() };
+            runs.memory.begin(&begun).await.unwrap();
+        }
+        let end = RunEnd::Done(String::from("\"secret\""));
+        assert!(runs.memory.end(Turn { run: ids[0], number: 0 }, &end, start()).await.unwrap());
+        let failed = UndoReason::Failed(String::from("the shop is gone"));
+        runs.memory.undo(ids[1], &failed).await.unwrap().unwrap();
+    });
+    let shown = command(&runs, &["workflow:list"]);
+    let lines: Vec<Vec<&str>> = shown.output().lines().map(|line| line.split_whitespace().collect()).collect();
+    assert_eq!(lines[0], ["id", "workflow", "version", "state", "started_at", "ended_at", "error"]);
+    let (texts, begin) = (ids.iter().map(JobId::to_string).collect::<Vec<String>>(), "2026-03-29T00:30:00.25Z");
+    assert_eq!(lines[1], [&texts[2], "script", "2", "running", begin]);
+    assert_eq!(lines[2], [&texts[1], "script", "2", "undoing", begin, "the", "shop", "is", "gone"]);
+    assert_eq!(lines[3], [&texts[0], "script", "2", "done", begin, begin]);
+    assert_eq!(lines[4], ["Runs", "shown:", "3"]);
+    assert!(command(&runs, &["workflow:list", "--limit", "1"]).output().ends_with("Runs shown: 1\n"));
+
+    let ran = command(&runs, &["workflow:cancel", &texts[0], &texts[2]]);
+    assert_eq!((ran.output(), ran.errors()), ("Runs that are cancelled: 1\n", ""));
+    let ran = command(&runs, &["workflow:cancel"]);
+    assert_eq!((ran.output(), ran.errors()), ("", "error: name the runs by their ids\n"));
+
+    let ran = command(&runs, &["workflow:prune", "--before", "2026-03-29"]);
+    assert_eq!(ran.output(), "Ended runs that are deleted: 0\n");
+    let ran = command(&runs, &["workflow:prune", "--before", "2026-03-30"]);
+    assert_eq!(ran.output(), "Ended runs that are deleted: 2\n");
+    assert!(command(&runs, &["workflow:prune"]).code() != 0);
+}
+
+/// The start tells what a function lacks, by the commands of the queue, and which version stands there twice.
+fn services_of_the_functions() {
+    let application = |jobs: Jobs| {
+        let services = worker_services(WorkerSettings::new(), jobs.clone(), Bench::new().queue);
+        bare_application(&Output::new()).services(services).commands(commands(&jobs))
+    };
+    let fault = format!("{:?}", refuse(application(workflows().jobs())));
+    for word in ["the job workflow.script.2", "Stage", "TestClock", "Runs"] {
+        assert!(fault.contains(word), "{} in {}", word, fault);
+    }
+    assert!(!fault.contains("::Run\"") && !fault.contains("::Run "), "{}", fault);
+
+    let services = worker_services(WorkerSettings::new(), workflows().on(play_script).jobs(), Bench::new().queue)
+        .value(Stage::new())
+        .value(TestClock::at(start()))
+        .value(Wavering::new())
+        .single(open_runs);
+    let fault = format!("{:?}", refuse(bare_application(&Output::new()).services(services)));
+    assert!(fault.contains("workflow.script.2"), "{}", fault);
+}

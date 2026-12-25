@@ -1,0 +1,163 @@
+//! The text of every statement of the store of the runs on each database.
+
+use rattlebell__rattlevel_query::Dialect;
+use rattlebell__rattlevel_queue::{DatabaseRuns, RunEnd, UndoReason, WorkflowStore};
+
+use crate::database_tests::{answering, changed, DIALECTS};
+use crate::rattlevel_queue::fakes::on_store;
+use crate::rattlevel_queue::statements::{assert_texts, statements_for, Forms, BEGIN};
+use crate::rattlevel_queue::workflow::support::{ended_rows, load, run_row, signal_row, step_row};
+use crate::stores::queues::{at, id};
+use crate::stores::runs::{done, new_run, over, signal, turn};
+
+pub fn run() {
+    for dialect in DIALECTS {
+        assert_texts(&texts_of(dialect), &texts_due(dialect), dialect);
+    }
+}
+
+const INSERT_RUN: &str = "insert into `workflow_runs` (`id`, `name`, `version`, `state`, `started_at`) \
+                          values (?, ?, ?, ?, ?) on conflict do nothing";
+
+/// The start of each look at runs.
+const RUNS: &str = "select `id` as `id`, case when (octet_length(`name`)) <= ? then `name` end as `name`, \
+                    `version` as `version`, \
+                    case when (octet_length(`state`)) <= ? then `state` end as `state`, `turn` as `turn`, \
+                    case when (octet_length(`error`)) <= ? then `error` end as `error`, \
+                    case when (octet_length(`output`)) <= ? then `output` end as `output`, \
+                    `started_at` as `started_at`, `ended_at` as `ended_at` from `workflow_runs` where ";
+
+const LOAD_OF_STEPS: &str = "select count(*) as `count`, sum((coalesce((octet_length(`result`)), 0)) + \
+                             (coalesce((octet_length(`error`)), 0))) as `bytes` \
+                             from `workflow_steps` where `run_id` = ?";
+
+const LOAD_OF_SIGNALS: &str = "select count(*) as `count`, sum(octet_length(`value`)) as `bytes` \
+                               from `workflow_signals` where `run_id` = ?";
+
+const STEPS: &str = "select case when (octet_length(`name`)) <= ? then `name` end as `name`, \
+                     case when (octet_length(`state`)) <= ? then `state` end as `state`, \
+                     `attempts` as `attempts`, `errors` as `errors`, \
+                     case when (octet_length(`result`)) <= ? then `result` end as `result`, \
+                     case when (octet_length(`error`)) <= ? then `error` end as `error`, \
+                     `waits_since` as `waits_since`, `waits_until` as `waits_until` \
+                     from `workflow_steps` where `run_id` = ? order by `place` asc limit ?";
+
+const SIGNALS: &str = "select case when (octet_length(`name`)) <= ? then `name` end as `name`, \
+                       case when (octet_length(`value`)) <= ? then `value` end as `value`, \
+                       `sent_at` as `sent_at` from `workflow_signals` where `run_id` = ? \
+                       order by `workflow_signals`.`sent_at` asc, `workflow_signals`.`name` asc limit ?";
+
+const KEEP_STEP: &str = "insert into `workflow_steps` (`state`, `attempts`, `errors`, `result`, `error`, \
+                         `waits_since`, `waits_until`, `run_id`, `name`, `place`) \
+                         values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) \
+                         on conflict (`run_id`, `name`) do update set `state` = excluded.`state`, \
+                         `attempts` = excluded.`attempts`, `errors` = excluded.`errors`, \
+                         `result` = excluded.`result`, `error` = excluded.`error`, \
+                         `waits_since` = excluded.`waits_since`, `waits_until` = excluded.`waits_until`";
+
+const INSERT_SIGNAL: &str = "insert into `workflow_signals` (`run_id`, `name`, `value`, `sent_at`) \
+                             values (?, ?, ?, ?) on conflict do nothing";
+
+const END: &str = "update `workflow_runs` set `state` = ?, `output` = ?, `error` = ?, `ended_at` = ? \
+                   where `id` = ? and `turn` = ? and `state` in ";
+
+/// What `call_all` runs.
+fn statements() -> Vec<String> {
+    let lock = [RUNS, "`id` = ? for update"].concat();
+    let load_of_others = [LOAD_OF_STEPS, " and (`name` <> ?) = ?"].concat();
+    let find = [RUNS, "`id` = ?"].concat();
+    let list = [RUNS, "`id` < ? order by `workflow_runs`.`id` desc limit ?"].concat();
+    let (end_as_done, end) = ([END, "(?)"].concat(), [END, "(?, ?, ?)"].concat());
+    let ended = "select `id` as `handle`, `id` as `id` from `workflow_runs` where `ended_at` < ? \
+                 order by `workflow_runs`.`ended_at` asc limit ? for update skip locked";
+    let calls: [&[&str]; 8] = [
+        &[INSERT_RUN],
+        &[
+            BEGIN,
+            &lock,
+            "update `workflow_runs` set `turn` = ? where `id` = ?",
+            LOAD_OF_STEPS,
+            LOAD_OF_SIGNALS,
+            STEPS,
+            SIGNALS,
+            "select 1",
+            "commit",
+        ],
+        &[BEGIN, &lock, &load_of_others, LOAD_OF_SIGNALS, KEEP_STEP, "select 1", "commit"],
+        &[BEGIN, &lock, INSERT_SIGNAL, LOAD_OF_STEPS, LOAD_OF_SIGNALS, "select 1", "commit"],
+        &[
+            BEGIN,
+            &lock,
+            "update `workflow_runs` set `state` = ?, `error` = ? where `id` = ?",
+            "select 1",
+            "commit",
+        ],
+        &[&end_as_done, &end],
+        &[&find, &list],
+        &[
+            BEGIN,
+            ended,
+            "delete from `workflow_steps` where `run_id` in (?, ?)",
+            "delete from `workflow_signals` where `run_id` in (?, ?)",
+            "delete from `workflow_runs` where `id` in (?, ?)",
+            "select 1",
+            "commit",
+        ],
+    ];
+    calls.concat().into_iter().map(String::from).collect()
+}
+
+const MYSQL: [(&str, &str); 2] = [
+    (" on conflict (`run_id`, `name`) do update set", " as `new` on duplicate key update"),
+    ("excluded.", "`new`."),
+];
+
+/// A run that ended goes by the number of its row.
+const SQLITE: [(&str, &str); 1] = [("`workflow_runs` where `id` in", "`workflow_runs` where `rowid` in")];
+
+fn texts_due(dialect: Dialect) -> Vec<String> {
+    let statements = statements();
+    let texts: Vec<&str> = statements.iter().map(String::as_str).collect();
+    let due = Forms { texts: &texts, mysql: &MYSQL, sqlite: &SQLITE }.due(dialect);
+    if matches!(dialect, Dialect::MySql | Dialect::MariaDb) { with_locks(due) } else { due }
+}
+
+/// The steps and the signals as they are, in a transaction that began before they were written too.
+fn with_locks(texts: Vec<String>) -> Vec<String> {
+    let is_look = |text: &str| text.starts_with("select") && text.contains("`run_id` = ?");
+    texts.into_iter().map(|text| if is_look(&text) { text + " for update" } else { text }).collect()
+}
+
+/// Every statement of the store, each by a call that needs it.
+fn texts_of(dialect: Dialect) -> Vec<String> {
+    let one = || load(1, Some(1));
+    let replies = [
+        vec![changed(1)],
+        vec![run_row(&[]), changed(1), one(), one(), step_row(&[]), signal_row(&[])],
+        vec![run_row(&[]), one(), one(), changed(1)],
+        vec![run_row(&[]), changed(1), one(), one()],
+        vec![run_row(&[]), changed(1)],
+        vec![changed(1), changed(0)],
+        vec![changed(0), changed(0)],
+        vec![ended_rows(2)],
+        (0..3 * statements_for(2, dialect)).map(|_| changed(1)).collect(),
+    ];
+    let fake = answering(dialect, replies.into_iter().flatten());
+    on_store(&fake, |_, databases| async move { call_all(&DatabaseRuns::new(databases)).await });
+    fake.texts()
+}
+
+async fn call_all(store: &DatabaseRuns) {
+    store.begin(&new_run(1)).await.unwrap();
+    let open = store.open_turn(id(1)).await.unwrap().unwrap();
+    assert_eq!((open.turn, open.steps), (turn(1, 5), vec![over("pay", "1")]));
+    assert_eq!(open.signals, [signal("approved", "1", 0)]);
+    assert!(store.keep_step(turn(1, 4), &over("pay", "1")).await.unwrap());
+    assert!(store.signal(id(1), &signal("approved", "1", 0)).await.unwrap());
+    assert_eq!(store.undo(id(1), &UndoReason::Cancelled).await.unwrap(), Some(turn(1, 4)));
+    assert!(store.end(turn(1, 4), &done(), at(1)).await.unwrap());
+    assert_eq!(store.end(turn(1, 4), &RunEnd::Cancelled, at(1)).await.unwrap(), false);
+    assert_eq!(store.find(id(1)).await.unwrap(), None);
+    assert_eq!(store.list(Some(id(3)), 5).await.unwrap(), []);
+    assert!(store.prune(at(9)).await.unwrap() > 0);
+}

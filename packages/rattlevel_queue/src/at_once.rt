@@ -7,6 +7,7 @@
 
 use std::collections::VecDeque;
 use std::future::ready;
+use std::sync::Arc;
 
 use beasync::Handle;
 use rattlebell__datetime::DateTime;
@@ -15,12 +16,13 @@ use rattlebell__rattlevel_http::{Error, Result};
 
 use crate::handlers::Jobs;
 use crate::id::{BatchId, ClaimToken, JobId};
+use crate::locked::Locked;
 use crate::outcome::Outcome;
 use crate::runner::Runner;
 use crate::settle::Became;
-use crate::shelf::{SharedShelf, Terms};
+use crate::shelf::{Shelf, Terms};
 use crate::store::{
-    BatchState, Claim, ClaimOrder, ClaimedJob, End, Ended, FailedJob, NewJob, Push, Pushed, QueueStore,
+    BatchState, Claim, ClaimOrder, ClaimedJob, End, Ended, FailedJob, NewJob, Push, Pushed, QueueStore, Woken,
 };
 use crate::tries::Counts;
 use crate::verdict::bound;
@@ -36,8 +38,9 @@ use crate::verdict::bound;
 /// A dispatch answers once its jobs are over, with those that follow them, and those among them that would be due
 /// later. Each gets one attempt, under its deadline, and an error of it is that of the dispatch. The jobs behind it run
 /// all the same, but for those of its chain and of a batch that it cancels, and the first error counts. A job that asks
-/// for another attempt by its `Outcome` is an error too, since none comes. So none is ever listed as failed. In a
-/// transaction of `Queue::with` the jobs run after the commit, and the log alone tells an error.
+/// for another attempt by its `Outcome` is an error too, since none comes. So none is ever listed as failed, and a
+/// `Workflow` needs a worker, since a run comes again and again until it is over. In a transaction of `Queue::with` the
+/// jobs run after the commit, and the log alone tells an error.
 ///
 /// A unique key keeps others out as in every store. A dispatch that is dropped takes its jobs with it, the one that
 /// runs and those behind it. No job is kept, so one that is dispatched again with its id runs again. A batch is kept
@@ -51,14 +54,15 @@ use crate::verdict::bound;
 #[derive(Clone)]
 pub struct AtOnceQueue {
     runner: Runner,
-    shelf: SharedShelf,
+    shelf: Arc<Locked<Shelf>>,
 }
 
 impl AtOnceQueue {
     /// The store with the jobs and what their handlers take.
     #[unconfined]
     pub fn new(jobs: Jobs, caller: Caller, handle: Handle, log: Log) -> AtOnceQueue {
-        AtOnceQueue { runner: Runner::new(jobs, caller, handle, log), shelf: SharedShelf::new() }
+        let shelf = Arc::new(Locked::new(Shelf::default()));
+        AtOnceQueue { runner: Runner::new(jobs, caller, handle, log), shelf }
     }
 
     /// Runs what is left, one job after the other, and gives the first error.
@@ -83,7 +87,7 @@ impl AtOnceQueue {
         let refuse = |reason: &str| Err(Error::internal(&format!("the job {:?} {}", claimed.name, reason)));
         let ran = match self.runner.run(claimed, &report).await {
             Ok(Ok(Outcome::Done)) => Ok(()),
-            Ok(Ok(Outcome::Again(_) | Outcome::NotNow(_))) => {
+            Ok(Ok(Outcome::Again(_) | Outcome::GoOn(_) | Outcome::NotNow(_))) => {
                 refuse("asks for another attempt, and a queue that runs each job at once makes none")
             }
             Ok(Err(error)) => Err(error),
@@ -104,7 +108,7 @@ impl AtOnceQueue {
 /// The jobs of one push that are not over, and those that they started. Dropped, it takes them out of the shelf, with
 /// their keys, since nobody else would ever run them.
 struct Left {
-    shelf: SharedShelf,
+    shelf: Arc<Locked<Shelf>>,
     /// The one that runs stands in front.
     jobs: VecDeque<JobId>,
     now: DateTime,
@@ -193,6 +197,12 @@ impl QueueStore for AtOnceQueue {
     #[unconfined]
     fn forget<'a>(&'a self, _ids: &'a [JobId]) -> StoreFuture<'a, u64> {
         Box::pin(ready(Ok(0)))
+    }
+
+    /// None is there, since none waits.
+    #[unconfined]
+    fn wake<'a>(&'a self, _id: JobId, _now: DateTime) -> StoreFuture<'a, Woken> {
+        Box::pin(ready(Ok(Woken::IsGone)))
     }
 
     #[unconfined]

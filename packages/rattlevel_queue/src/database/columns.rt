@@ -1,0 +1,130 @@
+#![dialect(Rust)]
+
+//! How a store asks for a column and reads it, whichever table it is of, that of the jobs or that of the runs.
+//!
+//! What a row holds may have been written by somebody else. So the length of each text is bounded where it is read, in
+//! bytes, and on SQLite, which keeps a value of any type in any column, that of each other column too.
+
+use rattlebell__datetime::DateTime;
+use rattlebell__rattlevel_query::{
+    case_when, col, sql, Dialect, Expr, Feature, FromValue, Query, Raw, Row, RowError, RowLock, Selected, Uuid, Value,
+};
+
+use crate::id::JobId;
+
+/// The most bytes that a number, a time, and an id take as a text of SQLite.
+const MAX_PLAIN_BYTES: u32 = 64;
+
+/// Whether the id of a row is one, for MySQL and MariaDB. The column alone would take `A` for `a`.
+const IS_ID: &str =
+    "convert(`id` using utf8mb4) collate utf8mb4_bin regexp '^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$'";
+
+/// The column that names a row whatever it holds. The key of a table is a value like others to SQLite, so there it is
+/// the number that the database itself gives each row.
+pub(crate) fn handle(key: &'static str, dialect: Dialect) -> &'static str {
+    if dialect == Dialect::Sqlite { "rowid" } else { key }
+}
+
+/// How many bytes the column takes. The database counts them without a look into the text.
+pub(crate) fn size(column: &str) -> Expr<i64> {
+    sql!("octet_length(" {col(column)} ")").as_expr()
+}
+
+/// The column under its name, or NULL where it takes more bytes.
+pub(crate) fn within(column: &str, bytes: u32) -> Selected {
+    case_when(size(column).le(i64::from(bytes)), col(column)).end().alias(column)
+}
+
+/// A column under its name that is no text, whose type bounds it on each database but SQLite.
+pub(crate) fn plain(column: &str, dialect: Dialect) -> Selected {
+    if dialect == Dialect::Sqlite { within(column, MAX_PLAIN_BYTES) } else { col(column).alias(column) }
+}
+
+/// The first characters of a text, under the name of its column.
+pub(crate) fn start_of(column: &str, characters: i32) -> Selected {
+    let start: Expr = sql!("substr(" {col(column)} ", 1, " {characters} ")").as_expr();
+    start.alias(column)
+}
+
+/// The query with a lock on its rows. SQLite needs none, since a transaction there has the database for itself.
+pub(crate) fn locked(query: Query, lock: RowLock, dialect: Dialect) -> Query {
+    query.when(dialect.supports(Feature::RowLock), |query| query.lock(lock))
+}
+
+/// The query with a lock that has MySQL and MariaDB read the rows as they are, and not as they were when the
+/// transaction around it began.
+pub(crate) fn as_it_is(query: Query, dialect: Dialect) -> Query {
+    query.when(matches!(dialect, Dialect::MySql | Dialect::MariaDb), |query| query.lock(RowLock::for_update()))
+}
+
+/// The condition in a form that no index answers, so that the rows are found by the other conditions alone. By the plain
+/// one MySQL and MariaDB may go through an index and lock its entries, also those of rows that the query then leaves
+/// out, and so wait for steps about other rows, or end them by a deadlock.
+pub(crate) fn unindexed(condition: Expr<bool>) -> Expr<bool> {
+    condition.eq(true)
+}
+
+/// One page of the rows that the query finds in the table: those whose id is one, below `before` where one is given,
+/// the last one first.
+pub(crate) fn page_before(
+    found: Query,
+    table: &'static str,
+    before: Option<JobId>,
+    limit: u32,
+    dialect: Dialect,
+) -> Query {
+    let mut found = found;
+    if let Some(is_id) = is_id(dialect) {
+        found = found.filter(is_id);
+    }
+    if let Some(before) = before {
+        found = found.filter(col("id").lt(before.uuid()));
+    }
+    // With the table before it, it is the column, and not what the query calls by its name.
+    found.order_by(col([table, "id"]).desc()).limit(u64::from(limit))
+}
+
+/// Whether the id of a row is one, where its column takes other texts too. Without it a page of others would look like
+/// the last one.
+fn is_id(dialect: Dialect) -> Option<Raw> {
+    match dialect {
+        Dialect::Postgres => None,
+        Dialect::MySql | Dialect::MariaDb => Some(Raw::from_trusted(IS_ID)),
+        Dialect::Sqlite => {
+            let digits = |count: usize| "[0-9a-f]".repeat(count);
+            let pattern = [8, 4, 4, 4, 12].map(digits).join("-");
+            Some(Raw::from_trusted(["typeof(`id`) = 'text' and `id` glob '", &pattern, "'"].concat()))
+        }
+    }
+}
+
+/// The error as a text that each database keeps. PostgreSQL takes no zero byte, and what has such an error has to end
+/// all the same.
+pub(crate) fn storable(error: &str) -> String {
+    error.replace('\0', "\u{FFFD}")
+}
+
+/// The id of the job in the row, or of the run, which is that of its job.
+pub(crate) fn read_id(row: &Row) -> Result<JobId, RowError> {
+    read_uuid(row, "id", "the id of a job").map(JobId::from_uuid)
+}
+
+/// The id, as this package writes it. SQLite finds a row by no other form of the same one.
+pub(crate) fn read_uuid(row: &Row, column: &str, wanted: &'static str) -> Result<Uuid, RowError> {
+    let id: Uuid = row.get(column)?;
+    match row.value(column)? {
+        Value::Uuid(_) => Ok(id),
+        Value::Text(text) if *text == id.to_string() => Ok(id),
+        other => Err(RowError::Value { column: column.to_string(), error: other.unfit(wanted) }),
+    }
+}
+
+/// The value, or that of an empty column, where another one stands there.
+pub(crate) fn read_or_empty<T: FromValue + Default>(row: &Row, column: &str) -> T {
+    row.get(column).unwrap_or_default()
+}
+
+/// The time, or the start of 1970 where none stands there.
+pub(crate) fn read_time(row: &Row, column: &str) -> DateTime {
+    row.get(column).unwrap_or(DateTime::UNIX_EPOCH)
+}

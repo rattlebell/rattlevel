@@ -1,0 +1,140 @@
+#![dialect(Rust)]
+
+//! What a turn does at each step it meets, by what the run has kept of that step. Values alone, without a store.
+
+use std::time::Duration;
+
+use rattlebell__datetime::DateTime;
+
+use crate::clock::between;
+use crate::sizes::to_len;
+use crate::tries::Counts;
+use crate::verdict::{cut, MAX_ERROR_BYTES};
+use crate::workflow::store::{KeptStep, StepState, UndoReason};
+
+/// What the name of a step begins with that undoes another one.
+pub(crate) const UNDO_PREFIX: &str = "undo ";
+
+/// How long a turn goes on to another step, so that it stays far below the deadline of its job.
+const TURN_SECS: u64 = 30;
+
+/// How long a wait lasts at least before the run looks again by itself.
+const LOOK_AGAIN_SECS: u64 = 300;
+
+/// What a turn does at a step with work.
+pub(crate) enum MetWork {
+    /// It takes the result.
+    Take(String),
+    /// It makes an attempt, with these counts, the attempt among them.
+    Try(Counts),
+    /// It ends, since the pause behind the last attempt is not over. Something else has woken the run, such as a
+    /// signal, and must not use the attempts up.
+    Pause(Duration),
+    /// It ends, since the step failed for good with this error. What was to follow that was not kept.
+    Failed(String),
+    /// It ends, since the run is undone, which begins nothing new.
+    Stop,
+    /// It refuses the step, which was a wait when it was kept.
+    Changed,
+}
+
+pub(crate) fn meet_work(kept: Option<KeptStep>, is_undone: bool, now: DateTime) -> MetWork {
+    let counts = match kept {
+        Some(KeptStep { state: StepState::Over(result), .. }) => return MetWork::Take(result),
+        _ if is_undone => return MetWork::Stop,
+        Some(KeptStep { state: StepState::Waits { .. }, .. }) => return MetWork::Changed,
+        Some(KeptStep { state: StepState::Failed { error }, .. }) => return MetWork::Failed(error),
+        Some(KeptStep { state: StepState::Retries { until, .. }, .. }) if now < until => {
+            return MetWork::Pause(between(now, until));
+        }
+        Some(KeptStep { state: StepState::Retries { .. }, counts, .. }) => counts,
+        None => Counts::default(),
+    };
+    MetWork::Try(Counts { attempts: counts.attempts.saturating_add(1), ..counts })
+}
+
+/// What a turn does at a wait.
+pub(crate) enum MetWait {
+    /// It goes on, with or without the signal, which is all that was kept of the wait. The value stays with the signal,
+    /// so that a run holds it once.
+    Over { is_signalled: bool },
+    /// The same, which is to be kept first.
+    Ends { is_signalled: bool },
+    /// It ends, and the run looks again after the pause.
+    Waits { since: DateTime, until: Option<DateTime>, is_new: bool, pause: Duration },
+    /// It ends, since the run is undone, which waits for nothing.
+    Stop,
+    /// It refuses the wait, which was a step with work when it was kept.
+    Changed,
+}
+
+/// What a wait waits for beside its end.
+#[derive(Clone, Copy)]
+pub(crate) enum Awaited {
+    /// Nothing, so the wait is over as soon as its end has come.
+    Time,
+    /// A signal. One that is there counts, also where it came behind the end, since whoever sent it was told that the
+    /// run has it.
+    ///
+    /// A turn knows the signals alone that were there when it began. One that came since then, such as while an earlier
+    /// step ran, would be lost where the wait ended without it. So that takes a turn that found the wait kept, and that
+    /// began at its end or behind it. A wait that is new is kept first, and the next turn looks, at once where the end
+    /// has come. That one ends it also by a clock that stands still.
+    Signal {
+        /// Whether the turn has it.
+        is_there: bool,
+        /// When the turn began.
+        began_at: DateTime,
+    },
+}
+
+/// `until` is the end of a wait that is new, since a kept one has its own.
+pub(crate) fn meet_wait(
+    kept: Option<&KeptStep>,
+    is_undone: bool,
+    until: Option<DateTime>,
+    awaited: Awaited,
+    now: DateTime,
+) -> MetWait {
+    let (since, until) = match kept.map(|step| &step.state) {
+        Some(StepState::Over(text)) => {
+            return text.parse::<bool>().map_or(MetWait::Changed, |is_signalled| MetWait::Over { is_signalled });
+        }
+        _ if is_undone => return MetWait::Stop,
+        Some(StepState::Retries { .. } | StepState::Failed { .. }) => return MetWait::Changed,
+        Some(StepState::Waits { since, until }) => (*since, *until),
+        None => (now, until),
+    };
+    let is_new = kept.is_none();
+    let has_ended_by = |time: DateTime| until.is_some_and(|until| until <= time);
+    match awaited {
+        Awaited::Signal { is_there: true, .. } => MetWait::Ends { is_signalled: true },
+        Awaited::Signal { began_at, .. } if !is_new && has_ended_by(began_at) => MetWait::Ends { is_signalled: false },
+        Awaited::Time if has_ended_by(now) => MetWait::Ends { is_signalled: false },
+        _ => MetWait::Waits { since, until, is_new, pause: pause_of_wait(since, until, now) },
+    }
+}
+
+/// How long until the run looks again: to the end of the wait, or for half as long as it has waited by then. A wake can
+/// be lost, where the process dies between what it kept and the wake. The run finds it so a while later, and one that
+/// waits for a year still begins few turns.
+fn pause_of_wait(since: DateTime, until: Option<DateTime>, now: DateTime) -> Duration {
+    let pause = (between(since, now) / 2).max(Duration::from_secs(LOOK_AGAIN_SECS));
+    until.map_or(pause, |until| pause.min(between(now, until)))
+}
+
+/// Whether a turn that began at the one time begins no other step at the other.
+pub(crate) fn is_turn_over(began_at: DateTime, now: DateTime) -> bool {
+    between(began_at, now) >= Duration::from_secs(TURN_SECS)
+}
+
+/// The error of a run whose undoing came to no good end, for the fault. It tells first why the run was undone, and has
+/// room for both.
+pub(crate) fn explain_undoing(reason: &UndoReason, fault: &str) -> String {
+    let half = to_len(MAX_ERROR_BYTES / 2).saturating_sub(2);
+    let reason = match reason {
+        UndoReason::Cancelled => "it was cancelled",
+        UndoReason::Failed(error) => cut(error, half),
+    };
+    format!("{}; {}", reason, cut(fault, half))
+}
