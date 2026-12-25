@@ -12,3 +12,4 @@ What changed for a user of `rattlebell__rattlevel_queue` in each release, the ne
 - let jobs follow each other as a chain, count them together as a batch, and put middleware around their handlers (#67)
 - end jobs side by side without a deadlock on MariaDB 10.11, and prune batches again where a deadlock ended that (#73)
 - run workflows, whose finished steps are kept, and which wait, get signals, and are undone (#72)
+- on MySQL and MariaDB, clear the jobs of a cancelled batch, failed jobs, and ended keys without a deadlock (#72)
