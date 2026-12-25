@@ -1,15 +1,6 @@
-import assert from 'node:assert/strict';
-import { describe, it } from 'node:test';
+import { describe } from 'node:test';
 
-import { withTestScript } from './release/test-repository.mjs';
-
-const checkModules = (files, scriptArguments) =>
-  withTestScript(
-    files,
-    [process.execPath, 'scripts/check-modules.mjs', ...scriptArguments],
-    {},
-    ({ waitForExit }) => waitForExit(),
-  );
+import { itJudgesFiles } from './test-root-check.mjs';
 
 // The path of a file of the package hex, as the check names it.
 const inSource = (path) => `packages/hex/src/${path}`;
@@ -18,16 +9,9 @@ const inSource = (path) => `packages/hex/src/${path}`;
 // files when there is none.
 const itJudges = (name, files, faultLines) =>
 {
-  it(name, async () =>
-  {
-    const sourceFiles = Object.entries(files).map(([path, text]) => [inSource(path), text]);
+  const sourceFiles = Object.entries(files).map(([path, text]) => [inSource(path), text]);
 
-    assert.deepEqual(await checkModules(Object.fromEntries(sourceFiles), ['.']), {
-      status: faultLines.length > 0 ? 1 : 0,
-      stdout: '',
-      stderr: faultLines.map((line) => `${line}\n`).join(''),
-    });
-  });
+  itJudgesFiles('check-modules.mjs', name, Object.fromEntries(sourceFiles), faultLines);
 };
 
 const circleOf = (...paths) => `${paths.map(inSource).join(' uses ')}, a circle, which rule 10 forbids`;
@@ -41,14 +25,6 @@ const throughListerFault = (path, named) =>
 
 describe('check-modules.mjs', () =>
 {
-  it('refuses a call without the root of the checkout', async () =>
-  {
-    const { status, stdout, stderr } = await checkModules({}, []);
-
-    assert.deepEqual({ status, stdout }, { status: 1, stdout: '' });
-    assert.match(stderr, /check-modules\.mjs: usage: node scripts\/check-modules\.mjs <root>/u);
-  });
-
   itJudges(
     'refuses two modules that use each other by super::',
     {

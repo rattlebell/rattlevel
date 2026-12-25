@@ -1,5 +1,7 @@
-import { globSync, readFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { readFileSync } from 'node:fs';
+import { basename, join } from 'node:path';
+
+import { readFiles, reportFaults, root } from './root-check.mjs';
 
 const givingPackage = 'packages/rattlevel';
 const callingFolder = 'examples/tour/src';
@@ -49,10 +51,8 @@ const findUnreadLines = (text) =>
   return [...text.matchAll(publicLinePattern)].filter((match) => !readStarts.has(match.index)).map((match) => match[0]);
 };
 
-const readFiles = (root, pattern) =>
-  globSync(pattern, { cwd: root })
-    .sort()
-    .map((file) => ({ file, text: readFileSync(join(root, file), 'utf8').replaceAll(commentPattern, '') }));
+const readUncommentedFiles = (patterns) =>
+  readFiles(patterns).map(({ file, text }) => ({ file, text: text.replaceAll(commentPattern, '') }));
 
 // The macros for an application that the sources declare, each with its file.
 const readMacros = (sources) =>
@@ -66,7 +66,7 @@ const isCalled = ({ name, isDerive }, text) =>
   (isDerive ? new RegExp(`#\\[derive\\([^)]*\\b${name}\\b`, 'u') : new RegExp(`\\b${name}!`, 'u')).test(text);
 
 // The core packages by the names of their crates: those that packages/rattlevel lists.
-const findCoreCrates = (root) =>
+const findCoreCrates = () =>
 {
   const { dependencies } = JSON.parse(readFileSync(join(root, givingPackage, 'rattlebell.json'), 'utf8'));
 
@@ -76,12 +76,12 @@ const findCoreCrates = (root) =>
 // What an application can take of a core package: the names of its src/lib.rt, and its macros, which stand at the root
 // of its crate wherever they are declared. Of what src/lib.rt shows it leaves out another core package and the names of
 // one, since these stand in the list of that one.
-const readCorePackage = (root, crates, crate) =>
+const readCorePackage = (crates, crate) =>
 {
   const folder = `packages/${crate.slice('rattlebell__'.length)}/src`;
   const isOfAnotherCore = ({ path, name }) => crates.includes(path.split('::')[0]) || crates.includes(name);
-  const roots = readFiles(root, `${folder}/lib.rt`);
-  const macros = readMacros(readFiles(root, `${folder}/**/*.rt`));
+  const roots = readUncommentedFiles(`${folder}/lib.rt`);
+  const macros = readMacros(readUncommentedFiles(`${folder}/**/*.rt`));
   const shown = roots.flatMap(({ file, text }) =>
     readShown(text)
       .filter((item) => !item.isHidden && !isOfAnotherCore(item))
@@ -108,13 +108,39 @@ const findUnreadFaults = (sources) =>
     findUnreadLines(text).map((line) => `${file}: this check does not read the line "${line}"`),
   );
 
-const findGivenOnFaults = (root) =>
+// The files of rattlevel whose names an application reaches, which are src/lib.rt and the modules it shows, and the
+// files beside them that it does not show.
+const readGivingModules = () =>
 {
-  const crates = findCoreCrates(root);
-  const corePackages = crates.map((crate) => readCorePackage(root, crates, crate));
-  const modules = readFiles(root, `${givingPackage}/src/*.rt`);
+  const rootFile = `${givingPackage}/src/lib.rt`;
+  const files = readUncommentedFiles(`${givingPackage}/src/*.rt`);
+  const shownModules = files
+    .filter(({ file }) => file === rootFile)
+    .flatMap(({ text }) => readShown(text))
+    .filter(({ path }) => path === 'crate')
+    .map(({ name }) => `${givingPackage}/src/${name}.rt`);
+  const reachedFiles = [rootFile, ...shownModules];
+
+  return {
+    modules: files.filter(({ file }) => reachedFiles.includes(file)),
+    unshownFiles: files.map(({ file }) => file).filter((file) => !reachedFiles.includes(file)),
+  };
+};
+
+const findUnshownFaults = (unshownFiles) =>
+  unshownFiles.map(
+    (file) =>
+      `${file}: ${givingPackage}/src/lib.rt has no line "pub mod ${basename(file, '.rt')};", ` +
+      'so no application reaches this module',
+  );
+
+const findGivenOnFaults = () =>
+{
+  const crates = findCoreCrates();
+  const corePackages = crates.map((crate) => readCorePackage(crates, crate));
+  const { modules, unshownFiles } = readGivingModules();
   const givenNames = findGivenNames(modules, corePackages);
-  const callingText = readFiles(root, `${callingFolder}/**/*.rt`).map(({ text }) => text).join('\n');
+  const callingText = readUncommentedFiles(`${callingFolder}/**/*.rt`).map(({ text }) => text).join('\n');
 
   const packageFaults = corePackages.flatMap(({ crate, roots, macros, items }) =>
   {
@@ -133,30 +159,7 @@ const findGivenOnFaults = (root) =>
     ];
   });
 
-  return [...findUnreadFaults(modules), ...packageFaults];
+  return [...findUnreadFaults(modules), ...findUnshownFaults(unshownFiles), ...packageFaults];
 };
 
-const checkGivenOn = () =>
-{
-  if (process.argv.length !== 3)
-  {
-    console.error('check-given-on.mjs: usage: node scripts/check-given-on.mjs <root>, the root of the checkout');
-    process.exitCode = 1;
-
-    return;
-  }
-
-  const faults = findGivenOnFaults(process.argv[2]);
-
-  for (const fault of faults)
-  {
-    console.error(fault);
-  }
-
-  if (faults.length > 0)
-  {
-    process.exitCode = 1;
-  }
-};
-
-checkGivenOn();
+reportFaults(findGivenOnFaults());
