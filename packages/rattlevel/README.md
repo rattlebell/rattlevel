@@ -505,17 +505,15 @@ and the server knows whose it is. Here everybody sees the walks, and members alo
 
 ### The members
 
-The framework knows no table of users, so you say what a member is and how to find one. This begins `src/members.rt`:
+The framework brings no table of users, so you write one, and say by which column somebody signs in. This begins
+`src/members.rt`:
 
 ```rust
-use rattlebell__rattlevel::app::{Background, Secret, Services};
-use rattlebell__rattlevel::auth::{
-    Account, AppKeys, Auth, Credentials, PasswordHash, Passwords, Records, SignedIn, Stamp, Users,
-};
-use rattlebell__rattlevel::cache::{Cache, MemoryStore, RateLimiter};
+use rattlebell__rattlevel::app::{Secret, Services};
+use rattlebell__rattlevel::auth::{users, AppKeys, Auth, Credentials, Passwords, Records, SignedIn};
+use rattlebell__rattlevel::cache::RateLimiter;
 use rattlebell__rattlevel::database::migrations::{Migration, Steps};
 use rattlebell__rattlevel::database::rules::{refuse_taken, unique};
-use rattlebell__rattlevel::database::Databases;
 use rattlebell__rattlevel::http::Html;
 use rattlebell__rattlevel::prelude::*;
 use rattlebell__rattlevel::query::schema::{create, drop, id, string, text, unique as unique_index};
@@ -553,79 +551,35 @@ pub struct Member {
     pub stamp: String,
 }
 
-impl Account for Member {
-    const NAME: &'static str = "members";
-
-    fn id(&self) -> String {
-        self.id.to_string()
-    }
-
-    fn credentials(&self) -> Credentials {
-        Credentials::new(self.password_hash.as_deref().map(PasswordHash::from_stored), Stamp::new(&self.stamp))
-    }
-}
-
-/// The text of the hash, as its column holds it.
-fn hash_of(credentials: &Credentials) -> Option<String> {
-    credentials.password_hash().map(|hash| hash.as_str().to_string())
-}
-
-/// The service that finds the members.
-#[derive(Clone)]
-pub struct Members(Databases);
-
-impl Users for Members {
-    type User = Member;
-
-    async fn find(&self, id: &str) -> Result<Option<Member>> {
-        let Ok(id) = id.parse::<i64>() else { return Ok(None) };
-        Member::find(&self.0.database(), id).await
-    }
-
-    async fn find_by_name(&self, name: &str) -> Result<Option<Member>> {
-        Member::query().filter(Member::email().eq(name.trim().to_lowercase())).first(&self.0.database()).await
-    }
-
-    async fn replace_credentials(&self, id: &str, old: &Credentials, new: &Credentials) -> Result<bool> {
-        let Ok(id) = id.parse::<i64>() else { return Ok(false) };
-        let is_unchanged = Member::id().eq(id)
-            & Member::stamp().eq(old.stamp().as_str())
-            & !Member::password_hash().is_distinct_from(hash_of(old));
-        let row = [Member::password_hash().set(hash_of(new)), Member::stamp().set(new.stamp().as_str())];
-        Ok(Member::query().filter(is_unchanged).update(&self.0.database(), row).await? == 1)
-    }
-}
+users! { pub struct Members of Member by email; }
 ```
 
+- **`users!`** writes the service `Members`, which finds a member by the key or, for the sign in, by the `email`. The
+  struct needs the fields `password_hash` and `stamp` under these names, or the program does not compile.
+- The name that somebody types at the sign in is looked up in small letters. So the column behind `by` holds small
+  letters too, which the rule `lowercase` of the form below sees to.
 - The table holds a **hash** of the password, from which nobody gets the password back.
 - The **stamp** is a random text beside it. Each session remembers the stamp it began with, so a new one signs the
   member out everywhere. A new password brings a new stamp.
-- `replace_credentials` writes only where the old values still stand, so two changes at once do not undo each other.
+- Of two changes of a password at once, one is written and the other is not, so neither undoes half of the other.
+- A member whose row is gone is signed out with the next request.
 
 ### The services and the key
 
 ```rust
-async fn open_members(databases: Databases) -> Result<Members> {
-    Ok(Members(databases))
-}
-
-async fn open_limiter(background: Background) -> Result<RateLimiter> {
-    Ok(RateLimiter::new(Cache::new(MemoryStore::new(), background)))
-}
-
 pub fn services(keys: &AppKeys) -> Services {
     Services::new()
         .value(keys.clone())
         .value(Records::in_memory())
         .single(Passwords::start)
-        .single(open_limiter)
-        .single(open_members)
+        .single(RateLimiter::in_memory)
+        .single(Members::open)
 }
 ```
 
 - `Records::in_memory()` keeps the sessions in the program, so a restart signs everybody out. Several programs side by
   side need one place for them: [`rattlevel_redis`][rattlevel_redis] has it.
-- The `RateLimiter` slows down whoever tries passwords.
+- The `RateLimiter` slows down whoever tries passwords. This one counts in the program too.
 - The **key of the application** protects what the application hands to a browser. Whoever has it can forge that, so it
   stands in `.env` and never in git.
 
@@ -704,7 +658,7 @@ async fn join_club(
     let credentials = Credentials::begin(Some(passwords.hash(form.password.expose()).await?))?;
     let row = [
         Member::email().set(form.email),
-        Member::password_hash().set(hash_of(&credentials)),
+        Member::password_hash().set(credentials.stored_hash()),
         Member::stamp().set(credentials.stamp().as_str()),
     ];
     let created = Member::create(&database, row).await;

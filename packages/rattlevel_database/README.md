@@ -841,6 +841,42 @@ async fn list_posts(Service(database): Service<Database>, list: ListRequest) -> 
 The key stands last in the order, since two posts can have one time. With `with` before it, each item of the page is a
 row beside what was loaded for it. All else is as "Lists of pages" says.
 
+### Users who sign in
+
+`users!` makes a model the users of [`rattlevel_auth`][rattlevel_auth]:
+
+```rust
+use rattlebell__rattlevel_database::{users, Model};
+
+#[derive(Clone, Model)]
+#[database(table = "members")]
+pub struct Member {
+    #[database(key)]
+    pub id: i64,
+    pub email: String,
+    pub password_hash: Option<String>,
+    pub stamp: String,
+}
+
+users! { pub struct Members of Member by email; }
+
+let services = services.value(databases).single(Members::open);
+```
+
+`Members` is then the service that `Guard<Members>` and `Auth<Members>` ask, and `SignedIn<Member>` gives the user.
+
+- **The struct needs a key and the fields `password_hash`, an `Option<String>`, and `stamp`, a `String`.** Where one is
+  missing the compiler names it at the `users!`. A `rename` gives the column another name.
+- **The column behind `by` holds small letters without blanks around them.** The name that somebody types is looked up
+  so, whatever the case it came in. Write it by the rule `lowercase` of an input, and give it a unique index.
+- **A change of the credentials is one `UPDATE`**, which writes nothing where another one came first.
+- **The kind of the users has the name of the table**, at most 32 small letters, digits, and underscores, or the
+  application does not start. It stands in each session, so another name of the table signs everybody out.
+- Every scope holds. So a user who is deleted softly is signed out, and does not sign in.
+- It asks the default connection. Where that reads from a copy, a new user and a new password are seen once the copy has
+  them.
+- `users!` works in a program and not in a library.
+
 ## Rules for an input
 
 The module `rules` holds two rules for `input!` that ask the database, behind `then`:
@@ -1446,5 +1482,6 @@ leaves its text out, which came from a client.
 
 Apache License 2.0, see [LICENSE](LICENSE).
 
+[rattlevel_auth]: https://rattlebell.com/packages/rattlebell__rattlevel_auth
 [rattlevel_query]: https://rattlebell.com/packages/rattlebell__rattlevel_query
 [pool_async]: https://rattlebell.com/packages/rattlebell__pool_async
