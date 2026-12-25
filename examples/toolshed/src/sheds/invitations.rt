@@ -1,0 +1,268 @@
+//! An invitation from its form to its end: the mail with the link, the page behind it, and the run that follows it.
+
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use rattlebell__rattlevel::auth::{AppKeys, Session, SignedIn};
+use rattlebell__rattlevel::database::rules::refuse_taken;
+use rattlebell__rattlevel::database::Databases;
+use rattlebell__rattlevel::http::{DateTime, Extract};
+use rattlebell__rattlevel::models::FoundIn;
+use rattlebell__rattlevel::prelude::*;
+use rattlebell__rattlevel::query::{Date, Table};
+use rattlebell__rattlevel::queue::{Run, RunId, Runs, Workflow};
+use rattlebell__rattlevel::routing::{Middleware, Next, RequireSignature};
+use rattlebell__rattlevel::validation::FaultKind;
+use rattlebell__rattlevel_mail::{Address, MailTemplates, Mailable, Mailer, Message, Record};
+use rattlebell__rattlevel_view::{Head, Inertia};
+
+use crate::accounts::Person;
+use crate::names::{self, Urgent};
+use crate::sheds::member::{admit_keeper, Member, Role};
+use crate::sheds::pages::lead_to_shed;
+use crate::sheds::rows::{Invitation, Membership, Shed};
+
+const DAY: Duration = Duration::from_secs(86_400);
+
+/// The signal that ends the run early.
+const JOINED: &str = "joined";
+
+input! {
+    pub struct Invite by admit_keeper {
+        email: String = [required, email, max_length(254), passes(takes_mail)] then [is_no_guest_yet],
+    }
+}
+
+/// The rule `email` lets some through that no mail goes to. Such a one would fail in the run, where nobody hears of it.
+fn takes_mail(email: &String) -> Option<FaultKind> {
+    Address::parse(email).is_err().then(|| FaultKind::new("mailable", "No mail can go to this address."))
+}
+
+async fn is_no_guest_yet(
+    email: String,
+    Service(member): Service<Member>,
+    Service(database): Service<Database>,
+) -> Result<Option<FaultKind>> {
+    let email = email.to_lowercase();
+    let sharing = Shed::memberships().of(&member.shed).join(Person::table(), Person::id().eq(Membership::person_id()));
+    if sharing.filter(Person::email().eq(email.clone())).exists(&database).await? {
+        return Ok(Some(FaultKind::new("shares", "This person shares the shed already.")));
+    }
+    let open = Shed::invitations().of(&member.shed).filter(Invitation::email().eq(email));
+    Ok(open.exists(&database).await?.then(|| FaultKind::new("invited", "This address is invited already.")))
+}
+
+/// The row, its run, and the id of the run in the row are there together or not at all. Of two who invite one address
+/// at once, both pass the rule, and the index refuses the second one.
+pub async fn invite(
+    session: Session,
+    urls: Urls,
+    Service(member): Service<Member>,
+    Service(database): Service<Database>,
+    Service(runs): Service<Runs>,
+    Valid(form): Valid<Invite>,
+) -> Result<Redirect> {
+    let shed = member.shed.id;
+    let row = [Invitation::shed_id().set(shed), Invitation::email().set(form.email.to_lowercase())];
+    let invited = database
+        .transaction(move |database| async move {
+            let invitation = Invitation::create(&database, row).await?;
+            let start = InviteGuest { invitation: invitation.id };
+            let run = runs.on_queue(Urgent).with(&database).start(start).await?;
+            invitation.update(&database, Invitation::run().set(Some(run.to_string()))).await
+        })
+        .await;
+    invited.map_err(|error| refuse_taken(error, "invitations_shed_id_email_unique", "email"))?;
+    session.flash("status", &"The invitation is on its way.")?;
+    lead_to_shed(&urls, shed)
+}
+
+pub async fn take_invitation_back(
+    session: Session,
+    urls: Urls,
+    Service(database): Service<Database>,
+    Service(runs): Service<Runs>,
+    FoundIn(shed, invitation): FoundIn<Shed, Invitation>,
+) -> Result<Redirect> {
+    let run = run_of(&invitation)?;
+    database
+        .transaction(move |database| async move {
+            invitation.delete(&database).await?;
+            if let Some(run) = run {
+                runs.with(&database).cancel(run).await?;
+            }
+            Ok(())
+        })
+        .await?;
+    session.flash("status", &"The invitation is taken back.")?;
+    lead_to_shed(&urls, shed.id)
+}
+
+fn run_of(invitation: &Invitation) -> Result<Option<RunId>> {
+    Ok(invitation.run.as_deref().map(str::parse::<RunId>).transpose()?)
+}
+
+/// `RequireSignature` with the key of the application, which is a service and so is known in a request alone.
+pub async fn require_signed_link(mut request: Request, next: Next) -> Result<Response> {
+    let Service(keys) = <Service<AppKeys>>::extract(&mut request).await?;
+    Ok(RequireSignature::new(keys.url_signer()?).handle(request, next).await)
+}
+
+pub async fn show_invitation(
+    inertia: Inertia,
+    Path(id): Path<i64>,
+    SignedIn(person): SignedIn<Person>,
+    Service(database): Service<Database>,
+) -> Result<Response> {
+    let (invitation, shed) = find_own(&database, id, &person).await?;
+    let page = inertia.page("Invitation").head(Head::new().title("An invitation"));
+    page.with("shed", &shed.name).with("email", &invitation.email).render().await
+}
+
+/// Whoever shares the shed by now stays what they are. The run hears of it after the commit. Where that fails, it goes
+/// on to its end and does nothing, since its row is gone.
+pub async fn join_shed(
+    log: Log,
+    urls: Urls,
+    Path(id): Path<i64>,
+    SignedIn(person): SignedIn<Person>,
+    Service(database): Service<Database>,
+    Service(runs): Service<Runs>,
+) -> Result<Redirect> {
+    let (invitation, shed) = find_own(&database, id, &person).await?;
+    let theirs = [Membership::shed_id().set(shed.id), Membership::person_id().set(person.id)];
+    database
+        .transaction(move |database| async move {
+            if Invitation::query().filter(Invitation::id().eq(id)).delete(&database).await? == 0 {
+                return Err(gone());
+            }
+            Membership::first_or_create(&database, theirs, Membership::role().set(Role::Member)).await?;
+            Ok(())
+        })
+        .await?;
+    if let Some(run) = run_of(&invitation)? {
+        if let Err(error) = runs.signal(run, JOINED, &true).await {
+            log.with_error(&error).warn("the run of an invitation did not hear that the guest joined");
+        }
+    }
+    lead_to_shed(&urls, shed.id)
+}
+
+/// The invitation and its shed, where it is for the address of the person.
+async fn find_own(database: &Database, id: i64, person: &Person) -> Result<(Invitation, Shed)> {
+    let found = Invitation::query().filter(Invitation::id().eq(id)).with(Invitation::shed().required());
+    let (invitation, shed) = found.first(database).await?.ok_or_else(gone)?;
+    if invitation.email != person.email {
+        return Err(Error::new(Status::FORBIDDEN, "This invitation is for another address."));
+    }
+    Ok((invitation, shed))
+}
+
+fn gone() -> Error {
+    Error::new(Status::NOT_FOUND, "This invitation is not open any more.")
+}
+
+/// The run that follows an invitation. It knows the id alone, so no address stands in the tables of the queue.
+#[derive(Serialize, Deserialize)]
+pub struct InviteGuest {
+    invitation: i64,
+}
+
+impl Workflow for InviteGuest {
+    const NAME: &'static str = "invite-guest";
+    const VERSION: u32 = 1;
+}
+
+/// Invites, reminds after three days, and takes the row away after seven, which is when the link of both mails ends.
+/// Each step looks for the row itself, so it does nothing once the guest joined or a keeper took the row away.
+pub async fn invite_guest(
+    input: InviteGuest,
+    run: Run,
+    databases: Databases,
+    keys: AppKeys,
+    urls: Urls,
+    mailer: Mailer,
+) -> Result<bool> {
+    let id = input.invitation;
+    let links = LinkSender { database: databases.database(), keys, urls, mailer };
+    let ends_at = run
+        .step("invite", || async {
+            let ends_at = DateTime::from_system_time(SystemTime::now() + 7 * DAY)?.unix_seconds();
+            links.send(id, ends_at, false).await?;
+            Ok(ends_at)
+        })
+        .await?;
+    if run.signal_within::<bool>(JOINED, 3 * DAY).await?.is_some() {
+        return Ok(true);
+    }
+    run.step("remind", || links.send(id, ends_at, true)).await?;
+    run.sleep("wait for the end", 4 * DAY).await?;
+    run.step("take away", || async {
+        Invitation::query().filter(Invitation::id().eq(id)).delete(&links.database).await?;
+        Ok(true)
+    })
+    .await?;
+    Ok(false)
+}
+
+/// What a mail with the link is made of.
+struct LinkSender {
+    database: Database,
+    keys: AppKeys,
+    urls: Urls,
+    mailer: Mailer,
+}
+
+impl LinkSender {
+    /// Sends the link, which is good until the second `ends_at`, and says whether there was an invitation to send.
+    async fn send(&self, id: i64, ends_at: i64, is_reminder: bool) -> Result<bool> {
+        let found = Invitation::query().filter(Invitation::id().eq(id)).with(Invitation::shed().required());
+        let Some((invitation, shed)) = found.first(&self.database).await? else { return Ok(false) };
+        let keepers = Shed::memberships().of(&shed).filter(Membership::role().eq(Role::Keeper));
+        let first = keepers.order_by(Membership::id()).with(Membership::person().required());
+        let Some((_, keeper)) = first.first(&self.database).await? else { return Ok(false) };
+
+        let end = UNIX_EPOCH + Duration::from_secs(u64::try_from(ends_at)?);
+        let path = self.keys.url_signer()?.sign(&self.urls.path(names::ShowInvitation, (id,))?, end)?;
+        let mail = InvitationMail {
+            to: Address::parse(&invitation.email)?,
+            keeper: keeper.name,
+            shed: shed.name,
+            url: self.urls.absolute(&path)?,
+            end: write_end(DateTime::from_system_time(end)?)?,
+            is_reminder,
+        };
+        self.mailer.send(&mail).await?;
+        Ok(true)
+    }
+}
+
+fn write_end(end: DateTime) -> Result<String> {
+    let day = Date::new(end.year(), end.month(), end.day())?;
+    Ok(format!("{}, {:02}:{:02} UTC", day, end.hour(), end.minute()))
+}
+
+pub struct InvitationMail {
+    to: Address,
+    keeper: String,
+    shed: String,
+    url: String,
+    end: String,
+    is_reminder: bool,
+}
+
+impl Mailable for InvitationMail {
+    /// The subject holds no name, since a header takes no line break, and a shed can have one in its name.
+    fn message(&self, templates: &MailTemplates) -> Result<Message> {
+        let values = Record::new()
+            .with("keeper", self.keeper.as_str())
+            .with("shed", self.shed.as_str())
+            .with("url", self.url.as_str())
+            .with("end", self.end.as_str())
+            .with("is_reminder", self.is_reminder);
+        let subject = match self.is_reminder {
+            true => "Your invitation to a shed of tools is still open",
+            false => "You are invited to a shed of tools",
+        };
+        Ok(Message::new(subject).to(self.to.clone()).html(templates.render("invitation", values)?))
+    }
+}
