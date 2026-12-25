@@ -1,0 +1,133 @@
+//! What all pages share: the templates, the build of the frontend, the headers of each answer, the person who is signed
+//! in, and the page of an error.
+
+use std::error::Error as StdError;
+
+use rattlebell__rattlevel::app::{Environment, Services};
+use rattlebell__rattlevel::auth::{Authorize, CookiePolicy, Csrf, Guard, Sessions, SignedIn};
+use rattlebell__rattlevel::http::Extract;
+use rattlebell__rattlevel::prelude::*;
+use rattlebell__rattlevel::routing::{Next, Router, SecurityHeaders};
+use rattlebell__rattlevel_broadcast::{serve_sockets, sign_subscriptions, Channels};
+use rattlebell__rattlevel_view::{
+    serve_build, ContentSecurityPolicy, HandleInertia, Head, Inertia, InertiaApp, Prop, SharedData, View, Views, Vite,
+};
+
+use crate::accounts::{People, Person};
+use crate::config::AppConfig;
+use crate::names::{AppRoot, Home, SiteRoutes, SiteViews};
+use crate::{accounts, loans, sheds, shelf, tools};
+
+/// The sources that Vite builds, each with all that it imports.
+const ENTRIES: [&str; 2] = ["src/main.tsx", "src/site.css"];
+
+/// Scripts and styles come from this site alone, and no other site shows a page of it in a frame.
+const POLICY: &str = "default-src 'self'; script-src 'nonce-{nonce}' 'strict-dynamic'; \
+    style-src 'self' 'nonce-{nonce}'; img-src 'self' blob:; object-src 'none'; base-uri 'none'; \
+    frame-ancestors 'none'; form-action 'self'";
+
+/// What the pages are made of.
+pub struct Site {
+    vite: Vite,
+    views: Views,
+    inertia: InertiaApp,
+}
+
+/// Who is signed in, as every page may know.
+#[derive(Serialize)]
+struct Visitor {
+    id: i64,
+    name: String,
+}
+
+impl Site {
+    /// Reads the templates and the build of the frontend. Each fault of a template or of the build is told here.
+    pub fn read(config: &AppConfig) -> Result<Site, Box<dyn StdError>> {
+        let vite = Vite::of(config.vite.as_deref(), "frontend/dist", "/build", &ENTRIES)?;
+        let views = Views::builder()
+            .folder("views")
+            .names::<SiteViews>()
+            .head(Head::new().title_template("{title} · Toolshed"))
+            .vite(vite.clone())
+            .reloading(config.vite.is_some())
+            .read()?;
+        let inertia = InertiaApp::builder(&views, AppRoot).share("broadcast_key", &config.broadcast.key()).build()?;
+        Ok(Site { vite, views, inertia })
+    }
+
+    pub fn services(&self) -> Services {
+        Services::new().value(self.views.clone()).value(self.inertia.clone())
+    }
+
+    /// Every route of the application.
+    pub fn router(&self, config: &AppConfig, channels: &Channels) -> Result<Router, Box<dyn StdError>> {
+        let sessions = Sessions::in_records().cookie_policy(cookies_in(config.environment));
+        let router = Router::new()
+            .names::<SiteRoutes>()
+            .global(SecurityHeaders::new())
+            .global(ContentSecurityPolicy::new(&policy_with(config.vite.as_deref()))?)
+            .global(HandleInertia::new(self.inertia.clone()))
+            .global(show_errors);
+        Ok(router.routes(|routes: &mut Routes| {
+            serve_build(routes, &self.vite);
+            serve_sockets(routes);
+            routes.group(|site| {
+                site.middleware(sessions).middleware(Csrf::new()).middleware(<Guard<People>>::by_session());
+                site.middleware(share_person);
+                site.get("/", show_home);
+                accounts::define_routes(site);
+                site.group(|inside| {
+                    inside.middleware(Authorize::signed_in_or_to("/sign-in"));
+                    sheds::define_routes(inside);
+                    shelf::define_routes(inside);
+                    tools::define_routes(inside);
+                    loans::define_routes(inside);
+                    sign_subscriptions(inside, &config.broadcast, channels);
+                });
+            });
+        }))
+    }
+}
+
+/// A browser keeps a cookie for `https` alone. On the machine of a developer there is none, so it may go by `http`.
+fn cookies_in(environment: Environment) -> CookiePolicy {
+    match environment {
+        Environment::Local => CookiePolicy::for_plain_http(),
+        _ => CookiePolicy::new(),
+    }
+}
+
+/// With the server of Vite its socket too, by which a page hears of each change of a source.
+fn policy_with(dev_server: Option<&str>) -> String {
+    match dev_server {
+        Some(address) => format!("{}; connect-src 'self' {}", POLICY, address.replacen("http", "ws", 1)),
+        None => POLICY.to_string(),
+    }
+}
+
+async fn show_home(views: Views) -> View {
+    views.view(Home).head(Head::new().title("Welcome"))
+}
+
+/// Hands the person to the templates and to the pages of Inertia, or nobody.
+async fn share_person(mut request: Request, next: Next) -> Result<Response> {
+    let signed_in = <Result<SignedIn<Person>>>::extract(&mut request).await?;
+    let visitor = signed_in.ok().map(|SignedIn(person)| Visitor { id: person.id, name: person.name });
+    let shared = SharedData::of(&mut request);
+    shared.value("person", &visitor);
+    shared.prop("person", Prop::of(&visitor));
+    Ok(next.run(request).await)
+}
+
+/// A page in the place of an error, where a browser asks. A client that asks for JSON keeps the answer as it is.
+async fn show_errors(mut request: Request, next: Next) -> Result<Response> {
+    let is_page = request.headers().get("x-inertia").is_some() || !request.wants_json();
+    let inertia = Inertia::extract(&mut request).await?;
+    let response = next.run(request).await;
+    let Some(error) = response.error().filter(|_| is_page) else {
+        return Ok(response);
+    };
+    let (status, message) = (response.status().code(), error.message().to_string());
+    let page = inertia.page("Error").head(Head::new().title(&message));
+    page.with("status", &status).with("message", &message).render_into(response).await
+}
