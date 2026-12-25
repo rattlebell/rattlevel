@@ -7,11 +7,11 @@ use rattlebell__rattlevel_query::{Dialect, PostgresParameter, Value};
 use rattlebell__rattlevel_queue::{ClaimOrder, DatabaseQueue, KeyLife, NewJob, Pushed, QueueStore};
 
 use crate::database_tests::{answering, changed, quote, text, Reply, Reports, DIALECTS};
-use crate::rattlevel_queue::database::support::{due_rows, ending_row, told};
+use crate::rattlevel_queue::database::support::{batch_row, due_rows, ending_row, rows_behind, told};
 use crate::rattlevel_queue::database::texts::LOOK;
 use crate::rattlevel_queue::fakes::{count_of, on_store, on_two_connections, parameters_of};
-use crate::rattlevel_queue::statements::{deletes_of, Forms, BEGIN};
-use crate::stores::queues::{at, id, ids_of, job, order, push_of, unique_job};
+use crate::rattlevel_queue::statements::{statements_for, Forms, BEGIN};
+use crate::stores::queues::{at, batch_id, id, ids_of, job, order, push_of, unique_job};
 
 connection_names! {
     names OtherConnections {
@@ -27,6 +27,7 @@ pub fn run() {
     on_another_connection();
     within_a_transaction();
     after_a_deadlock();
+    changes_of_several();
     cleanup_of_keys();
     failed_cleanup();
     no_cleanup_within();
@@ -171,11 +172,34 @@ fn after_a_deadlock() {
     }
 }
 
+/// A claim, another run, and a cancel of three jobs each.
+fn changes_of_several() {
+    for dialect in DIALECTS {
+        let updates = statements_for(3, dialect);
+        let each = || changed(3 / updates as u64);
+        let whole = |number: u8| (number, "errors", Value::Int(0));
+        let mut replies = vec![told_due(), due_rows((1..=3).map(whole).collect())];
+        replies.extend((0..updates).map(|_| each()));
+        // None of them has a key or a batch.
+        replies.extend((0..updates).flat_map(|_| [each(), changed(0)]));
+        replies.extend([batch_row(&[]), changed(1), rows_behind(&[1, 2, 3])]);
+        replies.extend((0..updates).map(|_| each()));
+        replies.push(changed(0));
+        let fake = answering(dialect, replies);
+        on_store(&fake, |store, _| async move {
+            assert_eq!(store.claim(&order(9), at(0)).await.unwrap().len(), 3);
+            assert_eq!(store.retry(&[id(1), id(2), id(3)], at(0)).await.unwrap(), 3);
+            assert!(store.cancel_batch(batch_id(1), at(0)).await.unwrap());
+        });
+        assert_eq!(count_of(&fake, &quote(dialect, "update `jobs` set")), 3 * updates, "{}", dialect);
+    }
+}
+
 /// Claims from an empty queue until one of them asks for the ended keys, for which `replies` stand ready.
 fn claim_until_cleanup(dialect: Dialect, keys: Vec<usize>) -> FakeDriver {
     let round = |count: usize| {
         let rows = (0..count).map(|key| vec![Value::BigInt(key as i64)]).collect();
-        let deletes = deletes_of(count, dialect);
+        let deletes = statements_for(count, dialect);
         let deleted = (0..deletes).map(move |_| changed((count / deletes) as u64));
         [Ok(Answer::of_rows(&["key"], rows).unwrap())].into_iter().chain(deleted)
     };
@@ -208,7 +232,7 @@ fn cleanup_of_keys() {
         assert_eq!(texts, forms.due(dialect));
         // As long as there are more than go at once.
         let deletes = count_of(&claim_until_cleanup(dialect, vec![1_000, 3]), "delete from");
-        assert_eq!(deletes, deletes_of(1_000, dialect) + deletes_of(3, dialect));
+        assert_eq!(deletes, statements_for(1_000, dialect) + statements_for(3, dialect));
     }
 }
 
