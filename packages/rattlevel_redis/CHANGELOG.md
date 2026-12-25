@@ -7,4 +7,4 @@ What changed for a user of `rattlebell__rattlevel_redis` in each release, the ne
 ### Features
 
 - add the package rattlebell__rattlevel_redis (#50)
-- add a store for the queue and a relay between processes
+- add a store for the queue, with its chains and batches, and a relay between processes (#68)
