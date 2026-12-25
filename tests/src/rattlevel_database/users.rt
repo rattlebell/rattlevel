@@ -1,0 +1,191 @@
+//! `users!`: what the users of a table ask, and what a row gives.
+
+use rattlebell__rattlevel_auth::{Account, Credentials, PasswordHash, Stamp, Users};
+use rattlebell__rattlevel_database::driver::{Answer, DriverError};
+use rattlebell__rattlevel_database::{users, FailureKind, FakeDriver, Model};
+use rattlebell__rattlevel_http::Status;
+use rattlebell__rattlevel_query::{sql, Dialect, Parameters, Statement, Uuid, Value};
+
+use crate::database_tests::{changed, text};
+use crate::fake_database::{failed, on_bench, statements, Bench};
+
+pub fn run() {
+    by_id();
+    by_name();
+    names_no_database_holds();
+    without_a_password();
+    new_credentials();
+    credentials_changed_first();
+    ids_that_are_no_key();
+    failures();
+    keys_of_another_type();
+}
+
+#[derive(Clone, Model)]
+#[database(table = "members")]
+pub(crate) struct Member {
+    #[database(key)]
+    id: i64,
+    email: String,
+    password_hash: Option<String>,
+    stamp: String,
+}
+
+users! {
+    /// The members of a club.
+    #[allow(dead_code)]
+    pub(crate) struct Members of Member by email;
+}
+
+/// One whose key the program makes, and who signs in by another column.
+#[derive(Clone, Model)]
+#[database(table = "staff")]
+struct Clerk {
+    #[database(key)]
+    id: Uuid,
+    login: String,
+    password_hash: Option<String>,
+    stamp: String,
+}
+
+users! { struct Staff of Clerk by login; }
+
+const COLUMNS: &str = "select \"members\".\"id\", \"members\".\"email\", \"members\".\"password_hash\", \
+    \"members\".\"stamp\" from \"members\"";
+
+const REPLACEMENT: &str = "update \"members\" set \"password_hash\" = $1, \"stamp\" = $2 where \"members\".\"id\" = $3 \
+    and \"members\".\"stamp\" = $4 and not (\"members\".\"password_hash\" is distinct from $5)";
+
+/// The row of the member 7.
+fn row(password_hash: Value) -> Result<Answer, DriverError> {
+    let row = vec![Value::BigInt(7), text("ada@example.com"), password_hash, text("a stamp")];
+    Ok(Answer::of_rows(&["id", "email", "password_hash", "stamp"], vec![row]).unwrap())
+}
+
+async fn members(bench: &Bench) -> Members {
+    Members::open(bench.databases.clone()).await.unwrap()
+}
+
+fn credentials(hash: Option<&str>, stamp: &str) -> Credentials {
+    Credentials::new(hash.map(PasswordHash::from_stored), Stamp::new(stamp))
+}
+
+/// The texts of what the driver got, each with its values.
+fn asked(fake: &FakeDriver) -> Vec<(String, Parameters)> {
+    statements(fake).into_iter().map(Statement::into_parts).collect()
+}
+
+/// The values as a statement binds them.
+fn bound(values: Vec<Value>) -> Parameters {
+    sql!({..values}).build(Dialect::Postgres).unwrap().parameters().clone()
+}
+
+fn by_id() {
+    on_bench(Dialect::Postgres, |bench| async move {
+        let members = members(&bench).await;
+        bench.fake.reply(row(text("a hash")));
+        let member = members.find("7").await.unwrap().unwrap();
+        assert_eq!((Member::NAME, Account::id(&member).as_str()), ("members", "7"));
+        assert_eq!(member.email, "ada@example.com");
+        let credentials = member.credentials();
+        assert_eq!((credentials.stored_hash().as_deref(), credentials.stamp().as_str()), (Some("a hash"), "a stamp"));
+        bench.fake.reply(Ok(Answer::new(Vec::new(), 0)));
+        assert!(members.find("8").await.unwrap().is_none());
+        let due = [COLUMNS, " where \"members\".\"id\" = $1 limit $2"].concat();
+        let by_id = |id: i64| (due.clone(), bound(vec![Value::BigInt(id), Value::BigInt(1)]));
+        assert_eq!(asked(&bench.fake), [by_id(7), by_id(8)]);
+    });
+}
+
+fn by_name() {
+    on_bench(Dialect::Postgres, |bench| async move {
+        bench.fake.reply(row(text("a hash")));
+        let member = members(&bench).await.find_by_name("  Ada@Example.COM\t").await.unwrap().unwrap();
+        assert_eq!(member.id, 7);
+        let due = [COLUMNS, " where \"members\".\"email\" = $1 limit $2"].concat();
+        assert_eq!(asked(&bench.fake), [(due, bound(vec![text("ada@example.com"), Value::BigInt(1)]))]);
+    });
+}
+
+fn names_no_database_holds() {
+    on_bench(Dialect::Postgres, |bench| async move {
+        assert!(members(&bench).await.find_by_name("ada\0").await.unwrap().is_none());
+        assert!(asked(&bench.fake).is_empty());
+    });
+}
+
+fn without_a_password() {
+    on_bench(Dialect::Postgres, |bench| async move {
+        let members = members(&bench).await;
+        bench.fake.reply(row(Value::Null));
+        let old = members.find("7").await.unwrap().unwrap().credentials();
+        assert!(old.password_hash().is_none() && old.stored_hash().is_none());
+        // The first password of a user takes the place of none.
+        bench.fake.reply(changed(1));
+        assert!(members.replace_credentials("7", &old, &credentials(Some("a hash"), "next")).await.unwrap());
+        let values = vec![text("a hash"), text("next"), Value::BigInt(7), text("a stamp"), Value::Null];
+        assert_eq!(asked(&bench.fake)[1], (REPLACEMENT.to_string(), bound(values)));
+    });
+}
+
+fn new_credentials() {
+    on_bench(Dialect::Postgres, |bench| async move {
+        let (old, new) = (credentials(Some("a hash"), "a stamp"), credentials(Some("another"), "next"));
+        bench.fake.reply(changed(1));
+        assert!(members(&bench).await.replace_credentials("7", &old, &new).await.unwrap());
+        let values = vec![text("another"), text("next"), Value::BigInt(7), text("a stamp"), text("a hash")];
+        // It is one statement, and nothing is read before it.
+        assert_eq!(asked(&bench.fake), [(REPLACEMENT.to_string(), bound(values))]);
+    });
+}
+
+fn credentials_changed_first() {
+    on_bench(Dialect::Postgres, |bench| async move {
+        let (old, new) = (credentials(Some("a hash"), "a stamp"), credentials(Some("another"), "next"));
+        bench.fake.reply(changed(0));
+        assert!(!members(&bench).await.replace_credentials("7", &old, &new).await.unwrap());
+    });
+}
+
+fn ids_that_are_no_key() {
+    on_bench(Dialect::Postgres, |bench| async move {
+        let members = members(&bench).await;
+        let (old, new) = (credentials(None, "a stamp"), credentials(None, "next"));
+        for id in ["", "seven", "7 or 1", "7.5", "99999999999999999999"] {
+            assert!(members.find(id).await.unwrap().is_none(), "{}", id);
+            assert!(!members.replace_credentials(id, &old, &new).await.unwrap(), "{}", id);
+        }
+        assert!(asked(&bench.fake).is_empty());
+    });
+}
+
+fn failures() {
+    on_bench(Dialect::Postgres, |bench| async move {
+        let members = members(&bench).await;
+        let old = credentials(Some("a hash"), "a stamp");
+        // A failure of the database is no user who is gone, and no change that another one came before.
+        bench.fake.reply(failed(FailureKind::Other));
+        assert_eq!(members.find("7").await.err().unwrap().status(), Status::INTERNAL_SERVER_ERROR);
+        bench.fake.reply(failed(FailureKind::Other));
+        assert_eq!(members.find_by_name("ada").await.err().unwrap().status(), Status::INTERNAL_SERVER_ERROR);
+        bench.fake.reply(failed(FailureKind::Other));
+        let outcome = members.replace_credentials("7", &old, &old).await;
+        assert_eq!(outcome.err().unwrap().status(), Status::INTERNAL_SERVER_ERROR);
+    });
+}
+
+fn keys_of_another_type() {
+    on_bench(Dialect::Postgres, |bench| async move {
+        let staff = Staff::open(bench.databases.clone()).await.unwrap();
+        let id = Uuid::parse("0190f5fe-7c00-7a00-8000-000000000001").unwrap();
+        let row = vec![Value::Uuid(id), text("ada"), Value::Null, text("a stamp")];
+        bench.fake.reply(Ok(Answer::of_rows(&["id", "login", "password_hash", "stamp"], vec![row]).unwrap()));
+        let clerk = staff.find_by_name("ADA").await.unwrap().unwrap();
+        assert_eq!((Clerk::NAME, Account::id(&clerk), clerk.login.as_str()), ("staff", id.to_string(), "ada"));
+        bench.fake.reply(Ok(Answer::new(Vec::new(), 0)));
+        assert!(staff.find(&Account::id(&clerk)).await.unwrap().is_none());
+        assert!(staff.find("7").await.unwrap().is_none());
+        let asked = asked(&bench.fake);
+        assert_eq!((asked.len(), &asked[1].1), (2, &bound(vec![Value::Uuid(id), Value::BigInt(1)])));
+    });
+}
