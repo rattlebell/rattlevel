@@ -15,11 +15,11 @@ use rattlebell__rattlevel_database::Database;
 use rattlebell__rattlevel_http::Result;
 use rattlebell__rattlevel_query::Value;
 
-use crate::database::columns::read_or_empty;
+use crate::database::columns::{handle, read_or_empty};
 use crate::database::insert::insert_jobs;
 use crate::database::rows::{read_dropped, read_tally, read_text, DroppedRow};
-use crate::database::site::rows;
-use crate::database::statements::batches as statements;
+use crate::database::site::{delete_among, rows, rows_per_delete};
+use crate::database::statements::{batches as statements, jobs};
 use crate::follow::{BatchFollowers, FollowerLists};
 use crate::id::BatchId;
 use crate::settle::start_all;
@@ -196,17 +196,14 @@ impl DroppedJobs {
     /// Takes jobs of the batch that are due out of the store, in one go and of a limited number, whatever queue they
     /// stand in.
     ///
-    /// It comes before any lock of a batch, since MySQL can look through all jobs for these, and wait for one whose
-    /// step needs the batch.
+    /// It comes before any lock of a batch, as in every step but a cancel.
     #[unconfined]
     pub(crate) async fn take_out(database: &Database, batch: BatchId, now: DateTime) -> Result<DroppedJobs> {
         let dialect = database.dialect();
         let found = rows(database, &statements::find_due_of(batch, now, dialect)).await?;
         let dropped: Vec<DroppedRow> = found.iter().map(read_dropped).collect();
-        if !dropped.is_empty() {
-            let handles = dropped.iter().map(|row| row.handle.clone()).collect();
-            database.run(&statements::delete_jobs(handles, dialect)).await?;
-        }
+        let handles: Vec<Value> = dropped.iter().map(|row| row.handle.clone()).collect();
+        delete_among(database, &jobs(), handle("id", dialect), &handles).await?;
         Ok(DroppedJobs { batch, rows: dropped })
     }
 
@@ -219,13 +216,14 @@ impl DroppedJobs {
         self.rows.iter().fold(0, |weight, row| weight.saturating_add(row.weight))
     }
 
-    /// Frees the keys that they held until they were over.
+    /// Frees the keys that they held until they were over, in the order of the keys, as `take_key` has it.
     #[unconfined]
     pub(crate) async fn free_keys(&self, database: &Database) -> Result<()> {
-        let held: Vec<String> = self.rows.iter().filter_map(|row| row.key.clone()).collect();
-        if !held.is_empty() {
-            let ids = self.rows.iter().map(|row| row.id.clone()).collect();
-            database.run(&statements::free_keys(held, ids)).await?;
+        let held = self.rows.iter().filter_map(|row| Some((row.key.as_deref()?, &row.id)));
+        let mut held: Vec<(&str, &Value)> = held.collect();
+        held.sort_by_key(|(key, _)| *key);
+        for held in held.chunks(rows_per_delete(database.dialect())) {
+            database.run(&statements::free_keys(held)).await?;
         }
         Ok(())
     }
