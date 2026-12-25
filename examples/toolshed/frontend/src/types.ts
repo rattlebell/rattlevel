@@ -4,7 +4,7 @@ import type { Kind } from './parts/kinds';
 
 export type Role = 'keeper' | 'member';
 
-export type Person = { id: number; name: string };
+export type Person = { name: string };
 
 export type Shed = {
   id: number;
@@ -15,8 +15,6 @@ export type Shed = {
 
 export type Membership = {
   id: number;
-  // The id of the person, where `id` is that of the membership.
-  person: number;
   name: string;
   role: Role;
 };
