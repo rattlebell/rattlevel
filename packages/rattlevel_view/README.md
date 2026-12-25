@@ -132,7 +132,8 @@ let router = Router::new().routes(|routes| serve_build(routes, &vite));
   of the start, all told at once. So is an address of the files with a `?` or a `#`, behind which none could stand. With
   the server of Vite its address alone is looked at, so a developer needs no build.
 - **`serve_build` adds the route of the files**, below the path that the build got. It adds none for the server of Vite,
-  nor for the URL of a network that delivers them, and `Vite::is_dev_server` tells whether that server gives them.
+  nor for the URL of a network that delivers them. Where the folder is a link, the pages and the route stay with the
+  build it led to at the start.
 - A browser keeps a file below `assets/` for good, since Vite writes a hash of the content into its name. A frontend
   that names its files otherwise, or has an `assets/` in its folder `public`, takes the `Files` of `rattlevel_http` in a
   handler of its own. The manifest and every other hidden file are a 404.
@@ -175,8 +176,8 @@ page anew, and it turns each redirect into the form that the client can follow: 
 start.
 
 A visit can lead to a page that is none of Inertia too, such as a login out of a template: a `GET` of the client that
-gets HTML becomes a 409, on which the browser loads that page itself, so its handler runs twice. A prefetch, a partial
-reload, and an error stay as they are.
+gets HTML becomes a 409, on which the browser loads that page itself, so its handler runs twice. So does a prefetch and
+a partial reload, such as one that ends at the login since the session is over. An error stays as it is.
 
 ### Props
 
@@ -268,8 +269,9 @@ async fn add_tea(Service(teas): Service<Teas>, session: Session, Valid(tea): Val
 
 - A form that is refused, by `Valid` or by the handler, leads back to its page. That one has the errors, and what the
   visitor had filled in as `old_input` of the flash data. The client of Inertia keeps the fields by itself.
-- `Sessions` can stand around `HandleInertia` or behind it. Each 409 that sends the client on has the `Redirect` to its
-  target in the extensions of the response, so what waits for a page is still there once the client has loaded it anew.
+- `Sessions` can stand around `HandleInertia` or behind it. What waits for a page is still there once a 409 had the
+  client or the browser load it anew: the extensions of the response name the target to a middleware around, and those
+  of the request tell one behind for which answers that happens.
 
 ## What an application has to know
 

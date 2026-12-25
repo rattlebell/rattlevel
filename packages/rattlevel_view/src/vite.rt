@@ -8,6 +8,7 @@ mod serving;
 pub use serving::serve_build;
 
 use std::collections::BTreeMap;
+use std::fs;
 use std::lang::rust::native::{Eq, Hash, Ord, PartialEq, PartialOrd};
 use std::path::{Path, PathBuf};
 
@@ -52,6 +53,7 @@ pub struct Vite {
 enum Origin {
     DevServer,
     Build {
+        /// Without a link in it, so that it is the folder the entries were read from.
         folder: PathBuf,
         /// The hash of its manifest.
         version: String,
@@ -146,12 +148,13 @@ impl Vite {
     /// It reads the manifest and each file an entry leads to, once, for the hash that each element names. A name in
     /// `entries` is the path of the source, as the manifest has it. The `Err` has every source that is missing and
     /// every file that does not read, of all entries.
+    ///
+    /// Where the folder is a link, the build is the one that it leads to now, for `serve_build` too.
     #[unconfined]
     pub fn built(folder: impl AsRef<Path>, base: &str, entries: &[&str]) -> Result<Vite, Faults<ViteFault>> {
-        let mut build = Build { folder: folder.as_ref().to_path_buf(), hashes: BTreeMap::new() };
         let base = BaseAddress::of_path_or_url(base).map_err(ViteFault::Address);
-        let (base, (entries, version)) = Faults::<ViteFault>::both(base, build.read(entries))?;
-        Ok(Vite { base, entries, origin: Origin::Build { folder: build.folder, version } })
+        let (base, (entries, origin)) = Faults::<ViteFault>::both(base, read_build(folder.as_ref(), entries))?;
+        Ok(Vite { base, entries, origin })
     }
 
     /// The entries as the server of Vite gives them, which takes each change of a source into the page at once. The
@@ -168,14 +171,6 @@ impl Vite {
             Entry { name: name.to_string(), assets }
         });
         Ok(Vite { base, entries: entries.collect(), origin: Origin::DevServer })
-    }
-
-    /// Whether the running server of Vite gives the assets, as on the machine of a developer, and not a build.
-    pub fn is_dev_server(&self) -> bool {
-        match self.origin {
-            Origin::DevServer => true,
-            Origin::Build { .. } => false,
-        }
     }
 
     /// A hash of the build, which is another one once any file of it changed, and empty for the server of Vite. A page
@@ -219,14 +214,34 @@ impl Entry {
     }
 }
 
+/// The entries of the names out of the folder, and where it stands, or everything that is wrong with them.
+#[unconfined]
+fn read_build(folder: &Path, names: &[&str]) -> Result<(Vec<Entry>, Origin), Faults<ViteFault>> {
+    let mut build = Build::open(folder)?;
+    let (entries, version) = build.read(names)?;
+    Ok((entries, Origin::Build { folder: build.folder, version }))
+}
+
 /// A folder that `vite build` wrote.
 struct Build {
+    /// The path as it was given, by which a fault names a file.
+    given: PathBuf,
+    /// The same without a link in it.
     folder: PathBuf,
     /// Those of the files read so far, since entries share them.
     hashes: BTreeMap<String, String>,
 }
 
 impl Build {
+    /// The build in the folder that the path leads to now. The `Err` is that of the manifest, which cannot be read
+    /// either where nothing stands there.
+    #[unconfined]
+    fn open(given: &Path) -> Result<Build, ViteFault> {
+        let folder = fs::canonicalize(given)
+            .map_err(|error| unreadable(given, MANIFEST, FileFault::Unreadable(error.kind())))?;
+        Ok(Build { given: given.to_path_buf(), folder, hashes: BTreeMap::new() })
+    }
+
     /// The entries of the names, and the version of the build, or everything that is wrong with them.
     #[unconfined]
     fn read(&mut self, names: &[&str]) -> Result<(Vec<Entry>, String), Faults<ViteFault>> {
@@ -244,7 +259,7 @@ impl Build {
     #[unconfined]
     fn read_manifest(&self) -> Result<(Manifest, String), ViteFault> {
         let text = read_bounded_text(&self.folder.join(MANIFEST), MAX_FILE_BYTES)
-            .map_err(|fault| self.unreadable(MANIFEST, fault))?;
+            .map_err(|fault| unreadable(&self.given, MANIFEST, fault))?;
         let version = base64::encode(&Sha256::digest(text.as_bytes()));
         Ok((Manifest::parse(&text).map_err(ViteFault::Manifest)?, version))
     }
@@ -273,16 +288,17 @@ impl Build {
     fn asset(&mut self, kind: AssetKind, file: String) -> Result<Asset, ViteFault> {
         if !self.hashes.contains_key(&file) {
             let bytes = read_bounded(&self.folder.join(&file), MAX_FILE_BYTES)
-                .map_err(|fault| self.unreadable(&file, fault))?;
+                .map_err(|fault| unreadable(&self.given, &file, fault))?;
             let hash = ["sha384-", &base64::encode(&Sha384::digest(&bytes))].concat();
             self.hashes.insert(file.clone(), hash);
         }
         Ok(Asset { kind, integrity: self.hashes.get(&file).cloned(), file })
     }
+}
 
-    fn unreadable(&self, file: &str, fault: FileFault) -> ViteFault {
-        ViteFault::File { path: self.folder.join(file).display().to_string(), fault }
-    }
+/// The fault of a file of the build in the folder.
+fn unreadable(folder: &Path, file: &str, fault: FileFault) -> ViteFault {
+    ViteFault::File { path: folder.join(file).display().to_string(), fault }
 }
 
 /// Adds the fault where it is not told yet, since entries share their files.
