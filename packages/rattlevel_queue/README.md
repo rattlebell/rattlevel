@@ -427,25 +427,26 @@ assert_eq!(worker.run_until_empty().await?.done(), 1);
 ## For the packages built on it
 
 **A package that wants its work done in the background makes a job of its own.** Neither this package nor the core knows
-it. It brings the job, its handler, and a list, and the application joins that:
+it. It brings the job, its handler, and a list, and the application joins that, as
+[`rattlevel_mail`](../rattlevel_mail/README.md) does for a mail, and here a package that keeps an index for the search:
 
 ```rust
 // In the package:
 #[derive(Serialize, Deserialize)]
-pub struct SendMail {
-    email: Email,
+pub struct IndexPage {
+    page: u64,
 }
 
-impl Job for SendMail {
-    const NAME: &'static str = "rattlevel-mail.send";
+impl Job for IndexPage {
+    const NAME: &'static str = "shop-search.index-page";
 }
 
 pub fn jobs() -> Jobs {
-    Jobs::new().on(send_mail)
+    Jobs::new().on(index_page)
 }
 
 // In the application:
-Jobs::new().on(send_invoice).join(rattlevel_mail::jobs())
+Jobs::new().on(send_invoice).join(rattlevel_mail::jobs()).join(shop_search::jobs())
 ```
 
 - The name begins with that of the package, so that it meets no job of the application.
