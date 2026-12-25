@@ -1,0 +1,99 @@
+#![dialect(Rust)]
+
+//! Neighbours who share a shed of tools: who has which, and until when. The README says how to start it.
+//!
+//! A folder holds each slice of the application, with its rows, its migrations, its pages, its jobs, and its checks:
+//! `accounts`, `sheds`, `tools`, `loans`, and `shelf`, each of which names those before it alone. The files beside them
+//! join the slices. Of these a slice names `names.rt` alone, and its checks `bench.rt`.
+
+mod accounts;
+mod bench;
+mod checks;
+mod config;
+mod live;
+mod loans;
+mod migrations;
+mod names;
+mod relay;
+mod sheds;
+mod shelf;
+mod site;
+mod sockets;
+mod stores;
+mod tools;
+mod works;
+
+use std::error::Error as StdError;
+use std::process::ExitCode;
+
+use rattlebell__rattlevel::app::{Application, Env, FromEnv, Handle, Services};
+use rattlebell__rattlevel::auth;
+use rattlebell__rattlevel::console::Commands;
+use rattlebell__rattlevel::database::migrations as schema;
+use rattlebell__rattlevel::database::{DatabaseSettings, Databases};
+use rattlebell__rattlevel::prelude::*;
+use rattlebell__rattlevel_mail::rattlebell__http_client_async::{Client, Settings};
+use rattlebell__rattlevel_mail::{MailTemplates, Mailer};
+use rattlebell__rattlevel_redis::Redis;
+
+use crate::config::AppConfig;
+use crate::site::Site;
+use crate::sockets::{Connecting, Listening};
+
+/// What the program does without its configuration.
+fn lone_commands() -> Commands {
+    let about = "Checks the application, on the servers of TEST_DATABASE_URL and TEST_REDIS_URL too.";
+    auth::commands().add("test", about, checks::check)
+}
+
+fn main() -> Result<ExitCode, Box<dyn StdError>> {
+    if let Some(code) = lone_commands().run_alone() {
+        return Ok(code);
+    }
+    let config = AppConfig::from_env(&Env::load()?)?;
+    Ok(build_application(&config)?.main::<Listening>(config.address.socket()))
+}
+
+async fn open_databases(config: AppConfig, handle: Handle, log: Log) -> Result<Databases> {
+    Ok(Databases::open(&handle, &log, DatabaseSettings::new(config.database.connection(&handle)))?)
+}
+
+fn mail_templates(config: &AppConfig) -> Result<MailTemplates> {
+    let sources = [accounts::MAILS, sheds::MAILS, loans::MAILS].concat();
+    Ok(MailTemplates::new(config.mail.brand(), &sources)?)
+}
+
+async fn open_mailer(config: AppConfig, handle: Handle, log: Log) -> Result<Mailer> {
+    let client = Client::new(&handle, Connecting, Settings::default())?;
+    Ok(config.mail.mailers(&client, &log, mail_templates(&config)?).build(&log)?)
+}
+
+/// The hooks of the stop run in reverse, so the work that needs a connection is over before the connection closes.
+pub fn build_application(config: &AppConfig) -> Result<Application, Box<dyn StdError>> {
+    let site = Site::read(config)?;
+    let channels = live::channels()?;
+    let services = Services::new()
+        .value(config.clone())
+        .value(config.keys.clone())
+        .single(open_databases)
+        .scoped(Database::for_request)
+        .single(open_mailer);
+    let mut application = Application::new(site.router(config, &channels)?)
+        .services(services)
+        .services(site.services())
+        .services(stores::services(config.redis.as_ref()))
+        .services(accounts::services())
+        .services(sheds::services())
+        .services(tools::services(&config.photos))
+        .services(works::services())
+        .services(live::services(config, &channels))
+        .listeners(live::listeners())
+        .commands(lone_commands())
+        .commands(schema::commands(migrations::migrations, migrations::seeders))
+        .commands(works::all_commands())
+        .on_stop(Databases::close);
+    if config.redis.is_some() {
+        application = application.on_stop(Redis::close);
+    }
+    Ok(if config.works { works::work_beside(application) } else { application })
+}
