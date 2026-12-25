@@ -552,7 +552,7 @@ lacks, or one that checks the program itself. `run_alone` runs them before anyth
 ```rust
 /// Both calls below ask it, so the two lists are one.
 fn lone_commands() -> Commands {
-    Commands::new().add("test", "Checks the application.", check).add("make-key", "Makes a key.", make_key)
+    Commands::new().add("test", "Checks the application.", check).join(rattlevel_auth::commands())
 }
 
 fn build_application(config: &AppConfig) -> Application {
