@@ -1,0 +1,134 @@
+//! The list of the tools, and the page of one.
+
+use rattlebell__rattlevel::database::ListRequest;
+use rattlebell__rattlevel::http::Query;
+use rattlebell__rattlevel::prelude::*;
+use rattlebell__rattlevel::query::Date;
+use rattlebell__rattlevel_view::{Head, Inertia};
+
+use crate::loans::{today, Loan};
+use crate::names::ShowPhoto;
+use crate::sheds::{Member, Role};
+use crate::tools::{Kind, Tool};
+
+const PER_PAGE: u32 = 12;
+
+/// What the query says of the list, and the page back to the client. An empty value is as good as none.
+#[derive(Deserialize)]
+pub struct ToolFilter {
+    search: Option<String>,
+    kind: Option<Kind>,
+    free: Option<bool>,
+}
+
+#[derive(Serialize)]
+struct ShownFilter {
+    search: Option<String>,
+    kind: Option<Kind>,
+    free: bool,
+}
+
+#[derive(Serialize)]
+struct ShownShed {
+    id: i64,
+    name: String,
+    role: Role,
+}
+
+#[derive(Serialize)]
+struct ToolCard {
+    id: i64,
+    name: String,
+    kind: Kind,
+    photo_url: Option<String>,
+    due_on: Option<Date>,
+}
+
+#[derive(Serialize)]
+struct ShownTool {
+    id: i64,
+    name: String,
+    description: String,
+    kind: Kind,
+    photo_url: Option<String>,
+    loan: Option<ShownLoan>,
+}
+
+#[derive(Serialize)]
+struct ShownLoan {
+    borrower: String,
+    due_on: Date,
+    is_late: bool,
+    may_return: bool,
+}
+
+pub async fn list_tools(
+    Service(member): Service<Member>,
+    Service(database): Service<Database>,
+    Query(filter): Query<ToolFilter>,
+    list: ListRequest,
+    urls: Urls,
+    inertia: Inertia,
+) -> Result<Response> {
+    let search = filter.search.map(|text| text.trim().to_string()).filter(|text| !text.is_empty());
+    // PostgreSQL takes no text with a zero byte, so asking it would be a 500.
+    if search.as_ref().is_some_and(|text| text.contains('\0')) {
+        return Err(Error::new(Status::BAD_REQUEST, "Nothing can be searched for with a zero byte."));
+    }
+    let filter = ShownFilter { search, kind: filter.kind, free: filter.free.unwrap_or(false) };
+    let text = filter.search.as_deref().unwrap_or("");
+    let tools = Tool::of_shed()
+        .of(&member.shed)
+        .when(!text.is_empty(), |tools| {
+            tools.filter(Tool::name().contains(text) | Tool::description().contains(text))
+        })
+        .when(filter.kind.is_some(), |tools| tools.filter(Tool::kind().eq(filter.kind)))
+        .when(filter.free, |tools| tools.filter(!Loan::open_of_tool().exists()))
+        .order_by((Tool::name(), Tool::id()))
+        .with(Loan::open_of_tool())
+        .paginate(&database, PER_PAGE, &list.keep(&["search", "kind", "free"]))
+        .await?;
+    let tools = tools.try_map(|(tool, loan)| -> Result<ToolCard> {
+        let (photo_url, due_on) = (photo_url(&urls, &tool)?, loan.map(|loan| loan.due_on));
+        Ok(ToolCard { id: tool.id, name: tool.name, kind: tool.kind, photo_url, due_on })
+    })?;
+    let head = Head::new().title(&member.shed.name);
+    let page = inertia.page("Tools/Index").head(head).with("shed", &show_shed(member));
+    page.with("tools", &tools).with("filter", &filter).render().await
+}
+
+pub async fn show_tool(
+    Service(member): Service<Member>,
+    Service(database): Service<Database>,
+    Path((_, tool)): Path<(i64, i64)>,
+    urls: Urls,
+    inertia: Inertia,
+) -> Result<Response> {
+    let loan = Loan::open_of_tool().with(Loan::borrower().required());
+    let is_asked = Tool::of_shed().of(&member.shed).filter(Tool::id().eq(tool));
+    let (tool, loan) = is_asked.with(loan).one(&database).await?;
+    let today = today()?;
+    let loan = loan.map(|(loan, borrower)| ShownLoan {
+        borrower: borrower.name,
+        due_on: loan.due_on,
+        is_late: loan.due_on < today,
+        may_return: loan.may_be_ended_by(&member),
+    });
+    let photo_url = photo_url(&urls, &tool)?;
+    let Tool { id, name, description, kind, .. } = tool;
+    let head = Head::new().title(&name);
+    let tool = ShownTool { id, name, description, kind, photo_url, loan };
+    let page = inertia.page("Tools/Show").head(head).with("shed", &show_shed(member));
+    page.with("tool", &tool).with("today", &today).render().await
+}
+
+fn show_shed(member: Member) -> ShownShed {
+    ShownShed { id: member.shed.id, name: member.shed.name, role: member.role }
+}
+
+fn photo_url(urls: &Urls, tool: &Tool) -> Result<Option<String>> {
+    match tool.photo {
+        Some(_) => Ok(Some(urls.path(ShowPhoto, (tool.shed_id, tool.id))?)),
+        None => Ok(None),
+    }
+}
