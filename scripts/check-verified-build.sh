@@ -25,7 +25,8 @@
 # that names several is kept for each of them. Most packages have one module, and the doc of main.rt says when a package
 # has more. Before the first one it is checked without the lines of any, which proves the packages themselves: a proof
 # takes the memory it finds free, so the one of the tests of a large package would run out of it beside the one of that
-# package.
+# package. An example is checked with an empty main before its own for the same reason: the proof of a whole application
+# takes up to 10 GB.
 set -eu
 . "$(dirname "$0")/shared.sh"
 
@@ -94,7 +95,7 @@ check_program() {
       cd "project/$PROGRAM"
       bell toolchain install --proof-kit --frozen-lockfile
       bell install --frozen-lockfile
-      [ "$PROGRAM" != tests ] || cp src/main.rt "$HOME/main.rt"
+      [ ! -e src/main.rt ] || cp src/main.rt "$HOME/main.rt"
       status=0
       for check in $CHECKS; do
         echo "$check:"
@@ -107,6 +108,10 @@ check_program() {
             grep -nvwFf "$HOME/others" "$HOME/main.rt" || true
             grep -nwF "$check" "$HOME/main.rt" || true
           } | sort -nu | cut -d: -f2- >src/main.rt
+        elif [ "$check" = packages ]; then
+          echo "fn main() {}" >src/main.rt
+        elif [ -e "$HOME/main.rt" ]; then
+          cp "$HOME/main.rt" src/main.rt
         fi
         bell check "$@" || {
           status=$((status ? status : $?))
@@ -126,6 +131,8 @@ if [ -n "$packages" ]; then
   check_program tests "packages $(test_modules_of $packages)" "$@"
 fi
 for example in $(printf '%s\n' "${parts[@]}" | grep '^examples/'); do
-  check_program "$example" "$example" "$@"
+  # The manifest of one without src/main.rt names another root, which stands as it is.
+  if [ -e "$example/src/main.rt" ]; then checks="packages $example"; else checks=$example; fi
+  check_program "$example" "$checks" "$@"
 done
 exit "$status"
