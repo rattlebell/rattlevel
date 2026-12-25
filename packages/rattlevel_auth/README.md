@@ -289,7 +289,7 @@ random text that `Credentials::begin` draws for a new user. `Passwords::hash` ma
 ```rust
 let credentials = Credentials::begin(Some(passwords.hash(&form.password).await?))?;
 let row = [
-    Customer::mail().set(form.mail),
+    Customer::mail().set(sign_in_name(&form.mail)),
     Customer::password_hash().set(credentials.stored_hash()),
     Customer::stamp().set(credentials.stamp().as_str()),
 ];
@@ -312,9 +312,12 @@ A request whose session rests on another stamp goes on as that of a guest, with 
 of the session and the cookie of the browser as they are, since another request of the same browser may be the one that
 changes the password, and is about to write both.
 
-`Auth::attempt` hands `find_by_name` the name as the client sent it, and counts the tries for a name without the case of
-its letters and the blanks around it. Where a lookup finds one user by names that differ in more than that, such as with
-and without the dots of a mail address, hand `attempt` the one form of them, or each spelling has tries of its own.
+**A name has one form, which `sign_in_name` gives**: in small letters, and without the blanks around it. The store holds
+that form, so whoever writes a name writes it by this function, as above, or nobody finds that user again.
+`Auth::attempt` counts the tries for a name by it, and hands `find_by_name` the name as the client sent it, which looks
+it up by the same form, as `users!` does. Where a lookup by hand finds one user by names that differ in more than that,
+such as with and without the dots of a mail address or an accent, hand `attempt` the one form of them, or each spelling
+has tries of its own.
 
 ## The sign in
 
