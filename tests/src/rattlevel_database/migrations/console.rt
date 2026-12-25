@@ -1,0 +1,292 @@
+//! The commands of a console over the migrator and the seeders: what each does, what it says, and how it ends.
+
+use rattlebell__rattlevel_app::{Commands, Ran};
+use rattlebell__rattlevel_database::driver::FailureKind;
+use rattlebell__rattlevel_database::migrations::{commands, Migration};
+use rattlebell__rattlevel_database::{Database, Seeder};
+use rattlebell__rattlevel_http::Result;
+use rattlebell__rattlevel_query::Dialect;
+
+use crate::database_tests::{create_users, raw, DIALECTS};
+use crate::rattlevel_database::migrations::support::{around_drops, drop_users, three, Talk};
+use crate::support::{bare_application, refuse, Output};
+
+pub fn run() {
+    for dialect in DIALECTS {
+        migrates(dialect);
+        starts_anew(dialect);
+    }
+    has_nothing_to_do();
+    tells_what_ran_before_a_failure();
+    shows_the_status();
+    takes_back();
+    keeps_all_without_a_yes();
+    seeds();
+    fails_to_seed();
+    refuses_a_list();
+    refuses_words();
+    speaks_json();
+    needs_the_databases();
+}
+
+async fn seed_countries(database: Database) -> Result<()> {
+    database.run(&raw("insert into countries values ('de')")).await?;
+    Ok(())
+}
+
+async fn seed_users(database: Database) -> Result<()> {
+    database.run(&raw("insert into users values (1)")).await?;
+    Ok(())
+}
+
+fn both_seeders() -> Vec<Seeder> {
+    vec![Seeder::new("countries", seed_countries), Seeder::new("users", seed_users)]
+}
+
+fn all_commands() -> Commands {
+    commands(three, both_seeders)
+}
+
+/// The words of each line that a command wrote. What a migration took is held to be a number, and left out.
+fn lines(ran: &Ran) -> Vec<String> {
+    let mut lines: Vec<String> = Vec::new();
+    let mut is_timed = false;
+    for line in ran.output().lines() {
+        let mut words: Vec<&str> = line.split_whitespace().collect();
+        if words.last() == Some(&"took_ms") {
+            is_timed = true;
+        } else if is_timed && words.len() == 3 && words[1].parse::<i64>().is_ok() {
+            assert!(words[2].parse::<u64>().is_ok(), "{}", line);
+            words.pop();
+        }
+        lines.push(words.join(" "));
+    }
+    lines
+}
+
+/// The lines of a command that went well and wrote nothing to the standard error.
+fn lines_of(ran: &Ran) -> Vec<String> {
+    assert_eq!((ran.code(), ran.errors()), (0, ""), "{:?}", ran);
+    lines(ran)
+}
+
+/// A conversation in which a command takes the lock, and finds these rows in the record.
+fn begun(dialect: Dialect, ran: Option<&[(&str, i64)]>) -> Talk {
+    let mut talk = Talk::new(dialect);
+    talk.lock();
+    talk.present(ran);
+    talk
+}
+
+const ALL_RAN: &[(&str, i64)] = &[("users", 1), ("rank", 2), ("teams", 2)];
+
+fn migrates(dialect: Dialect) {
+    let mut talk = begun(dialect, Some(&[("users", 1)]));
+    talk.up_rank();
+    talk.up_teams();
+    talk.unlock();
+    let ran = talk.command(all_commands(), &["migrate"], &[]);
+    assert_eq!(lines_of(&ran), ["migration batch took_ms", "rank 2", "teams 2", "Migrations that ran: 2"]);
+}
+
+fn has_nothing_to_do() {
+    let mut talk = begun(Dialect::Postgres, Some(ALL_RAN));
+    talk.unlock();
+    let ran = talk.command(all_commands(), &["migrate"], &[]);
+    assert_eq!(lines_of(&ran), ["No migration is pending."]);
+}
+
+/// Those that ran stay, so they are told before the error.
+fn tells_what_ran_before_a_failure() {
+    let mut talk = begun(Dialect::Postgres, Some(&[("users", 1)]));
+    talk.up_rank();
+    talk.begin();
+    talk.fail("create table `teams` (`name` varchar(40) not null)", FailureKind::Other);
+    talk.roll_back();
+    talk.unlock();
+    let ran = talk.command(all_commands(), &["migrate"], &[]);
+    assert_eq!((ran.code(), lines(&ran)), (1, vec![
+        "migration batch took_ms".to_string(),
+        "rank 2".to_string(),
+        "Migrations that ran: 1".to_string(),
+    ]));
+    let due = "error: the migration \"teams\" failed: the server refused it, in the statement ";
+    assert!(ran.errors().starts_with(due), "{}", ran.errors());
+
+    // Nothing is told of none.
+    let mut talk = Talk::new(Dialect::Postgres);
+    talk.fail(
+        "select pg_try_advisory_lock((hashtextextended('rattlevel ' || current_database() || ' ' \
+         || cast(? as text), 0))) as is_held",
+        FailureKind::ConnectionLost,
+    );
+    let ran = talk.command(all_commands(), &["migrate"], &[]);
+    assert_eq!((ran.code(), ran.output()), (1, ""));
+    assert!(ran.errors().starts_with("error: the connection ended, in the statement "), "{}", ran.errors());
+}
+
+fn shows_the_status() {
+    let status = |ran| {
+        let mut talk = Talk::new(Dialect::Postgres);
+        talk.present(ran);
+        lines_of(&talk.command(all_commands(), &["migrate:status"], &[]))
+    };
+    assert_eq!(status(Some(&[("rank", 1), ("old", 1)])), [
+        "migration state batch",
+        "users pending behind one that ran",
+        "rank ran 1",
+        "teams pending",
+        "old ran, not in the list 1",
+        "Migrations shown: 4, of which pending: 2",
+    ]);
+    assert_eq!(status(None).last().unwrap(), "Migrations shown: 3, of which pending: 3");
+}
+
+fn takes_back() {
+    let mut talk = begun(Dialect::Postgres, Some(ALL_RAN));
+    talk.down_by_drop("teams");
+    talk.down_rank();
+    talk.unlock();
+    let ran = talk.command(all_commands(), &["migrate:rollback"], &[]);
+    assert_eq!(lines_of(&ran), [
+        "Taking back the migrations of the last batch.",
+        "migration batch took_ms",
+        "teams 2",
+        "rank 2",
+        "Migrations taken back: 2",
+    ]);
+
+    let mut talk = begun(Dialect::Postgres, Some(ALL_RAN));
+    talk.down_by_drop("teams");
+    talk.unlock();
+    let ran = talk.command(all_commands(), &["migrate:rollback", "--steps", "1"], &[]);
+    let due = "Taking back as many of the last migrations: 1";
+    assert_eq!(lines_of(&ran), [due, "migration batch took_ms", "teams 2", "Migrations taken back: 1"]);
+
+    let mut talk = begun(Dialect::Postgres, None);
+    talk.unlock();
+    let ran = talk.command(all_commands(), &["migrate:rollback"], &[]);
+    let due = ["Taking back the migrations of the last batch.", "No migration is there to take back."];
+    assert_eq!(lines_of(&ran), due);
+}
+
+/// Expects all to be dropped and to run again.
+fn expect_fresh(talk: &mut Talk) {
+    talk.lock();
+    talk.begin_fresh(&[]);
+    talk.done(around_drops(talk.dialect).1);
+    talk.create_record();
+    talk.up_three();
+    talk.unlock();
+}
+
+fn starts_anew(dialect: Dialect) {
+    let due = ["migration batch took_ms", "users 1", "rank 1", "teams 1", "Migrations that ran: 3"];
+    let mut talk = Talk::new(dialect);
+    expect_fresh(&mut talk);
+    let ran = talk.command(all_commands(), &["migrate:fresh"], &["yes"]);
+    assert_eq!((ran.code(), lines(&ran)), (0, due.map(str::to_string).to_vec()));
+    assert!(ran.errors().contains("Drop all that the database holds, whoever made it?"), "{}", ran.errors());
+
+    // Nobody is asked, so nobody has to be there.
+    let mut talk = Talk::new(dialect);
+    expect_fresh(&mut talk);
+    assert_eq!(lines_of(&talk.command(all_commands(), &["migrate:fresh", "--force", "--no-questions"], &[])), due);
+}
+
+/// The database is not even asked, and a script does not go on as if it was fresh.
+fn keeps_all_without_a_yes() {
+    let cases: [(&[&str], &[&str]); 4] = [
+        (&["migrate:fresh"], &["no"]),
+        (&["migrate:fresh"], &[""]),
+        // Where the answers end, and where no terminal is there.
+        (&["migrate:fresh"], &[]),
+        (&["migrate:fresh", "--no-questions"], &["yes"]),
+    ];
+    for (words, answers) in cases {
+        let ran = Talk::new(Dialect::Postgres).command(all_commands(), words, answers);
+        assert_eq!((ran.code(), ran.output()), (1, ""), "{:?} {:?}", words, answers);
+        let due = "error: nothing was dropped, since nobody said yes: --force drops all without a question\n";
+        assert!(ran.errors().ends_with(due), "{}", ran.errors());
+    }
+}
+
+/// Expects the statement in the transaction of its seeder.
+fn expect_seed(talk: &mut Talk, text: &str) {
+    talk.begin();
+    talk.done(&[text]);
+    talk.commit();
+}
+
+fn seeds() {
+    let mut talk = Talk::new(Dialect::Postgres);
+    expect_seed(&mut talk, "insert into countries values ('de')");
+    expect_seed(&mut talk, "insert into users values (1)");
+    let ran = talk.command(all_commands(), &["seed"], &[]);
+    assert_eq!(lines_of(&ran), ["Running every seeder.", "Seeders that ran: countries, users"]);
+
+    let mut talk = Talk::new(Dialect::Postgres);
+    expect_seed(&mut talk, "insert into users values (1)");
+    let ran = talk.command(all_commands(), &["seed", "users"], &[]);
+    assert_eq!(lines_of(&ran), ["Running the seeder users.", "Seeders that ran: users"]);
+
+    let ran = Talk::new(Dialect::Postgres).command(commands(three, Vec::new), &["seed"], &[]);
+    assert_eq!(lines_of(&ran), ["Running every seeder.", "No seeder is in the list."]);
+}
+
+fn fails_to_seed() {
+    let ran = Talk::new(Dialect::Postgres).command(all_commands(), &["seed", "user"], &[]);
+    let due = "error: the seeder \"user\" failed: the list has no seeder of this name\n";
+    assert_eq!((ran.code(), ran.errors()), (1, due));
+
+    let mut talk = Talk::new(Dialect::Postgres);
+    expect_seed(&mut talk, "insert into countries values ('de')");
+    talk.begin();
+    talk.fail("insert into users values (1)", FailureKind::UniqueViolation);
+    talk.roll_back();
+    let ran = talk.command(all_commands(), &["seed"], &[]);
+    let due = "error: the seeder \"users\" failed: a unique key has this value already, in the statement \
+               \"insert into users values (1)\"; done before: countries\n";
+    assert_eq!((ran.code(), ran.errors()), (1, due));
+}
+
+/// A list with a fault is told before the question and before the database is asked.
+fn refuses_a_list() {
+    let twice = || vec![Migration::new("a", create_users, drop_users), Migration::one_way("a", create_users)];
+    for name in ["migrate", "migrate:status", "migrate:rollback", "migrate:fresh"] {
+        let ran = Talk::new(Dialect::Postgres).command(commands(twice, both_seeders), &[name], &["yes"]);
+        let due = "error: the name \"a\" of a migration is taken twice\n";
+        assert_eq!((ran.code(), ran.output(), ran.errors()), (1, "", due), "{}", name);
+    }
+}
+
+fn refuses_words() {
+    for words in [&["migrate:rollback", "--steps", "-1"][..], &["migrate", "users"], &["seed", "users", "more"]] {
+        let ran = Talk::new(Dialect::Postgres).command(all_commands(), words, &[]);
+        assert_eq!((ran.code(), ran.output()), (2, ""), "{:?}", words);
+    }
+}
+
+/// The rows alone go to the standard output, so that a program can read them.
+fn speaks_json() {
+    let mut talk = Talk::new(Dialect::Postgres);
+    talk.present(Some(ALL_RAN));
+    let ran = talk.command(all_commands(), &["migrate:status", "--json"], &[]);
+    let row = |name: &str, batch: i64| format!(r#"{{"migration":"{}","state":"ran","batch":{}}}"#, name, batch);
+    let due = format!("[{},{},{}]\n", row("users", 1), row("rank", 2), row("teams", 2));
+    assert_eq!((ran.code(), ran.output()), (0, due.as_str()));
+    assert_eq!(ran.errors(), "Migrations shown: 3, of which pending: 0\n");
+
+    let mut talk = begun(Dialect::Postgres, Some(ALL_RAN));
+    talk.unlock();
+    let ran = talk.command(all_commands(), &["migrate", "--json"], &[]);
+    assert_eq!((ran.output(), ran.errors()), ("[]\n", "No migration is pending.\n"));
+}
+
+/// An application without its databases does not start, whichever command is called.
+fn needs_the_databases() {
+    let fault = refuse(bare_application(&Output::new()).commands(all_commands())).to_string();
+    for name in ["migrate", "migrate:status", "migrate:rollback", "migrate:fresh", "seed"] {
+        assert!(fault.contains(&format!("the command {} ", name)), "{} in {}", name, fault);
+    }
+}
