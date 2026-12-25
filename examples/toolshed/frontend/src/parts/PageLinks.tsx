@@ -2,11 +2,12 @@ import { Link } from '@inertiajs/react';
 import type { ReactNode } from 'react';
 
 import type { Page } from '../types';
+import { formatPagePlace, hasPageLinks } from './pagePlace';
 
 type PageLinksProps = { page: Omit<Page<unknown>, 'data'>; only: string[] };
 
 export const PageLinks = ({ page, only }: PageLinksProps): ReactNode => {
-  if (page.last_page <= 1) {
+  if (!hasPageLinks(page)) {
     return null;
   }
 
@@ -17,9 +18,7 @@ export const PageLinks = ({ page, only }: PageLinksProps): ReactNode => {
           Previous
         </Link>
       )}
-      <span>
-        Page {page.current_page} of {page.last_page}
-      </span>
+      <span>{formatPagePlace(page)}</span>
       {page.next_page_url !== null && (
         <Link href={page.next_page_url} only={only} preserveState rel="next">
           Next
