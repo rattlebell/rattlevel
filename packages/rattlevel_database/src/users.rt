@@ -3,13 +3,14 @@
 //! The users of `rattlevel_auth` who stand in a table. The macro writes the types and the two traits, and what they do
 //! stands in functions beside it, so that each application compiles no more of its own than it has to.
 
-use rattlebell__rattlevel_auth::{Credentials, PasswordHash, Stamp};
-use rattlebell__rattlevel_http::fields::read_text;
+use rattlebell__rattlevel_auth::{sign_in_name, Credentials, PasswordHash, Stamp};
 use rattlebell__rattlevel_http::Result as HttpResult;
 use rattlebell__rattlevel_query::Expr;
 
+use crate::database::Database;
 use crate::databases::Databases;
-use crate::models::Model;
+use crate::models::{Model, PathModel};
+use crate::registry::Access;
 
 /// Declares where the users of an application stand: the service that `rattlevel_auth` asks for them, over the table of
 /// a model.
@@ -39,9 +40,13 @@ use crate::models::Model;
 /// - a key by `#[database(key)]`, of any type that a key has.
 /// - `password_hash`, an `Option<String>`, which is NULL for a user without a password.
 /// - `stamp`, a `String`. The package writes 43 characters, and a column that is added later may begin empty.
-/// - the one behind `by`, a `String`, by which somebody signs in. It holds its text in small letters and without blanks
-///   around it, since a name is looked up so: write it by the rule `lowercase` of an input. A unique index on it keeps
-///   two users from one name.
+/// - the one behind `by`, a `String`, by which somebody signs in. A name is looked up by its `sign_in_name` of
+///   `rattlevel_auth`, so store what that function gives, or nobody finds the user. A unique index on it serves the
+///   lookup and keeps two users from one name.
+///
+/// The name has to be the same byte for byte, also where the collation of the column takes two for one, as the default
+/// one of MySQL and MariaDB does with and without an accent. The unique index goes by the collation, so of two such
+/// names it lets one alone in.
 ///
 /// Beside them it has whatever else the application keeps. What it writes for a new user, `Credentials::begin` gives:
 /// `stored_hash` for the one column and `stamp` for the other.
@@ -52,9 +57,9 @@ use crate::models::Model;
 /// Every scope of the model holds. So a user who is deleted softly, or whom a scope hides, is signed out and does not
 /// sign in. A scope that asks for a value of the request fails here, since no request is known.
 ///
-/// It asks the default connection. Where that reads from a copy, a user who was just written, and a password that was
-/// just changed, are seen once the copy has them. A change of the credentials is one `UPDATE` at the writer, which
-/// writes nothing where another one came first.
+/// It asks the default connection, and there the writer alone: a copy that is a moment behind would sign out whoever has
+/// just joined or has a new password. So each request of somebody who is signed in asks the writer once. A change of
+/// the credentials is one `UPDATE`, which writes nothing where another one came first.
 ///
 /// It works in a program and not in a library, whose functions need the mark `#[unconfined]` where they do IO.
 #[macro_export]
@@ -120,11 +125,22 @@ macro_rules! users {
 #[doc(hidden)]
 #[unconfined]
 pub async fn find_user<M: Model>(databases: &Databases, id: &str) -> HttpResult<Option<M>> {
-    let Ok(key) = read_text::<M::Key>(id) else { return Ok(None) };
-    M::find(&databases.database(), key).await
+    let Some(has_key) = <M as PathModel>::condition(id) else { return Ok(None) };
+    M::query().first_with(&at_writer(databases), has_key).await
 }
 
-/// The user whose column holds the name in small letters and without the blanks around it.
+/// The default connection, whose reads go to the writer too: a copy may not have the user yet who has just joined, nor
+/// the stamp that was just written, and either would sign somebody out.
+#[unconfined]
+fn at_writer(databases: &Databases) -> Database {
+    let database = databases.database();
+    database.direct(Access::Write);
+    database
+}
+
+/// The user whose column holds the `sign_in_name` of the name, byte for byte. An index over the column serves the first
+/// comparison, whose collation may take other names for the same, such as `ada` with an accent. `Auth` counts the tries
+/// for each of those apart, so a user who was found by all of them would have no bound on the tries.
 #[doc(hidden)]
 #[unconfined]
 pub async fn find_user_by_name<M: Model>(
@@ -132,7 +148,9 @@ pub async fn find_user_by_name<M: Model>(
     column: Expr<String>,
     name: &str,
 ) -> HttpResult<Option<M>> {
-    M::query().first_with(&databases.database(), column.eq(name.trim().to_lowercase())).await
+    let name = sign_in_name(name);
+    let has_name = column.clone().eq(name.as_str()) & column.bytes().eq(name.as_bytes());
+    M::query().first_with(&at_writer(databases), has_name).await
 }
 
 /// Writes the new credentials into the columns of the hash and the stamp, where both still hold the old ones. It is one
@@ -146,9 +164,9 @@ pub async fn replace_credentials<M: Model>(
     old: &Credentials,
     new: &Credentials,
 ) -> HttpResult<bool> {
-    let Ok(key) = read_text::<M::Key>(id) else { return Ok(false) };
+    let Some(has_key) = <M as PathModel>::condition(id) else { return Ok(false) };
     let (password_hash, stamp) = columns;
-    let is_unchanged = M::key_column().eq(key)
+    let is_unchanged = has_key
         & stamp.clone().eq(old.stamp().as_str())
         & !password_hash.clone().is_distinct_from(old.stored_hash());
     let row = [password_hash.set(new.stored_hash()), stamp.set(new.stamp().as_str())];
@@ -160,12 +178,4 @@ pub async fn replace_credentials<M: Model>(
 #[doc(hidden)]
 pub fn credentials_of(password_hash: &Option<String>, stamp: &String) -> Credentials {
     Credentials::new(password_hash.as_deref().map(PasswordHash::from_stored), Stamp::new(stamp))
-}
-
-/// The name of the table of a model as a constant, which the name of a kind of users is. `#[derive(Model)]` implements
-/// it.
-#[doc(hidden)]
-pub trait TableName {
-    /// The text of `table = ".."`.
-    const TABLE_NAME: &'static str;
 }

@@ -1,17 +1,20 @@
 //! `users!`: what the users of a table ask, and what a row gives.
 
-use rattlebell__rattlevel_auth::{Account, Credentials, PasswordHash, Stamp, Users};
+use rattlebell__rattlevel_auth::{sign_in_name, Account, Credentials, PasswordHash, Stamp, Users};
 use rattlebell__rattlevel_database::driver::{Answer, DriverError};
-use rattlebell__rattlevel_database::{users, FailureKind, FakeDriver, Model};
+use rattlebell__rattlevel_database::{users, DatabaseSettings, FailureKind, FakeDriver, Model};
 use rattlebell__rattlevel_http::Status;
 use rattlebell__rattlevel_query::{sql, Dialect, Parameters, Statement, Uuid, Value};
 
 use crate::database_tests::{changed, text};
-use crate::fake_database::{failed, on_bench, statements, Bench};
+use crate::fake_database::{failed, on_bench, on_bench_with, statements, Bench};
 
 pub fn run() {
     by_id();
     by_name();
+    by_name_where_accents_are_alike();
+    names_as_they_are_stored();
+    past_a_reader();
     names_no_database_holds();
     without_a_password();
     new_credentials();
@@ -102,9 +105,55 @@ fn by_name() {
         bench.fake.reply(row(text("a hash")));
         let member = members(&bench).await.find_by_name("  Ada@Example.COM\t").await.unwrap().unwrap();
         assert_eq!(member.id, 7);
-        let due = [COLUMNS, " where \"members\".\"email\" = $1 limit $2"].concat();
-        assert_eq!(asked(&bench.fake), [(due, bound(vec![text("ada@example.com"), Value::BigInt(1)]))]);
+        // The first comparison is that of the index, and the second one tells apart what the collation does not.
+        let condition = " where \"members\".\"email\" = $1 and convert_to(\"members\".\"email\", 'UTF8') = $2 limit $3";
+        assert_eq!(asked(&bench.fake), [([COLUMNS, condition].concat(), bound(of_name("ada@example.com")))]);
     });
+}
+
+/// What the lookup of the name binds.
+fn of_name(name: &str) -> Vec<Value> {
+    vec![text(name), Value::Bytes(name.as_bytes().to_vec()), Value::BigInt(1)]
+}
+
+/// The default collation of MySQL takes `ada` for `ad\u{e1}`, whose tries `Auth` counts apart.
+fn by_name_where_accents_are_alike() {
+    on_bench(Dialect::MySql, |bench| async move {
+        bench.fake.reply(Ok(Answer::new(Vec::new(), 0)));
+        assert!(members(&bench).await.find_by_name("Ad\u{e1}").await.unwrap().is_none());
+        let (statement, values) = asked(&bench.fake).pop().unwrap();
+        let condition = "`members`.`email` = ? and cast(convert(`members`.`email` using utf8mb4) as binary) = ?";
+        assert!(statement.ends_with(&format!(" where {} limit ?", condition)), "{}", statement);
+        let due = sql!({..of_name("ad\u{e1}")}).build(Dialect::MySql).unwrap();
+        assert_eq!(values, *due.parameters());
+    });
+}
+
+/// What a sign-up stores for a typed name is what a sign in by the same typed name looks up.
+fn names_as_they_are_stored() {
+    on_bench(Dialect::Postgres, |bench| async move {
+        let members = members(&bench).await;
+        for typed in [" ada", "ada ", "Ada", "\u{1c5}ada"] {
+            bench.fake.reply(Ok(Answer::new(Vec::new(), 0)));
+            assert!(members.find_by_name(typed).await.unwrap().is_none());
+            let (_, values) = asked(&bench.fake).pop().unwrap();
+            assert_eq!(values, bound(of_name(&sign_in_name(typed))), "{:?}", typed);
+        }
+    });
+}
+
+/// A copy that is a moment behind would sign out whoever has just signed in, or has a new password.
+fn past_a_reader() {
+    let copy = FakeDriver::new(Dialect::Postgres);
+    let reader = copy.clone();
+    on_bench_with(Dialect::Postgres, |main| DatabaseSettings::new(main.reader(reader)), |bench| async move {
+        let members = members(&bench).await;
+        bench.fake.reply(row(text("a hash")));
+        assert!(members.find("7").await.unwrap().is_some());
+        bench.fake.reply(row(text("a hash")));
+        assert!(members.find_by_name("ada@example.com").await.unwrap().is_some());
+    });
+    assert!(copy.texts().is_empty());
 }
 
 fn names_no_database_holds() {
