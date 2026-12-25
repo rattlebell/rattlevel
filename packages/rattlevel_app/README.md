@@ -513,7 +513,8 @@ fn main() -> Result<ExitCode, Box<dyn Error>> {
   struct.
 - **Words that do not fit end the process before any service is built.** Those of a wrong type and those that are
   missing come at once, by their names and never with what was given. A secret does not belong into them all the same,
-  since every user of the machine sees the words of a process.
+  since every user of the machine sees the words of a process. An empty word never counts as left out, since a script
+  gives one where a variable of it is not set: an `Option` refuses it, and a `String` holds the empty text.
 - **Results go to the standard output**, by `show` and `table`, and with `--json` it holds JSON alone, a value on each
   line. The log of a command goes to the standard error, unless the `Logger` names an output.
 - **Each question has a safe answer.** It stands where nobody can answer: with `--no-questions`, and where the standard
