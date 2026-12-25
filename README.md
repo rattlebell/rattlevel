@@ -99,7 +99,7 @@ hold applies to it here. What a package takes from the registry is held, which r
 | `scripts/run-program.sh`          | the part of that check which builds and runs the test program and each example         |
 | `scripts/check-refused.mjs`       | the part of that check which builds the programs of `tests/refused`                    |
 | `scripts/check-databases.sh`      | the statements, the drivers, and migrations on real databases, also in CI              |
-| `scripts/check-redis.sh`          | the tests of `rattlevel_redis` that need a server, also in CI                          |
+| `scripts/check-redis.sh`          | the tests of `rattlevel_redis` and `toolshed` that need a server, also in CI           |
 | `scripts/servers.sh`              | how these two get their servers: those of CI, or containers they start themselves      |
 | `scripts/check-verified-build.sh` | the verified build of each package, its tests, and each example, on a machine as in CI |
 | `scripts/check-modules.mjs`       | the check that refuses a circle of modules in a package, with its test                |
@@ -108,7 +108,7 @@ hold applies to it here. What a package takes from the registry is held, which r
 | `scripts/root-check.mjs`          | what these three and `check-refused.mjs` share: the root, its files, and the faults   |
 | `scripts/check-processes.mjs`     | the check of how a process with an application starts, and ends by a signal           |
 | `scripts/drive-pusher.mjs`        | the part of that check which visits an application with the published Pusher clients   |
-| `scripts/shared.sh`               | what the shell scripts share: the folder, how one fails, and the modules of tests      |
+| `scripts/shared.sh`               | what the shell scripts share, such as how one fails and how it waits for a server      |
 | `scripts/release`                 | the changelog and the title check of a pull request, with their tests                  |
 | `package.json`                    | pins the bell that builds, tests, and publishes, and the clients of the broadcasts     |
 | `.tool-versions`                  | pins Node.js and pnpm                                                                  |

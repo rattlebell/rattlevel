@@ -53,7 +53,7 @@ names each that is missing or wrong.
 | `APP_ADDRESS`                                                     | the address the server listens at                               |
 | `APP_PHOTOS`                                                      | the folder of the photos. Not set, it is `photos`               |
 | `APP_VITE`                                                        | the server of Vite. Not set, the built frontend is taken        |
-| `APP_WORKS`                                                       | `false` leaves the jobs and the schedule to other processes     |
+| `APP_WORKS`                                                       | `false` leaves jobs and schedule to others. Needs a `REDIS_URL` |
 | `TRUSTED_PROXIES`                                                 | the networks of the proxies in front, such as `10.0.0.0/8`      |
 | `DATABASE_URL`                                                    | `postgres://…`, `mysql://…`, or `mariadb://…`                   |
 | `REDIS_URL`                                                       | what several processes share. Not set, there is one process     |
@@ -100,7 +100,8 @@ again after a restart, and the jobs stand in the database, so none is lost.
 **Several processes** need a `REDIS_URL`. By it they share the sessions, the limits, and the locks, and a change in one
 reaches the pages that are open at another. That Redis has the `maxmemory-policy` `noeviction`, or the start refuses it.
 The folder of the photos has to be one they all see. Jobs can then have processes of their own: `APP_WORKS=false` for
-the servers, and `queue:work` and `schedule:work` beside them.
+the servers, and `queue:work` and `schedule:work` beside them. Without a `REDIS_URL` the start refuses that `false`,
+since a link for a new password that a job sends would lead nowhere at the server.
 
 ## The checks
 
