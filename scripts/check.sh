@@ -3,7 +3,8 @@
 # argument: the tests of the scripts pass; every package is linked under "The packages" in README.md, is wired
 # into the test program, depends on nothing but packages of the scope rattlebell and beasync at its one version,
 # carries the root LICENSE and proofs/Lib.antt, starts each module but src/lib.rt with the dialect line, holds
-# no unsafe and no circle of modules, and passes the local rules of a publish; then each example pins the
+# no unsafe and no circle of modules, and passes the local rules of a publish; rattlevel gives on what the core
+# packages show, and each Rust block of its README stands in a source that is compiled; then each example pins the
 # toolchain of the test program, builds, and passes the check it runs on itself with the argument test, the test
 # program builds and runs, on x86-64 Linux both start and end as processes of their own as
 # scripts/check-processes.mjs asks, and each program in tests/refused is refused. Exit 0 is a pass.
@@ -129,8 +130,16 @@ faults=$(node -e '
 [ -z "$faults" ] || { printf "%s\n" "$faults" >&2; fail "the modules named above break rules 1 and 6 of CONTRIBUTING.md"; }
 
 step="refuse a circle of modules"
-node "$root/scripts/check-modules.mjs" "$root" ||
+node "$root/scripts/check-modules.mjs" ||
   fail "the modules named above break rule 10 of CONTRIBUTING.md"
+
+step="give on in rattlevel what the core packages show"
+node "$root/scripts/check-given-on.mjs" ||
+  fail "packages/rattlevel gives on every public name of the core packages, and examples/tour calls every macro"
+
+step="hold the code in the README of rattlevel to a source"
+node "$root/scripts/check-readme-code.mjs" ||
+  fail "packages/rattlevel/README.md shows the code named above, which no source holds word for word"
 
 # Packs each package in memory and checks it by the rules of a publish, with no login, no request, and no file.
 step="check each package as a publish would"

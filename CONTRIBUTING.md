@@ -10,9 +10,11 @@ The scripts are copies, since bell publishes packages of Rattle alone and `rattl
 repository. Mend a fault of one there too.
 
 **Differs:** `scripts/run-program.sh`, `scripts/check-refused.mjs`, `scripts/check-databases.sh`,
-`scripts/check-redis.sh`, `scripts/servers.sh`, `scripts/check-modules.mjs`, and the tests beside them have no
-counterpart there: only here does a package promise what does not compile, write text that a database reads, hold the
-stores on a server to the promises of those in memory, and have so many modules that their order needs a check.
+`scripts/check-redis.sh`, `scripts/servers.sh`, `scripts/check-modules.mjs`, `scripts/check-given-on.mjs`,
+`scripts/check-readme-code.mjs`, `scripts/root-check.mjs`, and the tests beside them have no counterpart there: only
+here does a package promise what does not compile, write text that a database reads, hold the stores on a server to the
+promises of those in memory, have so many modules that their order needs a check, and give on what others hold, with a
+README that builds a whole application.
 
 ## The rules of a package
 
@@ -142,6 +144,12 @@ These have no counterpart in `rattlebell/io`, whose packages stand alone. Here o
    personal. An error keeps the two texts apart. `impl_text_form!` writes the `Serialize` and the `Deserialize` of a
    value that goes as its text. Its error is the text of the fault that `FromStr` gives, so that fault names nothing of
    what was read.
+6. **`rattlevel` gives on every public name of the core packages.** An application lists that package alone, so a name
+   it lacks is out of reach. A new one goes into the module of its task there. A macro is called in `examples/tour` too,
+   which lists `rattlevel` alone, so what the macro writes reaches everything through its own crate. And a Rust block of
+   the README of `rattlevel` stands word for word in `examples/tour/src` or, where it needs a package beside the core,
+   in `tests/src/rattlevel`, so change both. `scripts/check-given-on.mjs` and `scripts/check-readme-code.mjs`, which
+   `scripts/check.sh` runs, hold this.
 
 ## The verified build
 
