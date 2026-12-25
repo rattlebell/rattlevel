@@ -14,7 +14,7 @@ version may break the API.
 use rattlebell__rattlevel_app::{Application, Services};
 use rattlebell__rattlevel_http::{Response, Result, Router, Routes};
 use rattlebell__rattlevel_view::{
-    view_names, HandleInertia, Head, Inertia, InertiaApp, Prop, View, Views, Vite,
+    serve_build, view_names, HandleInertia, Head, Inertia, InertiaApp, Prop, View, Views, Vite,
 };
 
 view_names! {
@@ -40,10 +40,11 @@ fn define_routes(routes: &mut Routes) {
 
 fn build_application() -> Result<Application> {
     let vite = Vite::built("frontend/dist", "/build", &["src/main.tsx"])?;
+    let router = Router::new().routes(define_routes).routes(|routes| serve_build(routes, &vite));
     let head = Head::new().title("Shop").title_template("{title} · Shop");
     let views = Views::builder().folder("views").names::<AppViews>().head(head).vite(vite).read()?;
     let inertia = InertiaApp::builder(&views, AppRoot).build()?;
-    let router = Router::new().global(HandleInertia::new(inertia.clone())).routes(define_routes);
+    let router = router.global(HandleInertia::new(inertia.clone()));
     Ok(Application::new(router).services(Services::new().value(views).value(inertia)))
 }
 ```
@@ -117,45 +118,27 @@ gets `og:title` and `og:description` out of its title and description where it n
 ## The assets of Vite
 
 `Vite::built` reads the manifest that `vite build` writes once `build.manifest` is `true`, and `Vite::dev_server` names
-the files of the running server of Vite in place of it:
+the files of the running server of Vite in place of it. `Vite::of` takes the server where it has an address, and else
+the build:
 
 ```rust
-let entries = ["src/main.tsx"];
-let vite = match &config.vite_address {
-    Some(address) => Vite::dev_server(address, &entries)?,
-    None => Vite::built("frontend/dist", "/build", &entries)?,
-};
+let vite = Vite::of(config.vite.as_deref(), "frontend/dist", "/build", &["src/main.tsx"])?;
+let router = Router::new().routes(|routes| serve_build(routes, &vite));
 ```
 
 - An entry is written with its styles, a `modulepreload` for each script it imports, and the script, each with its
   `integrity`. What a script imports stands before it, as Vite orders the styles, so its own styles win.
 - A frontend that is not built, an entry that the manifest lacks, and a file of the build that does not read are faults
-  of the start, all told at once. So is an address of the files with a `?` or a `#`, behind which none could stand.
-- **The application serves the files itself**, by a route below the address it gave, or it gives the address of a
-  network that delivers them.
+  of the start, all told at once. So is an address of the files with a `?` or a `#`, behind which none could stand. With
+  the server of Vite its address alone is looked at, so a developer needs no build.
+- **`serve_build` adds the route of the files**, below the path that the build got. It adds none for the server of Vite,
+  nor for the URL of a network that delivers them, and `Vite::is_dev_server` tells whether that server gives them.
+- A browser keeps a file below `assets/` for good, since Vite writes a hash of the content into its name. A frontend
+  that names its files otherwise, or has an `assets/` in its folder `public`, takes the `Files` of `rattlevel_http` in a
+  handler of its own. The manifest and every other hidden file are a 404.
 - React needs `import "@vitejs/plugin-react/preamble"` as the first line of the entry, since no template writes the
   script that Vite puts into a page of its own.
 - The server of Vite stands on another port, so its configuration names that of the application in `server.cors`.
-
-The route takes the `Files` of `rattlevel_http` as a service. The names below `assets/` hold a hash, so a browser can
-keep those files for good:
-
-```rust
-async fn send_built(Service(files): Service<Files>, Path(path): Path<String>) -> Result<Response> {
-    let response = files.send_path(&path).await?;
-    if !path.starts_with("assets/") {
-        return Ok(response);
-    }
-    Ok(response.with_header("cache-control", "public, max-age=31536000, immutable")?)
-}
-
-async fn open_build(handle: Handle) -> Result<Files> {
-    Ok(Files::below(&handle, "frontend/dist")?)
-}
-
-routes.get("/build/{path*}", send_built);
-let services = Services::new().single(open_build);
-```
 
 `ContentSecurityPolicy` sends a policy with a new nonce for each request, and each element of `Vite` names it:
 
@@ -190,6 +173,10 @@ page anew, and it turns each redirect into the form that the client can follow: 
 `DELETE`, and a visit of the browser for another site or a target with a fragment. So a handler gives the `Redirect` of
 `rattlevel_http` as it always does. Where it is missing around a route with an `Inertia`, the application does not
 start.
+
+A visit can lead to a page that is none of Inertia too, such as a login out of a template: a `GET` of the client that
+gets HTML becomes a 409, on which the browser loads that page itself, so its handler runs twice. A prefetch, a partial
+reload, and an error stay as they are.
 
 ### Props
 
@@ -236,12 +223,12 @@ async fn show_errors(mut request: Request, next: Next) -> Result<Response> {
   key: a login page that follows a logout says so. Both need `https`.
 - `InertiaAppBuilder::server_rendering` has the component of a first visit rendered by the process that Inertia ships,
   such as `node dist/ssr/ssr.js`, at a URL of `http`. A process that is away, fails, or is later than the deadline
-  leaves a warning in the log and a page that the browser renders. The program declares what connects to it, over the
-  stream of its own sockets:
+  leaves a warning in the log and a page that the browser renders. The program declares what connects to it by the
+  macros of `rattlevel_app`:
 
 ```rust
 sockets!(Listening, Stream);
-beasync_connector!(Connecting, Stream);
+connector!(Connecting, Stream);
 
 let inertia = InertiaApp::builder(&views, AppRoot)
     .server_rendering(Connecting, "http://127.0.0.1:13714", Duration::from_millis(500))
@@ -309,8 +296,8 @@ async fn add_tea(Service(teas): Service<Teas>, session: Session, Valid(tea): Val
 - No props that a broadcast refreshes: they come with `rattlevel_broadcast`.
 - No infinite scroll of Inertia, no check of a form before it is sent, no mark for integers larger than JavaScript
   holds, and no redirect that keeps the fragment.
-- No route for the built files, no address of a single asset, and no structured data in the head: a template writes
-  that as a `<script type="application/ld+json">`.
+- No address of a single asset, and no structured data in the head: a template writes that as a
+  `<script type="application/ld+json">`.
 - No start and no watch of the process that renders on the server: what supervises the application runs it beside.
 
 ## License

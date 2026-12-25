@@ -1,0 +1,177 @@
+//! `serve_build`: which files of a build an application sends, how long a browser keeps them, and when there is no
+//! route.
+
+use std::fs;
+use std::os::unix::fs::symlink;
+use std::path::Path;
+
+use beasync::join;
+use rattlebell__rattlevel_app::Application;
+use rattlebell__rattlevel_http::{Method, Reply, Request, RequestBuilder, Router};
+use rattlebell__rattlevel_view::{serve_build, Vite};
+
+use crate::folder::Folder;
+use crate::support::{client_of, get, refuse, replies_of, with_runtime, Output};
+
+pub fn run() {
+    files_of_the_build();
+    below_the_root();
+    hostile_paths();
+    opened_once();
+    two_at_once();
+    folder_that_went();
+    without_a_route();
+    base_that_is_no_pattern();
+}
+
+const ENTRY: &str = "src/main.js";
+
+/// A build with one entry, whose script holds the text.
+fn write_build(folder: &Path, script: &str) {
+    fs::create_dir_all(folder.join(".vite")).unwrap();
+    fs::create_dir_all(folder.join("assets")).unwrap();
+    let manifest = format!("{{\"{}\": {{ \"file\": \"assets/main-B1x2.js\", \"isEntry\": true }}}}", ENTRY);
+    fs::write(folder.join(".vite/manifest.json"), manifest).unwrap();
+    fs::write(folder.join("assets/main-B1x2.js"), script).unwrap();
+    fs::write(folder.join("assets/.hidden.js"), "secret").unwrap();
+    fs::write(folder.join("robots.txt"), "all").unwrap();
+    fs::write(folder.join(".env"), "secret").unwrap();
+}
+
+fn application(vite: &Vite) -> Application {
+    Application::new(Router::new().routes(|routes| serve_build(routes, vite))).log(Output::new().logger())
+}
+
+fn replies(vite: &Vite, requests: Vec<RequestBuilder>) -> Vec<Reply> {
+    replies_of(application(vite), requests)
+}
+
+fn files_of_the_build() {
+    let folder = Folder::new("served_build");
+    write_build(&folder.path, "alert(1)");
+    let vite = Vite::of(None, &folder.path, "/build/", &[ENTRY]).unwrap();
+    let requests = ["/build/assets/main-B1x2.js", "/build/robots.txt", "/build/assets/other.js", "/robots.txt"];
+    let replies = replies(&vite, requests.map(get).into_iter().collect());
+    let script = &replies[0];
+    assert_eq!((script.status().code(), script.text().unwrap()), (200, "alert(1)"));
+    assert_eq!(script.header("content-type"), Some("text/javascript; charset=utf-8"));
+    assert_eq!(script.header("cache-control"), Some("public, max-age=31536000, immutable"));
+    // A name without a hash can stand for another content tomorrow.
+    assert_eq!((replies[1].text().unwrap(), replies[1].header("cache-control")), ("all", None));
+    // Nor does a browser remember for good that a file is missing.
+    assert_eq!((replies[2].status().code(), replies[2].header("cache-control")), (404, None));
+    assert_eq!(replies[3].status().code(), 404);
+}
+
+fn below_the_root() {
+    let folder = Folder::new("served_build_root");
+    write_build(&folder.path, "alert(1)");
+    let vite = Vite::built(&folder.path, "/", &[ENTRY]).unwrap();
+    assert_eq!(replies(&vite, vec![get("/assets/main-B1x2.js")])[0].text().unwrap(), "alert(1)");
+}
+
+fn hostile_paths() {
+    let folder = Folder::new("served_build_hostile");
+    let build = folder.path.join("dist");
+    write_build(&build, "alert(1)");
+    fs::write(folder.path.join("outside.txt"), "secret").unwrap();
+    symlink("../outside.txt", build.join("link.txt")).unwrap();
+    let vite = Vite::built(&build, "/build", &[ENTRY]).unwrap();
+    let paths = [
+        "/build/.vite/manifest.json",
+        "/build/%2Evite/manifest.json",
+        "/build/assets/../.vite/manifest.json",
+        "/build/.env",
+        "/build/assets/.hidden.js",
+        "/build/../outside.txt",
+        "/build/%2e%2e/outside.txt",
+        "/build/..%2Foutside.txt",
+        "/build/link.txt",
+        "/build/assets",
+        "/build/assets/",
+        "/build",
+    ];
+    for (path, reply) in paths.iter().zip(replies(&vite, paths.map(get).into_iter().collect())) {
+        assert!(matches!(reply.status().code(), 400 | 404), "{}: {}", path, reply.status().code());
+        assert_eq!(reply.header("cache-control"), None, "{}", path);
+    }
+    let posted = replies(&vite, vec![Request::builder(Method::Post, "/build/robots.txt")]);
+    assert_eq!(posted[0].status().code(), 405);
+}
+
+/// The folder is a link, which leads to another build after the first request.
+fn opened_once() {
+    let folder = Folder::new("served_build_once");
+    let link = folder.path.join("dist");
+    write_build(&folder.path.join("first"), "first");
+    write_build(&folder.path.join("second"), "second");
+    symlink("first", &link).unwrap();
+    let vite = Vite::built(&link, "/build", &[ENTRY]).unwrap();
+    let texts = with_runtime(|handle| async move {
+        let started = application(&vite).start(&handle).await.unwrap();
+        let client = client_of(&started);
+        let before = client.get("/build/assets/main-B1x2.js").await.unwrap();
+        fs::remove_file(&link).unwrap();
+        symlink("second", &link).unwrap();
+        let after = client.get("/build/assets/main-B1x2.js").await.unwrap();
+        started.stop().await.unwrap();
+        [before, after].map(|reply| reply.text().unwrap().to_string())
+    });
+    assert_eq!(texts, ["first", "first"]);
+}
+
+fn two_at_once() {
+    let folder = Folder::new("served_build_two");
+    write_build(&folder.path, "alert(1)");
+    let vite = Vite::built(&folder.path, "/build", &[ENTRY]).unwrap();
+    let (script, robots) = with_runtime(|handle| async move {
+        let started = application(&vite).start(&handle).await.unwrap();
+        let client = client_of(&started);
+        let replies = join(client.get("/build/assets/main-B1x2.js"), client.get("/build/robots.txt")).await;
+        started.stop().await.unwrap();
+        replies
+    });
+    assert_eq!(script.unwrap().text().unwrap(), "alert(1)");
+    assert_eq!(robots.unwrap().text().unwrap(), "all");
+}
+
+/// A request that could not open the folder leaves it to the next one.
+fn folder_that_went() {
+    let folder = Folder::new("served_build_gone");
+    let build = folder.path.join("dist");
+    let away = folder.path.join("away");
+    write_build(&build, "alert(1)");
+    let vite = Vite::built(&build, "/build", &[ENTRY]).unwrap();
+    let statuses = with_runtime(|handle| async move {
+        let started = application(&vite).start(&handle).await.unwrap();
+        let client = client_of(&started);
+        fs::rename(&build, &away).unwrap();
+        let without = client.get("/build/robots.txt").await.unwrap();
+        fs::rename(&away, &build).unwrap();
+        let with = client.get("/build/robots.txt").await.unwrap();
+        started.stop().await.unwrap();
+        [without, with].map(|reply| reply.status().code())
+    });
+    assert_eq!(statuses, [500, 200]);
+}
+
+fn without_a_route() {
+    let folder = Folder::new("served_build_elsewhere");
+    write_build(&folder.path, "alert(1)");
+    let elsewhere = Vite::built(&folder.path, "https://cdn.example/build", &[ENTRY]).unwrap();
+    let running = Vite::of(Some("http://localhost:5173/build"), &folder.path, "/build", &[ENTRY]).unwrap();
+    for vite in [elsewhere, running] {
+        let requests = vec![get("/build/robots.txt"), get("/robots.txt")];
+        assert!(replies(&vite, requests).iter().all(|reply| reply.status().code() == 404));
+    }
+}
+
+fn base_that_is_no_pattern() {
+    let folder = Folder::new("served_build_pattern");
+    write_build(&folder.path, "alert(1)");
+    for base in ["/my%20build", "/a//b", "/{path}"] {
+        let vite = Vite::built(&folder.path, base, &[ENTRY]).unwrap();
+        let text = refuse(application(&vite)).to_string();
+        assert!(text.contains(base), "{}", text);
+    }
+}
