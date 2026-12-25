@@ -4,8 +4,8 @@ import { setTimeout as sleep } from 'node:timers/promises';
 
 import { withTestScript } from './release/test-repository.mjs';
 
-// A docker whose containers are named by their image, and in which the one command that a check runs, the ping of
-// Redis, is answered.
+// A docker whose containers are named by their image, and in which the commands that a check runs are answered: the
+// question whether the server is there, and the statement that makes a database.
 const docker = `#!/usr/bin/env bash
 set -eu
 command=$1
@@ -24,8 +24,15 @@ case $command in
     ;;
   exec)
     [ -z "\${IS_SERVER_SILENT:-}" ] || exit 1
-    echo "ping $2 $3" >>"$COMMAND_LOG"
-    echo PONG
+    shift
+    [ "$1" != --env ] || shift 2
+    case "\${*: -1}" in
+      "create database"*) echo "statement $1 $2 \${*: -1}" >>"$COMMAND_LOG" ;;
+      *)
+        echo "ping $1 $2" >>"$COMMAND_LOG"
+        echo PONG
+        ;;
+    esac
     ;;
 esac
 `;
@@ -48,6 +55,8 @@ jobs:
 
   redis:
     services:
+      postgres:
+        image: postgis/postgis:18-3.6
       redis_oldest:
         image: redis:6.2
       valkey_newest:

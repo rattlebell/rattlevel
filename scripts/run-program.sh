@@ -7,6 +7,9 @@
 # network on every machine, and so reaches the server on the loopback interface and at the address of the container. A
 # caller that runs the program several times at once has the first run build it, and sets IS_BUILT for the others, since
 # two builds in one folder would run into each other.
+#
+# The test of an example finds its servers by TEST_DATABASE_URL and TEST_REDIS_URL, which the program in a container has
+# too where they are set. Of every other variable that one has none.
 set -eu
 . "$(dirname "$0")/shared.sh"
 bell="$root/node_modules/.bin/bell"
@@ -40,7 +43,7 @@ if [ -z "${SERVER_CONTAINER:-}" ] && [ "$(uname -s)" = Linux ] && [ "$(uname -m)
 else
   network=${SERVER_CONTAINER:+container:$SERVER_CONTAINER}
   docker run --rm --platform linux/amd64 --network "${network:-none}" \
-    --volume "$program:/program:ro" --workdir /program \
+    --volume "$program:/program:ro" --workdir /program --env TEST_DATABASE_URL --env TEST_REDIS_URL \
     ${WRITABLE_FOLDER:+--user "$(id -u):$(id -g)" --volume "$WRITABLE_FOLDER:$WRITABLE_FOLDER"} \
     "$runner_image" "/program/.rattlebell/build/$name" "$@"
 fi
