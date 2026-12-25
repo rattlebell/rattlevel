@@ -1,9 +1,24 @@
-// What the scripts share that judge the files of the checkout they stand in: its root, how they read its files, and how
-// they tell the faults.
+// What the scripts share that judge the files of the checkout they stand in: its root, how they read its files and the
+// paths of a module, and how they tell the faults.
 import { globSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 
 export const root = join(import.meta.dirname, '..');
+
+// A path below `crate`. A `$crate::` path of a macro is left out: it is read where the macro is expanded, which no scan
+// here follows.
+const cratePathPattern = /(?<!\$)\bcrate::((?:\w+::)+(?:\w+|\*)?|\w+|\*)/gu;
+
+// The forms of a use line with braces that name several modules: a group at its top, or a group that holds a path.
+// findCratePaths misses what such a group names.
+export const bracedSeveralPattern = /\buse crate::(?:\{|[\w:]*\{[^}]*::)/u;
+
+// The two starts of a path that name no module file, and that findCratePaths misses: that of the parent, and the crate
+// under another name.
+export const unreadStartPattern = /\bsuper::|(?<=\buse )crate(?= as\b)/u;
+
+// The paths below `crate` that the text of a module names, without that start: `r::{a, B}` gives `r::`.
+export const findCratePaths = (text) => [...text.matchAll(cratePathPattern)].map((match) => match[1]);
 
 // Each file below the root that one of the patterns names, in the order of the paths.
 export const readFiles = (patterns) =>
