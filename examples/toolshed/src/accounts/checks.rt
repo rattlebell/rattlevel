@@ -1,22 +1,150 @@
 //! The checks of the accounts.
 
-use rattlebell__rattlevel::app::Handle;
-use rattlebell__rattlevel::prelude::*;
+use std::net::SocketAddr;
 
-use crate::bench::{fake_driver, Bench};
+use rattlebell__rattlevel::app::Handle;
+use rattlebell__rattlevel::http::Method;
+use rattlebell__rattlevel::prelude::*;
+use rattlebell__rattlevel::testing::{Browser, Reply};
+
+use crate::accounts::reset::PasswordResetMail;
+use crate::bench::{address_of, fake_driver, Bench, PASSWORD};
+
+const NEW_PASSWORD: &str = "another shed, further down";
 
 /// What holds without a server.
 pub async fn check_without_server(handle: &Handle) -> Result<()> {
-    let bench = Bench::over_driver(handle, &fake_driver()).await?;
+    let driver = fake_driver();
+    let bench = Bench::over_driver(handle, &driver).await?;
     let guest = bench.guest();
-    for page in ["/", "/sign-up", "/sign-in"] {
+    for page in ["/", "/sign-up", "/sign-in", "/forgot-password"] {
         assert_eq!(guest.get(page).await?.status(), Status::OK, "{}", page);
     }
+    let refused = guest.post_form("/forgot-password", &[("email", "ada")]).await?;
+    assert_eq!(refused.status(), Status::UNPROCESSABLE_CONTENT, "a text that is no address");
+    check_dead_link(&guest, "/new-password/none").await?;
+    assert!(driver.texts().is_empty(), "nobody asks the database for any of this");
     bench.stop().await
 }
 
 /// What a visitor does, on the server of the bench.
 pub async fn check(bench: &Bench) -> Result<()> {
     bench.join("Ada").await?;
+    check_same_answer(bench).await?;
+    check_reset(bench).await?;
+    check_two_links(bench).await?;
+    check_limits(bench).await
+}
+
+/// The page as a browser shows it, with what the last request left for it.
+async fn read_page(browser: &Browser, path: &str) -> Result<Reply> {
+    browser.send(Request::builder(Method::Get, path).header("accept", "text/html")).await
+}
+
+/// Asks for a link from an address of the network that nobody else has, since each client may ask so often alone.
+async fn ask_from(browser: &Browser, client: u8, email: &str) -> Result<Reply> {
+    let form = Request::builder(Method::Post, "/forgot-password").form(&[("email", email)]);
+    browser.send(form.peer(SocketAddr::from(([203, 0, 113, client], 40_000)))).await
+}
+
+/// A link that is good for nothing leads to the form for another one, which says so.
+async fn check_dead_link(browser: &Browser, link: &str) -> Result<()> {
+    let form = [("password", NEW_PASSWORD), ("password_again", NEW_PASSWORD)];
+    for is_sent in [false, true] {
+        let reply = if is_sent { browser.post_form(link, &form).await? } else { read_page(browser, link).await? };
+        assert_eq!((reply.status(), reply.location()?), (Status::SEE_OTHER, "/forgot-password"));
+        let page = read_page(browser, "/forgot-password").await?;
+        assert!(page.text()?.contains("This link is not good any more."), "the page does not say why");
+    }
+    Ok(())
+}
+
+async fn check_same_answer(bench: &Bench) -> Result<()> {
+    bench.join("Reset Same").await?;
+    let mut answers = Vec::new();
+    for (client, name) in [(1, "Reset Same"), (2, "Reset Nobody")] {
+        let guest = bench.guest();
+        let reply = ask_from(&guest, client, &address_of(name)).await?;
+        let page = read_page(&guest, "/forgot-password").await?;
+        let said = page.text()?.lines().find(|line| line.contains("role=\"status\"")).unwrap_or("").to_string();
+        assert!(said.contains("If this address has an account"), "the page says nothing: {:?}", said);
+        answers.push((reply.status(), reply.location()?.to_string(), said));
+    }
+    assert_eq!(answers[0], answers[1], "the answer tells who has an account");
+    assert_eq!(answers[0].0, Status::SEE_OTHER);
+
+    let worked = bench.work().await?;
+    assert!(worked.starts_with("2 done, 0 to come again, 0 failed"), "a job for each of the two: {}", worked);
+    let mails = bench.mails().of::<PasswordResetMail>();
+    assert_eq!(mails.clone().to(&address_of("Reset Same")).with_text("Hello Reset Same").count(), 1);
+    assert!(mails.to(&address_of("Reset Nobody")).is_empty(), "a mail to somebody without an account");
+    Ok(())
+}
+
+async fn check_reset(bench: &Bench) -> Result<()> {
+    let ida = bench.join("Reset Ida").await?;
+    let address = address_of("Reset Ida");
+    // However the letters of the address are written.
+    ask_from(&bench.guest(), 3, &address.to_uppercase()).await?;
+    bench.work().await?;
+    let link = bench.link_to("Reset Ida")?;
+    assert!(link.starts_with("/new-password/"), "the mail leads to another page");
+
+    let guest = bench.guest();
+    assert_eq!(read_page(&guest, &link).await?.status(), Status::OK, "a guest cannot open the link");
+    assert_eq!(read_page(&ida, &link).await?.status(), Status::OK, "a signed-in person cannot open the link");
+    for wrong in [["short", "short"], [NEW_PASSWORD, "something else entirely"]] {
+        let refused = guest.post_form(&link, &[("password", wrong[0]), ("password_again", wrong[1])]).await?;
+        assert_eq!(refused.status(), Status::UNPROCESSABLE_CONTENT);
+    }
+    let form = [("password", NEW_PASSWORD), ("password_again", NEW_PASSWORD)];
+    let set = guest.post_form(&link, &form).await?;
+    assert_eq!((set.status(), set.location()?), (Status::SEE_OTHER, "/sheds"), "{:?}", set.error());
+
+    assert!(is_signed_in(&guest).await?, "the new password does not sign in");
+    assert!(!is_signed_in(&ida).await?, "the browser with the old password is still signed in");
+    check_dead_link(&bench.guest(), &link).await?;
+    for (password, is_right) in [(PASSWORD, false), (NEW_PASSWORD, true)] {
+        let browser = bench.guest();
+        browser.post_form("/sign-in", &[("email", address.as_str()), ("password", password)]).await?;
+        assert_eq!(is_signed_in(&browser).await?, is_right, "the wrong password of the two signs in");
+    }
+    Ok(())
+}
+
+/// The page for guests leads whoever is signed in to their sheds.
+async fn is_signed_in(browser: &Browser) -> Result<bool> {
+    Ok(read_page(browser, "/sign-in").await?.status() == Status::SEE_OTHER)
+}
+
+/// Of two links that are on their way the first one that is used ends the other, here from a browser that is signed in.
+async fn check_two_links(bench: &Bench) -> Result<()> {
+    let eve = bench.join("Reset Eve").await?;
+    let mut links = Vec::new();
+    for _ in 0..2 {
+        ask_from(&eve, 4, &address_of("Reset Eve")).await?;
+        bench.work().await?;
+        links.push(bench.link_to("Reset Eve")?);
+    }
+    assert_ne!(links[0], links[1]);
+    eve.post_form(&links[0], &[("password", NEW_PASSWORD), ("password_again", NEW_PASSWORD)]).await?;
+    assert!(is_signed_in(&eve).await?);
+    check_dead_link(&bench.guest(), &links[1]).await
+}
+
+async fn check_limits(bench: &Bench) -> Result<()> {
+    let guest = bench.guest();
+    for asked in 1..=4u8 {
+        // Whoever asks from another place each time still spends the tries of the address.
+        let status = ask_from(&guest, 10 + asked, "reset.often@example.com").await?.status();
+        let expected = if asked <= 3 { Status::SEE_OTHER } else { Status::TOO_MANY_REQUESTS };
+        assert_eq!(status, expected, "try {} for one address", asked);
+    }
+    for asked in 1..=11u8 {
+        let status = ask_from(&guest, 20, &format!("reset.{}@example.com", asked)).await?.status();
+        let expected = if asked <= 10 { Status::SEE_OTHER } else { Status::TOO_MANY_REQUESTS };
+        assert_eq!(status, expected, "try {} of one client", asked);
+    }
+    bench.work().await?;
     Ok(())
 }
