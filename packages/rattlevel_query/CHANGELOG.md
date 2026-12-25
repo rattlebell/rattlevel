@@ -14,4 +14,4 @@ What changed for a user of `rattlebell__rattlevel_query` in each release, the ne
 - read the bytes of a text, and lock rows for a change that leaves their keys alone (#62)
 - make uuids and ulids from random bytes, and search for any text by its words (#64)
 - read and write a date, a time, and a decimal as JSON (#77)
-- take the day of a time, by `Date::of` (#?)
+- take the day of a time, by `Date::of` (#87)
