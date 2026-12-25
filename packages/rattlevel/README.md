@@ -510,7 +510,7 @@ The framework brings no table of users, so you write one, and say by which colum
 
 ```rust
 use rattlebell__rattlevel::app::{Secret, Services};
-use rattlebell__rattlevel::auth::{users, AppKeys, Auth, Credentials, Passwords, Records, SignedIn};
+use rattlebell__rattlevel::auth::{sign_in_name, users, AppKeys, Auth, Credentials, Passwords, Records, SignedIn};
 use rattlebell__rattlevel::cache::RateLimiter;
 use rattlebell__rattlevel::database::migrations::{Migration, Steps};
 use rattlebell__rattlevel::database::rules::{refuse_taken, unique};
@@ -556,8 +556,9 @@ users! { pub struct Members of Member by email; }
 
 - **`users!`** writes the service `Members`, which finds a member by the key or, for the sign in, by the `email`. The
   struct needs the fields `password_hash` and `stamp` under these names, or the program does not compile.
-- The name that somebody types at the sign in is looked up in small letters. So the column behind `by` holds small
-  letters too, which the rule `lowercase` of the form below sees to.
+- The name that somebody types at the sign in is looked up by its `sign_in_name`: in small letters, and without the
+  blanks around it. So the column behind `by` holds that form too, which `join_club` below writes. A name that is
+  stored as it was typed may never be found again.
 - The table holds a **hash** of the password, from which nobody gets the password back.
 - The **stamp** is a random text beside it. Each session remembers the stamp it began with, so a new one signs the
   member out everywhere. A new password brings a new stamp.
@@ -622,7 +623,7 @@ Make it once: another key signs everybody out, unless the old one goes into `APP
 ```rust
 input! {
     struct Joining by Anyone {
-        email: String = [required, email, lowercase, max_length(254)] then [unique(Member::email())],
+        email: String = [required, email, max_length(254)] then [unique(Member::email())],
         password: Secret<String> = [required, min_length(12)],
     }
 }
@@ -657,7 +658,7 @@ async fn join_club(
 ) -> Result<Redirect> {
     let credentials = Credentials::begin(Some(passwords.hash(form.password.expose()).await?))?;
     let row = [
-        Member::email().set(form.email),
+        Member::email().set(sign_in_name(&form.email)),
         Member::password_hash().set(credentials.stored_hash()),
         Member::stamp().set(credentials.stamp().as_str()),
     ];
@@ -692,9 +693,10 @@ pub fn define_routes(routes: &mut Routes) {
 ```
 
 - The rules behind `then` run once the others hold. `unique` asks the table whether somebody has the address already.
-- `refuse_taken` stands beside `unique` because two who join with one address at once both pass the rule: the index of
-  the table, whose name is `members_email_unique`, then refuses the second one, who gets the answer of the rule and no
-  500.
+- `refuse_taken` stands beside `unique` because the rule may miss an address that is taken: two who join with it at
+  once both pass, and so may somebody who types it with capitals, since the rule compares the text as it was typed. The
+  index of the table, whose name is `members_email_unique`, then refuses the second one, who gets the answer of the
+  rule and no 500.
 - `Secret` keeps the password out of the log, and `expose` hands it over.
 - `intended_or` leads back to the page that asked for the sign in, and else to its argument.
 - `SignedIn<Member>` as an argument is the member. A guest gets a 401 there.
