@@ -43,16 +43,11 @@ async fn open_databases(config: MySqlConfig, handle: Handle, log: Log) -> Result
     Ok(Databases::open(&handle, &log, DatabaseSettings::new(config.connection(&handle, Connecting)))?)
 }
 
-async fn close_databases(databases: Databases) -> Result<()> {
-    databases.close().await;
-    Ok(())
-}
-
 fn build_application(config: &AppConfig) -> Application {
     let services = Services::new().value(config.database.clone()).single(open_databases);
     Application::new(Router::new().routes(define_routes))
         .services(services.scoped(Database::for_request))
-        .on_stop(close_databases)
+        .on_stop(Databases::close)
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
