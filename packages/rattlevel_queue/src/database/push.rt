@@ -2,64 +2,139 @@
 
 //! The push of new jobs.
 
+use std::collections::BTreeSet;
+
 use rattlebell__datetime::DateTime;
 use rattlebell__rattlevel_app::StoreFuture;
 use rattlebell__rattlevel_database::Database;
-use rattlebell__rattlevel_http::Result;
-use rattlebell__rattlevel_query::{BuildError, Dialect, Statement};
+use rattlebell__rattlevel_http::{Error, Result};
 
+use crate::database::batches::LockedBatches;
+use crate::database::insert::{insert_all, insert_jobs};
 use crate::database::keys::{take_key, KeyHolder};
 use crate::database::site::Site;
-use crate::database::statements::{insert_plain, insert_unique, withdraw};
-use crate::store::{NewJob, Pushed};
+use crate::database::statements::batches::insert_batch;
+use crate::database::statements::{find_ids, insert_unique, withdraw};
+use crate::database::IDS_AT_ONCE;
+use crate::follow::to_count;
+use crate::id::{BatchId, JobId};
+use crate::store::{Kept, NewJob, Push, Pushed};
+use crate::tally::{check_open, Change, Tally};
 use crate::unique::UniqueKey;
-
-/// How many bytes of payloads go in one statement at most, unless a single job has more. MariaDB takes 16 MiB in one,
-/// unless it is set otherwise.
-const MAX_BYTES: usize = 8_388_608;
 
 /// Writes the jobs, all or none.
 #[unconfined]
-pub(crate) async fn push(site: &Site, jobs: &[NewJob], now: DateTime) -> Result<Vec<Pushed>> {
-    if jobs.iter().any(|job| job.unique.is_some()) {
-        return site.whole(|database| push_all(database, jobs, now)).await;
+pub(crate) async fn push(site: &Site, push: &Push, now: DateTime) -> Result<Vec<Pushed>> {
+    if push.opens.is_some() || push.jobs.iter().any(|job| job.unique.is_some() || job.batch.is_some()) {
+        return site.whole(|database| push_whole(database, push, now)).await;
     }
-    site.database.run_all(&insert_all(jobs, site.database.dialect())?).await?;
-    Ok(vec![Pushed::Written; jobs.len()])
+    let jobs: Vec<&NewJob> = push.jobs.iter().collect();
+    site.database.run_all(&insert_all(&jobs, site.database.dialect())?).await?;
+    Ok(vec![Pushed::Written; push.jobs.len()])
 }
 
 #[unconfined]
-fn push_all<'a>(database: Database, jobs: &'a [NewJob], now: DateTime) -> StoreFuture<'a, Vec<Pushed>> {
+fn push_whole<'a>(database: Database, push: &'a Push, now: DateTime) -> StoreFuture<'a, Vec<Pushed>> {
     Box::pin(async move {
-        for statement in insert_all(jobs, database.dialect())? {
-            database.run(&statement).await?;
-        }
-        let mut pushed = vec![Pushed::Written; jobs.len()];
-        for (index, unique) in unique_among(jobs) {
-            if let (Some(job), Some(told)) = (jobs.get(index), pushed.get_mut(index)) {
-                *told = push_unique(&database, job, unique, now).await?;
+        let mut pushed = vec![Pushed::Written; push.jobs.len()];
+        if let Some(new) = &push.opens {
+            // Where it is there, all of this push was done.
+            if database.run(&insert_batch(new)?).await? == 0 {
+                return Ok(pushed);
             }
         }
+        let mut joined = join_batches(&database, push).await?;
+        let there = find_there(&database, &push.jobs).await?;
+        insert_without_key(&database, &push.jobs, &there, &mut joined).await?;
+        for (index, unique) in unique_among(&push.jobs) {
+            let (Some(job), Some(told)) = (push.jobs.get(index), pushed.get_mut(index)) else {
+                continue;
+            };
+            let kept = if there.contains(&job.id) {
+                Kept::There
+            } else {
+                push_unique(&database, job, unique, now).await?
+            };
+            *told = kept.told();
+            if let Some(id) = job.batch.filter(|_| kept == Kept::New) {
+                joined.add(id, job.followers.weight());
+            }
+        }
+        // Also one that got no job, since a batch that is opened without any ends by this.
+        joined.change(&database, Change::Added, now).await?;
         Ok(pushed)
     })
+}
+
+/// The batches of the push, the one that it opens among them, each locked and open.
+#[unconfined]
+async fn join_batches(database: &Database, push: &Push) -> Result<LockedBatches> {
+    let opened = push.opens.as_ref().map(|new| new.id);
+    let of_jobs = push.jobs.iter().filter_map(|job| job.batch);
+    let named: BTreeSet<BatchId> = of_jobs.filter(|id| Some(*id) != opened).collect();
+    let mut joined = LockedBatches::lock(database, named.clone()).await?;
+    for id in named {
+        check_open(id, joined.tally_of(id))?;
+    }
+    if let Some(new) = &push.opens {
+        joined.open(new.id, Tally::new(new.allows_failures));
+    }
+    Ok(joined)
+}
+
+/// The ids of those jobs of a batch that are there already, which count in none. Whoever pushes the same ones waits for
+/// the batch, so they are there for one of both.
+#[unconfined]
+async fn find_there(database: &Database, jobs: &[NewJob]) -> Result<BTreeSet<JobId>> {
+    let of_batches: Vec<JobId> = jobs.iter().filter(|job| job.batch.is_some()).map(|job| job.id).collect();
+    let mut there = BTreeSet::new();
+    for ids in of_batches.chunks(IDS_AT_ONCE) {
+        let found = database.all(&find_ids(ids).build(database.dialect())?).await?;
+        there.extend(found.into_iter().map(|(id,)| JobId::from_uuid(id)));
+    }
+    Ok(there)
+}
+
+/// Writes the jobs without a key, and adds each one of a batch to that.
+#[unconfined]
+async fn insert_without_key(
+    database: &Database,
+    jobs: &[NewJob],
+    there: &BTreeSet<JobId>,
+    joined: &mut LockedBatches,
+) -> Result<()> {
+    let without_key = jobs.iter().filter(|job| job.unique.is_none() && !there.contains(&job.id));
+    let (of_batches, others): (Vec<&NewJob>, Vec<&NewJob>) = without_key.partition(|job| job.batch.is_some());
+    insert_jobs(database, &others).await?;
+    if insert_jobs(database, &of_batches).await? != to_count(of_batches.len()) {
+        // One came in between, or a transaction that began before it does not see it. Nobody knows which one it is, and
+        // the batch would count it twice.
+        return Err(Error::internal("a job for a batch was dispatched by somebody else at the same moment"));
+    }
+    for job in of_batches {
+        if let Some(id) = job.batch {
+            joined.add(id, job.followers.weight());
+        }
+    }
+    Ok(())
 }
 
 /// Writes the job, and takes it back out where it does not get its key. That way round a push that comes again finds
 /// the job first, and leaves the key to whoever has it by now.
 #[unconfined]
-async fn push_unique(database: &Database, job: &NewJob, unique: UniqueKey, now: DateTime) -> Result<Pushed> {
+async fn push_unique(database: &Database, job: &NewJob, unique: UniqueKey, now: DateTime) -> Result<Kept> {
     let key = unique.key.to_string();
-    if database.run(&insert_unique(job, &key, unique.life)).await? == 0 {
-        return Ok(Pushed::Written);
+    if database.run(&insert_unique(job, &key, unique.life)?).await? == 0 {
+        return Ok(Kept::There);
     }
-    let pushed = match take_key(database, &key, job.id, unique.life, now).await? {
-        KeyHolder::Taken => return Ok(Pushed::Written),
+    let kept = match take_key(database, &key, job.id, unique.life, now).await? {
+        KeyHolder::Taken => return Ok(Kept::New),
         // The job was there and is done, and must not come to life again.
-        KeyHolder::Own => Pushed::Written,
-        KeyHolder::Other => Pushed::KeyHeld,
+        KeyHolder::Own => Kept::There,
+        KeyHolder::Other => Kept::KeyHeld,
     };
     database.run(&withdraw(job.id)).await?;
-    Ok(pushed)
+    Ok(kept)
 }
 
 /// The places of the jobs with a key, by the order of the keys, so that two pushes of several keys never wait for each
@@ -70,32 +145,4 @@ fn unique_among(jobs: &[NewJob]) -> Vec<(usize, UniqueKey)> {
         places.filter_map(|(index, job)| job.unique.map(|unique| (index, unique))).collect();
     unique.sort_by_key(|(index, unique)| (unique.key, *index));
     unique
-}
-
-/// What writes the jobs without a key, in as few statements as the database takes.
-fn insert_all(jobs: &[NewJob], dialect: Dialect) -> Result<Vec<Statement>, BuildError> {
-    let mut statements = Vec::new();
-    for portion in portions(jobs.iter().filter(|job| job.unique.is_none())) {
-        statements.extend(insert_plain(portion).build_split(dialect)?);
-    }
-    Ok(statements)
-}
-
-/// The jobs in their order, with no more bytes of payloads in a portion than a statement is to have.
-fn portions<'a>(jobs: impl Iterator<Item = &'a NewJob>) -> Vec<Vec<&'a NewJob>> {
-    let mut portions = Vec::new();
-    let mut portion = Vec::new();
-    let mut size = 0usize;
-    for job in jobs {
-        size = size.saturating_add(job.payload.len());
-        if size > MAX_BYTES && !portion.is_empty() {
-            portions.push(std::mem::take(&mut portion));
-            size = job.payload.len();
-        }
-        portion.push(job);
-    }
-    if !portion.is_empty() {
-        portions.push(portion);
-    }
-    portions
 }

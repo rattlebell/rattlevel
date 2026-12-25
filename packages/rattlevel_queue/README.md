@@ -1,9 +1,9 @@
 # @rattlebell/rattlevel_queue
 
-Work in the background for the web framework rattlevel: jobs that outlive the request that asked for them, the worker
-that runs them, and a schedule of what is to happen at set times. A job is a value that a store keeps until a worker
-hands it to a function of the application. The store is a trait: one over the database comes with the package, and so do
-one in memory for tests and one that runs each job at once.
+Work in the background for the web framework rattlevel: jobs that outlive the request that asked for them, alone, one
+after the other, or counted together, the worker that runs them, and a schedule of what is to happen at set times. A job
+is a value that a store keeps until a worker hands it to a function of the application. The store is a trait: one over
+the database comes with the package, and so do one in memory for tests and one that runs each job at once.
 
 Built without proofs so far: its functions are partial, so a `#[total]` caller cannot call them yet. Under 0.x a minor
 version may break the API.
@@ -172,6 +172,44 @@ database.transaction(|database| async move {
 **An event becomes a job** by `Listeners::new().on(queued(|event: &OrderPaid| SendInvoice { order: event.order }))`. The
 listener dispatches at once, also within a transaction it does not know of, so fire such an event by `after_commit`.
 
+## Chains and batches
+
+```rust
+// One after the other:
+let photo = Dispatch::of(FetchPhoto { id }).then(ResizePhoto { id }).then(TellOwner { id });
+queue.dispatch(photo.when_failed(TellSupport { id })).await?;
+
+// Side by side:
+let pages = (1..=20).map(|page| ImportPage { page });
+let batch = pages.fold(Batch::new("import guests"), Batch::add);
+let id = queue.dispatch_batch(batch.then(TellImported {}).when_failed(TellSupport {}).at_end(CleanUp {})).await?;
+let state = queue.batch(id).await?; // Some(BatchState { total: 20, open: 13, failed: 0, .. })
+```
+
+- **A chain** starts each job once the one before it is done. Where one fails for good, `when_failed` starts, and the
+  ones behind it do not. They still do once somebody runs the failed one again and it gets done.
+- **A batch** runs its jobs in no order, and counts them. `then` starts once all of them are done, `when_failed` with
+  the first one that fails, and `at_end` once none is open any more, whatever became of them. Each starts once, and
+  belongs to no batch.
+- **The first failure cancels a batch**, unless it has `allow_failures()`. With that, `then` waits until each failed job
+  was run again and is done.
+- **`queue.cancel_batch(id)`** lets no job of the batch begin any more. One that runs goes on, so a long one looks at
+  `queue.batch(id)` now and then. Those that wait leave the store, and the `total`, once a worker meets them. So the
+  batch ends, and `at_end` starts, only where a worker takes the jobs of their queues.
+- **A job adds others to its batch** by `Attempt::batch()` and `queue.add_to_batch(id, jobs)`. The batch has not ended as
+  long as that job runs, but it may be cancelled, which is an `Err`. Where the job runs twice, it adds them twice,
+  unless each has a `unique_for` key.
+- **What follows starts in the same step as the end before it**, so none is lost and none starts twice. It gets nothing
+  of what came before: a job that has a result writes it where the next one finds it.
+- What follows a job, or a batch, has to fit into `max_payload` together. It cannot be unique, and nothing can follow
+  it.
+- **With an id of `queue.draw_batch_id()?`**, by `Batch::id`, a batch whose dispatch gave an `Err` can be dispatched
+  again, as a job can.
+- In a transaction, by `queue.with(&database)`, a cancel or a dispatch into a batch that is there holds up the ends of
+  its jobs until the commit. So keep such a transaction short.
+- **An ended batch stays** until `queue.prune_batches(before)` or `queue:prune-batches` deletes it, which belongs into
+  the schedule.
+
 ## Queues and connections
 
 - **A queue is a name**, declared by `queue_names!`, so that a misspelled one does not compile. The `DefaultQueue` is
@@ -233,6 +271,45 @@ likely its worker died within it each time, or no worker had a place for it befo
 - **A store that fails** does not end the worker, which asks again after a pause that doubles from a second up to half a
   minute.
 
+## Middleware of a job
+
+`through` puts something around the handler of a job, the first one outermost:
+
+```rust
+fn jobs() -> Jobs {
+    let of_partner = |job: &CallPartner| job.partner.to_string();
+    Jobs::new().on(send_invoice).add(
+        handler(call_partner)
+            .through(NoOverlap::by(of_partner))
+            .through(RateLimited::by(move |job: &CallPartner| Limit::new("partner", 60, MINUTE).by(&of_partner(job)))),
+    )
+}
+```
+
+Such a closure names the type of its job, since the compiler does not take it from the handler.
+
+| Middleware | What it does | Service it takes |
+| --- | --- | --- |
+| `NoOverlap::by(key)` | runs one job at a time of those with one key, `shared()` also across types of jobs | `Locks` |
+| `RateLimited::by(limit)` | lets no more jobs through than the limit | `RateLimiter` |
+| `PauseAfterErrors::by(limit)` | holds jobs back once so many of them ended with an error | `RateLimiter` |
+
+A job that one of them holds back was not tried: it comes again after a pause, and the attempt does not count. So one
+that was never tried is held back for as long as it takes, while one that was tried before fails behind the window of
+its `JobOptions`.
+
+- **Put `NoOverlap` before `RateLimited`.** Each job that comes to a limit takes one of it, also one that something
+  behind it holds back.
+- **The deadline of a job covers its middleware too.** A job that is dropped there tells nobody: `PauseAfterErrors` does
+  not count it, so give the call of a service a shorter limit of its own, and the lock of `NoOverlap` stays for up to a
+  minute.
+- A cache store may lose any entry, and more jobs pass then. What must never happen twice needs a guard of its own.
+- An `AtOnceQueue` makes one attempt, so a job that is held back there is an error of its dispatch.
+
+One of your own is a `JobMiddleware<J>`, for one type of job or by `impl<J: Job>` for each. It reads the job, takes
+services as a handler does, and decides whether `next.run()` is called: without that no handler runs. `commands(&jobs)`
+has the start tell a service that it lacks.
+
 ## Failed jobs
 
 A failed job stays in the store with its error until somebody runs it again or forgets it. `queue.failed(before, limit)`
@@ -247,6 +324,7 @@ console are thin over these:
 | `queue:failed --limit 50` | shows the failed jobs with their errors |
 | `queue:retry ID…` or `--all` | runs them again |
 | `queue:forget ID…`, `--all`, or `--before 2026-12-23` | deletes them |
+| `queue:prune-batches --before 2026-12-23` | deletes the batches that ended before |
 
 Each takes `--connection`. No failed job goes by itself, so forget the old ones now and then: their payloads stand in
 the store as long as they do.
@@ -298,7 +376,10 @@ application
   package `tzdata`.
 - **`when(condition)`** asks an async function with services each time. Of several each has to hold.
 - **`without_overlap()`** leaves a time out while the run before still goes on. The scheduler does not see the end of a
-  job, so on a dispatch it is a fault of the start, and the handler of that job runs its work under `Locks::run`.
+  job, so on a dispatch it is a fault of the start. `NoOverlap` around the handler of that job keeps two of them from
+  running at once, but leaves none out: each waits for its turn, and where they take longer than the times are apart,
+  ever more of them wait. A job that is to be left out runs its work under `Locks::run` in its handler, and is done
+  where another one has the lock.
 - **With several servers** each of them runs a call, unless it is `on_one_server()`. A dispatch gives one job for each
   time by itself. `without_overlap` and `on_one_server` rest on the service `Locks` of `rattlevel_app`, whose store the
   servers have to share.
@@ -326,8 +407,8 @@ clock.move_by(Duration::from_secs(3600));
 assert_eq!(worker.run_until_empty().await?.done(), 1);
 ```
 
-- `MemoryQueue` keeps every rule of a store, and tells what was dispatched, by its type. After `refuse(error)` each
-  dispatch gives that error.
+- `MemoryQueue` keeps every rule of a store, and tells what was dispatched, by its type, also what followed another job
+  once it started. After `refuse(error)` each dispatch gives that error.
 - `Worker::run_until_empty` runs what is due, and what becomes due by that, and gives a `Worked` with the counts. Jobs
   that wait for a time are due once the `TestClock` was moved, on which the pauses between attempts go too. Deadlines and
   leases go by the clock of the machine.
@@ -381,22 +462,29 @@ Jobs::new().on(send_invoice).join(rattlevel_mail::jobs())
   twice: a job whose id is there already counts as written.
 - **A job has one time at which it is due.** While it runs, that is the end of its lease. So the job of a worker that
   died comes again by itself, and no store sweeps.
-- **A store decides nothing.** The worker says by an `End` what becomes of a job, with the counts that hold then. Each
-  write names the token of the claim, and changes nothing where the job belongs to another one by then.
+- **The worker decides.** It says by an `End` what becomes of a job, with the counts that hold then, and a store departs
+  from it in the two cases of `Ended` alone. Each write names the token of the claim, and changes nothing where the job
+  belongs to another one by then.
+- **The end of a job is one step with all that it brings**: its key is free, what follows starts, and its batch counts
+  it. A store in a server of its own does that there, such as by a script that reads `Followers`, which are JSON of a
+  bounded size.
+- `hold_queue_store` in `tests/src/stores` of this repository holds a store to all of it.
 - `within` gives the same store in the transaction of a `Database`, for one that lives there. Any other leaves it out.
 - `wait` is a pause unless a store knows better, such as by a list of Redis that wakes who waits.
 - A payload in a store may come from anybody: `ClaimOrder::max_payload` says how much of one to give.
 
-`Queue`, `QueueSettings`, `Jobs`, `JobHandler`, `Queued`, `Worker`, `Dispatch`, `Schedule`, `Entry`, `Scheduler`, the
-stores, and `TestClock` hold closures, connections, an error, or what a test changes, so they are no values and have
-neither a comparison nor a `Debug`. That of `NewJob` and `ClaimedJob` leaves the payload out, so a test that has to show
-one prints the field.
+`Queue`, `QueueSettings`, `Jobs`, `JobHandler`, `Queued`, `Worker`, `Dispatch`, `Batch`, `Schedule`, `Entry`,
+`Scheduler`, the stores, and `TestClock` hold closures, connections, an error, or what a test changes, so they are no
+values and have neither a comparison nor a `Debug`. Neither have `NoOverlap`, `RateLimited`, and `PauseAfterErrors`,
+which hold the closure they were given, and `Next`, which holds the run of the handler. The `Debug` of `NewJob`,
+`ClaimedJob`, and `Follower` leaves the payload out, also within another record, so a test that has to show one prints
+the field.
 
 ## The tables
 
-`jobs` holds a row for each job that waits, runs, or has failed, and `job_keys` one for each unique key, as the SHA-256
-of the job and its key. A job that is done is gone. Times are in UTC, so a developer can read when a job is due. It
-works on every dialect of `rattlevel_query`:
+`jobs` holds a row for each job that waits, runs, or has failed, with those that follow it, `job_keys` one for each
+unique key, as the SHA-256 of the job and its key, and `job_batches` one for each batch. A job that is done is gone.
+Times are in UTC, so a developer can read when a job is due. It works on every dialect of `rattlevel_query`:
 
 - On PostgreSQL, MySQL, and MariaDB a claim passes over the rows that another worker takes at that moment, by
   `skip locked`.
@@ -409,7 +497,8 @@ works on every dialect of `rattlevel_query`:
 ## Not here
 
 - No store over Redis: it comes with `rattlevel_redis`.
-- No chain, no batch, no middleware, and no workflows yet: they come next into this package.
+- No workflows yet: they come next into this package.
+- No chain within a chain, and no batch within a batch or a chain.
 - No list of the jobs that are done, no metrics, no command that shows how much waits, and no events of the queue.
 - No jitter in the pauses, and no job that puts off what was dispatched before it.
 - No order: a queue begins the jobs that are due first first, and runs several at a time.

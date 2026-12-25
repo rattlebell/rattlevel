@@ -6,17 +6,18 @@ use std::lang::rust::native::{Eq, Hash, Ord, PartialEq, PartialOrd};
 use std::sync::Arc;
 use std::time::Duration;
 
-use rattlebell__rattlevel_app::{Caller, LeadingArguments, ServiceKey};
-use rattlebell__rattlevel_http::{AsyncFunction, Boxed, Result};
+use rattlebell__rattlevel_app::{Caller, LeadingArguments, ServiceArguments, ServiceKey};
+use rattlebell__rattlevel_http::{AsyncFunction, Boxed, Error, Result};
 
 use crate::fault::QueueFault;
-use crate::id::JobId;
+use crate::id::{BatchId, JobId};
 use crate::job::{Job, JobOptions};
+use crate::middleware::{into_layer, JobMiddleware, Layer, Next};
 use crate::names::check_stored_names;
 use crate::outcome::Outcome;
 use crate::payload;
 
-/// The attempt at a job that its handler runs in, a service of that handler alone:
+/// The attempt at a job that its handler runs in, a service of that handler and its middleware alone:
 ///
 /// ```
 /// async fn send_invoice(job: SendInvoice, attempt: Attempt, mailer: Mailer) -> Result<()> { … }
@@ -25,6 +26,7 @@ use crate::payload;
 pub struct Attempt {
     pub(crate) id: JobId,
     pub(crate) number: u32,
+    pub(crate) batch: Option<BatchId>,
 }
 
 impl Attempt {
@@ -38,14 +40,64 @@ impl Attempt {
     pub fn number(&self) -> u32 {
         self.number
     }
+
+    /// The batch that the job belongs to, to which it can add others by `Queue::add_to_batch`, since a batch with a job
+    /// that runs has not ended. A job that follows a batch belongs to none.
+    pub fn batch(&self) -> Option<BatchId> {
+        self.batch
+    }
 }
 
 type Step<J> = Arc<dyn Fn(&Caller, J) -> Result<Boxed<Result<Outcome>>> + Send + Sync>;
 
-/// A handler for the jobs of a type, as `handler` makes it.
+/// A handler for the jobs of a type, as `handler` makes it, with the middleware around it.
 pub struct JobHandler<J> {
+    /// Those of the function and of each middleware.
     needs: Vec<ServiceKey>,
     step: Step<J>,
+    /// From the outermost to the innermost.
+    layers: Vec<Layer<J>>,
+}
+
+impl<J: Job> JobHandler<J> {
+    /// Puts the middleware around the handler, inside of those that are there. So the first one is the outermost, and
+    /// they run in the order in which they are written down:
+    ///
+    /// ```
+    /// handler(call_partner).through(OnlyWhileOpen).through(NoOverlap::by(|job: &CallPartner| job.partner.to_string()))
+    /// ```
+    ///
+    /// Give the handler to `Jobs::add`.
+    #[unconfined]
+    pub fn through<M: JobMiddleware<J>>(mut self, middleware: M) -> JobHandler<J> {
+        // Each service once, so that the start tells a missing one once.
+        for need in <M::Services as ServiceArguments>::needs() {
+            if !self.needs.contains(&need) {
+                self.needs.push(need);
+            }
+        }
+        self.layers.push(into_layer(middleware));
+        self
+    }
+}
+
+/// The step with the layer around it.
+#[unconfined]
+fn surround<J: Job>(layer: Layer<J>, inner: Step<J>) -> Step<J> {
+    Arc::new(move |caller, job| {
+        let job = Arc::new(job);
+        let next = Next::new(Box::pin(go_on::<J>(caller.clone(), inner.clone(), job.clone())));
+        layer(caller, job, next)
+    })
+}
+
+/// Runs the step with the job, which the middleware has read by then: its future is polled first once `handle` gave it.
+#[unconfined]
+async fn go_on<J: Job>(caller: Caller, step: Step<J>, job: Arc<J>) -> Result<Outcome> {
+    let Ok(job) = Arc::try_unwrap(job) else {
+        return Err(Error::internal("a middleware ran the rest before it gave its future"));
+    };
+    step(&caller, job)?.await
 }
 
 /// The handler of a job: an async function that takes the job first and services behind it, and gives a `Result<()>`,
@@ -59,7 +111,7 @@ where
     F: AsyncFunction<Args, Output = Result<O>>,
 {
     let step: Step<J> = Arc::new(move |caller, job: J| Ok(into_outcome(caller.call(&function, job)?)));
-    JobHandler { needs: Args::needs(), step }
+    JobHandler { needs: Args::needs(), step, layers: Vec::new() }
 }
 
 #[unconfined]
@@ -74,7 +126,7 @@ type Work = Arc<dyn Fn(&Caller, &str) -> Result<Boxed<Result<Outcome>>> + Send +
 pub(crate) struct Listed {
     pub name: &'static str,
     pub options: JobOptions,
-    /// The services of its handler, without the `Attempt`, which each call brings.
+    /// The services of its handler and its middleware, without the `Attempt`, which each call brings.
     pub needs: Vec<ServiceKey>,
     pub work: Work,
 }
@@ -112,10 +164,13 @@ impl Jobs {
         self.add(handler::<J, Args, O, F>(function))
     }
 
-    /// Adds a job with a handler that `handler` made.
+    /// Adds a job with a handler that `handler` made, and the middleware around it.
     #[unconfined]
     pub fn add<J: Job>(mut self, handler: JobHandler<J>) -> Jobs {
-        let JobHandler { needs, step } = handler;
+        let JobHandler { needs, mut step, layers } = handler;
+        for layer in layers.into_iter().rev() {
+            step = surround(layer, step);
+        }
         let work: Work = Arc::new(move |caller, payload| step(caller, payload::read::<J>(payload)?));
         let attempt = ServiceKey::of::<Attempt>();
         let needs = needs.into_iter().filter(|need| *need != attempt).collect();

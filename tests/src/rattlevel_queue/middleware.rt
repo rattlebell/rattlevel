@@ -1,0 +1,356 @@
+//! The middleware around the handler of a job: the order in which it runs, what it sees, and the three of the package.
+//!
+//! The limiter counts by the clock of the machine, so a test forgets a limit in place of waiting for its end.
+
+use std::time::Duration;
+
+use rattlebell__datetime::DateTime;
+use rattlebell__rattlevel_app::{Limit, RateLimiter};
+use rattlebell__rattlevel_http::{Boxed, Result};
+use rattlebell__rattlevel_queue::{
+    commands, handler, Attempt, Counts, Dispatch, End, Job, JobMiddleware, Jobs, Next, NoOverlap, Outcome,
+    PauseAfterErrors, RateLimited, WorkerSettings,
+};
+use rattlebell__serialize::{Deserialize, Serialize};
+
+use crate::rattlevel_queue::support::{start, worker_services, Bench};
+use crate::rattlevel_queue::workplace::{act, dawdle, play, Dawdle, Place, Play, Stage};
+use crate::stores::Spy;
+use crate::support::{bare_application, refuse, service_of, until, with_runtime, Output};
+
+pub fn run() {
+    first_is_outermost();
+    without_next();
+    sees_the_rest();
+    sees_the_attempt();
+    missing_service();
+    rate_limited();
+    shortest_pause();
+    pause_after_errors();
+    limiter_that_fails();
+    no_overlap();
+    no_overlap_behind_a_deadline();
+    no_overlap_of_two_types();
+}
+
+/// Adds a step on the way in and one on the way out, around a job of any type.
+struct Around(&'static str);
+
+impl<J: Job> JobMiddleware<J> for Around {
+    type Services = (Stage,);
+
+    fn handle(&self, services: (Stage,), _: &J, next: Next) -> Boxed<Result<Outcome>> {
+        let (stage,) = services;
+        let name = self.0;
+        Box::pin(async move {
+            stage.steps.add(&format!("{}-in", name));
+            let outcome = next.run().await;
+            stage.steps.add(&format!("{}-out", name));
+            outcome
+        })
+    }
+}
+
+/// Holds every job back.
+struct Closed;
+
+impl JobMiddleware<Play> for Closed {
+    type Services = ();
+
+    fn handle(&self, _: (), _: &Play, _next: Next) -> Boxed<Result<Outcome>> {
+        Box::pin(async { Ok(Outcome::NotNow(Duration::from_secs(5))) })
+    }
+}
+
+/// Writes down what the rest gave, and is content with an error.
+struct Content;
+
+impl JobMiddleware<Play> for Content {
+    type Services = (Stage,);
+
+    fn handle(&self, services: (Stage,), _: &Play, next: Next) -> Boxed<Result<Outcome>> {
+        let (stage,) = services;
+        Box::pin(async move {
+            match next.run().await {
+                Ok(outcome) => {
+                    stage.steps.add(&format!("{:?}", outcome));
+                    Ok(outcome)
+                }
+                Err(error) => {
+                    stage.steps.add(error.log_text());
+                    Ok(Outcome::Done)
+                }
+            }
+        })
+    }
+}
+
+/// Writes down the job and which attempt at it this is.
+struct Witness;
+
+impl JobMiddleware<Play> for Witness {
+    type Services = (Attempt, Stage);
+
+    fn handle(&self, services: (Attempt, Stage), job: &Play, next: Next) -> Boxed<Result<Outcome>> {
+        let (attempt, stage) = services;
+        stage.steps.add(&format!("{}@{}", job.act, attempt.number()));
+        next.run()
+    }
+}
+
+/// A job of another type, which adds a step.
+#[derive(Serialize, Deserialize)]
+struct Replay {}
+
+impl Job for Replay {
+    const NAME: &'static str = "replay";
+}
+
+async fn replay(_: Replay, stage: Stage) -> Result<()> {
+    stage.steps.add("replay");
+    Ok(())
+}
+
+fn one_at_a_time() -> WorkerSettings {
+    WorkerSettings::new().jobs_at_once(1)
+}
+
+fn plays_of(acts: &[&str]) -> Vec<Dispatch> {
+    acts.iter().map(|text| act(text)).collect()
+}
+
+/// When the job is due again whose attempt was given back.
+fn given_back(end: &End) -> DateTime {
+    match end {
+        End::Later { due_at, counts: Counts { attempts: 0, errors: 0 }, error: None } => *due_at,
+        other => panic!("the attempt counts: {:?}", other),
+    }
+}
+
+/// How long the job pauses whose attempt was given back at the start of the clock.
+fn pause_of(end: &End) -> u64 {
+    u64::try_from(given_back(end).unix_seconds() - start().unix_seconds()).unwrap()
+}
+
+fn first_is_outermost() {
+    with_runtime(|handle| async move {
+        let jobs = Jobs::new().add(handler(play).through(Around("a")).through(Around("b")));
+        let place = Place::open_with(&handle, one_at_a_time(), jobs).await;
+        place.dispatch("act").await;
+        assert_eq!(place.run_until_empty().await, (1, 0, 0));
+        assert_eq!(place.steps.text(), "a-in b-in act b-out a-out");
+    });
+}
+
+fn without_next() {
+    with_runtime(|handle| async move {
+        let jobs = Jobs::new().add(handler(play).through(Closed).through(Around("behind")));
+        let place = Place::open_with(&handle, one_at_a_time(), jobs).await;
+        place.dispatch("act").await;
+        assert_eq!(place.run_until_empty().await, (0, 1, 0));
+        assert_eq!((place.steps.count(), pause_of(&place.store.ends()[0])), (0, 5));
+    });
+}
+
+fn sees_the_rest() {
+    with_runtime(|handle| async move {
+        let place = Place::open_with(&handle, one_at_a_time(), Jobs::new().add(handler(play).through(Content))).await;
+        place.queue.dispatch_all(plays_of(&["again 7", "fail"])).await.unwrap();
+        assert_eq!(place.run_until_empty().await, (1, 1, 0));
+        assert_eq!(place.steps.take(), ["Again(7s)", "the mail server is away"]);
+    });
+}
+
+fn sees_the_attempt() {
+    with_runtime(|handle| async move {
+        let place = Place::open_with(&handle, one_at_a_time(), Jobs::new().add(handler(play).through(Witness))).await;
+        place.dispatch("again 9").await;
+        for _ in 0..2 {
+            assert_eq!(place.run_until_empty().await, (0, 1, 0));
+            place.clock.move_by(Duration::from_secs(9));
+        }
+        assert_eq!(place.steps.take(), ["again 9@1", "again 9@2"]);
+    });
+}
+
+/// The start tells what a middleware lacks, once for all of them, and not the attempt.
+fn missing_service() {
+    let limit = |_: &Play| Limit::new("plays", 1, Duration::from_secs(60));
+    let limited = handler(play).through(RateLimited::by(limit)).through(PauseAfterErrors::by(limit)).through(Witness);
+    let jobs = Jobs::new().add(limited);
+    let services = worker_services(WorkerSettings::new(), jobs.clone(), Bench::new().queue);
+    let fault = format!("{:?}", refuse(bare_application(&Output::new()).services(services).commands(commands(&jobs))));
+    assert_eq!(fault.matches("RateLimiter").count(), 1, "{}", fault);
+    assert!(fault.contains("the job play") && !fault.contains("Attempt"), "{}", fault);
+}
+
+/// The window of the limits, which ends within that of the job.
+fn half_an_hour() -> Duration {
+    Duration::from_secs(1800)
+}
+
+fn of_the_act(job: &Play) -> Limit {
+    Limit::new("acts", 1, half_an_hour()).by(&job.act)
+}
+
+fn rate_limited() {
+    with_runtime(|handle| async move {
+        let jobs = Jobs::new().add(handler(play).through(RateLimited::by(of_the_act)));
+        let place = Place::open_with(&handle, one_at_a_time(), jobs).await;
+        place.queue.dispatch_all(plays_of(&["a", "a", "b"])).await.unwrap();
+        assert_eq!(place.run_until_empty().await, (2, 1, 0));
+        assert_eq!(place.steps.text(), "a b");
+        // The rest of the window, which the machine has counted down a little.
+        let pause = pause_of(&place.store.ends()[1]);
+        assert!((1_700..=1_800).contains(&pause), "{}", pause);
+
+        let limiter = service_of::<RateLimiter>(&place.caller).await;
+        limiter.forget(&[of_the_act(&Play { act: "a".to_string() })]).await.unwrap();
+        place.clock.move_by(half_an_hour());
+        assert_eq!(place.run_until_empty().await, (1, 0, 0));
+        assert_eq!(place.steps.text(), "a b a");
+    });
+}
+
+/// A window that is over in no time does not have the job come again at once.
+fn shortest_pause() {
+    with_runtime(|handle| async move {
+        let never = |_: &Play| Limit::new("never", 0, Duration::from_millis(5));
+        let limited = Jobs::new().add(handler(play).through(RateLimited::by(never)));
+        let paused = Jobs::new().add(handler(play).through(PauseAfterErrors::by(never)));
+        for jobs in [limited, paused] {
+            let place = Place::open_with(&handle, one_at_a_time(), jobs).await;
+            place.dispatch("act").await;
+            assert_eq!(place.run_until_empty().await, (0, 1, 0));
+            assert_eq!((place.steps.count(), pause_of(&place.store.ends()[0])), (0, 1));
+        }
+    });
+}
+
+fn errors_of_all(_: &Play) -> Limit {
+    Limit::new("errors", 2, half_an_hour())
+}
+
+/// Two errors hold back what comes behind them. What went well does not count, nor a job that wants to come again.
+fn pause_after_errors() {
+    with_runtime(|handle| async move {
+        let jobs = Jobs::new().add(handler(play).through(PauseAfterErrors::by(errors_of_all)));
+        let place = Place::open_with(&handle, one_at_a_time(), jobs).await;
+        let acts = ["one", "again 3000", "two", "fail-for-good", "three", "fail-for-good", "four"];
+        place.queue.dispatch_all(plays_of(&acts)).await.unwrap();
+        assert_eq!(place.run_until_empty().await, (3, 2, 2));
+        assert_eq!(place.steps.text(), "one two three");
+        // The error is given on, with what it says of another attempt.
+        assert!(place.queue.failed(None, 10).await.unwrap()[0].error.contains("the mail server is away"));
+        let pause = pause_of(&place.store.ends()[6]);
+        assert!((1_700..=1_800).contains(&pause), "{}", pause);
+
+        let limiter = service_of::<RateLimiter>(&place.caller).await;
+        limiter.forget(&[errors_of_all(&Play { act: String::new() })]).await.unwrap();
+        place.clock.move_by(half_an_hour());
+        assert_eq!(place.run_until_empty().await, (1, 0, 0));
+        assert_eq!(place.steps.text(), "one two three four");
+    });
+}
+
+/// Has the store of the limiter fail before the rest runs.
+struct Breaking;
+
+impl JobMiddleware<Play> for Breaking {
+    type Services = (Spy,);
+
+    fn handle(&self, services: (Spy,), _: &Play, next: Next) -> Boxed<Result<Outcome>> {
+        services.0.set_broken(true);
+        next.run()
+    }
+}
+
+/// An error that is not counted stays the error of the job. Without an answer of the limiter no job runs.
+fn limiter_that_fails() {
+    with_runtime(|handle| async move {
+        let jobs = Jobs::new().add(handler(play).through(PauseAfterErrors::by(errors_of_all)).through(Breaking));
+        let place = Place::open_with(&handle, one_at_a_time(), jobs).await;
+        place.queue.dispatch_all(plays_of(&["fail-for-good", "act"])).await.unwrap();
+        assert_eq!(place.run_until_empty().await, (0, 1, 1));
+        assert!(place.queue.failed(None, 10).await.unwrap()[0].error.contains("the mail server is away"));
+        let lines = place.lines_with("the error of a job was not counted");
+        assert!(lines.len() == 1 && lines[0].contains("the store is gone"), "{:?}", lines);
+        assert_eq!(place.steps.count(), 0);
+        match &place.store.ends()[1] {
+            End::Later { counts, error: Some(error), .. } => {
+                assert_eq!((*counts, error.as_str()), (Counts { attempts: 1, errors: 1 }, "the store is gone"));
+            }
+            other => panic!("the job ran without its limit: {:?}", other),
+        }
+    });
+}
+
+/// The second job of a key comes again while the first one runs, and one of another key runs beside it.
+fn no_overlap() {
+    with_runtime(|handle| async move {
+        let alone = NoOverlap::by(|job: &Play| job.act.clone());
+        let settings = WorkerSettings::new().look_every(Duration::from_millis(1));
+        let place = Place::open_with(&handle, settings, Jobs::new().add(handler(play).through(alone))).await;
+        place.queue.dispatch_all(plays_of(&["gate", "gate"])).await.unwrap();
+        let working = place.work();
+        until(&handle, "the begin", || place.steps.count() == 1).await;
+        until(&handle, "the one held back", || place.store.ends().len() == 1).await;
+        assert_eq!((place.steps.text().as_str(), pause_of(&place.store.ends()[0])), ("begin", 10));
+        place.dispatch("other").await;
+        until(&handle, "the other key", || place.store.ends().len() == 2).await;
+        assert_eq!(place.steps.text(), "begin other");
+
+        // The lock is free once the first one is done.
+        place.gate.open(2);
+        until(&handle, "the first one", || place.store.ends().len() == 3).await;
+        place.clock.move_by(Duration::from_secs(10));
+        until(&handle, "the second one", || place.store.ends().len() == 4).await;
+        assert_eq!(place.steps.text(), "begin other end begin end");
+        place.stop(working).await;
+    });
+}
+
+/// Nobody frees the lock of a job that is dropped, so the next one of its key is held back until it ends by itself.
+fn no_overlap_behind_a_deadline() {
+    with_runtime(|handle| async move {
+        let alone = NoOverlap::by(|_: &Dawdle| "stage".to_string());
+        let place = Place::open_with(&handle, one_at_a_time(), Jobs::new().add(handler(dawdle).through(alone))).await;
+        for held_back in [false, true] {
+            place.queue.dispatch(Dawdle {}).await.unwrap();
+            assert_eq!(place.run_until_empty().await, (0, 1, 0));
+            assert_eq!(place.steps.text(), "begin dropped");
+            let end = place.store.ends().pop().unwrap();
+            if held_back {
+                assert_eq!(pause_of(&end), 10);
+            } else {
+                assert!(matches!(&end, End::Later { counts: Counts { attempts: 1, errors: 1 }, .. }), "{:?}", end);
+            }
+        }
+    });
+}
+
+/// One key of two types of jobs is two locks, unless both say that they share it.
+fn no_overlap_of_two_types() {
+    with_runtime(|handle| async move {
+        for is_shared in [false, true] {
+            let plays = NoOverlap::by(|_: &Play| "stage".to_string());
+            let replays = NoOverlap::by(|_: &Replay| "stage".to_string()).retry_after(Duration::from_secs(3));
+            let (plays, replays) = if is_shared { (plays.shared(), replays.shared()) } else { (plays, replays) };
+            let jobs = Jobs::new().add(handler(play).through(plays)).add(handler(replay).through(replays));
+            let settings = WorkerSettings::new().look_every(Duration::from_millis(1));
+            let place = Place::open_with(&handle, settings, jobs).await;
+            place.dispatch("gate").await;
+            let working = place.work();
+            until(&handle, "the begin", || place.steps.count() == 1).await;
+            place.queue.dispatch(Replay {}).await.unwrap();
+            until(&handle, "the other type", || place.store.ends().len() == 1).await;
+            if is_shared {
+                assert_eq!((place.steps.text().as_str(), pause_of(&place.store.ends()[0])), ("begin", 3));
+            } else {
+                assert_eq!((place.steps.text().as_str(), &place.store.ends()[0]), ("begin replay", &End::Done));
+            }
+            place.gate.open(1);
+            place.stop(working).await;
+        }
+    });
+}

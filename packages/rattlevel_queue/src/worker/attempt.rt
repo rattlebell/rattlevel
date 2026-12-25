@@ -14,11 +14,13 @@ use rattlebell__rattlevel_http::{Error, Result};
 
 use crate::queue::Queue;
 use crate::runner::{Report, Runner};
-use crate::store::{ClaimedJob, End};
+use crate::settle::Became;
+use crate::store::{ClaimedJob, End, Ended};
 use crate::verdict::Attempted;
 use crate::worker::lease::{HeldLease, Lease};
 
-/// How many attempts of a worker came to an end, by what became of the job. One whose lease was lost counts nowhere.
+/// How many attempts of a worker came to an end, by what became of the job. One whose lease was lost counts nowhere,
+/// and neither does one that was to come again and left with its cancelled batch.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Worked {
     done: u64,
@@ -70,12 +72,13 @@ impl Desk {
     }
 
     #[unconfined]
-    fn count(&self, end: &End) {
+    fn count(&self, became: Became<'_>) {
         let mut worked = self.tally();
-        let count = match end {
-            End::Done => &mut worked.done,
-            End::Later { .. } => &mut worked.again,
-            End::Failed { .. } => &mut worked.failed,
+        let count = match became {
+            Became::Done => &mut worked.done,
+            Became::Again { .. } => &mut worked.again,
+            Became::Failed { .. } => &mut worked.failed,
+            Became::Dropped { .. } => return,
         };
         *count = count.saturating_add(1);
     }
@@ -86,9 +89,10 @@ impl Desk {
 pub(crate) async fn attempt(desk: Arc<Desk>, claimed: ClaimedJob, lease: Arc<Lease>, seat: Seat) {
     let report = desk.runner.report(&claimed);
     match bring_to_end(&desk, &claimed, &lease, &report).await {
-        Ok(end) => {
-            report.tell(&end);
-            desk.count(&end);
+        Ok((end, ended)) => {
+            let became = Became::of(&end, &ended);
+            report.tell(became);
+            desk.count(became);
         }
         Err(error) => report.tell_lost(&error),
     }
@@ -96,9 +100,14 @@ pub(crate) async fn attempt(desk: Arc<Desk>, claimed: ClaimedJob, lease: Arc<Lea
     drop(seat);
 }
 
-/// The end that the store has now, or an `Err` where the job belongs to this worker no more.
+/// The end that the store was told and what it made of that, or an `Err` where the job belongs to this worker no more.
 #[unconfined]
-async fn bring_to_end(desk: &Desk, claimed: &ClaimedJob, lease: &Arc<Lease>, report: &Report) -> Result<End> {
+async fn bring_to_end(
+    desk: &Desk,
+    claimed: &ClaimedJob,
+    lease: &Arc<Lease>,
+    report: &Report,
+) -> Result<(End, Ended)> {
     let now = desk.queue.now()?;
     let (end, now) = match desk.runner.refuse(claimed, now) {
         Some(end) => (end, now),
@@ -108,8 +117,8 @@ async fn bring_to_end(desk: &Desk, claimed: &ClaimedJob, lease: &Arc<Lease>, rep
             (desk.runner.judge(claimed, attempted, now), now)
         }
     };
-    write_end(desk, lease, &end, now, report).await?;
-    Ok(end)
+    let ended = write_end(desk, lease, &end, now, report).await?;
+    Ok((end, ended))
 }
 
 /// Runs the job as long as the lease holds, which is extended until then. A job never begins after the stop was told,
@@ -147,9 +156,10 @@ pub(crate) fn unanswered() -> Error {
     Error::internal("the store of the queue did not answer in time")
 }
 
-/// Has the store write the end, once at least, and again and again until the lease is over, also during a stop.
+/// Has the store write the end, once at least, and again and again until the lease is over, also during a stop. It gives
+/// what became of the job, as far as the answer of the store was not lost.
 #[unconfined]
-async fn write_end(desk: &Desk, lease: &Lease, end: &End, now: DateTime, report: &Report) -> Result<()> {
+async fn write_end(desk: &Desk, lease: &Lease, end: &End, now: DateTime, report: &Report) -> Result<Ended> {
     let backoff = pause_of_store();
     let mut tries = 0u32;
     loop {
@@ -157,10 +167,10 @@ async fn write_end(desk: &Desk, lease: &Lease, end: &End, now: DateTime, report:
         // A store that does not answer leaves time for another try, and one asked late has a second.
         let patience = (left / 2).max(Duration::from_secs(1));
         let error = match timeout(&desk.handle, patience, desk.queue.store().finish(lease.claim(), end, now)).await {
-            Ok(Ok(true)) => return Ok(()),
+            Ok(Ok(Some(ended))) => return Ok(ended),
             // Nobody else gets the job within the lease, so a try before did it, whose answer was lost.
-            Ok(Ok(false)) if tries > 0 && !left.is_zero() => return Ok(()),
-            Ok(Ok(false)) => return Err(Error::internal("the job belongs to another worker")),
+            Ok(Ok(None)) if tries > 0 && !left.is_zero() => return Ok(Ended::AsTold),
+            Ok(Ok(None)) => return Err(Error::internal("the job belongs to another worker")),
             Ok(Err(error)) => error,
             Err(_) => unanswered(),
         };

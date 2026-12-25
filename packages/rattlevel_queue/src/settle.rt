@@ -1,0 +1,135 @@
+#![dialect(Rust)]
+
+//! What the end of a job brings, over values alone, so that every store decides it the same way, and what whoever ran
+//! the job makes of the answer.
+
+use rattlebell__datetime::DateTime;
+
+use crate::follow::{Follower, Followers};
+use crate::id::BatchId;
+use crate::store::{End, Ended, NewJob};
+use crate::tally::{Change, Tally};
+use crate::tries::Counts;
+
+/// A job whose claim ends, as its store has it.
+pub(crate) struct Ending {
+    pub counts: Counts,
+    /// How many jobs of its batch it stands for.
+    pub weight: u64,
+    /// What follows it, or why that does not read.
+    pub followers: Result<Followers, &'static str>,
+    /// Its batch with the counts, where that is there.
+    pub batch: Option<(BatchId, Tally)>,
+}
+
+/// What becomes of it.
+pub(crate) struct Settled {
+    /// The end that the row gets. As `Done` it leaves the store.
+    pub end: End,
+    /// What the worker hears of it.
+    pub ended: Ended,
+    /// What a failed one keeps of its followers, or `None` where all of them stay.
+    pub kept: Option<Followers>,
+    /// The jobs that start behind it, without those behind its batch.
+    pub starts: Vec<NewJob>,
+    /// What its batch counts, once the store has written `starts`.
+    pub change: Option<PendingChange>,
+}
+
+/// What the batch of an ended job counts, which hangs on whether the store wrote the next one of the chain.
+pub(crate) struct PendingChange {
+    change: Change,
+    /// The weight of the next one, 0 where none starts within the batch.
+    next: u64,
+}
+
+impl PendingChange {
+    /// The change where the store wrote so many of the jobs that start. The next one is not written where one of its id
+    /// is there. Then nobody else would ever take it out of the batch, nor what waits behind it.
+    pub(crate) fn once_written(self, written: u64) -> Change {
+        match self.change {
+            Change::Done { .. } if written == 0 => Change::Done { left_out: self.next },
+            change => change,
+        }
+    }
+}
+
+/// What becomes of the job by the end that its worker told, or by one of the two others that `Ended` names.
+pub(crate) fn settle(job: Ending, end: &End, now: DateTime) -> Settled {
+    let Ending { counts, weight, followers, batch } = job;
+    let is_cancelled = batch.is_some_and(|(_, tally)| tally.is_cancelled);
+    let of_batch = |change: Change| batch.map(|_| PendingChange { change, next: 0 });
+    let as_told = |kept: Option<Followers>, change: Option<PendingChange>, starts: Vec<NewJob>| {
+        Settled { end: end.clone(), ended: Ended::AsTold, kept, change, starts }
+    };
+    match (end, followers) {
+        (End::Later { .. }, _) if is_cancelled => {
+            let change = of_batch(Change::Dropped(weight));
+            Settled { end: End::Done, ended: Ended::Dropped, kept: None, change, starts: Vec::new() }
+        }
+        (End::Later { .. }, _) => as_told(None, None, Vec::new()),
+        (End::Done, Ok(followers)) => {
+            let next = start_next(followers, batch.map(|(id, _)| id), now).map(|next| NewJob {
+                // Nothing of a cancelled batch waits for a time, so that a claim soon meets it.
+                due_at: if is_cancelled { now } else { next.due_at },
+                ..next
+            });
+            let next_weight = next.as_ref().map_or(0, |next| next.followers.weight());
+            let change = batch.map(|_| PendingChange { change: Change::Done { left_out: 0 }, next: next_weight });
+            as_told(None, change, next.into_iter().collect())
+        }
+        (End::Done, Err(reason)) => {
+            let error = format!("it is done, but what follows it cannot be read: {}", reason);
+            let (end, ended) = (End::Failed { counts, error: error.clone() }, Ended::Failed { error });
+            Settled { end, ended, kept: None, change: of_batch(Change::Failed(weight)), starts: Vec::new() }
+        }
+        (End::Failed { .. }, Ok(Followers { next, when_failed })) => {
+            let kept = (!when_failed.is_empty()).then(|| Followers { next, when_failed: Vec::new() });
+            as_told(kept, of_batch(Change::Failed(weight)), start_all(when_failed, now))
+        }
+        (End::Failed { .. }, Err(_)) => as_told(None, of_batch(Change::Failed(weight)), Vec::new()),
+    }
+}
+
+/// The first job of the chain, which takes the rest along.
+fn start_next(followers: Followers, batch: Option<BatchId>, now: DateTime) -> Option<NewJob> {
+    let Followers { next, when_failed } = followers;
+    let mut next = next.into_iter();
+    let first = next.next()?;
+    Some(start(first, batch, Followers { next: next.collect(), when_failed }, now))
+}
+
+/// The jobs that start by themselves, outside of any batch.
+pub(crate) fn start_all(followers: Vec<Follower>, now: DateTime) -> Vec<NewJob> {
+    followers.into_iter().map(|follower| start(follower, None, Followers::default(), now)).collect()
+}
+
+fn start(follower: Follower, batch: Option<BatchId>, followers: Followers, now: DateTime) -> NewJob {
+    let Follower { id, name, queue, payload, start } = follower;
+    let due_at = start.due_at(now);
+    NewJob { id, name, queue, payload, due_at, dispatched_at: now, unique: None, batch, followers }
+}
+
+/// What became of a job, by the end that its store was told and by what the store made of that. An error is that of the
+/// attempt, as a log may tell it.
+#[derive(Clone, Copy)]
+pub(crate) enum Became<'a> {
+    Done,
+    /// It comes again.
+    Again { error: Option<&'a str> },
+    Failed { error: &'a str },
+    /// It left the store with its cancelled batch.
+    Dropped { error: Option<&'a str> },
+}
+
+impl<'a> Became<'a> {
+    pub(crate) fn of(end: &'a End, ended: &'a Ended) -> Became<'a> {
+        match (ended, end) {
+            (Ended::Failed { error }, _) | (Ended::AsTold, End::Failed { error, .. }) => Became::Failed { error },
+            (Ended::Dropped, End::Later { error, .. }) => Became::Dropped { error: error.as_deref() },
+            (Ended::Dropped, _) => Became::Dropped { error: None },
+            (Ended::AsTold, End::Done) => Became::Done,
+            (Ended::AsTold, End::Later { error, .. }) => Became::Again { error: error.as_deref() },
+        }
+    }
+}

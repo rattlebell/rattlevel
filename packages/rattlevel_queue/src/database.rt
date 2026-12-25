@@ -2,9 +2,13 @@
 
 //! A store over rattlevel_database.
 
+mod batches;
 mod claim;
+mod finish;
+mod insert;
 mod keys;
 mod push;
+mod retry;
 mod rows;
 mod site;
 mod statements;
@@ -18,12 +22,11 @@ use rattlebell__rattlevel_database::{ConnectionName, Database, DatabaseError, Da
 use rattlebell__rattlevel_http::Result;
 use rattlebell__rattlevel_query::{BuildError, Statement};
 
-use crate::database::keys::{delete_ended_keys, take_key, KeyHolder};
-use crate::database::rows::{read_failed, read_keyed};
+use crate::database::keys::delete_ended_keys;
+use crate::database::rows::read_failed;
 use crate::database::site::Site;
-use crate::id::JobId;
-use crate::store::{Claim, ClaimOrder, ClaimedJob, End, FailedJob, NewJob, Pushed, QueueStore};
-use crate::unique::KeyLife;
+use crate::id::{BatchId, JobId};
+use crate::store::{BatchState, Claim, ClaimOrder, ClaimedJob, End, Ended, FailedJob, Push, Pushed, QueueStore};
 
 pub use tables::migrations;
 
@@ -33,11 +36,14 @@ const IDS_AT_ONCE: usize = 1_000;
 /// Of so many claims that found nothing, one deletes the keys whose time is over.
 const CLAIMS_PER_CLEANUP: u32 = 100;
 
-/// Keeps jobs in the tables `jobs` and `job_keys` of a database, which `migrations` makes.
+/// Keeps jobs in the tables `jobs`, `job_keys`, and `job_batches` of a database, which `migrations` makes.
 ///
 /// Any number of workers share them: on PostgreSQL, MySQL, and MariaDB a claim passes over the jobs that another one
 /// takes at that moment, and on SQLite one claim comes after the other. A claim gives fewer jobs than it was asked for
 /// where their payloads together could be too large for one answer of the server.
+///
+/// The ends of the jobs of one batch come one after the other, since each changes its counts. Within a transaction of
+/// the application, a dispatch into a batch or its cancel holds these ends up until the transaction ends.
 ///
 /// Within a transaction of the application, the push of a unique job waits for another transaction that has just taken
 /// the same key, until that one ends. Where the transaction is repeatable read or serializable on PostgreSQL, and
@@ -87,8 +93,8 @@ impl QueueStore for DatabaseQueue {
     }
 
     #[unconfined]
-    fn push<'a>(&'a self, jobs: &'a [NewJob], now: DateTime) -> StoreFuture<'a, Vec<Pushed>> {
-        Box::pin(async move { push::push(&self.site()?, jobs, now).await })
+    fn push<'a>(&'a self, push: &'a Push, now: DateTime) -> StoreFuture<'a, Vec<Pushed>> {
+        Box::pin(async move { push::push(&self.site()?, push, now).await })
     }
 
     #[unconfined]
@@ -116,8 +122,8 @@ impl QueueStore for DatabaseQueue {
     }
 
     #[unconfined]
-    fn finish<'a>(&'a self, claim: Claim, end: &'a End, now: DateTime) -> StoreFuture<'a, bool> {
-        Box::pin(async move { finish(&self.site()?, claim, end, now).await })
+    fn finish<'a>(&'a self, claim: Claim, end: &'a End, now: DateTime) -> StoreFuture<'a, Option<Ended>> {
+        Box::pin(async move { finish::finish(&self.site()?, claim, end, now).await })
     }
 
     #[unconfined]
@@ -138,7 +144,7 @@ impl QueueStore for DatabaseQueue {
             if ids.is_empty() {
                 return Ok(0);
             }
-            self.site()?.whole(|database| retry_all(database, ids, now)).await
+            self.site()?.whole(|database| retry::retry(database, ids, now)).await
         })
     }
 
@@ -151,55 +157,21 @@ impl QueueStore for DatabaseQueue {
             Ok(database.run_all(&deletes).await?)
         })
     }
-}
 
-/// Ends the job by one statement where it has no key to free, which most have not.
-#[unconfined]
-async fn finish(site: &Site, claim: Claim, end: &End, now: DateTime) -> Result<bool> {
-    let database = &site.database;
-    let comes_again = matches!(end, End::Later { .. });
-    let jobs = if comes_again { statements::held(claim) } else { statements::held_without_key(claim) };
-    if database.run(&statements::end(jobs, end, now, database.dialect())?).await? > 0 {
-        return Ok(true);
+    #[unconfined]
+    fn batch<'a>(&'a self, id: BatchId) -> StoreFuture<'a, Option<BatchState>> {
+        Box::pin(async move { batches::look_at(&self.site()?.database, id).await })
     }
-    if comes_again {
-        return Ok(false);
+
+    #[unconfined]
+    fn cancel_batch<'a>(&'a self, id: BatchId, now: DateTime) -> StoreFuture<'a, bool> {
+        Box::pin(async move { self.site()?.whole(|database| batches::cancel(database, id, now)).await })
     }
-    site.whole(|database| finish_with_key(database, claim, end, now)).await
-}
 
-#[unconfined]
-fn finish_with_key<'a>(database: Database, claim: Claim, end: &'a End, now: DateTime) -> StoreFuture<'a, bool> {
-    Box::pin(async move {
-        let dialect = database.dialect();
-        if site::rows(&database, &statements::lock_held(claim, dialect)).await?.is_empty() {
-            return Ok(false);
-        }
-        database.run(&statements::free_key_of(claim.id)).await?;
-        database.run(&statements::end(statements::held(claim), end, now, dialect)?).await?;
-        Ok(true)
-    })
-}
-
-/// Of failed jobs that share a key, the one of the lowest id gets it.
-#[unconfined]
-fn retry_all<'a>(database: Database, ids: &'a [JobId], now: DateTime) -> StoreFuture<'a, u64> {
-    Box::pin(async move {
-        let mut count = 0u64;
-        let mut keyed: Vec<(String, JobId)> = Vec::new();
-        for ids in ids.chunks(IDS_AT_ONCE) {
-            count = count.saturating_add(database.run(&statements::retry_without_key(ids, now)).await?);
-            let found = site::rows(&database, &statements::find_keyed(ids, database.dialect())).await?;
-            keyed.extend(found.iter().filter_map(read_keyed));
-        }
-        keyed.sort();
-        for (key, id) in keyed {
-            if take_key(&database, &key, id, KeyLife::UntilOver, now).await? != KeyHolder::Other {
-                count = count.saturating_add(database.run(&statements::retry_one(id, now)).await?);
-            }
-        }
-        Ok(count)
-    })
+    #[unconfined]
+    fn prune_batches<'a>(&'a self, before: DateTime) -> StoreFuture<'a, u64> {
+        Box::pin(async move { Ok(self.site()?.database.run(&statements::batches::prune(before)).await?) })
+    }
 }
 
 /// Deletes the keys whose time is over now and then. Whoever claims asked for jobs, so it hears of no failure here, and

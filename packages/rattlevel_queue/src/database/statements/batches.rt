@@ -1,0 +1,114 @@
+#![dialect(Rust)]
+
+//! The statements about batches, and about the jobs of one.
+
+use rattlebell__datetime::DateTime;
+use rattlebell__rattlevel_http::Result;
+use rattlebell__rattlevel_query::{col, set, table, Delete, Dialect, Insert, Query, RowLock, Update, Value};
+
+use crate::database::statements::{at, followers, follows, handle, jobs, keys, locked, plain, start_of, within};
+use crate::database::tables::{BATCHES, KEY_LENGTH};
+use crate::follow::{BatchFollowers, FollowerLists};
+use crate::id::BatchId;
+use crate::names::MAX_NAME_BYTES;
+use crate::store::NewBatch;
+use crate::tally::Tally;
+
+/// How many jobs of a batch are changed at once.
+pub(crate) const JOBS_AT_ONCE: u64 = 1_000;
+
+fn batch(id: BatchId) -> Query {
+    table(BATCHES).filter(col("id").eq(id.uuid()))
+}
+
+/// The batch without a job so far. Whoever pushes it again writes nothing twice.
+pub(crate) fn insert_batch(new: &NewBatch) -> Result<Insert> {
+    let row = set! {
+        id: new.id.uuid(),
+        name: &new.name,
+        allows_failures: new.allows_failures,
+        followers: new.followers.text()?,
+    };
+    Ok(table(BATCHES).insert([row]).or_ignore())
+}
+
+/// The counts of the batch with its name, for `rows::read_tally`.
+pub(crate) fn find_batch(id: BatchId, dialect: Dialect) -> Query {
+    batch(id).select((
+        start_of("name", i32::from(MAX_NAME_BYTES)).alias("name"),
+        plain("total", dialect).alias("total"),
+        plain("open", dialect).alias("open"),
+        plain("failed", dialect).alias("failed"),
+        plain("allows_failures", dialect).alias("allows_failures"),
+        plain("is_cancelled", dialect).alias("is_cancelled"),
+        plain("ended_at", dialect).alias("ended_at"),
+    ))
+}
+
+/// The same with a lock, until its counts are written.
+pub(crate) fn lock_batch(id: BatchId, dialect: Dialect) -> Query {
+    locked(find_batch(id, dialect), RowLock::for_update(), dialect)
+}
+
+/// Those among the batches that are cancelled.
+pub(crate) fn find_cancelled(ids: impl IntoIterator<Item = BatchId>) -> Query {
+    let among = table(BATCHES).filter(col("id").is_in(ids.into_iter().map(|id| id.uuid())));
+    among.filter(col("is_cancelled").eq(true)).select(["id"])
+}
+
+/// What follows the batch, for `rows::read_text`.
+pub(crate) fn find_followers(id: BatchId) -> Query {
+    batch(id).select((follows(), followers()))
+}
+
+/// Writes the counts, and what still follows, where that has changed.
+pub(crate) fn write_tally(id: BatchId, tally: Tally, kept: Option<&BatchFollowers>) -> Result<Update> {
+    let mut change = set! {
+        total: tally.total,
+        open: tally.open,
+        failed: tally.failed,
+        is_cancelled: tally.is_cancelled,
+        ended_at: tally.ended_at,
+    };
+    if let Some(kept) = kept {
+        change = change.set("followers", kept.text()?);
+    }
+    Ok(batch(id).update(change))
+}
+
+pub(crate) fn prune(before: DateTime) -> Delete {
+    table(BATCHES).filter(col("ended_at").lt(before)).delete()
+}
+
+/// Some jobs of the batch that wait for a later time, but for those that another step has at this moment.
+pub(crate) fn find_waiting(id: BatchId, now: DateTime, dialect: Dialect) -> Query {
+    let waiting = jobs().filter(col("batch_id").eq(id.uuid())).filter(col("due_at").gt(now));
+    let waiting = waiting.filter(col("token").is_null()).select([handle("id", dialect)]).limit(JOBS_AT_ONCE);
+    locked(waiting, RowLock::for_update().skip_locked(), dialect)
+}
+
+pub(crate) fn hurry(rows: Vec<Value>, now: DateTime, dialect: Dialect) -> Update {
+    at(rows, dialect).update(set! { due_at: now })
+}
+
+/// Some jobs of the batch that are due, but for those that another step has, for `rows::read_dropped`.
+pub(crate) fn find_due_of(id: BatchId, now: DateTime, dialect: Dialect) -> Query {
+    let due = jobs().filter(col("batch_id").eq(id.uuid())).filter(col("due_at").le(now));
+    let due = due.select((
+        col(handle("id", dialect)).alias("handle"),
+        plain("id", dialect).alias("id"),
+        within("unique_key", KEY_LENGTH).alias("unique_key"),
+        plain("weight", dialect).alias("weight"),
+    ));
+    locked(due.limit(JOBS_AT_ONCE), RowLock::for_update().skip_locked(), dialect)
+}
+
+/// Frees those among the keys that one of the jobs has until it is over.
+pub(crate) fn free_keys(held: Vec<String>, ids: Vec<Value>) -> Delete {
+    let own = keys().filter(col("key").is_in(held)).filter(col("job_id").is_in(ids));
+    own.filter(col("ends_at").is_null()).delete()
+}
+
+pub(crate) fn delete_jobs(rows: Vec<Value>, dialect: Dialect) -> Delete {
+    at(rows, dialect).delete()
+}

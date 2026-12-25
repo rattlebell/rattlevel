@@ -1,0 +1,52 @@
+#![dialect(Rust)]
+
+//! Another run of failed jobs.
+
+use std::collections::BTreeSet;
+
+use rattlebell__datetime::DateTime;
+use rattlebell__rattlevel_app::StoreFuture;
+use rattlebell__rattlevel_database::Database;
+
+use crate::database::batches::LockedBatches;
+use crate::database::keys::{take_key, KeyHolder};
+use crate::database::rows::{read_bound, BoundRow};
+use crate::database::site::rows;
+use crate::database::statements::{find_bound, retry_alone, retry_one};
+use crate::database::IDS_AT_ONCE;
+use crate::id::{BatchId, JobId};
+use crate::tally::Change;
+use crate::unique::KeyLife;
+
+/// Runs the failed ones among the jobs again. Of those that share a key, the one of the lowest id gets it.
+#[unconfined]
+pub(crate) fn retry<'a>(database: Database, ids: &'a [JobId], now: DateTime) -> StoreFuture<'a, u64> {
+    Box::pin(async move {
+        let mut count = 0u64;
+        let mut bound: Vec<BoundRow> = Vec::new();
+        for ids in ids.chunks(IDS_AT_ONCE) {
+            count = count.saturating_add(database.run(&retry_alone(ids, now)).await?);
+            let found = rows(&database, &find_bound(ids, database.dialect())).await?;
+            bound.extend(found.iter().filter_map(read_bound));
+        }
+        let batches: BTreeSet<BatchId> = bound.iter().filter_map(|job| job.batch).collect();
+        let mut locked = LockedBatches::lock(&database, batches).await?.that_take_back();
+        bound.sort_by(|a, b| (&a.key, a.id).cmp(&(&b.key, b.id)));
+        for job in bound {
+            if let Some(key) = &job.key {
+                if take_key(&database, key, job.id, KeyLife::UntilOver, now).await? == KeyHolder::Other {
+                    continue;
+                }
+            }
+            let leaves_batch = job.batch.is_some_and(|id| locked.tally_of(id).is_none());
+            // None for a job that is named twice, and runs again already.
+            let retried = database.run(&retry_one(job.id, leaves_batch, now)).await?;
+            if let Some(id) = job.batch.filter(|_| retried > 0) {
+                locked.add(id, job.weight);
+            }
+            count = count.saturating_add(retried);
+        }
+        locked.with_weight().change(&database, Change::Retried, now).await?;
+        Ok(count)
+    })
+}

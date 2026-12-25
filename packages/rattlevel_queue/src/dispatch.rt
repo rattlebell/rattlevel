@@ -4,13 +4,14 @@
 
 use std::lang::rust::native::{Eq, Hash, Ord, PartialEq, PartialOrd};
 use std::time::Duration;
+use std::vec::IntoIter;
 
 use rattlebell__datetime::DateTime;
 use rattlebell__rattlevel_http::{Error, Result};
-use rattlebell__rattlevel_query::cut_instant;
 
 use crate::clock::later;
-use crate::id::JobId;
+use crate::follow::{Follower, FollowerLists, Followers, Start, MAX_TEXT_BYTES};
+use crate::id::{BatchId, JobId};
 use crate::job::Job;
 use crate::names::QueueName;
 use crate::payload;
@@ -30,15 +31,10 @@ pub struct Dispatch {
     /// What was wrong with the job waits for the dispatch, which can give an `Err`.
     payload: Result<String>,
     queue: &'static str,
-    due: Due,
+    start: Start,
     unique: Option<(String, Option<Duration>)>,
-}
-
-/// When the job may begin.
-enum Due {
-    Now,
-    After(Duration),
-    At(DateTime),
+    next: Vec<Dispatch>,
+    when_failed: Vec<Dispatch>,
 }
 
 /// What became of a dispatch that gave no `Err`.
@@ -62,8 +58,10 @@ impl<J: Job> From<J> for Dispatch {
             name: J::NAME,
             payload: payload::write(&job),
             queue: J::options().queue,
-            due: Due::Now,
+            start: Start::After(Duration::ZERO),
             unique: None,
+            next: Vec::new(),
+            when_failed: Vec::new(),
         }
     }
 }
@@ -99,15 +97,15 @@ impl Dispatch {
         self
     }
 
-    /// Not before so much time has passed.
+    /// Not before so much time has passed. For a job that follows another one, it counts from the end of that.
     pub fn after(mut self, pause: Duration) -> Dispatch {
-        self.due = Due::After(pause);
+        self.start = Start::After(pause);
         self
     }
 
     /// Not before the time. One that has passed is now.
     pub fn at(mut self, time: DateTime) -> Dispatch {
-        self.due = Due::At(time);
+        self.start = Start::At(time);
         self
     }
 
@@ -124,33 +122,134 @@ impl Dispatch {
         self
     }
 
-    /// The job as a store keeps it, where it may go there, with the drawn id unless it has one of its own.
+    /// The job that starts once this one is done, and behind it that of each further call, so that they are a chain:
+    ///
+    /// ```
+    /// let tell = Dispatch::of(TellOwner { id }).after(pause);
+    /// let photo = Dispatch::of(FetchPhoto { id }).then(ResizePhoto { id }).then(tell);
+    /// queue.dispatch(photo.when_failed(TellSupport { id })).await?;
+    /// ```
+    ///
+    /// Each one is a job of its own once it starts, with its own attempts. Where one fails, the ones behind it do not
+    /// start, until somebody runs it again and it gets done. None of them can be unique or have followers itself, and
+    /// their text together has to fit `QueueSettings::max_payload`.
+    pub fn then(mut self, next: impl Into<Dispatch>) -> Dispatch {
+        self.next.push(next.into());
+        self
+    }
+
+    /// A job that starts once this one has failed for good, or one of its chain has. It starts once, also where the
+    /// failed one is run again and fails again. Each call adds one.
+    pub fn when_failed(mut self, job: impl Into<Dispatch>) -> Dispatch {
+        self.when_failed.push(job.into());
+        self
+    }
+
+    /// How many ids it takes at most.
+    pub(crate) fn count_ids(&self) -> usize {
+        self.next.len().saturating_add(self.when_failed.len()).saturating_add(1)
+    }
+
+    /// The job as a store keeps it, where it may go there, with the next of the ids unless it has one of its own.
     pub(crate) fn resolve(
         self,
-        drawn: JobId,
-        queues: &[&'static str],
-        max_payload: usize,
+        batch: Option<BatchId>,
+        ids: &mut IntoIter<JobId>,
+        bounds: &Bounds<'_>,
         now: DateTime,
     ) -> Result<NewJob> {
-        let id = self.id.unwrap_or(drawn);
-        let refuse = |reason: &str| Error::internal(&format!("the job {} cannot be dispatched: {}", self.name, reason));
-        let payload = self.payload?;
-        if payload.len() > max_payload {
-            return Err(refuse(&format!("it has {} bytes, and the queue takes {}", payload.len(), max_payload)));
-        }
-        if !queues.contains(&self.queue) {
-            return Err(refuse(&format!("the queue {:?} is not declared", self.queue)));
-        }
-        let due_at = match self.due {
-            Due::Now => now,
-            Due::After(pause) => later(now, pause),
-            Due::At(time) => cut_instant(time).max(now),
-        };
+        let payload = bounds.check(self.name, self.queue, self.payload?)?;
+        let id = take_id(self.id, ids)?;
         let unique = self.unique.map(|(key, life)| UniqueKey {
             key: JobKey::of(self.name, &key),
             life: life.map_or(KeyLife::UntilOver, |life| KeyLife::Until(later(now, life))),
         });
-        let (name, queue) = (self.name.to_string(), self.queue.to_string());
-        Ok(NewJob { id, name, queue, payload, due_at, dispatched_at: now, unique })
+        let followers = Followers {
+            next: resolve_followers(self.next, ids, bounds)?,
+            when_failed: resolve_followers(self.when_failed, ids, bounds)?,
+        };
+        bounds.check_text(followers.text()?).map_err(|reason| refuse(self.name, &reason))?;
+        Ok(NewJob {
+            id,
+            name: self.name.to_string(),
+            queue: self.queue.to_string(),
+            payload,
+            due_at: self.start.due_at(now),
+            dispatched_at: now,
+            unique,
+            batch,
+            followers,
+        })
     }
+
+    /// The same for one that waits for others. It is flat: a store starts it by its row alone, and nobody could learn
+    /// that its key was held by then.
+    fn resolve_follower(self, ids: &mut IntoIter<JobId>, bounds: &Bounds<'_>) -> Result<Follower> {
+        if !self.next.is_empty() || !self.when_failed.is_empty() {
+            return Err(refuse(self.name, "it follows others, so nothing can follow it"));
+        }
+        if self.unique.is_some() {
+            return Err(refuse(self.name, "it follows others, so it cannot be unique"));
+        }
+        let payload = bounds.check(self.name, self.queue, self.payload?)?;
+        let (name, queue) = (self.name.to_string(), self.queue.to_string());
+        Ok(Follower { id: take_id(self.id, ids)?, name, queue, payload, start: self.start })
+    }
+}
+
+/// What a queue takes.
+pub(crate) struct Bounds<'a> {
+    /// The names of its queues.
+    pub queues: &'a [&'static str],
+    /// How many bytes a payload may have, and the followers of one job or one batch together.
+    pub max_payload: usize,
+}
+
+impl Bounds<'_> {
+    /// Gives the payload of the job back, where the queue takes it.
+    fn check(&self, name: &str, queue: &'static str, payload: String) -> Result<String> {
+        if payload.len() > self.max_payload {
+            let reason = format!("it has {} bytes, and the queue takes {}", payload.len(), self.max_payload);
+            return Err(refuse(name, &reason));
+        }
+        if !self.queues.contains(&queue) {
+            return Err(refuse(name, &format!("the queue {:?} is not declared", queue)));
+        }
+        Ok(payload)
+    }
+
+    /// Refuses the text of followers that has more bytes than the queue or any store takes.
+    pub(crate) fn check_text(&self, text: Option<String>) -> Result<(), String> {
+        let (size, most) = (text.map_or(0, |text| text.len()), self.max_payload.min(max_text()));
+        if size > most {
+            return Err(format!("what follows it has {} bytes, and the queue takes {}", size, most));
+        }
+        Ok(())
+    }
+}
+
+fn max_text() -> usize {
+    usize::try_from(MAX_TEXT_BYTES).unwrap_or(usize::MAX)
+}
+
+/// The jobs of a list that wait for others.
+pub(crate) fn resolve_followers(
+    list: Vec<Dispatch>,
+    ids: &mut IntoIter<JobId>,
+    bounds: &Bounds<'_>,
+) -> Result<Vec<Follower>> {
+    let mut followers = Vec::new();
+    for dispatch in list {
+        followers.push(dispatch.resolve_follower(ids, bounds)?);
+    }
+    Ok(followers)
+}
+
+/// The id of the caller, or else the next one that was drawn.
+fn take_id(own: Option<JobId>, ids: &mut IntoIter<JobId>) -> Result<JobId> {
+    own.or_else(|| ids.next()).ok_or_else(|| Error::internal("too few ids of jobs were drawn"))
+}
+
+fn refuse(name: &str, reason: &str) -> Error {
+    Error::internal(&format!("the job {} cannot be dispatched: {}", name, reason))
 }

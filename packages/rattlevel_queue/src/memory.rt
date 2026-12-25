@@ -6,11 +6,13 @@ use rattlebell__datetime::DateTime;
 use rattlebell__rattlevel_app::{Recording, StoreFuture};
 use rattlebell__rattlevel_http::{Error, Result};
 
-use crate::id::JobId;
+use crate::id::{BatchId, JobId};
 use crate::job::Job;
 use crate::payload;
 use crate::shelf::{broken, SharedShelf, Shelf};
-use crate::store::{Claim, ClaimOrder, ClaimedJob, End, FailedJob, NewJob, Pushed, QueueStore};
+use crate::store::{
+    BatchState, Claim, ClaimOrder, ClaimedJob, End, Ended, FailedJob, NewJob, Push, Pushed, QueueStore,
+};
 
 /// Keeps jobs in memory, for a test, which asks it what was dispatched:
 ///
@@ -26,7 +28,7 @@ use crate::store::{Claim, ClaimOrder, ClaimedJob, End, FailedJob, NewJob, Pushed
 #[derive(Clone)]
 pub struct MemoryQueue {
     shelf: SharedShelf,
-    /// What each push wrote.
+    /// What each step wrote.
     written: Recording<Vec<NewJob>, Error>,
 }
 
@@ -37,30 +39,35 @@ impl MemoryQueue {
     }
 
     /// Every job of the type that was dispatched so far, in their order, those that are done among them. One that was
-    /// left out for its key is not.
+    /// left out for its key is not. One that follows a job or a batch is there once it has started.
     #[unconfined]
     pub fn dispatched<J: Job>(&self) -> Vec<J> {
         let jobs = self.written.items().into_iter().flatten().filter(|job| job.name == J::NAME);
         jobs.filter_map(|job| payload::read::<J>(&job.payload).ok()).collect()
     }
 
-    /// From now on each dispatch gives this error, and nothing of it is kept, for a test of what happens then.
+    /// From now on each dispatch gives this error, and nothing of it is kept, for a test of what happens then. The jobs
+    /// that are there go on, and `dispatched` gives those that follow them once they have started.
     #[unconfined]
     pub fn refuse(&self, error: Error) {
         self.written.refuse(error);
     }
 
     #[unconfined]
-    fn write(&self, shelf: &mut Shelf, jobs: &[NewJob], now: DateTime) -> Result<Vec<Pushed>> {
-        let mut written = Vec::new();
-        let pushed = jobs.iter().map(|job| shelf.push(job, now, &mut written)).collect();
-        if let Err(error) = self.written.take(&written, broken()) {
-            for job in &written {
-                shelf.withdraw(job);
-            }
-            return Err(error);
-        }
+    fn write(&self, shelf: &mut Shelf, push: &Push, now: DateTime) -> Result<Vec<Pushed>> {
+        // Asked before, so that nothing has to be taken back.
+        self.written.check(broken())?;
+        let pushed = shelf.push(push, now)?;
+        self.written.keep(shelf.take_written(), broken())?;
         Ok(pushed)
+    }
+
+    /// Writes down the jobs that a step has started, also where each dispatch is refused.
+    #[unconfined]
+    fn note_started(&self, started: Vec<NewJob>) {
+        if !started.is_empty() {
+            let _ = self.written.keep(started, broken());
+        }
     }
 }
 
@@ -72,13 +79,17 @@ impl Default for MemoryQueue {
 
 impl QueueStore for MemoryQueue {
     #[unconfined]
-    fn push<'a>(&'a self, jobs: &'a [NewJob], now: DateTime) -> StoreFuture<'a, Vec<Pushed>> {
-        Box::pin(async move { self.shelf.with(|shelf| self.write(shelf, jobs, now))? })
+    fn push<'a>(&'a self, push: &'a Push, now: DateTime) -> StoreFuture<'a, Vec<Pushed>> {
+        Box::pin(async move { self.shelf.with(|shelf| self.write(shelf, push, now))? })
     }
 
     #[unconfined]
     fn claim<'a>(&'a self, order: &'a ClaimOrder, now: DateTime) -> StoreFuture<'a, Vec<ClaimedJob>> {
-        Box::pin(async move { self.shelf.with(|shelf| shelf.claim(order, now)) })
+        Box::pin(async move {
+            let (claimed, started) = self.shelf.with(|shelf| (shelf.claim(order, now), shelf.take_written()))?;
+            self.note_started(started);
+            Ok(claimed)
+        })
     }
 
     #[unconfined]
@@ -87,8 +98,12 @@ impl QueueStore for MemoryQueue {
     }
 
     #[unconfined]
-    fn finish<'a>(&'a self, claim: Claim, end: &'a End, now: DateTime) -> StoreFuture<'a, bool> {
-        Box::pin(async move { self.shelf.with(|shelf| shelf.finish(claim, end, now)) })
+    fn finish<'a>(&'a self, claim: Claim, end: &'a End, now: DateTime) -> StoreFuture<'a, Option<Ended>> {
+        Box::pin(async move {
+            let (ended, started) = self.shelf.with(|shelf| (shelf.finish(claim, end, now), shelf.take_written()))?;
+            self.note_started(started);
+            Ok(ended)
+        })
     }
 
     #[unconfined]
@@ -104,5 +119,20 @@ impl QueueStore for MemoryQueue {
     #[unconfined]
     fn forget<'a>(&'a self, ids: &'a [JobId]) -> StoreFuture<'a, u64> {
         Box::pin(async move { self.shelf.with(|shelf| shelf.forget(ids)) })
+    }
+
+    #[unconfined]
+    fn batch<'a>(&'a self, id: BatchId) -> StoreFuture<'a, Option<BatchState>> {
+        Box::pin(async move { self.shelf.with(|shelf| shelf.batch(id)) })
+    }
+
+    #[unconfined]
+    fn cancel_batch<'a>(&'a self, id: BatchId, now: DateTime) -> StoreFuture<'a, bool> {
+        Box::pin(async move { self.shelf.with(|shelf| shelf.cancel_batch(id, now)) })
+    }
+
+    #[unconfined]
+    fn prune_batches<'a>(&'a self, before: DateTime) -> StoreFuture<'a, u64> {
+        Box::pin(async move { self.shelf.with(|shelf| shelf.prune_batches(before)) })
     }
 }

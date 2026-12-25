@@ -1,0 +1,75 @@
+#![dialect(Rust)]
+
+//! Jobs that never run at the same time.
+
+use std::time::Duration;
+
+use rattlebell__rattlevel_app::Locks;
+use rattlebell__rattlevel_http::{Boxed, Result};
+
+use crate::job::Job;
+use crate::middleware::{not_now, JobMiddleware, Next};
+use crate::outcome::Outcome;
+
+/// How soon the lock of a worker that died is free.
+const LOCK_SECS: u64 = 60;
+
+const DEFAULT_PAUSE_SECS: u64 = 10;
+
+/// Runs one job at a time of those for which a function gives the same key:
+///
+/// ```
+/// handler(call_partner).through(NoOverlap::by(|job: &CallPartner| job.partner.to_string()))
+/// ```
+///
+/// A job that finds another one of its key at work was not tried: it comes again after ten seconds, unless
+/// `retry_after` says otherwise, and the attempt does not count. Those that wait have no order.
+///
+/// It takes a lock of the service `Locks`, holds it as long as the job runs, and frees it then. A worker that dies, or
+/// a job that is dropped at its deadline, leaves the lock behind, and it ends by itself within a minute. Where the lock
+/// is lost while the job runs, the job is dropped, which is an error of the attempt.
+pub struct NoOverlap<F> {
+    key_of: F,
+    pause: Duration,
+    is_shared: bool,
+}
+
+impl<F> NoOverlap<F> {
+    /// A middleware that asks the function for the key of each job. Jobs of another type do not meet these, though
+    /// they have the same key.
+    pub fn by(key_of: F) -> NoOverlap<F> {
+        NoOverlap { key_of, pause: Duration::from_secs(DEFAULT_PAUSE_SECS), is_shared: false }
+    }
+
+    /// How long a job pauses that finds another one at work, a second at least.
+    pub fn retry_after(mut self, pause: Duration) -> NoOverlap<F> {
+        self.pause = pause;
+        self
+    }
+
+    /// Has the key count for every type of job whose `NoOverlap` is shared too, and not for this type alone.
+    pub fn shared(mut self) -> NoOverlap<F> {
+        self.is_shared = true;
+        self
+    }
+}
+
+impl<J: Job, F: Fn(&J) -> String + Send + Sync + 'static> JobMiddleware<J> for NoOverlap<F> {
+    type Services = (Locks,);
+
+    #[unconfined]
+    fn handle(&self, services: (Locks,), job: &J, next: Next) -> Boxed<Result<Outcome>> {
+        let key = (self.key_of)(job);
+        // The name of a job holds no blank, so no key makes one lock of two.
+        let name = if self.is_shared { format!("jobs {}", key) } else { format!("job {} {}", J::NAME, key) };
+        Box::pin(run_alone(services.0, name, self.pause, next))
+    }
+}
+
+#[unconfined]
+async fn run_alone(locks: Locks, name: String, pause: Duration, next: Next) -> Result<Outcome> {
+    match locks.run(&name, Duration::from_secs(LOCK_SECS), next.run()).await? {
+        Some(outcome) => outcome,
+        None => Ok(not_now(pause)),
+    }
+}
