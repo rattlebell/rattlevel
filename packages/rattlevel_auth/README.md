@@ -223,7 +223,27 @@ Customers and staff take one `Sessions` each, on a group of routes of their own 
 
 ## Users
 
-The package knows no table. An application says who its users are and where they stand, by two traits:
+An application says who its users are and where they stand. For users in a table the macro `users!` of
+[`rattlevel_database`][rattlevel_database] does, over a model:
+
+```rust
+#[derive(Clone, Model)]
+#[database(table = "customers")]
+pub struct Customer {
+    #[database(key)]
+    pub id: i64,
+    pub mail: String,
+    pub password_hash: Option<String>,
+    pub stamp: String,
+}
+
+users! { pub struct Customers of Customer by mail; }
+
+let services = services.value(databases).single(Customers::open);
+```
+
+This package itself knows no table. For users who stand anywhere else an application writes the two traits by hand,
+which `users!` writes there:
 
 ```rust
 #[derive(Clone)]
@@ -245,7 +265,7 @@ impl Account for Customer {
     }
 }
 
-/// The service that finds them, such as a struct with the pool of a database.
+/// The service that finds them, such as a struct with the client of another server.
 impl Users for Customers {
     type User = Customer;
 
@@ -257,14 +277,27 @@ impl Users for Customers {
 }
 ```
 
+`replace_credentials` writes in one step of the store, and only where the old ones still stand.
+
 What finds or changes users names the service, such as `Guard<Customers>` and `Auth<Customers>`, and what is about one
 of them names its type, such as `SignedIn<Customer>` and `ApiTokens<Customer>`.
 
 `Credentials` are two columns of text beside a user: the `PasswordHash`, where there is one, and the **stamp**, a
-random text that `Credentials::begin` draws. `Passwords::hash` makes the hash, and `PasswordHash::from_stored` reads
-that of the column. Everything that rests on a user holds the stamp of the moment it was made in, and is worth nothing
-once the user has another one. So one write ends all of it at once, in every process and in a session that no store
-holds:
+random text that `Credentials::begin` draws for a new user. `Passwords::hash` makes the hash,
+`Credentials::stored_hash` gives it as the text of its column, and `PasswordHash::from_stored` reads that back:
+
+```rust
+let credentials = Credentials::begin(Some(passwords.hash(&form.password).await?))?;
+let row = [
+    Customer::mail().set(form.mail),
+    Customer::password_hash().set(credentials.stored_hash()),
+    Customer::stamp().set(credentials.stamp().as_str()),
+];
+let customer = Customer::create(&database, row).await?;
+```
+
+Everything that rests on a user holds the stamp of the moment it was made in, and is worth nothing once the user has
+another one. So one write ends all of it at once, in every process and in a session that no store holds:
 
 - `Auth::change_password`, `Auth::sign_out_others`, `PasswordResets::reset`, and the theft of a cookie that `remember`
   set give a new stamp. That ends every other session, every remembered browser, and every token for a new password.
@@ -286,16 +319,13 @@ and without the dots of a mail address, hand `attempt` the one form of them, or 
 ## The sign in
 
 ```rust
-async fn open_limiter(background: Background) -> Result<RateLimiter> {
-    Ok(RateLimiter::new(Cache::new(MemoryStore::new(), background)))
-}
-
 let services = Services::new()
     .value(Records::in_memory())
     .value(config.keys.clone())
-    .value(customers)
+    .value(databases)
+    .single(Customers::open)
     .single(Passwords::start)
-    .single(open_limiter);
+    .single(RateLimiter::in_memory);
 
 routes.middleware(Sessions::in_records()).middleware(Csrf::new()).middleware(<Guard<Customers>>::by_session());
 
@@ -576,10 +606,12 @@ match passwords.verify(&password, &hash).await? {
 - No check of a hash of bcrypt, since no published package has it: such a text is a wrong password. `PasswordResets` is
   the way out for the users of an older application.
 - No mail: the application sends the link with the token.
-- No store over a database or Redis: they come with the packages that hold the connection.
+- No store over a database or Redis, neither of the users nor of the records: they come with the packages that hold the
+  connection.
 
 ## License
 
 Apache License 2.0, see [LICENSE](LICENSE).
 
 [rattlevel_app]: https://rattlebell.com/packages/rattlebell__rattlevel_app
+[rattlevel_database]: https://rattlebell.com/packages/rattlebell__rattlevel_database
