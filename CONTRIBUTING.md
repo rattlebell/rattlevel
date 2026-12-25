@@ -139,6 +139,11 @@ These have no counterpart in `rattlebell/io`, whose packages stand alone. Here o
    The records between a package and the stores that others write for it are the exception, such as `NewJob` and
    `ClaimedJob` of `rattlevel_queue`: they have public fields and no function. A store has to keep every field, and one
    that passed over a new one would lose it without a word. So there a new field has to break the build.
+
+   An enum that a caller reads and that can get a case, such as every fault and `FileKind` of `rattlevel_http`, carries
+   `#[non_exhaustive]`, so that a new case breaks no caller. One that a store, a driver, or a transport has to handle
+   whole carries none, such as `StepState` of `rattlevel_queue`: there a new case has to break the build, as a new field
+   of a record does. Nor does one that a caller only writes, or one that is complete by its nature.
 4. **Every fault the start can see is told at the start, and all at once**, so that nobody mends one to find the next.
    The type for all of them is `Faults` of `rattlevel_http`, over the fault type of the package. A fault type that a
    public function gives as its `Err` goes through the macro `impl_fault!` beside it, which makes it a
