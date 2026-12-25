@@ -140,6 +140,10 @@ These have no counterpart in `rattlebell/io`, whose packages stand alone. Here o
    public function gives as its `Err` goes through the macro `impl_fault!` beside it, which makes it a
    `std::error::Error` whose `Debug` shows its `Display`, so that a `main` takes it by `?` and prints it readably.
    `impl_display!` writes that `Display` from one text for each variant.
+
+   A fault that has to stay readable behind the `Error` of `rattlevel_http` is the exception, such as `DatabaseError` of
+   `rattlevel_database`: it has no `Display`, but a function `log_text` and a `From` of its own, which puts the fault
+   among the extensions of the `Error`. With a `Display`, the `?` of a handler would keep its text alone.
 5. **No detail of an internal error reaches a client**, and no value a client sent reaches the log, since it may be
    personal. An error keeps the two texts apart. `impl_text_form!` writes the `Serialize` and the `Deserialize` of a
    value that goes as its text. Its error is the text of the fault that `FromStr` gives, so that fault names nothing of
