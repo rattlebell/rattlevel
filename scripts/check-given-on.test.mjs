@@ -1,7 +1,6 @@
-import assert from 'node:assert/strict';
-import { describe, it } from 'node:test';
+import { describe } from 'node:test';
 
-import { withTestScript } from './release/test-repository.mjs';
+import { itJudgesFiles } from './test-root-check.mjs';
 
 const manifest = {
   dependencies: {
@@ -23,27 +22,10 @@ const completeFiles = {
   'examples/tour/src/main.rt': 'config! {}\n',
 };
 
-const checkGivenOn = (files, scriptArguments) =>
-  withTestScript(
-    files,
-    [process.execPath, 'scripts/check-given-on.mjs', ...scriptArguments],
-    {},
-    ({ waitForExit }) => waitForExit(),
-  );
-
 // One test: the check of the complete checkout with these files in place of its own prints these fault lines and no
 // other, and accepts it when there is none.
 const itJudges = (name, files, faultLines) =>
-{
-  it(name, async () =>
-  {
-    assert.deepEqual(await checkGivenOn({ ...completeFiles, ...files }, ['.']), {
-      status: faultLines.length > 0 ? 1 : 0,
-      stdout: '',
-      stderr: faultLines.map((line) => `${line}\n`).join(''),
-    });
-  });
-};
+  itJudgesFiles('check-given-on.mjs', name, { ...completeFiles, ...files }, faultLines);
 
 const lackingFault = (file, name) => `${file}: shows ${name}, which no module of packages/rattlevel gives on`;
 
@@ -52,17 +34,33 @@ const uncalledFault = (file, name) =>
 
 const unreadFault = (file, line) => `${file}: this check does not read the line "${line}"`;
 
+const unshownFault = (file, name) =>
+  `${file}: packages/rattlevel/src/lib.rt has no line "pub mod ${name};", so no application reaches this module`;
+
 describe('check-given-on.mjs', () =>
 {
-  it('refuses a call without the root of the checkout', async () =>
-  {
-    const { status, stdout, stderr } = await checkGivenOn({}, []);
-
-    assert.deepEqual({ status, stdout }, { status: 1, stdout: '' });
-    assert.match(stderr, /check-given-on\.mjs: usage: node scripts\/check-given-on\.mjs <root>/u);
-  });
-
   itJudges('accepts names that are given on one by one or by a star', {}, []);
+
+  const unshownCases = [
+    { name: 'without a line of its own', lines: '' },
+    { name: 'as a private one', lines: 'mod search;\n' },
+  ];
+
+  for (const { name, lines } of unshownCases)
+  {
+    itJudges(
+      `refuses a module that src/lib.rt of rattlevel lists ${name}, and takes nothing as given on there`,
+      {
+        'packages/rattlevel/src/lib.rt': `pub mod app;\npub mod http;\n${lines}`,
+        'packages/rattlevel/src/search.rt': '#![dialect(Rust)]\n\npub use rattlebell__rattlevel_app::Search;\n',
+        'packages/rattlevel_app/src/lib.rt': 'pub use log::Log;\npub use search::Search;\n',
+      },
+      [
+        unshownFault('packages/rattlevel/src/search.rt', 'search'),
+        lackingFault('packages/rattlevel_app/src/lib.rt', 'Search'),
+      ],
+    );
+  }
 
   itJudges(
     'refuses each name that nothing gives on, also from a group over several lines',

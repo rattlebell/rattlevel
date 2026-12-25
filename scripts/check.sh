@@ -130,15 +130,15 @@ faults=$(node -e '
 [ -z "$faults" ] || { printf "%s\n" "$faults" >&2; fail "the modules named above break rules 1 and 6 of CONTRIBUTING.md"; }
 
 step="refuse a circle of modules"
-node "$root/scripts/check-modules.mjs" "$root" ||
+node "$root/scripts/check-modules.mjs" ||
   fail "the modules named above break rule 10 of CONTRIBUTING.md"
 
 step="give on in rattlevel what the core packages show"
-node "$root/scripts/check-given-on.mjs" "$root" ||
+node "$root/scripts/check-given-on.mjs" ||
   fail "packages/rattlevel gives on every public name of the core packages, and examples/tour calls every macro"
 
 step="hold the code in the README of rattlevel to a source"
-node "$root/scripts/check-readme-code.mjs" "$root" ||
+node "$root/scripts/check-readme-code.mjs" ||
   fail "packages/rattlevel/README.md shows the code named above, which no source holds word for word"
 
 # Packs each package in memory and checks it by the rules of a publish, with no login, no request, and no file.

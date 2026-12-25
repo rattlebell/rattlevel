@@ -1,5 +1,7 @@
-import { globSync, readFileSync } from 'node:fs';
+import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
+
+import { readFiles, reportFaults, root } from './root-check.mjs';
 
 const readmeFile = 'packages/rattlevel/README.md';
 const sourcePatterns = ['examples/tour/src/**/*.rt', 'tests/src/rattlevel.rt', 'tests/src/rattlevel/**/*.rt'];
@@ -34,11 +36,9 @@ const standsIn = (blockLines, sourceLines) =>
     return window.length === blockLines.length && dedent(window).every((line, index) => line === blockLines[index]);
   });
 
-const findReadmeFaults = (root) =>
+const findReadmeFaults = () =>
 {
-  const sources = globSync(sourcePatterns, { cwd: root }).map((file) =>
-    readFileSync(join(root, file), 'utf8').split('\n'),
-  );
+  const sources = readFiles(sourcePatterns).map(({ text }) => text.split('\n'));
   const blocks = readBlocks(readFileSync(join(root, readmeFile), 'utf8'));
 
   return blocks
@@ -50,27 +50,4 @@ const findReadmeFaults = (root) =>
     );
 };
 
-const checkReadmeCode = () =>
-{
-  if (process.argv.length !== 3)
-  {
-    console.error('check-readme-code.mjs: usage: node scripts/check-readme-code.mjs <root>, the root of the checkout');
-    process.exitCode = 1;
-
-    return;
-  }
-
-  const faults = findReadmeFaults(process.argv[2]);
-
-  for (const fault of faults)
-  {
-    console.error(fault);
-  }
-
-  if (faults.length > 0)
-  {
-    process.exitCode = 1;
-  }
-};
-
-checkReadmeCode();
+reportFaults(findReadmeFaults());
