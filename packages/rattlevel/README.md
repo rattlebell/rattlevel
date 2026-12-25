@@ -1109,7 +1109,7 @@ What only some applications need is a package beside this one:
 | [`rattlevel_postgres`][rattlevel_postgres]   | the driver of PostgreSQL                                                |
 | [`rattlevel_mysql`][rattlevel_mysql]         | the driver of MySQL and MariaDB                                         |
 | `rattlevel_sqlite`                           | the driver of SQLite, which is not there yet                            |
-| [`rattlevel_redis`][rattlevel_redis]         | cache, locks, rate limits, and sessions on a server that programs share |
+| [`rattlevel_redis`][rattlevel_redis]         | cache, locks, rate limits, sessions, jobs, and a relay between programs |
 | [`rattlevel_mail`][rattlevel_mail]           | mail, through Resend or Amazon SES                                      |
 | [`rattlevel_view`][rattlevel_view]           | templates, the assets of Vite, and pages in React by Inertia            |
 | [`rattlevel_broadcast`][rattlevel_broadcast] | messages from the server to open pages                                  |
@@ -1119,8 +1119,9 @@ You add each of them in the same steps, as the club did with PostgreSQL and mail
 1. `bell add @rattlebell/<name>` puts it into the manifest.
 2. `use rattlebell__<name>::…` names its types. They are not in the modules above.
 3. Its settings are one line in `config!`, such as `pub mail: MailConfig`, and its README lists their variables.
-4. What talks to a server takes the `Connecting` of `connector!`. The packages of MySQL and Redis have a macro of their
-   own for it, `mysql_connector!` and `redis_connector!`, and those two need `beasync` in your manifest.
+4. What talks to a server takes the `Connecting` of `connector!`. For Redis you add the line
+   `redis_connector!(Connecting);` behind that. MySQL has a macro in place of it, `mysql_connector!`, which needs
+   `beasync` in your manifest.
 5. A function makes its service, and `.services(…)` registers it.
 
 ## The prelude
