@@ -11,15 +11,14 @@ use rattlebell__rattlevel_app::StoreFuture;
 use rattlebell__rattlevel_auth::{Owner, Record, RecordId, RecordKind, RecordStore, UnixMillis};
 use rattlebell__rattlevel_http::Result;
 use rattlebell__redis::commands::hgetall;
-use rattlebell__redis_async::commands::script;
-use rattlebell__redis_async::{FromReply, Reply, ReplyError, Request, Script};
+use rattlebell__redis_async::{FromReply, Reply, ReplyError, Request};
 
-use crate::fault::RedisFault;
-use crate::policy::check_policy;
+use crate::policy::LastingRedis;
 use crate::redis::Redis;
+use crate::step::Step;
 
-// The names below stand behind the same prefix as the keys of a cache and of locks, whose starts the enum `Kind` in
-// `store/key.rt` of `rattlevel_app` sets. All of these start with `record`, and no kind there does.
+// The names below stand behind the same prefix as those of the other stores. "The prefix" in the README lists the
+// starts that are taken, and those here are the ones with `record`.
 
 /// The name of a record up to its id.
 const RECORD: &str = "record:";
@@ -87,7 +86,7 @@ const ENDED_COUNT: u64 = 500;
 ///
 /// ```
 /// async fn open_records(redis: Redis) -> Result<Records> {
-///     Ok(Records::new(RedisRecords::open(redis).await?))
+///     Ok(Records::new(RedisRecords::new(LastingRedis::open(redis).await?)))
 /// }
 /// ```
 ///
@@ -99,35 +98,33 @@ const ENDED_COUNT: u64 = 500;
 #[derive(Clone)]
 pub struct RedisRecords {
     redis: Redis,
-    save: Script,
-    remove: Script,
-    list: Script,
-    remove_ended: Script,
+    save: Step,
+    remove: Step,
+    list: Step,
+    remove_ended: Step,
 }
 
 impl RedisRecords {
-    /// A store behind the prefix of the connection, whose server throws out no key once it is full, as
-    /// `RedisLocks::open` asks it. Another one signs users out, and forgets which sessions a user has.
+    /// A store behind the prefix of the connection. A server that throws out keys would sign users out, and forget
+    /// which sessions a user has.
     #[unconfined]
-    pub async fn open(redis: Redis) -> Result<RedisRecords, RedisFault> {
-        check_policy(&redis).await?;
-        Ok(RedisRecords::unchecked(redis))
+    pub fn new(redis: LastingRedis) -> RedisRecords {
+        RedisRecords {
+            redis: redis.into_redis(),
+            save: Step::new("EVALSHA save", &[SHARED, SAVE]),
+            remove: Step::new("EVALSHA remove", &[SHARED, REMOVE]),
+            list: Step::new("EVALSHA list", &[SHARED, LIST]).repeatable(),
+            remove_ended: Step::new("EVALSHA remove_ended", &[SHARED, REMOVE_ENDED]),
+        }
     }
 
-    /// The same store on a server that nobody asks whether it throws out keys, such as one that refuses `INFO`. The
-    /// application then answers for it that it does not.
+    /// The answer of the step to the arguments behind those that each has.
     #[unconfined]
-    pub fn unchecked(redis: Redis) -> RedisRecords {
-        let of = |body: &[u8]| script(&[SHARED, body].concat());
-        RedisRecords { redis, save: of(SAVE), remove: of(REMOVE), list: of(LIST), remove_ended: of(REMOVE_ENDED) }
-    }
-
-    /// The request that runs the script with the arguments behind those that each has.
-    fn request(&self, script: &Script, arguments: &[&str]) -> Request<Reply> {
+    async fn ask<T: FromReply>(&self, step: &Step, arguments: &[&str]) -> Result<T> {
         let (ends, record, owned) = (self.redis.key(ENDS), self.redis.key(RECORD), self.redis.key(OWNED));
         let shared = [record.as_slice(), owned.as_slice()];
         let all: Vec<&[u8]> = shared.into_iter().chain(arguments.iter().map(|text| text.as_bytes())).collect();
-        Request::of_script(script, &[&ends], &all)
+        self.redis.ask_step(step, &[&ends], &all).await
     }
 }
 
@@ -156,17 +153,14 @@ impl RecordStore for RedisRecords {
                 &*record.ends_at().as_u64().to_string(),
                 record.data(),
             ];
-            self.redis.ask("EVALSHA save", self.request(&self.save, &arguments)).await
+            self.ask(&self.save, &arguments).await
         })
     }
 
     /// It never goes out twice: the second one would find no record, and say that there was none.
     #[unconfined]
     fn remove(&self, id: RecordId, version: u64) -> StoreFuture<'_, bool> {
-        Box::pin(async move {
-            let request = self.request(&self.remove, &[&id.to_string(), &version.to_string()]);
-            self.redis.ask("EVALSHA remove", request).await
-        })
+        Box::pin(async move { self.ask(&self.remove, &[&id.to_string(), &version.to_string()]).await })
     }
 
     /// Up to 100 records are read in one step, so one that gets a new id meanwhile is there under the old one or the
@@ -178,8 +172,8 @@ impl RecordStore for RedisRecords {
             let mut records = Vec::new();
             let mut after = "-".to_string();
             loop {
-                let request = self.request(&self.list, &[kind.as_str(), owner.as_str(), &after, &count]);
-                let page: Vec<(Id, Found)> = self.redis.ask("EVALSHA list", request.repeatable()).await?;
+                let arguments = [kind.as_str(), owner.as_str(), &*after, &*count];
+                let page: Vec<(Id, Found)> = self.ask(&self.list, &arguments).await?;
                 let is_last = page.len() < LIST_COUNT;
                 if let Some((Id(id), _)) = page.last() {
                     after = format!("({}", id);
@@ -198,8 +192,7 @@ impl RecordStore for RedisRecords {
             let (now, count) = (now.as_u64().to_string(), ENDED_COUNT.to_string());
             let mut sum: u64 = 0;
             loop {
-                let request = self.request(&self.remove_ended, &[&now, &count]);
-                let removed: u64 = self.redis.ask("EVALSHA remove_ended", request).await?;
+                let removed: u64 = self.ask(&self.remove_ended, &[&now, &count]).await?;
                 sum = sum.saturating_add(removed);
                 if removed < ENDED_COUNT {
                     return Ok(sum);

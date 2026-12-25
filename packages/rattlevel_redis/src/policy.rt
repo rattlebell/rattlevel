@@ -2,7 +2,7 @@
 
 //! What a server says of the keys it throws out once it is full.
 
-use rattlebell__redis_async::{AnswerError, Command, Error, Request};
+use rattlebell__redis_async::{Command, Error, Request};
 
 use crate::fault::RedisFault;
 use crate::redis::Redis;
@@ -10,26 +10,57 @@ use crate::redis::Redis;
 /// The policy of a server that throws out no key.
 const KEEPS_ALL: &str = "noeviction";
 
-/// Asks the server of the connection for its policy. Any but `noeviction` is an `Err`, also where the server has no
-/// limit of its memory yet, and so is a server that does not tell.
-#[unconfined]
-pub(crate) async fn check_policy(redis: &Redis) -> Result<(), RedisFault> {
-    let request = Request::new(Command::new("INFO").arg(b"memory")).repeatable();
-    let info = redis.run::<String>("INFO memory", request).await;
-    let policy = match &info {
-        Ok(info) => read_policy(info).map_err(Error::Answer),
-        Err(error) => Err(error.clone()),
-    };
-    let name = redis.name().to_string();
-    match policy {
-        Ok(KEEPS_ALL) => Ok(()),
-        Ok(policy) => Err(RedisFault::Evicts { name, policy: policy.to_string() }),
-        Err(error) => Err(RedisFault::Untold { name, error }),
+/// A connection whose server throws out no key once it is full. The stores take it whose keys have to last, such as
+/// `RedisLocks`: a server that throws one out frees a lock that somebody holds. A clone is the same connection, so an
+/// application with several of these stores asks its server once:
+///
+/// ```
+/// async fn open_lasting(redis: Redis) -> Result<LastingRedis> {
+///     Ok(LastingRedis::open(redis).await?)
+/// }
+///
+/// async fn open_locks(redis: LastingRedis, handle: Handle) -> Result<Locks> {
+///     Ok(Locks::new(RedisLocks::new(redis), handle))
+/// }
+/// ```
+///
+/// It says nothing of a restart or a failover, which can lose keys all the same.
+#[derive(Clone)]
+pub struct LastingRedis(Redis);
+
+impl LastingRedis {
+    /// Asks the server for its policy, once, here. Any `maxmemory-policy` but `noeviction` is an `Err`, also where the
+    /// server has no limit of its memory yet, and so is a server that does not tell.
+    #[unconfined]
+    pub async fn open(redis: Redis) -> Result<LastingRedis, RedisFault> {
+        check_policy(&redis).await?;
+        Ok(LastingRedis(redis))
+    }
+
+    /// The same for a server that nobody asks whether it throws out keys, such as one that refuses `INFO`. The
+    /// application then answers for it that it does not.
+    #[unconfined]
+    pub fn unchecked(redis: Redis) -> LastingRedis {
+        LastingRedis(redis)
+    }
+
+    /// The connection, for the store that keeps its keys there.
+    #[unconfined]
+    pub(crate) fn into_redis(self) -> Redis {
+        self.0
     }
 }
 
-/// The `maxmemory-policy` in the text of `INFO memory`.
-fn read_policy(info: &str) -> Result<&str, AnswerError> {
-    let policy = info.lines().find_map(|line| line.strip_prefix("maxmemory_policy:"));
-    policy.ok_or(AnswerError::Unexpected { expected: "the maxmemory_policy" })
+/// Asks the server of the connection what it does once it is full, and gives an `Err` unless it keeps every key.
+#[unconfined]
+async fn check_policy(redis: &Redis) -> Result<(), RedisFault> {
+    let request = Request::new(Command::new("INFO").arg(b"memory"));
+    let policy: Result<String, Error> =
+        redis.read_field("INFO memory", request, "maxmemory_policy:", "the maxmemory_policy").await;
+    let name = redis.name().to_string();
+    match policy {
+        Ok(policy) if policy == KEEPS_ALL => Ok(()),
+        Ok(policy) => Err(RedisFault::Evicts { name, policy }),
+        Err(error) => Err(RedisFault::Untold { name, error }),
+    }
 }

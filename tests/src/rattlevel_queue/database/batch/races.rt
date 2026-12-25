@@ -1,170 +1,21 @@
-//! Chains and batches on a server: workers that meet at one batch, a cancel beside them, pushes of the same jobs, and
-//! rows that somebody else wrote.
+//! Chains and batches on a server, beside the races of every store: what another transaction has or has changed by then,
+//! and rows that somebody else wrote.
 
-use beasync::{join, join_all};
 use rattlebell__rattlevel_database::{Database, IsolationLevel, TransactionOptions};
-use rattlebell__rattlevel_query::{col, set, table};
-use rattlebell__rattlevel_queue::{
-    BatchState, ClaimOrder, ClaimedJob, End, Ended, JobId, KeyLife, NewBatch, NewJob, Push, Pushed,
-};
+use rattlebell__rattlevel_query::{set, table};
+use rattlebell__rattlevel_queue::{BatchState, ClaimOrder, End, NewJob, Pushed};
 
-use crate::rattlevel_queue::support::{count, names_of, transactions_with_a_look, unless_ended};
+use crate::rattlevel_queue::support::{count, transactions_with_a_look, unless_ended};
+use crate::stores::queues::batch_races::{clean, end_with_broken_chain, member, open, state, sweep};
 use crate::stores::queues::{
-    at, batch_id, chain_of, claim, counts, fail, follower, ids_of, job, named_followers, new_batch, numbered, order,
-    push_of, unique_job, within, work_off, Store, WORKERS,
+    at, batch_id, chain_of, claim, fail, follower, ids_of, job, numbered, order, push_of, Store,
 };
 
 pub async fn run_all(database: &Database, store: &Store) {
-    ends_at_once(store).await;
-    failures_at_once(store).await;
-    one_end_at_once(store).await;
-    cancel_beside_workers(store).await;
-    cancel_beside_retries(store).await;
     waits_for_no_other(database, store).await;
     behind_a_look(database, store).await;
-    same_jobs_at_once(store).await;
-    same_batch_at_once(store).await;
-    many_waiting(database, store).await;
     broken_followers(database, store).await;
     assert_eq!((count(database, "jobs").await, count(database, "job_batches").await), (0, 0));
-}
-
-fn member(number: u32) -> NewJob {
-    within(batch_id(1), NewJob { id: numbered(number), ..job(1) })
-}
-
-async fn open(store: &Store, allows_failures: bool, jobs: Vec<NewJob>) {
-    let opens = Some(NewBatch { allows_failures, followers: named_followers(), ..new_batch(1) });
-    store.push(&Push { jobs, opens }, at(0)).await.unwrap();
-}
-
-async fn state(store: &Store) -> BatchState {
-    store.batch(batch_id(1)).await.unwrap().unwrap()
-}
-
-/// Ends each job that is due as done until none is left, and gives the names of those of no batch in their order.
-async fn sweep(store: &Store) -> String {
-    let mut ended = work_off(store, &ClaimOrder { limit: 100, ..order(9) }, |_| End::Done).await;
-    ended.retain(|job| job.batch.is_none());
-    names_of(&ended)
-}
-
-/// Forgets the failed jobs and deletes the batch, which is over.
-async fn clean(store: &Store) {
-    let failed: Vec<JobId> = store.failed(None, 1_000).await.unwrap().iter().map(|job| job.id).collect();
-    store.forget(&failed).await.unwrap();
-    assert_eq!(store.prune_batches(at(1)).await.unwrap(), 1);
-}
-
-/// Claims the jobs of the batch, and ends all of them at the same time.
-async fn end_together(store: &Store, end: impl Fn(usize) -> End) {
-    let claimed = store.claim(&ClaimOrder { limit: 100, ..order(9) }, at(0)).await.unwrap();
-    assert_eq!(claimed.len(), usize::from(WORKERS));
-    let ends: Vec<End> = (0..claimed.len()).map(end).collect();
-    let finishes = claimed.iter().zip(&ends).map(|(job, end)| store.finish(job.claim, end, at(0)));
-    for ended in join_all(finishes.collect::<Vec<_>>()).await {
-        assert_eq!(ended.unwrap(), Some(Ended::AsTold));
-    }
-}
-
-/// Each end counts, and the last one alone starts what follows.
-async fn ends_at_once(store: &Store) {
-    for _ in 0..10 {
-        open(store, false, (1..=u32::from(WORKERS)).map(member).collect()).await;
-        end_together(store, |_| End::Done).await;
-        let BatchState { total, open, is_ended, .. } = state(store).await;
-        assert_eq!((total, open, is_ended), (8, 0, true));
-        assert_eq!(sweep(store).await, "then end");
-        clean(store).await;
-    }
-}
-
-async fn failures_at_once(store: &Store) {
-    for allows_failures in [false, true, false, true] {
-        open(store, allows_failures, (1..=u32::from(WORKERS)).map(member).collect()).await;
-        end_together(store, |place| if place % 2 == 0 { fail("away") } else { End::Done }).await;
-        let BatchState { total, open, failed, is_cancelled, .. } = state(store).await;
-        assert_eq!((total, open, failed, is_cancelled), (8, 0, 4, !allows_failures));
-        assert_eq!(sweep(store).await, "failed end");
-        clean(store).await;
-    }
-}
-
-/// A worker whose answer was lost asks again while the first call still runs. The chain goes on once.
-async fn one_end_at_once(store: &Store) {
-    for _ in 0..10 {
-        let chained = NewJob { followers: chain_of([follower(2)]), ..job(1) };
-        store.push(&push_of([chained]), at(0)).await.unwrap();
-        assert_eq!(store.claim(&order(9), at(0)).await.unwrap().len(), 1);
-        let ended = join_all((0..WORKERS).map(|_| store.finish(claim(1), &End::Done, at(0))).collect::<Vec<_>>()).await;
-        assert_eq!(ended.into_iter().filter(|ended| ended.as_ref().unwrap().is_some()).count(), 1);
-        assert_eq!(sweep(store).await, "greet");
-    }
-}
-
-/// Works off what is due as the worker does whose token has the number: each third job asks to come again. It gives how
-/// many of the batch are done.
-async fn work(store: &Store, worker: u8) -> u64 {
-    let (mut done, mut seen) = (0, 0u32);
-    let end = |job: &ClaimedJob| {
-        seen += 1;
-        if seen % 3 == 0 {
-            return End::Later { due_at: at(0), counts: counts(1, 0), error: None };
-        }
-        done += u64::from(job.batch.is_some());
-        End::Done
-    };
-    work_off(store, &ClaimOrder { limit: 3, ..order(worker) }, end).await;
-    done
-}
-
-/// No job is lost or counted twice, wherever the cancel meets it: those that ran are the total that is left.
-async fn cancel_beside_workers(store: &Store) {
-    for round in 0..10 {
-        let waits = |number: u32| NewJob { due_at: at(i64::from(number % 2) * 500), ..member(number) };
-        let mut jobs: Vec<NewJob> = (1..=60).map(waits).collect();
-        for (job, number) in jobs.iter_mut().take(20).zip(100u8..) {
-            job.followers = chain_of([follower(number)]);
-        }
-        open(store, false, jobs).await;
-        let cancel = async {
-            for _ in 0..round {
-                assert!(state(store).await.open > 0);
-            }
-            store.cancel_batch(batch_id(1), at(0)).await.unwrap()
-        };
-        let workers = join_all((0..WORKERS).map(|worker| work(store, worker)).collect::<Vec<_>>());
-        let (done, is_cancelled) = join(workers, cancel).await;
-        assert!(is_cancelled);
-        // A worker may stop while another one still has jobs, and what follows may have run by then.
-        let late = work(store, 1).await;
-        let due = done.iter().sum::<u64>() + late;
-        let BatchState { total, open, failed, is_ended, .. } = state(store).await;
-        assert_eq!((total, open, failed, is_ended), (due, 0, 0, true));
-        assert_eq!(sweep(store).await, "");
-        clean(store).await;
-    }
-}
-
-/// A job that is run again belongs to the batch and is dropped, or has left it and runs.
-async fn cancel_beside_retries(store: &Store) {
-    for _ in 0..10 {
-        open(store, true, (1..=9).map(member).collect()).await;
-        let claimed = store.claim(&order(9), at(0)).await.unwrap();
-        for job in &claimed[..8] {
-            assert!(store.finish(job.claim, &fail("away"), at(0)).await.unwrap().is_some());
-        }
-        let ids = ids_of(&claimed[..8]);
-        let retries = join_all(ids.iter().map(|id| store.retry(std::slice::from_ref(id), at(0))).collect::<Vec<_>>());
-        let (retried, is_cancelled) = join(retries, store.cancel_batch(batch_id(1), at(0))).await;
-        assert!(is_cancelled.unwrap() && retried.into_iter().all(|count| count.unwrap() == 1));
-        let alone = sweep(store).await.split(' ').filter(|name| *name == "greet").count();
-        assert!(store.finish(claimed[8].claim, &End::Done, at(0)).await.unwrap().is_some());
-        assert_eq!(sweep(store).await, "end");
-        let BatchState { total, open, failed, .. } = state(store).await;
-        assert_eq!((total, open, failed), (1 + alone as u64, 0, alone as u64));
-        clean(store).await;
-    }
 }
 
 /// No call waits for a job that another transaction has and that it does not name, be it in a small table, in a
@@ -231,67 +82,13 @@ async fn behind_a_look(database: &Database, store: &Store) {
     }
 }
 
-/// Each of them is written, and counts once.
-async fn same_jobs_at_once(store: &Store) {
-    for _ in 0..10 {
-        open(store, false, vec![member(1)]).await;
-        let unique = within(batch_id(1), unique_job(50, "same", KeyLife::UntilOver));
-        let push = push_of([member(2), member(3), unique]);
-        let pushes = join_all((0..WORKERS).map(|_| store.push(&push, at(0))).collect::<Vec<_>>()).await;
-        for pushed in pushes {
-            assert_eq!(pushed.unwrap(), [Pushed::Written; 3]);
-        }
-        assert_eq!(state(store).await.total, 4);
-        assert_eq!(sweep(store).await, "then end");
-        clean(store).await;
-    }
-}
-
-async fn same_batch_at_once(store: &Store) {
-    for _ in 0..10 {
-        let opens = || Some(NewBatch { followers: named_followers(), ..new_batch(1) });
-        let push = Push { jobs: vec![member(1), member(2)], opens: opens() };
-        let pushes = join_all((0..WORKERS).map(|_| store.push(&push, at(0))).collect::<Vec<_>>()).await;
-        for pushed in pushes {
-            assert_eq!(pushed.unwrap(), [Pushed::Written; 2]);
-        }
-        assert_eq!(state(store).await.total, 2);
-        assert_eq!(sweep(store).await, "then end");
-        clean(store).await;
-    }
-}
-
-/// More than one statement changes or drops.
-async fn many_waiting(database: &Database, store: &Store) {
-    let late = |number: u32| NewJob { due_at: at(500), ..member(number) };
-    open(store, false, (1..=2_500).map(late).collect()).await;
-    assert_eq!(state(store).await.open, 2_500);
-    assert!(store.cancel_batch(batch_id(1), at(0)).await.unwrap());
-    let due = table("jobs").filter(col("due_at").le(at(0)));
-    assert_eq!(database.count(&due).await.unwrap(), 2_500);
-    let claimed = store.claim(&order(9), at(0)).await.unwrap();
-    assert_eq!(names_of(&claimed), "end");
-    assert!(store.finish(claimed[0].claim, &End::Done, at(0)).await.unwrap().is_some());
-    assert_eq!(state(store).await.total, 0);
-    clean(store).await;
-}
-
-/// The job whose chain does not read fails, and its batch counts the whole of it. A batch that does not read starts
-/// nothing.
+/// Where the followers of a batch do not read either, nothing starts behind it.
 async fn broken_followers(database: &Database, store: &Store) {
-    let chained = NewJob { followers: chain_of([follower(2)]), ..member(1) };
-    open(store, true, vec![chained]).await;
+    open(store, true, vec![NewJob { followers: chain_of([follower(2)]), ..member(1) }]).await;
     let hostile = || set! { followers: "{\"next\":[{\"id\":\"hunter2\"}]}" };
     database.run(&table("jobs").update(hostile())).await.unwrap();
     database.run(&table("job_batches").update(hostile())).await.unwrap();
-    let claimed = store.claim(&order(9), at(0)).await.unwrap();
-    let due = "it is done, but what follows it cannot be read: it is no list of jobs";
-    let ended = store.finish(claimed[0].claim, &End::Done, at(0)).await.unwrap();
-    assert_eq!(ended, Some(Ended::Failed { error: due.to_string() }));
-    let BatchState { total, open, failed, .. } = state(store).await;
-    assert_eq!((total, open, failed), (2, 0, 2));
-    let failed = store.failed(None, 10).await.unwrap();
-    assert_eq!(failed.iter().map(|job| job.error.as_str()).collect::<Vec<&str>>(), [due]);
+    end_with_broken_chain(store).await;
     assert_eq!(sweep(store).await, "");
     clean(store).await;
 }

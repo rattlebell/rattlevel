@@ -4,7 +4,7 @@ Work in the background for the web framework rattlevel: jobs that outlive the re
 after the other, or counted together, the worker that runs them, a schedule of what is to happen at set times, and
 workflows that go on over days. A job is a value that a store keeps until a worker hands it to a function of the
 application. The store is a trait: one over the database comes with the package, and so do one in memory for tests and
-one that runs each job at once.
+one that runs each job at once. One over Redis and Valkey is in `rattlevel_redis`.
 
 Built without proofs so far: its functions are partial, so a `#[total]` caller cannot call them yet. Under 0.x a minor
 version may break the API.
@@ -69,6 +69,10 @@ Application::new(router)
 ```
 
 The tables come with `migrations()`, which stands in the list of the application beside its own migrations.
+
+**Which store.** Take `DatabaseQueue` where a job has to stand or fall with a transaction of the database. Take
+`RedisQueue` of `rattlevel_redis` for many short jobs, where the server persists or a job that is lost with it can be
+borne. An application can have both, each under a name, as "Queues and connections" says.
 
 ## A job runs at least once
 
@@ -166,8 +170,8 @@ database.transaction(|database| async move {
 
 - A `DatabaseQueue` on the connection of that database writes the job into the transaction, so both are there or neither
   is. This is the one way that loses no job.
-- Any other store gets it after the commit, which is `Dispatched::AfterCommit`. It can still be lost where the process
-  ends in between or the store fails then, which the log alone tells.
+- Any other store, such as `RedisQueue`, gets it after the commit, which is `Dispatched::AfterCommit`. It can still be
+  lost where the process ends in between or the store fails then, which the log alone tells.
 - Without `with` a job is there at once, and a worker may run it before the commit, when it finds nothing of the change.
 - MariaDB from 11.6 on ends a transaction at repeatable read, its default, that asks for a unique key, a batch, or the
   run of a workflow which another one changed since it began to read. `database.retry_transaction` begins it anew, and
@@ -590,11 +594,13 @@ Jobs::new().on(send_invoice).join(rattlevel_mail::jobs()).join(shop_search::jobs
   from it in the two cases of `Ended` alone. Each write names the token of the claim, and changes nothing where the job
   belongs to another one by then.
 - **The end of a job is one step with all that it brings**: its key is free, what follows starts, and its batch counts
-  it. A store in a server of its own does that there, such as by a script that reads `Followers`, which are JSON of a
-  bounded size.
-- `hold_queue_store` in `tests/src/stores` of this repository holds a store to all of it.
+  it. A store in a server of its own does that there, as the scripts of `RedisQueue` do, for which each follower is an
+  element of a list and not a part of one text.
+- `hold_queue_store` in `tests/src/stores` of this repository holds a store to all of it, and `hold_queue_races` holds
+  one on a server to what callers find that meet there.
 - `within` gives the same store in the transaction of a `Database`, for one that lives there. Any other leaves it out.
-- `wait` is a pause unless a store knows better, such as by a list of Redis that wakes who waits.
+- `wait` is a pause unless a store knows better. `RedisQueue` wakes a worker by a list, to which a push of a due job
+  adds an element.
 - A payload in a store may come from anybody: `ClaimOrder::max_payload` says how much of one to give.
 - `wake` has a job that waits go now, and marks one that runs, so that its next pause is none. The runs of workflows rest
   on it.
@@ -627,7 +633,6 @@ dialect of `rattlevel_query`:
 
 ## Not here
 
-- No store over Redis: it comes with `rattlevel_redis`.
 - No steps of one run at the same time, no run within a run, and no second wait for one signal.
 - No chain within a chain, and no batch within a batch or a chain.
 - No list of the jobs that are done, no metrics, no command that shows how much waits, and no events of the queue.

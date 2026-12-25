@@ -12,11 +12,9 @@ use rattlebell__rattlevel_app::rattlebell__tracing::Status as SpanStatus;
 use rattlebell__rattlevel_app::{EndedSpan, Service, Services, SpanKind, Tracer, Value};
 use rattlebell__rattlevel_http::{Faults, Result, Status};
 use rattlebell__rattlevel_redis::rattlebell__redis_async::commands::{get, ping};
-use rattlebell__rattlevel_redis::rattlebell__redis_async::{
-    AnswerError, Client, Command, Error, Reply, Request, Settings,
-};
+use rattlebell__rattlevel_redis::rattlebell__redis_async::{AnswerError, Command, Error, Request, Settings};
 use rattlebell__rattlevel_redis::{
-    AnswerFuture, ConnectionConfig, Connector, Redis, RedisConfig, RedisConnector, RedisFault, RedisLocks, Socket,
+    redis_connector, ConnectionConfig, Connector, LastingRedis, Redis, RedisConfig, RedisFault, RedisRelay, Socket,
 };
 
 use crate::support::{self, application, bare_application, replies_of, with_services, with_spans, Output};
@@ -35,6 +33,7 @@ pub fn run() {
     with_tracer(absent_servers);
     with_tracer(unknown_connection);
     with_tracer(untold_policy);
+    with_tracer(unheard_relay);
     with_tracer(closed);
     spans();
 }
@@ -76,11 +75,7 @@ impl Connector for Played {
     }
 }
 
-impl RedisConnector for Played {
-    fn run<'a>(client: &'a Client, request: Request<Reply>) -> AnswerFuture<'a> {
-        Box::pin(client.run(request))
-    }
-}
+redis_connector!(Played);
 
 /// The end of the client of a connection to a played server, which answers each command as it is written.
 pub struct PlayedSocket {
@@ -213,16 +208,33 @@ async fn unknown_connection(handle: Handle, tracer: Tracer) {
     redis.close().await.unwrap();
 }
 
-/// A server that does not say its policy gives no locks, unless the application answers for it.
+/// A server that does not say its policy keeps nothing that has to last, unless the application answers for it.
 async fn untold_policy(handle: Handle, tracer: Tracer) {
     let config = RedisConfig::new(connection(6379));
     let redis = Redis::open(&handle, Played::new(), &config, tracer).await.unwrap();
-    let fault = RedisLocks::open(redis.clone()).await.err().unwrap();
+    let fault = LastingRedis::open(redis.clone()).await.err().unwrap();
     let expected = "the server of the Redis connection `default` does not say which keys it throws out: expected the \
                     maxmemory_policy in the answer";
     assert_eq!(fault.to_string(), expected);
-    RedisLocks::unchecked(redis.clone());
+    LastingRedis::unchecked(redis.clone());
     redis.close().await.unwrap();
+}
+
+/// A relay does not start on a server that does not tell the database, nor on a connection that is closed. Neither gets
+/// as far as a connection of its own.
+async fn unheard_relay(handle: Handle, tracer: Tracer) {
+    let config = RedisConfig::new(connection(6379));
+    let played = Played::new();
+    let redis = Redis::open(&handle, played.clone(), &config, tracer).await.unwrap();
+    let start = "a relay cannot listen on the Redis connection `default`: ";
+    let fault = RedisRelay::open(redis.clone()).await.err().unwrap();
+    assert_eq!(fault.to_string(), format!("{}expected the database of the connection in the answer", start));
+
+    redis.clone().close().await.unwrap();
+    let fault = RedisRelay::open(redis).await.err().unwrap();
+    assert!(matches!(&fault, RedisFault::Unheard { name, error: Error::Closed } if name == "default"));
+    assert!(fault.to_string().starts_with(start), "{}", fault);
+    assert_eq!(played.sessions().len(), 1);
 }
 
 /// The close of one connection is that of all, and of every clone.

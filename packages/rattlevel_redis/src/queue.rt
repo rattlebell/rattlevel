@@ -1,0 +1,334 @@
+#![dialect(Rust)]
+
+//! The store of a queue in Redis.
+
+mod pushes;
+mod scripts;
+mod texts;
+mod wakes;
+
+use std::time::Duration;
+
+use beasync::time::sleep;
+use beasync::{race, Handle};
+use rattlebell__datetime::DateTime;
+use rattlebell__rattlevel_app::{Retry, StoreFuture};
+use rattlebell__rattlevel_http::{BoxedIn, Result};
+use rattlebell__rattlevel_queue::{
+    BatchId, BatchState, Claim, ClaimOrder, ClaimedJob, End, Ended, FailedJob, JobId, Push, Pushed, QueueStore, Woken,
+};
+use rattlebell__redis::commands::{blpop, Wait};
+use rattlebell__redis_async::{FromReply, Request};
+
+use crate::policy::LastingRedis;
+use crate::queue::pushes::{texts_of_push, PushAnswer};
+use crate::queue::scripts::{queue_of_wake_key, wake_key, Scripts, START};
+use crate::queue::texts::{
+    limit_of, read_claimed, text_below, text_of_time, texts_of_end, texts_of_order, EndedJob, FailedPage, StoredBatch,
+    Taken, WokenJob, MAX_JOBS,
+};
+use crate::queue::wakes::{Wake, Wakes};
+use crate::redis::{Redis, MAX_ANSWER_BYTES};
+use crate::step::Step;
+
+/// How many bytes one step sends at most, 64 MiB.
+const MAX_STEP_BYTES: usize = 64 * 1024 * 1024;
+
+/// How many values one step sends at most. The server takes 1,048,576 parts of one command.
+const MAX_STEP_VALUES: usize = 1_000_000;
+
+/// How much earlier than the worker the server ends a wait, in milliseconds. It looks at such an end some ten times a
+/// second.
+const WAIT_MARGIN_MILLIS: u64 = 250;
+
+/// How long the server holds one wait at most, a day in milliseconds. It refuses one that its clock has no place for.
+const MAX_WAIT_MILLIS: u64 = 86_400_000;
+
+/// How long a wait that failed is a pause at most, in seconds. No push wakes a worker in the meantime.
+const MAX_PAUSE_SECONDS: u64 = 1;
+
+/// The store of a queue in Redis, which all processes of an application share. A clone is the same store.
+///
+/// ```
+/// async fn open_queue(redis: Redis) -> Result<Queue> {
+///     let store = RedisQueue::new(LastingRedis::open(redis).await?);
+///     Ok(Queue::open(QueueSettings::new(store).names::<AppQueues>())?)
+/// }
+///
+/// let services = services.single(open_redis).single(open_queue);
+/// ```
+///
+/// **A job lives on one server**, which loses it at a restart without persistence, and at a failover to a replica that
+/// did not get it yet. It lives in no transaction of a database either: `Queue::with` pushes it after the commit, and
+/// it is lost where the process ends or the server fails in between. A job that has to stand or fall with a change of
+/// the database needs the `DatabaseQueue` of `rattlevel_queue`.
+///
+/// **A push wakes a worker that waits.** Such a worker holds a connection of the pool of the client while it does. A
+/// job that comes due by itself, being dispatched for later or left by a worker that died, wakes nobody. A worker finds
+/// it at its next look, which comes after `WorkerSettings::look_every` at the latest.
+///
+/// **The machines keep their clocks in step.** A job is due by the clock of the process that dispatched it, and a claim
+/// judges that by the one of its worker. Where this one is behind, a job that was due at once waits for a later look.
+///
+/// Every queue behind one prefix in one database is in one store. So applications that share a database need a prefix
+/// each.
+///
+/// One push takes some 90,000 jobs at most, or 200,000 that follow one, and 64 MiB of all together. A larger one is an
+/// `Err` with `Retry::Never` and writes nothing. The same holds for a `retry` or a `forget` of more than a million ids,
+/// and for a push with a job whose payload has more than 32 MiB, whatever the settings of the queue allow: such a job
+/// is an `Err` at its dispatch, also where it follows another one. One that somebody else wrote there fails as too
+/// large. A claim gives fewer jobs than it was asked for where their payloads together could have more than 32 MiB, and
+/// a thousand at most.
+///
+/// The server holds the payloads as they are, so it is as private as the jobs.
+#[derive(Clone)]
+pub struct RedisQueue {
+    redis: Redis,
+    /// What the name of each key starts with, the prefix of the connection in front.
+    start: Vec<u8>,
+    scripts: Scripts,
+    /// What `listen` took and no claim has looked for yet.
+    wakes: Wakes,
+}
+
+impl RedisQueue {
+    /// A store behind the prefix of the connection. A server that throws out keys would lose jobs.
+    #[unconfined]
+    pub fn new(redis: LastingRedis) -> RedisQueue {
+        let redis = redis.into_redis();
+        RedisQueue { start: redis.key(START), scripts: Scripts::new(), wakes: Wakes::default(), redis }
+    }
+
+    /// The answer of the step to the arguments. One that is too large is an `Err` and does not go out, since the server
+    /// would end the connection that all commands of the process share.
+    #[unconfined]
+    async fn ask<T: FromReply, A: AsRef<[u8]>>(&self, step: &Step, arguments: &[A]) -> Result<T> {
+        let arguments: Vec<&[u8]> = arguments.iter().map(|argument| argument.as_ref()).collect();
+        let bytes = arguments.iter().fold(0usize, |sum, argument| sum.saturating_add(argument.len()));
+        if arguments.len() > MAX_STEP_VALUES || bytes > MAX_STEP_BYTES {
+            let reason = format!(
+                "one step of the queue takes {} values and {} bytes at most, and this one has {} and {}: give it fewer \
+                 or smaller jobs at a time",
+                MAX_STEP_VALUES,
+                MAX_STEP_BYTES,
+                arguments.len(),
+                bytes
+            );
+            return Err(self.redis.explain(Retry::Never, reason));
+        }
+        self.redis.ask_step(step, &[&self.start], &arguments).await
+    }
+
+    /// Claims jobs once, and hands the wake-ups of other queues on where the worker has no free seat left then. After
+    /// an `Err` all of them stay noted, since nobody knows whether the server has looked.
+    ///
+    /// It never goes out twice: the second one would take further jobs, and nobody would run those of the first.
+    #[unconfined]
+    async fn claim_once(&self, order: &ClaimOrder, now: DateTime) -> Result<Taken> {
+        let (own, mut others): (Vec<Wake>, Vec<Wake>) =
+            self.wakes.all().into_iter().partition(|wake| wake.queue == order.queue);
+        let limit = limit_of(order);
+        if limit < order.limit {
+            // The worker has further seats, and asks again.
+            others.clear();
+        }
+        let mut arguments = texts_of_order(order, now).to_vec();
+        arguments.extend(others.iter().map(|wake| wake.queue.clone()));
+        let taken: Taken = self.ask(&self.scripts.claim, &arguments).await?;
+        self.wakes.settle(&own);
+        if u32::try_from(taken.jobs.len()) == Ok(limit) {
+            self.wakes.settle(&others);
+        }
+        Ok(taken)
+    }
+
+    /// Claims jobs until one reads or none is due, and has those fail that do not read.
+    #[unconfined]
+    async fn take(&self, order: &ClaimOrder, now: DateTime) -> Result<Vec<ClaimedJob>> {
+        if order.limit == 0 {
+            return Ok(Vec::new());
+        }
+        loop {
+            let Taken { found, jobs } = self.claim_once(order, now).await?;
+            let mut claimed = Vec::new();
+            let mut failure = None;
+            for fields in jobs {
+                match read_claimed(fields, order) {
+                    Ok(job) => claimed.push(job),
+                    // One that does not end now comes again after its lease.
+                    Err(broken) => failure = self.finish(broken.claim, &broken.end, now).await.err().or(failure),
+                }
+            }
+            if !claimed.is_empty() || found == 0 {
+                return Ok(claimed);
+            }
+            if let Some(error) = failure {
+                return Err(error);
+            }
+        }
+    }
+
+    /// Takes what wakes a worker of one of the queues, or waits for it, and notes the queue. After an `Err` it is a
+    /// short pause, so that no worker asks a server that is gone again and again, and each waits again soon after the
+    /// server is back.
+    #[unconfined]
+    async fn listen(&self, handle: &Handle, queues: &[String], longest: Duration) {
+        let keys: Vec<Vec<u8>> = queues.iter().map(|queue| wake_key(&self.start, queue)).collect();
+        let keys: Vec<&[u8]> = keys.iter().map(Vec::as_slice).collect();
+        // The answer has to come within `longest`, since a wait that is dropped costs its connection.
+        let most = longest.saturating_sub(Duration::from_millis(WAIT_MARGIN_MILLIS)).max(longest / 2);
+        let wait = Wait::Milliseconds(u64::try_from(most.as_millis()).unwrap_or(u64::MAX).min(MAX_WAIT_MILLIS));
+        // The answer is the key and its element, or nothing after a wait in vain.
+        let popped = self.redis.run::<Option<Vec<Vec<u8>>>>("BLPOP", Request::new(blpop(&keys, wait))).await.ok();
+        let Some(popped) = popped else {
+            sleep(handle, longest.min(Duration::from_secs(MAX_PAUSE_SECONDS))).await;
+            return;
+        };
+        let key = popped.and_then(|parts| parts.into_iter().next());
+        if let Some(queue) = key.as_ref().and_then(|key| queue_of_wake_key(&self.start, key)) {
+            self.wakes.note(queue);
+        }
+    }
+}
+
+impl QueueStore for RedisQueue {
+    /// It goes out again after a lost answer. A job that a worker took and ended in between is then there once more,
+    /// unless the push opens a batch, which says that all of it was done. Where it adds to a batch that is over since
+    /// then, it is an `Err` though its jobs ran.
+    #[unconfined]
+    fn push<'a>(&'a self, push: &'a Push, now: DateTime) -> StoreFuture<'a, Vec<Pushed>> {
+        Box::pin(async move {
+            if push.jobs.is_empty() && push.opens.is_none() {
+                return Ok(Vec::new());
+            }
+            let arguments = texts_of_push(push, now);
+            // No claim could give its payload out, so it would only ever fail.
+            if arguments.iter().any(|text| text.len() > MAX_ANSWER_BYTES) {
+                let reason = format!("a job with a payload of more than {} bytes is not written", MAX_ANSWER_BYTES);
+                return Err(self.redis.explain(Retry::Never, reason));
+            }
+            match self.ask(&self.scripts.push, &arguments).await? {
+                PushAnswer::Refused(reason) => Err(self.redis.explain(Retry::Never, reason)),
+                PushAnswer::Told(pushed) => {
+                    let told = |is_written| if is_written { Pushed::Written } else { Pushed::KeyHeld };
+                    Ok(pushed.into_iter().map(told).collect())
+                }
+            }
+        })
+    }
+
+    #[unconfined]
+    fn claim<'a>(&'a self, order: &'a ClaimOrder, now: DateTime) -> StoreFuture<'a, Vec<ClaimedJob>> {
+        Box::pin(self.take(order, now))
+    }
+
+    #[unconfined]
+    fn extend<'a>(&'a self, claim: Claim, lease_end: DateTime) -> StoreFuture<'a, bool> {
+        Box::pin(async move {
+            let arguments = [claim.id.to_string(), claim.token.to_string(), text_of_time(lease_end)];
+            self.ask(&self.scripts.extend, &arguments).await
+        })
+    }
+
+    /// It never goes out twice by itself: the second one would find no claim, and say that the job belongs to another
+    /// worker. The worker, which asks again after an `Err`, knows how to read that.
+    #[unconfined]
+    fn finish<'a>(&'a self, claim: Claim, end: &'a End, now: DateTime) -> StoreFuture<'a, Option<Ended>> {
+        Box::pin(async move {
+            let ended: Option<EndedJob> = self.ask(&self.scripts.finish, &texts_of_end(claim, end, now)).await?;
+            Ok(ended.map(|EndedJob(ended)| ended))
+        })
+    }
+
+    /// It reads up to 1,000 jobs in one step. Between two steps, one that is run again or forgotten can be missed.
+    #[unconfined]
+    fn failed<'a>(&'a self, before: Option<JobId>, limit: u32) -> StoreFuture<'a, Vec<FailedJob>> {
+        Box::pin(async move {
+            let mut failed = Vec::new();
+            let mut left = limit;
+            let mut next = Some(text_below(before));
+            while let Some(below) = next.filter(|_| left > 0) {
+                let arguments = [below, left.min(MAX_JOBS).to_string().into_bytes()];
+                let page: FailedPage = self.ask(&self.scripts.failed, &arguments).await?;
+                left = left.saturating_sub(u32::try_from(page.jobs.len()).unwrap_or(u32::MAX));
+                failed.extend(page.jobs);
+                next = page.next;
+            }
+            Ok(failed)
+        })
+    }
+
+    /// It never goes out twice: the second one would find the jobs of the first due, and not count them.
+    #[unconfined]
+    fn retry<'a>(&'a self, ids: &'a [JobId], now: DateTime) -> StoreFuture<'a, u64> {
+        Box::pin(async move {
+            if ids.is_empty() {
+                return Ok(0);
+            }
+            let mut arguments = vec![text_of_time(now)];
+            arguments.extend(ids.iter().map(JobId::to_string));
+            self.ask(&self.scripts.retry, &arguments).await
+        })
+    }
+
+    /// It never goes out twice: the second one would not count the jobs of the first.
+    #[unconfined]
+    fn forget<'a>(&'a self, ids: &'a [JobId]) -> StoreFuture<'a, u64> {
+        Box::pin(async move {
+            if ids.is_empty() {
+                return Ok(0);
+            }
+            let arguments: Vec<String> = ids.iter().map(JobId::to_string).collect();
+            self.ask(&self.scripts.forget, &arguments).await
+        })
+    }
+
+    /// It goes out again after a lost answer. A job that a worker took in between is then marked, and looks once more.
+    #[unconfined]
+    fn wake<'a>(&'a self, id: JobId, now: DateTime) -> StoreFuture<'a, Woken> {
+        Box::pin(async move {
+            let WokenJob(woken) = self.ask(&self.scripts.wake, &[id.to_string(), text_of_time(now)]).await?;
+            Ok(woken)
+        })
+    }
+
+    #[unconfined]
+    fn batch<'a>(&'a self, id: BatchId) -> StoreFuture<'a, Option<BatchState>> {
+        Box::pin(async move {
+            let batch: Option<StoredBatch> = self.ask(&self.scripts.batch, &[id.to_string()]).await?;
+            Ok(batch.map(|StoredBatch(state)| state))
+        })
+    }
+
+    /// It never goes out twice: the second one would find the batch cancelled, and say that it was not open.
+    #[unconfined]
+    fn cancel_batch<'a>(&'a self, id: BatchId, now: DateTime) -> StoreFuture<'a, bool> {
+        Box::pin(async move { self.ask(&self.scripts.cancel, &[id.to_string(), text_of_time(now)]).await })
+    }
+
+    /// It deletes up to 1,000 batches in one step, none of which goes out twice, since the second one would not count
+    /// those of the first.
+    #[unconfined]
+    fn prune_batches<'a>(&'a self, before: DateTime) -> StoreFuture<'a, u64> {
+        Box::pin(async move {
+            let arguments = [text_of_time(before), MAX_JOBS.to_string()];
+            let mut count = 0u64;
+            loop {
+                let pruned: u64 = self.ask(&self.scripts.prune, &arguments).await?;
+                count = count.saturating_add(pruned);
+                if pruned < u64::from(MAX_JOBS) {
+                    return Ok(count);
+                }
+            }
+        })
+    }
+
+    /// Ready once a job may be due that no worker was told of. Dropped, it costs its connection, and at most what tells
+    /// of a job, which another look then finds.
+    #[unconfined]
+    fn wait<'a>(&'a self, handle: &'a Handle, queues: &'a [String], longest: Duration) -> BoxedIn<'a, ()> {
+        Box::pin(async move {
+            race(self.listen(handle, queues, longest), sleep(handle, longest)).await;
+        })
+    }
+}

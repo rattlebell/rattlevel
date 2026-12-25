@@ -173,8 +173,9 @@ leaves a crate undecided, and so fails, at forms that `bell build` takes. `rattl
   `async fn`**, such as the `timeout` of `beasync`: "the MIR of" the library "fails its type check with
   `--max-type-depth`". The package that has the function is accepted, and so is a program that awaits it, so only a
   library over it shows the fault. In a function of your own, hand on the future of an `async fn` in place of the block.
-  Where another package has the function, as `redis_async` 0.1.0 has `Client::run`, let a macro write the call into the
-  program and keep it as a pointer to a function, as `redis_connector!` of `rattlevel_redis` does.
+  Where another package has the function, as `redis_async` 0.1.0 has `Client::run` and `Subscriber::subscribe`, let a
+  macro write the call into the program and keep it as a pointer to a function, as `redis_connector!` of
+  `rattlevel_redis` does with these two. `Subscriber::next` hands on no block, so a library may await it itself.
 - **An `async fn` in an impl whose parameter has an `Fn` bound**, such as a trait of handlers implemented for every
   function: "proofs don't support this bound on a function that is `async` yet". Write a plain `fn` that gives a
   `Pin<Box<dyn Future<Output = _> + Send>>` and boxes an `async` block.
@@ -196,6 +197,9 @@ leaves a crate undecided, and so fails, at forms that `bell build` takes. `rattl
   `S: Any, F: AsyncFunction<Args, Output = Result<S>>` in `rattlevel_app`.
 - **A program that spawns the future of a large generic `async fn`**, such as `Application::serve`: "no proof can be
   generated yet for sending this future". Await or `join` it, and say so in its doc.
+- **A value that an `async fn` lends over an `await` and moves afterwards**, such as the names of the keys of a request
+  that the reader of its answer then takes: "no proof can be generated yet for sending this future", at the place that
+  boxes it. Let the value end where it stands, and read what you need from the answer.
 - **A function without `#[unconfined]` that drops a value whose `Drop` does IO**, also one it takes by value and passes
   on: `bell build` does not notice it. Mark each function such a value ends in, or hold the value behind a `Box<dyn Fn>`
   that a function with the mark makes, as `rattlevel_view` holds its `Client` of `http_client_async`.

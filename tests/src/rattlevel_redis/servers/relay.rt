@@ -1,0 +1,296 @@
+//! `RedisRelay` against a real server.
+
+use std::sync::Arc;
+
+use beasync::{join, race, Either, Handle};
+use rattlebell__rattlevel_app::{Background, MemoryRelay, Relay, Retry, Services, Stopping, Tracer};
+use rattlebell__rattlevel_http::Result;
+use rattlebell__rattlevel_redis::rattlebell__redis_async::commands::publish;
+use rattlebell__rattlevel_redis::rattlebell__redis_async::{Command, Reply, Request};
+use rattlebell__rattlevel_redis::{ConnectionConfig, Redis, RedisConfig, RedisFault, RedisRelay};
+
+use super::{check_error, check_spans, config, settings, with_server, Bench, Connecting};
+use crate::stores::relays::hold_relay;
+use crate::support::relays::AnyRelay;
+use crate::support::{bare_application, service_of, soon, start_with_caller, until_async, Steps};
+
+pub fn run() {
+    with_server(shared_promises);
+    with_server(two_prefixes);
+    with_server(two_databases);
+    with_server(user_without_the_channel);
+    with_server(user_without_client_info);
+    with_server(cut);
+    with_server(refused_later);
+    with_server(refused_behind_many);
+    with_server(many_waiting);
+    with_server(too_many_waiting);
+    with_server(longest);
+    with_server(foreign_bytes);
+    with_server(spans);
+    with_server(stopped_application);
+}
+
+impl Bench {
+    async fn relay(&self, config: RedisConfig) -> RedisRelay {
+        soon(&self.handle, "the relay", RedisRelay::open(self.open(config).await)).await.unwrap()
+    }
+
+    /// Waits until the server has so many who listen to the channel.
+    async fn wait_for_listeners(&self, channel: &str, count: u64) {
+        let line = format!("PUBSUB NUMSUB {}", channel);
+        let is_reached = || async { self.send::<Vec<(String, u64)>>(&line).await == [(channel.to_string(), count)] };
+        until_async(&self.handle, "those who listen to the channel", is_reached).await;
+    }
+
+    /// The next text of the relay.
+    async fn hear(&self, relay: &RedisRelay) -> String {
+        soon(&self.handle, "a text", relay.receive()).await.unwrap()
+    }
+
+    /// Holds the next answer of `receive` to an `Err` that says that texts are missed.
+    async fn miss(&self, relay: &RedisRelay, retry: Retry) {
+        let error = soon(&self.handle, "the error", relay.receive()).await.unwrap_err();
+        check_error(&error, retry, &["secret", "relay:0"]);
+        assert!(error.detail().unwrap().contains("missed"), "{:?}", error.detail());
+    }
+}
+
+async fn shared_promises(bench: Bench) {
+    let first = bench.relay(config("promises:")).await;
+    let second = bench.relay(config("promises:")).await;
+    hold_relay(&bench.handle, AnyRelay(Arc::new(first)), AnyRelay(Arc::new(second))).await;
+}
+
+/// Holds two relays to hearing their own texts alone. What the first published would come before the own one.
+async fn keep_apart(bench: &Bench, first: &RedisRelay, second: &RedisRelay) {
+    first.publish("of the first").await.unwrap();
+    second.publish("of the second").await.unwrap();
+    first.publish("the last").await.unwrap();
+    assert_eq!(bench.hear(second).await, "of the second");
+    assert_eq!(bench.hear(first).await, "of the first");
+    assert_eq!(bench.hear(first).await, "the last");
+}
+
+async fn two_prefixes(bench: Bench) {
+    let (first, second) = (bench.relay(config("one:")).await, bench.relay(config("two:")).await);
+    keep_apart(&bench, &first, &second).await;
+}
+
+/// The settings do not tell the database, and the channels of a server know none.
+async fn two_databases(bench: Bench) {
+    let in_database = |number| {
+        // The name of a client stands before the database in the answer that tells it.
+        let settings = settings().with_database(number).with_client_name("db=7");
+        RedisConfig::new(ConnectionConfig::new(settings).with_prefix("databases:"))
+    };
+    let (first, second) = (bench.relay(in_database(0)).await, bench.relay(in_database(3)).await);
+    let mut channels: Vec<String> = bench.send("PUBSUB CHANNELS databases:*").await;
+    channels.sort();
+    assert_eq!(channels, ["databases:relay:0", "databases:relay:3"]);
+    keep_apart(&bench, &first, &second).await;
+}
+
+/// Opens a relay as a user with the rights, who may not listen, and holds the fault to its text.
+async fn hold_unheard(bench: Bench, rights: &str) {
+    let redis = bench.open(bench.limited(rights).await).await;
+    let fault = soon(&bench.handle, "the refusal", RedisRelay::open(redis)).await.err().unwrap();
+    assert!(matches!(&fault, RedisFault::Unheard { name, .. } if name == "default"), "{}", fault);
+    let expected = "a relay cannot listen on the Redis connection `default`: the server answered the error NOPERM";
+    assert_eq!(fault.to_string(), expected);
+    assert_eq!(bench.send::<u64>("ACL DELUSER limited").await, 1);
+}
+
+async fn user_without_the_channel(bench: Bench) {
+    // Redis 6.2 gives a new user every channel, unless it is told not to.
+    hold_unheard(bench, "resetchannels +@all").await;
+}
+
+async fn user_without_client_info(bench: Bench) {
+    hold_unheard(bench, "&* +@all -client").await;
+}
+
+/// The relay tells of the texts that a break lost, once, and then goes on by itself.
+async fn cut(bench: Bench) {
+    let relays = [bench.relay(config("cut-relay:")).await, bench.relay(config("cut-relay:")).await];
+    relays[0].publish("before").await.unwrap();
+    for relay in &relays {
+        assert_eq!(bench.hear(relay).await, "before");
+    }
+    assert_eq!(bench.send::<u64>("CLIENT KILL TYPE pubsub").await, 2);
+    for relay in &relays {
+        bench.miss(relay, Retry::Later).await;
+    }
+    bench.wait_for_listeners("cut-relay:relay:0", 2).await;
+    for (number, relay) in relays.iter().enumerate() {
+        relay.publish(&number.to_string()).await.unwrap();
+    }
+    for relay in &relays {
+        assert_eq!((bench.hear(relay).await, bench.hear(relay).await), ("0".to_string(), "1".to_string()));
+    }
+}
+
+/// A relay whose user loses the right to the channel says so at each call, and hears again once the user has it back.
+async fn refused_later(bench: Bench) {
+    let relay = bench.relay(bench.limited("&* +@all").await).await;
+    // The server ends the connection of a subscriber that loses its right.
+    bench.send::<()>("ACL SETUSER limited resetchannels").await;
+    bench.miss(&relay, Retry::Later).await;
+    for _ in 0..3 {
+        bench.miss(&relay, Retry::Never).await;
+    }
+    bench.send::<()>("ACL SETUSER limited allchannels").await;
+    let publishing = async {
+        bench.wait_for_listeners("secret-shop:relay:0", 1).await;
+        relay.publish("again").await.unwrap();
+    };
+    let (heard, _) = join(bench.hear(&relay), publishing).await;
+    assert_eq!(heard, "again");
+    assert_eq!(bench.send::<u64>("ACL DELUSER limited").await, 1);
+}
+
+/// The same where as many texts wait as may, so that the subscriber has no place for the news that it is refused.
+async fn refused_behind_many(bench: Bench) {
+    let relay = bench.relay(bench.limited("&* +@all").await).await;
+    let publish_many = "for _ = 1, ARGV[1] do redis.call('PUBLISH', ARGV[2], 'x') end return ARGV[1] + 0";
+    let count = MemoryRelay::MAX_TEXTS / 16;
+    for _ in 0..16 {
+        let command = Command::new("EVAL").arg(publish_many.as_bytes()).arg(b"0").arg(count.to_string().as_bytes());
+        let request = Request::<u64>::new(command.arg(b"secret-shop:relay:0"));
+        bench.admin.run(request).await.unwrap();
+        until_async(&bench.handle, "the texts on their way", || is_all_sent(&bench)).await;
+    }
+    bench.send::<()>("ACL LOG RESET").await;
+    bench.send::<()>("ACL SETUSER limited resetchannels").await;
+    let is_refused = || async { !bench.send::<Vec<Reply>>("ACL LOG").await.is_empty() };
+    until_async(&bench.handle, "the refusal of the channel", is_refused).await;
+
+    let hearing_all = async {
+        for _ in 0..MemoryRelay::MAX_TEXTS {
+            assert_eq!(relay.receive().await.unwrap(), "x");
+        }
+    };
+    soon(&bench.handle, "the texts that wait", hearing_all).await;
+    bench.miss(&relay, Retry::Later).await;
+    bench.miss(&relay, Retry::Never).await;
+    bench.send::<()>("ACL SETUSER limited allchannels").await;
+    // Should the subscriber have read the refusal only after the first text left, it tells of it now.
+    let hearing = async {
+        loop {
+            if let Ok(text) = relay.receive().await {
+                return text;
+            }
+        }
+    };
+    let publishing = async {
+        bench.wait_for_listeners("secret-shop:relay:0", 1).await;
+        relay.publish("again").await.unwrap();
+    };
+    let (heard, _) = soon(&bench.handle, "the text after the refusal", join(hearing, publishing)).await;
+    assert_eq!(heard, "again");
+    assert_eq!(bench.send::<u64>("ACL DELUSER limited").await, 1);
+}
+
+/// More texts wait than the 1,024 that a subscriber holds unless its settings say otherwise.
+async fn many_waiting(bench: Bench) {
+    let relay = bench.relay(config("many-relay:")).await;
+    for number in 0..1_500 {
+        relay.publish(&number.to_string()).await.unwrap();
+    }
+    for number in 0..1_500 {
+        assert_eq!(bench.hear(&relay).await, number.to_string());
+    }
+}
+
+/// The newest texts are lost where too many wait, and an `Err` stands in their place. What comes later is heard again.
+async fn too_many_waiting(bench: Bench) {
+    let relay = bench.relay(config("full-relay:")).await;
+    let text = "x".repeat(MemoryRelay::MAX_BYTES / 16);
+    // Three times as many as wait at most, so more than the sockets on the way can keep back.
+    for _ in 0..48 {
+        relay.publish(&text).await.unwrap();
+        // The server ends the connection of a reader that is too far behind.
+        until_async(&bench.handle, "the text on its way", || is_all_sent(&bench)).await;
+    }
+    // The name of the channel counts too, so the last sixteenth has no place.
+    for _ in 0..15 {
+        assert!(bench.hear(&relay).await == text);
+    }
+    bench.miss(&relay, Retry::Later).await;
+    relay.publish("later").await.unwrap();
+    while bench.hear(&relay).await != "later" {}
+}
+
+/// Whether the server has written out all that it has for those who listen.
+async fn is_all_sent(bench: &Bench) -> bool {
+    let listeners = bench.send::<String>("CLIENT LIST TYPE pubsub").await;
+    listeners.lines().all(|line| line.contains(" obl=0 ") && line.contains(" omem=0 "))
+}
+
+async fn longest(bench: Bench) {
+    let relay = bench.relay(config("long-relay:")).await;
+    let text = "x".repeat(MemoryRelay::MAX_BYTES - "long-relay:relay:0".len() + 1);
+    check_error(&relay.publish(&text).await.unwrap_err(), Retry::Never, &["xx", "long-relay"]);
+    let longest = &text[1..];
+    relay.publish(longest).await.unwrap();
+    assert!(bench.hear(&relay).await == longest);
+}
+
+/// What somebody else publishes to the channel is no reason to stop.
+async fn foreign_bytes(bench: Bench) {
+    let relay = bench.relay(config("foreign:")).await;
+    bench.admin.run(publish(b"foreign:relay:0", b"a\xFFb")).await.unwrap();
+    relay.publish("own").await.unwrap();
+    assert_eq!(bench.hear(&relay).await, format!("a{}b", char::REPLACEMENT_CHARACTER));
+    assert_eq!(bench.hear(&relay).await, "own");
+}
+
+async fn spans(bench: Bench) {
+    let redis = bench.open(config("secret-relay:")).await;
+    bench.spans.lock().unwrap().clear();
+    let relay = RedisRelay::open(redis).await.unwrap();
+    check_spans(&bench, "default", &["CLIENT INFO", "SUBSCRIBE"]);
+    relay.publish("secret-text").await.unwrap();
+    check_spans(&bench, "default", &["PUBLISH"]);
+    assert_eq!(bench.hear(&relay).await, "secret-text");
+    check_spans(&bench, "default", &[]);
+}
+
+async fn open_redis(handle: Handle, tracer: Tracer) -> Result<Redis> {
+    Ok(Redis::open(&handle, Connecting, &config("stopped:"), tracer).await?)
+}
+
+async fn open_relay(redis: Redis) -> Result<RedisRelay> {
+    Ok(RedisRelay::open(redis).await?)
+}
+
+/// Notes what the relay brings, until the application stops.
+async fn listen(background: Background, stopping: Stopping, relay: RedisRelay, steps: Steps) -> Result<()> {
+    let listening = async move {
+        while let Either::Second(text) = race(stopping.wait(), relay.receive()).await {
+            steps.add(&text?);
+        }
+        steps.add("stopped");
+        Ok(())
+    };
+    background.run("the relay", listening).await;
+    Ok(())
+}
+
+/// The close of the connections leaves the relay without a way to publish, and its own connection ends with it.
+async fn stopped_application(bench: Bench) {
+    let steps = Steps::new();
+    let services = Services::new().value(steps.clone()).single(open_redis).single(open_relay);
+    let application = bare_application(&bench.output).services(services).on_start(listen).on_stop(Redis::close);
+    let (started, caller) = start_with_caller(&bench.handle, application).await;
+    let relay: RedisRelay = service_of(&caller);
+    drop(caller);
+    relay.publish("heard").await.unwrap();
+    until_async(&bench.handle, "the text", || async { steps.text() == "heard" }).await;
+
+    soon(&bench.handle, "the stop", started.stop()).await.unwrap();
+    assert_eq!(steps.text(), "heard stopped");
+    check_error(&relay.publish("late").await.unwrap_err(), Retry::Later, &["late", "stopped:"]);
+    drop(relay);
+    bench.wait_for_listeners("stopped:relay:0", 0).await;
+}

@@ -2,9 +2,10 @@
 
 Redis and Valkey for the web framework rattlevel. It reads the connections of an application from its variables, opens
 them at the start, and closes them at the stop. The cache, the counters, the rate limit, and the locks of
-[`rattlevel_app`][rattlevel_app] and the sessions of [`rattlevel_auth`][rattlevel_auth] keep what they hold there, so
-all processes of the application share it. Every other command goes by the client [`redis_async`][redis_async], which
-this package gives on.
+[`rattlevel_app`][rattlevel_app], the sessions of [`rattlevel_auth`][rattlevel_auth], and the jobs of
+[`rattlevel_queue`][rattlevel_queue] stand there, so all processes of the application share them. A relay carries texts
+between these processes, such as the events that [`rattlevel_broadcast`][rattlevel_broadcast] sends to pages. Every
+other command goes by the client [`redis_async`][redis_async], which this package gives on.
 
 Built without proofs so far: its functions are partial, so a `#[total]` caller cannot call them yet. Under 0.x a minor
 version may break the API.
@@ -16,9 +17,8 @@ It speaks to Redis from 6.2 up to 8, and to Valkey from 7.2 up to 9. CI runs the
 ```rust
 use std::time::Duration;
 
-use beasync::Handle;
 use rattlebell__rattlevel_app::{
-    config, sockets, Application, Background, Cache, Env, FromEnv, Service, Services, Tracer,
+    config, sockets, Application, Background, Cache, Env, FromEnv, Handle, ServerAddress, Service, Services, Tracer,
 };
 use rattlebell__rattlevel_http::{Result, Router, Routes};
 use rattlebell__rattlevel_redis::{redis_connector, Redis, RedisConfig, RedisStore};
@@ -29,7 +29,7 @@ redis_connector!(Connecting, Stream);
 config! {
     #[derive(Clone)]
     pub struct AppConfig {
-        pub address: String = "APP_ADDRESS" or "127.0.0.1:8000".to_string(),
+        pub address: ServerAddress,
         pub redis: RedisConfig,
     }
 }
@@ -57,7 +57,7 @@ fn define_routes(routes: &mut Routes) {
 
 fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
     let config = AppConfig::from_env(&Env::load()?)?;
-    let address = config.address.parse()?;
+    let address = config.address.socket();
     Application::new(Router::new().routes(define_routes))
         .services(Services::new().value(config).single(open_redis).single(open_cache))
         .on_stop(Redis::close)
@@ -66,9 +66,10 @@ fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
-- A program names `beasync` among its own dependencies, since the two macros write its sockets into the program. One
-  that serves nobody, such as a worker, declares the socket by `beasync_sockets!(Stream)` in place of `sockets!`.
-  `redis_connector!` writes the call of the client there too, see "For packages that build on this one".
+- `redis_connector!` writes what opens the connections into the program, as `connector!` of `rattlevel_app` does, and
+  beside it two calls of the client, that for a request and that for a subscription, see "For packages that build on
+  this one". A program that has a connector already, by `connector!` or for its database, adds the two calls to it by
+  `redis_connector!(Connecting)`. One that serves nobody, such as a worker, declares the socket by `sockets!(Stream)`.
 - `Redis::open` asks each server for an answer. **An application does not start without its servers**, and every
   connection that does not open is told at once, by its name and without its password.
 - **`.on_stop(Redis::close)` stands first among the hooks.** The hooks of the stop run in reverse, so the others can
@@ -144,9 +145,10 @@ of one application that shall not see each other.
 - **No prefix may be the start of another's.** `shop` is the start of `shop2`, and a `clear` of the first cache takes
   the entries of the second. End each one with `:`, as `shop:` and `shop2:`.
 - The stores put it before their keys. For every other command `redis.key("recent")` does so, and for a channel too.
-- **The stores take the names that start with `value:`, `tag:`, `count:`, `lock:`, `record:`, and `record_of:`, and the
-  name `record_end`.** An application and a package that builds on this one pick a start of their own for each other
-  key. One written as `redis.key("value:x")` is gone at the next `clear`.
+- **The stores take the names that start with `value:`, `tag:`, `count:`, `lock:`, `record:`, `record_of:`, and
+  `{queue}:`, and the name `record_end`.** The relay takes the channels that start with `relay:`. An application and a
+  package that builds on this one pick a start of their own for each other key and channel. One written as
+  `redis.key("value:x")` is gone at the next `clear`.
 - A prefix may hold any text. One with `*`, `?`, `[`, or `\` makes a `clear` read more keys than it has to, and it
   removes none of them.
 
@@ -178,24 +180,39 @@ The `maxmemory-policy` of a server says what it does once its memory is full.
 - **With every other policy it throws out keys.** A counter that is lost starts a new window, so a rate limit lets more
   attempts pass. The version of a tag that is lost takes the values below it along, and none is wrong.
 
-So **counters, locks, and sessions belong on a server that throws out nothing**, and a cache may stand on one that does.
-The policy holds for a whole server, so another database is not enough: the cache gets a further connection to a server
-of its own.
+So **counters, locks, sessions, and jobs belong on a server that throws out nothing**, and a cache may stand on one that
+does. The policy holds for a whole server, so another database is not enough: the cache gets a further connection to a
+server of its own.
+
+## The stores whose keys have to last
+
+The locks, the sessions, and the queue take a `LastingRedis`, a connection whose server throws out no key. A clone is
+the same connection, so an application asks its server once for all of them:
+
+```rust
+async fn open_lasting(redis: Redis) -> Result<LastingRedis> {
+    Ok(LastingRedis::open(redis).await?)
+}
+```
+
+- **`LastingRedis::open` asks the server for its policy.** Every `maxmemory-policy` but `noeviction` is an `Err`, also
+  on a server without a limit of its memory, which may get one later. A server that does not tell is an `Err` too.
+- `LastingRedis::unchecked(redis)` asks nothing. It is for a server that refuses `INFO` and of which you know that it
+  throws out no key.
+- **What the server keeps on its disk is not asked.** One without persistence loses everything with its process, and one
+  that writes snapshots loses what came after the last. With `appendonly yes` and the usual `appendfsync everysec` a
+  crash of the machine loses about a second. A failover to a replica loses what the replica did not get yet.
 
 ## The locks
 
 ```rust
-async fn open_locks(redis: Redis, handle: Handle) -> Result<Locks> {
-    Ok(Locks::new(RedisLocks::open(redis).await?, handle))
+async fn open_locks(redis: LastingRedis, handle: Handle) -> Result<Locks> {
+    Ok(Locks::new(RedisLocks::new(redis), handle))
 }
 ```
 
-- **`RedisLocks::open` asks the server for its policy, once.** Every policy but `noeviction` is an `Err`, also on a
-  server without a limit of its memory, which may get one later. A server that does not tell is an `Err` too.
-- `RedisLocks::unchecked(redis)` asks nothing. It is for a server that refuses `INFO` and of which you know that it
-  throws out no key.
-- **A lock lives on one server.** A failover to a replica that did not get it yet loses it, and so can a restart. Then
-  two hold it at once. Where that must not happen, have the place that is written to refuse the older of two writers.
+- **A lock lives on one server.** A restart or a failover that loses it lets two hold it at once. Where that must not
+  happen, have the place that is written to refuse the older of two writers.
 - An `Err` of the taking can leave a lock that nobody holds. It stays until its time ends, so take a lock for a short
   time and extend it.
 
@@ -205,11 +222,11 @@ async fn open_locks(redis: Redis, handle: Handle) -> Result<Locks> {
 client opens:
 
 ```rust
-async fn open_records(redis: Redis) -> Result<Records> {
-    Ok(Records::new(RedisRecords::open(redis).await?))
+async fn open_records(redis: LastingRedis) -> Result<Records> {
+    Ok(Records::new(RedisRecords::new(redis)))
 }
 
-let services = Services::new().value(config).single(open_redis).single(open_records);
+let services = Services::new().value(config).single(open_redis).single(open_lasting).single(open_records);
 Application::new(router)
     .services(services)
     .every("ended records", Duration::from_secs(600), remove_ended_records)
@@ -218,13 +235,87 @@ Application::new(router)
 
 - **Let `remove_ended_records` recur.** Redis ends no record by itself, since `rattlevel_auth` judges each end by the
   clock of its machine. Every process may do it, and each record goes once.
-- **`RedisRecords::open` asks the server for its policy**, as `RedisLocks::open` does, and `RedisRecords::unchecked`
-  asks nothing. A server that throws out keys signs users out, and forgets which sessions a user has.
+- A server that loses keys signs users out, and forgets which sessions a user has.
 - A server that is full refuses a new session and every change of one, and still reads and removes them.
 - A record is the hash `record:<id>`. `record_end` holds all ids by their end, and `record_of:<kind>:<owner>` those of
   one owner. A write changes the three in one step.
 - **The keys hold the owners, and the values what the application puts into a session.** So the server is as private as
   the sessions are.
+
+## The queue
+
+`RedisQueue` is a `QueueStore` of `rattlevel_queue`, so everything that its README says of a job, a queue, and a worker
+holds:
+
+```rust
+async fn open_queue(redis: LastingRedis) -> Result<Queue> {
+    Ok(Queue::open(QueueSettings::new(RedisQueue::new(redis)).names::<AppQueues>())?)
+}
+```
+
+- **A job is in the store or it is not.** Each dispatch, each claim, and each end is one step of the server, so nothing
+  that dies in between leaves half of it. The end of a job starts the next one of its chain and counts in its batch
+  within that step. What the server itself loses, "The stores whose keys have to last" says: its jobs, their chains, and
+  the counts of their batches go with it.
+- **A job that has to stand or fall with a transaction of the database needs the `DatabaseQueue`**, since Redis takes no
+  part in that transaction. Over a `RedisQueue`, `queue.with(&database)` sends the job after the commit, and a process
+  that ends in between loses it.
+- **A dispatched job wakes a worker that waits**, at once and whatever its `look_every` is. A worker that has no free
+  seat for the job leaves it to the next one.
+- **The jobs that drive workflows can stand here**, while the runs themselves live in the database, by `DatabaseRuns`. A
+  signal then wakes a worker as a dispatch does. A run whose job never came here, since the process ended before that,
+  or whose job the server lost, stays open, and nothing drives it until `workflow:cancel` ends it. Where a run has to
+  begin with a change of the database or not at all, its jobs belong there too.
+- **What comes due by itself wakes nobody**: a job for later, one whose pause is over, and that of a worker that died.
+  So a worker that waits still looks into its queues every `look_every` of its settings, a second unless they say more,
+  and finds it then. Over a `RedisQueue` a longer `look_every` spares the server these looks, and delays no other jobs
+  than these.
+- **A worker that waits holds one connection of the pool.** `REDIS_POOL_CONNECTIONS` has a place for each worker of the
+  process, beside what else blocks there. A worker that finds none still looks, after `look_every` at the latest, but no
+  dispatch wakes it.
+- Whether a job is due is judged by the clock of the worker, and a dispatch for now says so by the clock of its own
+  process. So the machines keep their clocks in step. Behind a clock that is late, a job waits for the next look.
+- A server that is full refuses each dispatch, and the workers still run and end what is there, and start what follows.
+- One dispatch takes 64 MiB and 1,000,000 values at most, which are some 90,000 small jobs, or 200,000 that follow
+  another one, and one job has 32 MiB at most, also where `QueueSettings::max_payload` allows more. A larger one is an
+  `Err` that says so, and none of its jobs is there.
+- **A large step holds up the others**, since the server runs one at a time. A dispatch takes it some 40 microseconds
+  for each job, and `cancel_batch` some 20 for each one that waits for a later time. So dispatch 100,000 jobs in
+  portions of some thousand, and those of a batch by `add_to_batch`. A chain takes the same time for each of its jobs,
+  however long it is.
+- All queues of one connection of `rattlevel_queue` stand behind the prefix. A second one, by
+  `QueueSettings::connection`, needs a prefix or a database of its own.
+- `{queue}:job:<id>` holds a job with its payload, `{queue}:next:<id>` and `{queue}:if_failed:<id>` the jobs that follow
+  it with theirs, `{queue}:due:<queue>` the ids of a queue by the time they are due, and `{queue}:failed` those of the
+  failed ones. `{queue}:keys` and `{queue}:key_ends` hold the unique keys, as digests, and `{queue}:wake:<queue>` wakes
+  a worker. `{queue}:batch:<id>` holds the name and the counts of a batch, the names that begin with `{queue}:batch_`
+  what follows it and which of its jobs wait for a later time, and `{queue}:batches_ended` when each one ended. So the
+  server is as private as the jobs are.
+
+## The relay
+
+`RedisRelay` is a `Relay` of `rattlevel_app`, over publish and subscribe. By it an event of one process reaches the
+pages that are connected to another, as "Several processes" in the README of `rattlevel_broadcast` shows:
+
+```rust
+async fn open_relay(redis: Redis) -> Result<RedisRelay> {
+    Ok(RedisRelay::open(redis).await?)
+}
+```
+
+- **It listens once it is open**, over a connection of its own beside those of the pool. An application whose server
+  does not let it listen does not start.
+- **It carries what may be missed.** The server keeps no text, so one that is published while a process has lost its
+  connection never reaches that process. The relay connects anew by itself, and the next `receive` is an `Err`, which
+  tells of the gap.
+- At most 16 MiB of texts and 262,144 of them wait for a process that is slow, as in a `MemoryRelay`. Beyond that the
+  newest are lost, which is an `Err` of `receive` too. A text that is longer than that is an `Err` of `publish`.
+- **The channel is `relay:` and the number of the database**, behind the prefix. Publish and subscribe of Redis knows no
+  databases, so the number keeps two applications apart that share a server by them.
+- **A user of the server needs the right to the channel and to `CLIENT INFO`**, such as by `&shop:relay:*` and
+  `+client|info` in its rules. Without one of them `RedisRelay::open` is an `Err`.
+- The connection ends with the last clone of the relay and not with `Redis::close`, after which `publish` is an `Err`.
+- The relay writes no key, so its server may be one that throws out keys, such as that of the cache.
 
 ## Commands of Redis
 
@@ -311,10 +402,19 @@ needs no other dependency.
 
 Each command writes a span to `Application::on_span`, where there is one:
 
-- Its name is that of the command, as `traced` or `run` gets it. The start writes `PING`, and the check of the policy
-  `INFO memory`. The cache writes `EVALSHA read`, `SET`, `UNLINK`, `SCAN`, and `EVALSHA count`, the locks `SET`,
-  `EVALSHA extend`, and `EVALSHA unlock`, and the sessions `HGETALL`, `EVALSHA save`, `EVALSHA remove`, `EVALSHA list`,
-  and `EVALSHA remove_ended`.
+- Its name is that of the command, as `traced` or `run` gets it:
+
+  | Part                   | Names of its spans                                                                       |
+  | ---------------------- | ---------------------------------------------------------------------------------------- |
+  | the start              | `PING`                                                                                   |
+  | `LastingRedis::open`   | `INFO memory`                                                                            |
+  | the cache              | `EVALSHA read`, `SET`, `UNLINK`, `SCAN`, `EVALSHA count`                                 |
+  | the locks              | `SET`, `EVALSHA extend`, `EVALSHA unlock`                                                |
+  | the sessions           | `HGETALL`, `EVALSHA save`, `EVALSHA remove`, `EVALSHA list`, `EVALSHA remove_ended`      |
+  | the queue, by a caller | `EVALSHA push`, `EVALSHA failed`, `EVALSHA retry`, `EVALSHA forget`, `EVALSHA wake`      |
+  | the batches of a queue | `EVALSHA batch`, `EVALSHA cancel`, `EVALSHA prune`                                       |
+  | the queue, by a worker | `EVALSHA claim`, `EVALSHA extend`, `EVALSHA finish`, and `BLPOP` for as long as it waits |
+  | the relay              | `CLIENT INFO`, `SUBSCRIBE`, `PUBLISH`                                                    |
 - Its target is `redis` and its kind that of a client. `db.system.name` is `redis`, also for Valkey, and
   `db.client.connection.pool.name` is the name of the connection.
 - **It shows no key and no value.** The name of a span is a `&'static str`, and a failure holds the code of the server
@@ -328,13 +428,14 @@ Each command writes a span to `Application::on_span`, where there is one:
 This package talks to one server for each connection. In front of a cluster it needs a proxy that speaks for the whole
 cluster as one server does. Without one, a command for a key of another node fails: `MOVED` arrives as the `code` of a
 `ServerFault`. The sessions and the `clear` of a cache name several keys in one step, which a cluster takes for keys of
-one slot alone. A prefix with a hash tag, such as `{shop}:`, puts all keys of the application there.
+one slot alone. A prefix with a hash tag, such as `{shop}:`, puts all keys of the application there. The keys of the
+queue have one slot in any case, by the hash tag `{queue}` in their names, unless the prefix holds an empty `{}`.
 
 ## Tests
 
-`MemoryStore` and `MemoryLocks` of `rattlevel_app` and `MemoryRecords` of `rattlevel_auth` keep the same promises
-without a server, so a test gives these to the `Cache`, the `Locks`, and the `Records`. This package has no helper of
-its own for tests.
+`MemoryStore`, `MemoryLocks`, and `MemoryRelay` of `rattlevel_app`, `MemoryRecords` of `rattlevel_auth`, and
+`MemoryQueue` of `rattlevel_queue` keep the same promises without a server, so a test gives these to the `Cache`, the
+`Locks`, the pages, the `Records`, and the `Queue`. This package has no helper of its own for tests.
 
 ## For packages that build on this one
 
@@ -349,8 +450,24 @@ its own for tests.
 
   The verified build refuses a library that awaits a call of `redis_async` 0.1.0 itself, `client().run` among them, as
   "The verified build" in CONTRIBUTING.md of the repository says. So `redis_connector!` writes that call into the
-  program, and `run` goes there. For the same reason a pipeline, a transaction, and a subscription work in a program and
-  in no library yet. A way for one of them is one more function of `RedisConnector`, which the macro writes.
+  program, and `run` goes there. For the same reason a pipeline and a transaction work in a program and in no library
+  yet. A script does in one step what either does. A way for one of them is one more function of `RedisConnector`, which
+  the macro writes.
+- **A library listens by `subscribe`**, for a subscriber of the client, whose `next` it awaits itself:
+
+  ```rust
+  pub async fn hear_news(redis: &Redis) -> Result<Option<Vec<u8>>, Error> {
+      let subscriber = redis.client().subscriber();
+      redis.subscribe(&subscriber, &[&redis.key("news")]).await?;
+      while let Some(event) = subscriber.next().await {
+          if let SubscriberEvent::Message(message) = event {
+              return Ok(Some(message.payload));
+          }
+      }
+      Ok(None)
+  }
+  ```
+
 - **Every key and every channel goes through `key`.** The client itself puts no prefix before either.
 - **A blocking command and a transaction take a connection of the pool**, and so does a `watch`.
   `REDIS_POOL_CONNECTIONS` bounds how many of them wait at once, and one more waits for `REDIS_POOL_WAIT_MILLIS` and
@@ -359,8 +476,11 @@ its own for tests.
   is dropped.
 - **What loops over either takes the service `Stopping`**, or the stop of the application waits for it. A subscriber can
   wait in a `race` with it, since a `next` that is dropped loses nothing. The stop stands first there: `race` asks its
-  first future first, and behind `next` a busy channel would hide the stop. A blocking command cannot wait in one, since
-  a job that it took is lost with its answer: give it a short wait, and ask `is_told` before the next one.
+  first future first, and behind `next` a busy channel would hide the stop.
+- **A blocking command that takes work cannot wait in a `race`**, since what it took is lost with its answer: give it a
+  short wait, and ask `is_told` before the next one. One that takes a mere hint can, as the worker of a queue does: it
+  looks for the job itself after each wait. One that is dropped ends its connection, and the pool opens another.
+- A step that touches several keys is a script whose keys share a hash tag, as those of the queue do.
 - A package takes a `Redis` and no name of a connection, so the application picks which one it gives.
 
 ## What an application has to know
@@ -368,13 +488,14 @@ its own for tests.
 - `RedisConfig` has a `Debug` that shows the names of the connections alone. It holds passwords, so it has no comparison
   and no hash. `ConnectionConfig` has no `Debug` either.
 - `RedisFault` may hold an error of the client, which has no comparison and no hash, so it has none.
-- `Redis`, `RedisStore`, `RedisLocks`, and `RedisRecords` stand for connections and are no values, so they have neither.
+- `Redis`, `LastingRedis`, the stores, and `RedisRelay` stand for connections and are no values, so they have neither.
   Their clones are cheap and name the same connections.
-- An `Err` of the stores becomes a 500, whose line in the log names the connection and the fault, and no key. Its
-  extensions hold a `Retry` of [`rattlevel_app`][rattlevel_app], by which the worker of a queue decides on another try:
-  `Never` where the command itself is at fault, such as one for a key of another type, and `Later` for all that can
-  pass, such as a lost connection or a server that is full. `retry_of` says the same of an error of the client, for a
-  command of your own:
+- An `Err` of the stores and of the relay becomes a 500, whose line in the log names the connection and the fault, and
+  no key. Its extensions hold a `Retry` of [`rattlevel_app`][rattlevel_app], by which the worker of a queue decides on
+  another try: `Never` where the command itself is at fault, such as one for a key of another type, and `Later` for all
+  that can pass, such as a lost connection or a server that is full. Redis 6.2 has one code for every error of a script,
+  so there each of these reads as `Later`. `retry_of` says the same of an error of the client, for a command of your
+  own:
 
   ```rust
   let outcome = redis.run("RPUSH", request).await;
@@ -390,9 +511,10 @@ its own for tests.
 
 - No Redis Cluster, no Sentinel, and no Unix socket.
 - No function for each command: the client has them.
-- No queue and no broadcast, which are the work of other packages.
-- No `Relay` of [`rattlevel_app`][rattlevel_app] over publish and subscribe yet. It needs a subscription, which works in
-  no library so far, as "For packages that build on this one" says.
+- No pipeline and no transaction in a library yet, as "For packages that build on this one" says.
+- No wake-up for a job at the time it comes due, and no list of the members of a presence channel between processes.
+- No store for the runs of the workflows of `rattlevel_queue`. They belong into the database, also where the jobs that
+  drive them stand in a `RedisQueue`.
 
 ## License
 
@@ -400,5 +522,7 @@ Apache License 2.0, see [LICENSE](LICENSE).
 
 [rattlevel_app]: https://rattlebell.com/packages/rattlebell__rattlevel_app
 [rattlevel_auth]: https://rattlebell.com/packages/rattlebell__rattlevel_auth
+[rattlevel_broadcast]: https://rattlebell.com/packages/rattlebell__rattlevel_broadcast
+[rattlevel_queue]: https://rattlebell.com/packages/rattlebell__rattlevel_queue
 [redis]: https://rattlebell.com/packages/rattlebell__redis
 [redis_async]: https://rattlebell.com/packages/rattlebell__redis_async

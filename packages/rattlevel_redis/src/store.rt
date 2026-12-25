@@ -8,10 +8,10 @@ use rattlebell__rattlevel_app::{CacheStore, Held, KeyPrefix, Retry, StoreFuture,
 use rattlebell__redis::commands::{
     read_name_page, scan, set_with, unlink, Expiry, ScanOptions, ScanPage, SetOptions,
 };
-use rattlebell__redis_async::commands::script;
-use rattlebell__redis_async::{FromReply, Reply, ReplyError, Request, Script};
+use rattlebell__redis_async::{FromReply, Reply, ReplyError, Request};
 
-use crate::redis::Redis;
+use crate::redis::{Redis, MAX_ANSWER_BYTES};
+use crate::step::Step;
 
 /// Gives the text and the time it has left, or nothing where there is no key or it has no end.
 const READ: &[u8] = b"local left = redis.call('PTTL', KEYS[1]) \
@@ -30,11 +30,6 @@ const COUNT: &[u8] = b"local left = redis.call('PTTL', KEYS[1]) \
 
 /// About how many keys the server looks at for one page of a `clear`.
 const SCAN_COUNT: u64 = 1000;
-
-/// The most bytes of a text, half of the 64 MiB that the client takes as one answer. The read of a longer answer ends
-/// the connection that all commands of the process share, and what is under way on it is lost. The bound is one of this
-/// package, since `Settings` does not tell the limit that `with_replies` sets.
-const MAX_TEXT_BYTES: usize = 32 * 1024 * 1024;
 
 /// The store of a cache in Redis, which all processes of an application share. A clone is the same store.
 ///
@@ -59,15 +54,19 @@ const MAX_TEXT_BYTES: usize = 32 * 1024 * 1024;
 #[derive(Clone)]
 pub struct RedisStore {
     redis: Redis,
-    read: Script,
-    count: Script,
+    read: Step,
+    count: Step,
 }
 
 impl RedisStore {
     /// A store behind the prefix of the connection.
     #[unconfined]
     pub fn new(redis: Redis) -> RedisStore {
-        RedisStore { redis, read: script(READ), count: script(COUNT) }
+        RedisStore {
+            redis,
+            read: Step::new("EVALSHA read", &[READ]).repeatable(),
+            count: Step::new("EVALSHA count", &[COUNT]),
+        }
     }
 }
 
@@ -76,8 +75,7 @@ impl CacheStore for RedisStore {
     fn read<'a>(&'a self, key: &'a StoreKey) -> StoreFuture<'a, Option<Held<String>>> {
         Box::pin(async move {
             let key = self.redis.key(key.as_str());
-            let request = Request::of_script(&self.read, &[&key], &[]).repeatable();
-            let found: Option<Timed<String>> = self.redis.ask("EVALSHA read", request).await?;
+            let found: Option<Timed<String>> = self.redis.ask_step(&self.read, &[&key], &[]).await?;
             Ok(found.map(|Timed(held)| held))
         })
     }
@@ -85,8 +83,8 @@ impl CacheStore for RedisStore {
     #[unconfined]
     fn write<'a>(&'a self, key: &'a StoreKey, text: &'a str, life: TimeToLive) -> StoreFuture<'a, ()> {
         Box::pin(async move {
-            if text.len() > MAX_TEXT_BYTES {
-                let reason = format!("a text of more than {} bytes is not written", MAX_TEXT_BYTES);
+            if text.len() > MAX_ANSWER_BYTES {
+                let reason = format!("a text of more than {} bytes is not written", MAX_ANSWER_BYTES);
                 return Err(self.redis.explain(Retry::Never, reason));
             }
             let key = self.redis.key(key.as_str());
@@ -132,8 +130,7 @@ impl CacheStore for RedisStore {
             let key = self.redis.key(key.as_str());
             let (by, life) = (by.to_string(), life.as_millis().to_string());
             let arguments = [by.as_bytes(), life.as_bytes()];
-            let request = Request::of_script(&self.count, &[&key], &arguments);
-            let Timed(held) = self.redis.ask("EVALSHA count", request).await?;
+            let Timed(held) = self.redis.ask_step(&self.count, &[&key], &arguments).await?;
             Ok(held)
         })
     }

@@ -4,6 +4,9 @@
 //! The program has the server alone. The cases run one after the other, each behind a prefix of its own, and one that
 //! changes the server for all sets it back.
 
+mod queue;
+mod relay;
+
 use std::future::Future;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -21,11 +24,13 @@ use rattlebell__rattlevel_redis::rattlebell__redis_async::{
     Client, Command, Deadlines, FromReply, Request, Settings, SubscriberEvent,
 };
 use rattlebell__rattlevel_redis::{
-    redis_connector, ConnectionConfig, Redis, RedisConfig, RedisFault, RedisLocks, RedisRecords, RedisStore,
+    redis_connector, ConnectionConfig, LastingRedis, Redis, RedisConfig, RedisFault, RedisLocks, RedisRecords,
+    RedisRelay, RedisStore,
 };
 
 use crate::stores::records::{id, record, time};
 use crate::stores::{hold_cache_store, hold_lock_store, hold_record_store};
+use crate::support::relays::{AnyRelay, RelayTest};
 use crate::support::{
     bare_application, hour, soon, start_with_services, until_async, with_services, with_spans, Output, Steps,
 };
@@ -37,8 +42,9 @@ redis_connector!(Connecting, Stream);
 /// The most bytes of JSON that `RedisStore` writes, half of what the client takes as one answer.
 const MOST_BYTES: usize = 32 * 1024 * 1024;
 
-pub fn run() {
-    shared_promises();
+/// Runs every case, and over a relay between two connections what other packages do with one.
+pub fn run(relay_tests: &[RelayTest]) {
+    shared_promises(relay_tests);
     with_server(cut_between_calls);
     with_server(cut_during_a_call);
     with_server(full);
@@ -54,6 +60,8 @@ pub fn run() {
     with_server(database);
     with_server(spans);
     with_server(closed);
+    queue::run();
+    relay::run();
 }
 
 fn settings() -> Settings {
@@ -99,11 +107,11 @@ impl Bench {
     }
 
     async fn locks(&self, redis: &Redis) -> Locks {
-        Locks::new(RedisLocks::open(redis.clone()).await.unwrap(), self.handle.clone())
+        Locks::new(RedisLocks::new(lasting(redis).await), self.handle.clone())
     }
 
     async fn records(&self, redis: &Redis) -> RedisRecords {
-        RedisRecords::open(redis.clone()).await.unwrap()
+        RedisRecords::new(lasting(redis).await)
     }
 
     /// Sends the words of the line to the server as one command.
@@ -131,8 +139,13 @@ impl Bench {
 
     /// Waits until the server has a call that it holds back, or one that waits by itself.
     async fn wait_for_a_held_call(&self) {
-        let is_held = || async { self.send::<String>("CLIENT LIST").await.contains(" flags=b") };
-        until_async(&self.handle, "a call that the server holds back", is_held).await;
+        self.wait_for_held_calls(1).await;
+    }
+
+    /// The same for so many calls.
+    async fn wait_for_held_calls(&self, count: usize) {
+        let are_held = || async { self.send::<String>("CLIENT LIST").await.matches(" flags=b").count() >= count };
+        until_async(&self.handle, "the calls that the server holds back", are_held).await;
     }
 
     /// Ends the connection of the call that the server holds back, and lets the next ones through.
@@ -141,6 +154,26 @@ impl Bench {
         self.cut().await;
         self.let_go().await;
     }
+
+    /// The answer of the call, whose connection is cut while the server holds it back.
+    async fn cut_during<F: Future>(&self, what: &str, call: F) -> F::Output {
+        self.hold_back().await;
+        let (answer, _) = soon(&self.handle, what, join(call, self.cut_the_held_call())).await;
+        answer
+    }
+
+    /// Adds the user `limited` with the rights, every key among them, and gives the config of a connection as that
+    /// user. The case takes the user away again.
+    async fn limited(&self, rights: &str) -> RedisConfig {
+        self.send::<()>(&format!("ACL SETUSER limited on >limited-password ~* {}", rights)).await;
+        let limited = settings().with_user("limited", "limited-password");
+        RedisConfig::new(ConnectionConfig::new(limited).with_prefix("secret-shop:"))
+    }
+}
+
+/// The connection for a store whose keys have to last, which the server under test lets them.
+async fn lasting(redis: &Redis) -> LastingRedis {
+    LastingRedis::open(redis.clone()).await.unwrap()
 }
 
 async fn number_of(counters: &Counters, key: &str) -> i64 {
@@ -180,11 +213,12 @@ async fn ids_of_user(records: &RedisRecords) -> Vec<RecordId> {
     listed.iter().map(Record::id).collect()
 }
 
-/// The promises that every store holds, each case behind a prefix of its own.
+/// The promises that every store holds, and what other packages do over a relay between two connections, each case
+/// behind a prefix of its own.
 ///
 /// The application that gives the `Tracer` is at work beside them all, and in no `with_services`, since those who hold
-/// a store to its promises block this thread themselves.
-fn shared_promises() {
+/// a store to its promises, and the tests over a relay, block this thread themselves.
+fn shared_promises(relay_tests: &[RelayTest]) {
     let runtime = Runtime::new().unwrap();
     let handle = runtime.handle().clone();
     let (application, _) = with_spans(bare_application(&Output::new()));
@@ -193,7 +227,13 @@ fn shared_promises() {
     let new_prefix = || format!("shared-{}:", count.fetch_add(1, Ordering::SeqCst));
     hold_cache_store(|handle| open_store(handle, tracer.clone(), new_prefix()));
     hold_lock_store(|handle| open_locks(handle, tracer.clone(), new_prefix()));
-    block_on(hold_records(handle, tracer.clone(), new_prefix()));
+    block_on(hold_records(handle.clone(), tracer.clone(), new_prefix()));
+    for test in relay_tests {
+        let prefix = new_prefix();
+        let first = block_on(open_relay(handle.clone(), tracer.clone(), prefix.clone()));
+        let second = block_on(open_relay(handle.clone(), tracer.clone(), prefix));
+        test(first, second);
+    }
     block_on(started.stop()).unwrap();
 }
 
@@ -202,13 +242,19 @@ async fn open_store(handle: Handle, tracer: Tracer, prefix: String) -> RedisStor
 }
 
 async fn open_locks(handle: Handle, tracer: Tracer, prefix: String) -> RedisLocks {
-    RedisLocks::open(Redis::open(&handle, Connecting, &config(&prefix), tracer).await.unwrap()).await.unwrap()
+    RedisLocks::new(lasting(&Redis::open(&handle, Connecting, &config(&prefix), tracer).await.unwrap()).await)
+}
+
+/// One end of the relay behind the prefix, over a connection of its own.
+async fn open_relay(handle: Handle, tracer: Tracer, prefix: String) -> AnyRelay {
+    let redis = Redis::open(&handle, Connecting, &config(&prefix), tracer).await.unwrap();
+    AnyRelay(Arc::new(RedisRelay::open(redis).await.unwrap()))
 }
 
 /// Holds the store of the records to its trait, which leaves no key behind.
 async fn hold_records(handle: Handle, tracer: Tracer, prefix: String) {
     let redis = Redis::open(&handle, Connecting, &config(&prefix), tracer).await.unwrap();
-    hold_record_store(RedisRecords::open(redis.clone()).await.unwrap()).await;
+    hold_record_store(RedisRecords::new(lasting(&redis).await)).await;
     let pattern = redis.key("*");
     let left: Vec<String> = redis.client().run(Request::new(Command::new("KEYS").arg(&pattern))).await.unwrap();
     assert!(left.is_empty(), "{:?}", left);
@@ -241,14 +287,10 @@ async fn cut_during_a_call(bench: Bench) {
     let cache = bench.cache(&bench.open(config("held:")).await);
     let counters = cache.counters("visits");
     cache.put("k", &7u8, hour()).await.unwrap();
-    bench.hold_back().await;
-    let reading = join(cache.get::<u8>("k"), bench.cut_the_held_call());
-    let (value, _) = soon(&bench.handle, "the read", reading).await;
+    let value = bench.cut_during("the read", cache.get::<u8>("k")).await;
     assert_eq!(value.unwrap(), Some(7));
 
-    bench.hold_back().await;
-    let adding = join(counters.add("k", 1, hour()), bench.cut_the_held_call());
-    let (outcome, _) = soon(&bench.handle, "the addition", adding).await;
+    let outcome = bench.cut_during("the addition", counters.add("k", 1, hour())).await;
     check_addition(&bench, &counters, 0, outcome).await;
 }
 
@@ -486,30 +528,23 @@ async fn broken_records(bench: Bench) {
 async fn throws_out_keys(bench: Bench) {
     let redis = bench.open(config("evicts:")).await;
     bench.send::<()>("CONFIG SET maxmemory-policy allkeys-lru").await;
-    let faults =
-        [RedisLocks::open(redis.clone()).await.err().unwrap(), RedisRecords::open(redis.clone()).await.err().unwrap()];
-    for fault in faults {
-        let text = fault.to_string();
-        assert!(text.contains("`default`") && text.contains("allkeys-lru"), "{}", text);
-        match fault {
-            RedisFault::Evicts { name, policy } => assert_eq!((&*name, &*policy), ("default", "allkeys-lru")),
-            _ => panic!("another fault: {}", text),
-        }
+    let fault = LastingRedis::open(redis.clone()).await.err().unwrap();
+    let text = fault.to_string();
+    assert!(text.contains("`default`") && text.contains("allkeys-lru"), "{}", text);
+    match fault {
+        RedisFault::Evicts { name, policy } => assert_eq!((&*name, &*policy), ("default", "allkeys-lru")),
+        _ => panic!("another fault: {}", text),
     }
-    let unchecked = Locks::new(RedisLocks::unchecked(redis.clone()), bench.handle.clone());
+    let unchecked = Locks::new(RedisLocks::new(LastingRedis::unchecked(redis.clone())), bench.handle.clone());
     assert!(unchecked.take("report", hour()).await.unwrap().is_some());
-    assert!(RedisRecords::unchecked(redis.clone()).save(session(1, 1, 1, "")).await.unwrap());
     bench.send::<()>("CONFIG SET maxmemory-policy noeviction").await;
-    assert!(RedisLocks::open(redis.clone()).await.is_ok());
-    assert!(RedisRecords::open(redis).await.is_ok());
+    assert!(LastingRedis::open(redis).await.is_ok());
 }
 
 /// A user without the right to `INFO`, and one whom the server does not know.
 async fn users(bench: Bench) {
-    bench.send::<()>("ACL SETUSER limited on >limited-password ~* &* +@all -info").await;
-    let limited = settings().with_user("limited", "limited-password");
-    let redis = bench.open(RedisConfig::new(ConnectionConfig::new(limited))).await;
-    match RedisLocks::open(redis).await.err().unwrap() {
+    let redis = bench.open(bench.limited("&* +@all -info").await).await;
+    match LastingRedis::open(redis).await.err().unwrap() {
         RedisFault::Untold { name, .. } => assert_eq!(name, "default"),
         fault => panic!("another fault: {}", fault),
     }

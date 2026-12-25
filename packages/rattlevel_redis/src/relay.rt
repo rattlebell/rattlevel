@@ -1,0 +1,152 @@
+#![dialect(Rust)]
+
+//! The relay between the processes of an application, over the publish and subscribe of Redis.
+
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+
+use rattlebell__rattlevel_app::{Relay, Retry};
+use rattlebell__rattlevel_http::{BoxedIn, Error, Result};
+use rattlebell__redis::commands::publish;
+use rattlebell__redis_async::{AnswerError, Command, Error as RedisError, Request, Subscriber, SubscriberEvent};
+
+use crate::fault::RedisFault;
+use crate::redis::{Redis, RELAY_BACKLOG};
+use crate::retry::retry_of;
+
+/// The name of the channel behind the prefix, before the number of the database.
+const CHANNEL: &str = "relay";
+
+/// The relay between the processes of an application, over the publish and subscribe of Redis. A factory opens it at
+/// the start, and each process has one:
+///
+/// ```
+/// async fn open_relay(redis: Redis) -> Result<RedisRelay> {
+///     Ok(RedisRelay::open(redis).await?)
+/// }
+///
+/// let services = Services::new().value(config).single(open_redis).single(open_relay);
+/// ```
+///
+/// `SocketServer::relay_from::<RedisRelay>()` of `rattlevel_broadcast` takes it from the services, for the pages whose
+/// connections another process holds.
+///
+/// It listens from `open` on, by one connection of its own beside those of the pool. A clone is the same end. The
+/// connection ends with the last clone and not with `Redis::close`, after which `publish` is an `Err`.
+///
+/// **No text arrives twice, and some may be missed.** The connection opens again by itself after a break, and what was
+/// published in between is lost. `receive` says so by an `Err` in the place of what is missing, and the next call goes
+/// on. `publish` sends a text once: after an `Err` it may have gone out all the same. Two callers of `receive` share
+/// the texts, so each text goes to one of them.
+///
+/// **What waits is bounded as in a `MemoryRelay`**: by `MemoryRelay::MAX_BYTES`, in which each text counts with the
+/// name of the channel, and by `MemoryRelay::MAX_TEXTS`. The settings of the connection do not change it. Beyond it the
+/// newest texts are lost, and `receive` says so. A text that is too long for an empty end is an `Err` of `publish`.
+///
+/// **The channel is `relay:<database>` behind the prefix of the connection**, such as `shop:relay:0`. Redis itself has
+/// each channel once for all databases, so the number keeps two applications apart that differ in their database alone.
+/// A user of the server needs the right to the channel and to the commands `SUBSCRIBE`, `PUBLISH`, and `CLIENT INFO`,
+/// which tells the number.
+#[derive(Clone)]
+pub struct RedisRelay {
+    redis: Redis,
+    channel: Vec<u8>,
+    listener: Arc<Listener>,
+}
+
+/// What the clones of one end share.
+struct Listener {
+    subscriber: Subscriber,
+    /// Whether the subscriber is known to want the channel. It no longer does once the server has refused it, and has
+    /// to be asked again. The event that says so can be among those that an overflow dropped, so after an overflow it
+    /// is asked again too, which changes nothing where it still listens.
+    is_listening: AtomicBool,
+}
+
+impl RedisRelay {
+    /// Listens on the connection. What is published once this returned is heard, but for what a break loses. A server
+    /// that does not let the relay listen, or does not tell the database, is `RedisFault::Unheard`.
+    #[unconfined]
+    pub async fn open(redis: Redis) -> Result<RedisRelay, RedisFault> {
+        let name = redis.name().to_string();
+        RedisRelay::connect(redis).await.map_err(|error| RedisFault::Unheard { name, error })
+    }
+
+    #[unconfined]
+    async fn connect(redis: Redis) -> Result<RedisRelay, RedisError> {
+        let request = Request::new(Command::new("CLIENT").arg(b"INFO"));
+        // The server takes no name of a client or a user with a blank, so no other field can begin with `db=`.
+        let database: u32 =
+            redis.read_field("CLIENT INFO", request, "db=", "the database of the connection").await?;
+        let listener = Listener { subscriber: redis.relay_subscriber(), is_listening: AtomicBool::new(false) };
+        let channel = redis.key(format!("{}:{}", CHANNEL, database));
+        let relay = RedisRelay { redis, channel, listener: Arc::new(listener) };
+        relay.listen().await?;
+        Ok(relay)
+    }
+
+    /// Asks for the channel. A second time changes nothing at the server, so two callers may ask at once.
+    #[unconfined]
+    async fn listen(&self) -> Result<(), RedisError> {
+        self.redis.subscribe(&self.listener.subscriber, &[&self.channel]).await?;
+        self.listener.is_listening.store(true, Ordering::SeqCst);
+        Ok(())
+    }
+
+    /// Waits for the next text. Where asking for the channel anew fails, the call after it asks again.
+    #[unconfined]
+    async fn next(&self) -> Result<String> {
+        if !self.listener.is_listening.load(Ordering::SeqCst) {
+            self.listen().await.map_err(|error| self.unheard(error))?;
+        }
+        loop {
+            let reason = match self.listener.subscriber.next().await {
+                // Bytes that are no UTF-8 come from somebody else, and the reader leaves such a text out.
+                Some(SubscriberEvent::Message(message)) => {
+                    return Ok(String::from_utf8_lossy(&message.payload).into_owned());
+                }
+                Some(SubscriberEvent::Resumed) => continue,
+                Some(SubscriberEvent::Interrupted(cause)) => {
+                    format!("texts were missed, since the connection of the relay broke: {}", cause)
+                }
+                Some(SubscriberEvent::Unreachable(error)) => {
+                    format!("texts were missed, since the relay does not reach the server: {}", error)
+                }
+                Some(SubscriberEvent::Overflowed { count }) => {
+                    self.listener.is_listening.store(false, Ordering::SeqCst);
+                    format!("texts were missed, since too many waited to be received: {}", count)
+                }
+                Some(SubscriberEvent::Refused { fault, .. }) => {
+                    self.listener.is_listening.store(false, Ordering::SeqCst);
+                    return Err(self.unheard(RedisError::Answer(AnswerError::Server(fault))));
+                }
+                None => "the relay hears nothing more, since its runtime is over".to_string(),
+            };
+            return Err(self.redis.explain(Retry::Later, reason));
+        }
+    }
+
+    /// The `Err` of a relay that the server does not let listen.
+    fn unheard(&self, error: RedisError) -> Error {
+        self.redis.explain(retry_of(&error), format!("texts are missed, since the relay cannot listen: {}", error))
+    }
+}
+
+impl Relay for RedisRelay {
+    #[unconfined]
+    fn publish<'a>(&'a self, text: &'a str) -> BoxedIn<'a, Result<()>> {
+        Box::pin(async move {
+            // The client of each reader counts the name of the channel too.
+            if self.channel.len().saturating_add(text.len()) > RELAY_BACKLOG.bytes {
+                return Err(self.redis.explain(Retry::Never, "a text is longer than a relay holds"));
+            }
+            let request = Request::new(publish(&self.channel, text.as_bytes()));
+            self.redis.ask::<u64>("PUBLISH", request).await.map(|_| ())
+        })
+    }
+
+    #[unconfined]
+    fn receive(&self) -> BoxedIn<'_, Result<String>> {
+        Box::pin(self.next())
+    }
+}
