@@ -6,8 +6,8 @@
 //! depends on what a job holds. Behind the start stand:
 //!
 //! - `job:<id>`, a hash: the `queue`, `name`, `payload`, `dispatched_at`, `attempts`, and `errors` of the job, the
-//!   `token` of the claim it belongs to, the `key` that its end frees, its `batch`, the `error` of its last attempt,
-//!   and the `failed_at` of a failed one.
+//!   `token` of the claim it belongs to, `is_woken`, which is 1 once somebody woke it since that claim, the `key` that
+//!   its end frees, its `batch`, the `error` of its last attempt, and the `failed_at` of a failed one.
 //! - `next:<id>` and `if_failed:<id>`, lists: the rest of the chain of a job, and what starts once it has failed. Each
 //!   follower is five elements: its id, name, queue, payload, and start, which is a time, or a pause with `+` in front.
 //!   So a chain goes from one job to the next by a new name, whatever its size.
@@ -76,12 +76,12 @@ const SHARED: &[u8] = b"local start = KEYS[1] \
         redis.call('ZREM', due_in(queue), id) \
         redis.call('ZADD', due_in(queue), due_at, id) \
     end \
-    local function wake(queue) \
+    local function wake_worker(queue) \
         local list = start .. 'wake:' .. queue \
         if redis.call('EXISTS', list) == 0 then redis.call('RPUSH', list, 1) end \
     end \
-    local function wake_if_due(queue, due_at, now) \
-        if tonumber(due_at) <= tonumber(now) then wake(queue) end \
+    local function wake_worker_if_due(queue, due_at, now) \
+        if tonumber(due_at) <= tonumber(now) then wake_worker(queue) end \
     end \
     local function is_holder(key, id) return key and redis.call('HGET', keys, key) == id end \
     local function holder_of(key, now) \
@@ -180,7 +180,7 @@ const CLAIM: &[u8] = b"local queue, now, limit, lease_end, token, max_payload, m
         claimed[#claimed + 1] = {id, read(job, 'name'), attempts, read(job, 'errors'), read(job, 'dispatched_at'), \
             read(job, 'batch'), read(job, 'payload', tonumber(max_payload))} \
         put(id, queue, lease_end) \
-        redis.call('HSET', job, 'token', token, 'queue', queue) \
+        redis.call('HSET', job, 'token', token, 'queue', queue, 'is_woken', 0) \
         if attempts and attempts:find('^%d+$') then \
             redis.call('HSET', job, 'attempts', math.min(attempts + 1, 4294967295)) \
         end \
@@ -205,9 +205,9 @@ const CLAIM: &[u8] = b"local queue, now, limit, lease_end, token, max_payload, m
             end \
         end \
     until #ids == 0 or #claimed > 0 or looked >= tonumber(most) \
-    if leaves_some then wake(queue) end \
+    if leaves_some then wake_worker(queue) end \
     if #claimed == tonumber(limit) then \
-        for place = 8, #ARGV do wake(ARGV[place]) end \
+        for place = 8, #ARGV do wake_worker(ARGV[place]) end \
     end \
     return {#ids, claimed}";
 
@@ -219,7 +219,8 @@ const EXTEND: &[u8] = b"local id, token, lease_end = unpack(ARGV) \
     return 1";
 
 /// Ends the claim while the job belongs to the token, by the arguments of `texts_of_end`. It gives what `EndedJob`
-/// reads, or nothing where the job belongs to another one.
+/// reads, or nothing where the job belongs to another one. A job that comes again is due at once where somebody woke it
+/// since the claim.
 ///
 /// The next job of a chain is written before the one that is done leaves, and takes the lists of that one by a new
 /// name. Where its id is there already, its weight leaves the batch.
@@ -236,10 +237,11 @@ const FINISH: &[u8] = b"local id, token, now, how, due_at, attempts, errors, rea
         return {'dropped', ''} \
     end \
     if how == 'later' then \
+        if redis.call('HGET', job, 'is_woken') == '1' then due_at = now end \
         put(id, queue, due_at) \
         redis.call('HSET', job, 'attempts', attempts, 'errors', errors, 'error', reason) \
         if batch then wait_in(batch, id, due_at, now) end \
-        wake_if_due(queue, due_at, now) \
+        wake_worker_if_due(queue, due_at, now) \
         return told \
     end \
     local weight, followers = weight_of(id), how == 'done' and followers_of(next_of(id), 4) \
@@ -314,7 +316,7 @@ const RETRY: &[u8] = b"local now, count = ARGV[1], 0 \
                 elseif batch then \
                     redis.call('HDEL', job, 'batch') \
                 end \
-                wake(queue) \
+                wake_worker(queue) \
                 count = count + 1 \
             end \
         end \
@@ -331,6 +333,25 @@ const FORGET: &[u8] = b"local count = 0 \
     end \
     return count";
 
+/// Its arguments are the job and the time. It gives what `WokenJob` reads. A job that a worker has is marked. Any other
+/// one is due by now, also where somebody else took it out of its queue.
+const WAKE: &[u8] = b"local id, now = unpack(ARGV) \
+    local job = job_of(id) \
+    if not is_job(id) then return 'is gone' end \
+    if redis.call('ZSCORE', failed, id) then return 'has failed' end \
+    local owner, queue = unpack(redis.call('HMGET', job, 'token', 'queue')) \
+    if owner then \
+        redis.call('HDEL', job, 'is_woken') \
+        redis.call('HSET', job, 'is_woken', 1) \
+    elseif queue then \
+        local due_at = score_in(queue, id) \
+        if not due_at or due_at > tonumber(now) then \
+            put(id, queue, now) \
+            wake_worker(queue) \
+        end \
+    end \
+    return 'goes'";
+
 /// The scripts of a store, made once. Why one never goes out twice stands at the function of the store that runs it.
 #[derive(Clone)]
 pub(super) struct Scripts {
@@ -341,6 +362,7 @@ pub(super) struct Scripts {
     pub failed: Step,
     pub retry: Step,
     pub forget: Step,
+    pub wake: Step,
     pub batch: Step,
     pub cancel: Step,
     pub prune: Step,
@@ -356,6 +378,7 @@ impl Scripts {
             failed: Step::new("EVALSHA failed", &[SHARED, FAILED]).repeatable(),
             retry: Step::new("EVALSHA retry", &[SHARED, BATCHES, RETRY]),
             forget: Step::new("EVALSHA forget", &[SHARED, BATCHES, FORGET]),
+            wake: Step::new("EVALSHA wake", &[SHARED, WAKE]).repeatable(),
             batch: Step::new("EVALSHA batch", &[SHARED, BATCHES, BATCH]).repeatable(),
             cancel: Step::new("EVALSHA cancel", &[SHARED, BATCHES, CANCEL]),
             prune: Step::new("EVALSHA prune", &[SHARED, BATCHES, PRUNE]),
@@ -364,14 +387,14 @@ impl Scripts {
 }
 
 /// What stands between the start and the queue in the name of the list that wakes a worker of it.
-const WAKE: &[u8] = b"wake:";
+const WAKES_WORKER: &[u8] = b"wake:";
 
 /// The name of the list that wakes a worker of the queue, behind the start with the prefix of the connection.
 pub(super) fn wake_key(start: &[u8], queue: &str) -> Vec<u8> {
-    [start, WAKE, queue.as_bytes()].concat()
+    [start, WAKES_WORKER, queue.as_bytes()].concat()
 }
 
 /// The queue of which `wake_key` made the name.
 pub(super) fn queue_of_wake_key<'a>(start: &[u8], key: &'a [u8]) -> Option<&'a str> {
-    str::from_utf8(key.strip_prefix(start)?.strip_prefix(WAKE)?).ok()
+    str::from_utf8(key.strip_prefix(start)?.strip_prefix(WAKES_WORKER)?).ok()
 }
