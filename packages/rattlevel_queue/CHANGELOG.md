@@ -13,3 +13,6 @@ What changed for a user of `rattlebell__rattlevel_queue` in each release, the ne
 - end jobs side by side without a deadlock on MariaDB 10.11, and prune batches again where a deadlock ended that (#73)
 - run workflows, whose finished steps are kept, and which wait, get signals, and are undone (#72)
 - on MySQL and MariaDB, claim, cancel, run again, and clear jobs without a wait for those of other transactions (#72)
+- share the limit of one claim with a store of your own, by `claim_limit` (#90)
+- tell every wrong name of a workflow at the start, by the `Err` of `Runs::open` (#90)
+- ask a match over a fault or an `Outcome` for an arm for the rest, so that a new one breaks no caller (#90)

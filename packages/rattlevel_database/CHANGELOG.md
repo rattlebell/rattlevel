@@ -17,3 +17,6 @@ What changed for a user of `rattlebell__rattlevel_database` in each release, the
 - add the search of models by a text, over the database itself or over an index that it keeps in step (#75)
 - add the commands of the migrations and seeders, keep the fault behind an `Error`, and tell a value that is taken (#87)
 - make a model the users of a sign in by `users!` (#87)
+- tell whether another try makes sense, by `DatabaseError::retry` and by the `Retry` behind the `Error` of a `?` (#90)
+- name the columns of the times of a model written by hand by functions of `Stamps` (#90)
+- ask a match over an error or an event of a model for an arm for the rest, so that a new one breaks no caller (#90)
