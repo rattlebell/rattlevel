@@ -27,3 +27,4 @@ What changed for a user of `rattlebell__rattlevel_app` in each release, the newe
 - refuse an empty word for an `Option` of a command, which counted as left out (#82)
 - let a section written by hand tell whether one of its variables is set, by `FieldReader::is_any_set` (#82)
 - take the cache, the locks, and the rate limiter from a factory each, by `in_memory` and `RateLimiter::over` (#?)
+- read the log of an application in a test, by a `LogRecorder` (#?)
