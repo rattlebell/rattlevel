@@ -50,6 +50,7 @@ const FilterFields = ({ address, filter }: { address: string; filter: ToolFilter
           <input
             {...attributes}
             type="search"
+            maxLength={200}
             value={chosen.search ?? ''}
             onChange={(event) => applyFilter({ ...chosen, search: event.target.value }, TYPING_PAUSE_MS)}
           />
