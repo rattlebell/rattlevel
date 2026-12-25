@@ -329,13 +329,16 @@ reads the store or a backup of it reads the mail. Nothing encrypts it.
 - **It is gone once the mail is sent. A failed job keeps the whole mail** until somebody forgets it: `queue:failed`
   shows its id and its error, `queue:retry` sends it again, and `queue:forget --before 2026-12-23` deletes the old
   ones. None goes by itself, so run that command now and then.
+- **A mail that follows other jobs, in a chain or a batch, stands there from their dispatch on.** A failed job keeps the
+  mails behind it too, until it is forgotten. An ended batch keeps those that never started, such as the one for a
+  failure that did not come, until `queue:prune-batches --before 2026-12-23` deletes it.
 - No error, no line of the log, and no `Debug` shows any of it but the type of the `Mailable`. What somebody else wrote
   into the store is checked as a mail that is composed, and one that does not hold is a failed job.
 - **A mail is as large as the queue lets a job be**, which is a mebibyte unless `QueueSettings::max_payload` says
   another limit. Base64 makes a third more of each file, so some 750 KB of attachments fit, far less than the 25 MiB
-  that a mail may have. A larger one is an `Err` of the dispatch, at the call. Raise the limit as far as the store
-  reads, which `rattlevel_postgres` does up to 16 MiB, or have a job of the application hold the name of the file and
-  read it in its handler.
+  that a mail may have, and all that follows one job or one batch shares one limit. A larger one is an `Err` of the
+  dispatch, at the call. Raise the limit as far as the store reads, which `rattlevel_postgres` does up to 16 MiB, or
+  have a job of the application hold the name of the file and read it in its handler.
 
 ## A transport of your own
 
