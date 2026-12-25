@@ -71,16 +71,16 @@ fi
 
 status=0
 
-# Checks the parts of one program, whose names are the second argument, in a container of its own, which takes its build
+# Runs the checks of one program, whose names are the second argument, in a container of its own, which takes its build
 # with it. One fills about 15 GB with the proof kit, and in one container each example would add 7 GB.
 check_program() {
   program=$1
-  program_parts=$2
+  checks=$2
   shift 2
   # TINI_KILL_PROCESS_GROUP makes the init of --init pass Ctrl-C on to bell below the shell, so it still reports what it
   # decided.
   docker run --rm --init --platform linux/amd64 --user checker --env HOME=/home/checker \
-    --env TINI_KILL_PROCESS_GROUP=1 --env PROGRAM="$program" --env PARTS="$program_parts" \
+    --env TINI_KILL_PROCESS_GROUP=1 --env PROGRAM="$program" --env CHECKS="$checks" --env MODULES="${modules:-}" \
     --volume "$root:/checkout:ro" ${cache_mount[@]+"${cache_mount[@]}"} --workdir /home/checker \
     --entrypoint sh "$checker_image" -euc '
       mkdir project
@@ -93,22 +93,12 @@ check_program() {
       cd "project/$PROGRAM"
       bell toolchain install --proof-kit --frozen-lockfile
       bell install --frozen-lockfile
-      # The modules of main.rt with the tests of a package: the one of its name, and each <part>_of_<name>.
-      modules_of() {
-        sed -n "s/^mod \(\([a-z0-9_]*_of_\)\{0,1\}$1\);.*/\1/p" "$HOME/main.rt"
-      }
-      checks=$PROGRAM
-      if [ "$PROGRAM" = tests ]; then
-        cp src/main.rt "$HOME/main.rt"
-        modules=$(for package in ../packages/*/; do modules_of "$(basename "$package")"; done)
-        # No module has the name packages, so this check leaves out the lines of each.
-        checks="packages $(for part in $PARTS; do modules_of "${part#packages/}"; done)"
-      fi
+      [ "$PROGRAM" != tests ] || cp src/main.rt "$HOME/main.rt"
       status=0
-      for check in $checks; do
+      for check in $CHECKS; do
         echo "$check:"
         if [ "$PROGRAM" = tests ]; then
-          for module in $modules; do
+          for module in $MODULES; do
             [ "$module" = "$check" ] || echo "$module"
           done >"$HOME/others"
           grep -vwFf "$HOME/others" "$HOME/main.rt" >src/main.rt
@@ -124,8 +114,12 @@ check_program() {
 
 # Ctrl-C ends the program that runs, and without this the next one would start.
 trap 'exit 130' INT
-packages=$(printf '%s\n' "${parts[@]}" | grep '^packages/' || true)
-[ -z "$packages" ] || check_program tests "$packages" "$@"
+packages=$(printf '%s\n' "${parts[@]}" | sed -n 's|^packages/||p')
+if [ -n "$packages" ]; then
+  modules=$(test_modules_of $(ls packages))
+  # No module has the name packages, so that check leaves out the lines of each.
+  check_program tests "packages $(test_modules_of $packages)" "$@"
+fi
 for example in $(printf '%s\n' "${parts[@]}" | grep '^examples/'); do
   check_program "$example" "$example" "$@"
 done
