@@ -6,4 +6,4 @@ What changed for a user of `rattlebell__rattlevel_mysql` in each release, the ne
 
 ### Features
 
-- add the package rattlebell__rattlevel_mysql
+- add the package rattlebell__rattlevel_mysql (#74)
