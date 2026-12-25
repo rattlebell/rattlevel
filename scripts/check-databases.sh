@@ -7,16 +7,13 @@
 #
 # On a server the test program runs them itself, over the driver of rattlevel_postgres or rattlevel_mysql, and behind
 # them the models of rattlevel_database and the tests of that driver. Then two processes of it at a time migrate one
-# database, and two at a time share the jobs of one queue. For SQLite, which has no driver yet, it writes the cases as a
-# script, and sqlite3 runs that.
+# database, and two at a time share the jobs of one queue. At last examples/toolshed runs its checks there. For SQLite,
+# which has no driver yet, the test program writes the cases as a script, and sqlite3 runs that.
 #
 # scripts/servers.sh says where the servers come from, and the test program waits for each. Exit 0 is a pass.
 set -eu
 . "$(dirname "$0")/shared.sh"
 . "$(dirname "$0")/servers.sh"
-
-# The one ci.yml gives its servers.
-password="rattlevel"
 
 # Runs the cases on sqlite3, without the .sqliterc of whoever runs it, and compares what it answers with the rows due.
 check_sqlite() {
@@ -35,9 +32,10 @@ check_sqlite() {
   echo "$label: $(grep -c '^== ' "$output") cases passed"
 }
 
-# Runs the test program with the arguments on the server of `check_server`, whose image stands before each line of it.
-run_tests() {
-  IS_BUILT=true SERVER_CONTAINER="$container" "$root/scripts/run-program.sh" tests "$@" 2>&1 | sed "s|^|$image: |"
+# Runs the program in the folder $1 with the other arguments on the server of `check_server`, whose image stands before
+# each line of it.
+run_program() {
+  IS_BUILT=true SERVER_CONTAINER="$container" "$root/scripts/run-program.sh" "$@" 2>&1 | sed "s|^|$image: |"
 }
 
 # Runs two processes of the task on one database at once, each by its part, and compares the status with which each ends
@@ -45,9 +43,9 @@ run_tests() {
 run_at_once() {
   task=$1
   shift
-  run_tests "$task" "$address" "$1" &
+  run_program tests "$task" "$address" "$1" &
   first=$!
-  run_tests "$task" "$address" "$3" &
+  run_program tests "$task" "$address" "$3" &
   second=$!
   first_status=0
   second_status=0
@@ -59,7 +57,8 @@ run_at_once() {
   }
 }
 
-# Runs the test program on the server in the container $1. It waits for the server, and makes the databases it needs.
+# Runs the test program on the server in the container $1, which waits for the server and makes the databases it needs,
+# and then the example.
 check_server() {
   container=$1
   image=$(read_image "$container")
@@ -71,17 +70,17 @@ check_server() {
       return 1
       ;;
   esac
-  # Not the loopback interface, to whose callers the image of PostgreSQL gives a session without a password. A container
-  # has an address in each of its networks, a line for each, of which the first serves.
-  addresses=$(docker inspect --format '{{range .NetworkSettings.Networks}}{{println .IPAddress}}{{end}}' "$container")
-  read -r address <<<"$addresses"
+  # Not the loopback interface, to whose callers the image of PostgreSQL gives a session without a password.
+  address=$(read_address "$container")
   set -o pipefail
-  run_tests "$driver-driver" "$address"
+  run_program tests "$driver-driver" "$address"
   # The dying one ends itself in the middle of a migration or a job, with the status that tells it from a failed test.
   for task in "$driver-migrator" "$driver-worker"; do
     run_at_once "$task" twin 0 twin 0
     run_at_once "$task" dying 3 heir 0
   done
+  url=$(make_database "$container")
+  TEST_DATABASE_URL="$url" run_program examples/toolshed test
 }
 
 command -v sqlite3 >/dev/null || fail "no sqlite3 on the PATH"
@@ -89,14 +88,14 @@ sqlite_version=$(sqlite3 -version | cut -d ' ' -f 1)
 [ "$(printf '3.45\n%s\n' "$sqlite_version" | sort -V | head -n 1)" = 3.45 ] ||
   fail "sqlite3 is $sqlite_version, and the package starts at 3.45"
 
-# It builds the program too, which the servers then run at the same time.
+# Both runs build their program too, which the servers then run at the same time.
 WRITABLE_FOLDER="$work" "$root/scripts/run-program.sh" tests database-scripts "$work"
+"$root/scripts/run-program.sh" examples/toolshed test
 
 failed=0
 check_sqlite || failed=1
 
-start_servers check --env POSTGRES_PASSWORD="$password" --env MYSQL_ROOT_PASSWORD="$password" \
-  --env MARIADB_ROOT_PASSWORD="$password"
+start_servers check
 
 # Each server works for itself, so they run side by side. The errexit of a part ends that part alone.
 for container in $containers; do
