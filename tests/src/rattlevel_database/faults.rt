@@ -1,0 +1,81 @@
+//! The fault of a database behind the error that `?` makes of it: the 500 of a request, its text for the log, and the
+//! fault itself for whoever acts on it.
+
+use rattlebell__rattlevel_app::Service;
+use rattlebell__rattlevel_database::driver::{DriverError, FailureKind};
+use rattlebell__rattlevel_database::{Database, DatabaseError, TransactionOptions};
+use rattlebell__rattlevel_http::{Error, Result as HttpResult, Status};
+use rattlebell__rattlevel_query::Dialect;
+
+use crate::database_tests::raw;
+use crate::fake_database::{failed, on_bench};
+use crate::support::get;
+
+pub fn run() {
+    in_a_handler();
+    in_a_transaction();
+    behind_other_errors();
+}
+
+async fn change_a(database: &Database) -> HttpResult<()> {
+    database.run(&raw("a")).await?;
+    Ok(())
+}
+
+async fn answer_change(Service(database): Service<Database>) -> HttpResult<()> {
+    change_a(&database).await
+}
+
+/// The kind of the fault behind the error.
+fn kind_of(error: &Error) -> Option<FailureKind> {
+    DatabaseError::of(error).and_then(DatabaseError::kind)
+}
+
+/// The client hears nothing of it, the log has its text, and a middleware can read it.
+fn in_a_handler() {
+    on_bench(Dialect::Postgres, |bench| async move {
+        let client = bench
+            .client(|routes| {
+                routes.get("/", answer_change);
+            })
+            .await;
+        let violation = DriverError::new(FailureKind::UniqueViolation).with_constraint("users_email");
+        bench.fake.reply(Err(violation));
+        let reply = client.send(get("/").build().unwrap()).await;
+        let error = reply.error().unwrap();
+        assert_eq!((error.status(), error.message()), (Status::INTERNAL_SERVER_ERROR, "Internal Server Error"));
+        let due = "a unique key has this value already, constraint \"users_email\", in the statement \"a\"";
+        assert_eq!(error.detail(), Some(due));
+        assert_eq!(DatabaseError::of(error).and_then(DatabaseError::constraint), Some("users_email"));
+        assert_eq!(kind_of(error), Some(FailureKind::UniqueViolation));
+        assert!(!reply.text().unwrap().contains("users_email"));
+    });
+}
+
+/// The error of the work comes out of its transaction as it went in, that of the last attempt too.
+fn in_a_transaction() {
+    on_bench(Dialect::Postgres, |bench| async move {
+        let database = bench.database();
+        bench.fake.reply(failed(FailureKind::CheckViolation));
+        let error = database.transaction(|database| async move { change_a(&database).await }).await.unwrap_err();
+        assert_eq!(kind_of(&error), Some(FailureKind::CheckViolation));
+
+        // That of the commit itself.
+        bench.fake.reply_to("commit", failed(FailureKind::SerializationFailure));
+        let error = database.transaction(|_| async { Ok(()) }).await.unwrap_err();
+        assert_eq!(kind_of(&error), Some(FailureKind::SerializationFailure));
+
+        for _ in 0..2 {
+            bench.fake.reply(failed(FailureKind::Deadlock));
+        }
+        let work = |database: Database| async move { change_a(&database).await };
+        let error = database.retry_transaction(TransactionOptions::new(), 2, work).await.unwrap_err();
+        assert_eq!(kind_of(&error), Some(FailureKind::Deadlock));
+        assert_eq!(bench.fake.texts().iter().filter(|text| *text == "a").count(), 3);
+    });
+}
+
+fn behind_other_errors() {
+    assert!(DatabaseError::of(&Error::internal("no database")).is_none());
+    assert!(DatabaseError::of(&Error::of(Status::NOT_FOUND)).is_none());
+}

@@ -2,10 +2,12 @@
 
 use rattlebell__rattlevel_app::Service;
 use rattlebell__rattlevel_database::driver::{Answer, DriverError};
-use rattlebell__rattlevel_database::rules::{exists, holds, taken, unique, unknown};
-use rattlebell__rattlevel_database::{ConnectionSettings, Database, DatabaseSettings, FailureKind, FakeCall, FakeDriver};
+use rattlebell__rattlevel_database::rules::{exists, holds, refuse_taken, taken, unique, unknown};
+use rattlebell__rattlevel_database::{
+    ConnectionSettings, Database, DatabaseError, DatabaseSettings, FailureKind, FakeCall, FakeDriver,
+};
 use rattlebell__rattlevel_http::{
-    input, Anyone, Client, InputErrors, InputFault, Method, Reply, Request, Result as HttpResult, Valid,
+    input, Anyone, Client, Error, InputErrors, Method, Reply, Request, Result as HttpResult, Status, Valid,
 };
 use rattlebell__rattlevel_query::{col, set, table, Dialect, Expr, Value};
 
@@ -342,16 +344,12 @@ input! {
 }
 
 async fn store(Service(database): Service<Database>, Valid(user): Valid<NewUser>) -> HttpResult<()> {
-    match database.run(&table("users").insert([set! { email: user.email }])).await {
-        Ok(_) => Ok(()),
-        Err(error) if error.constraint() == Some("users_email_unique") => {
-            Err(InputErrors::new(vec![InputFault::new(taken()).in_key("email")]).into_error())
-        }
-        Err(error) => Err(error.into()),
-    }
+    let stored = database.run(&table("users").insert([set! { email: user.email }])).await;
+    stored.map_err(|error| refuse_taken(error.into(), "users_email_unique", "email"))?;
+    Ok(())
 }
 
-/// The insert that lost against another request gives the answer of the rule.
+/// The insert that lost against another request gives the answer of the rule. Any other error stays as it is.
 fn a_lost_race() {
     on_bench(Dialect::Postgres, |bench| async move {
         let client = bench
@@ -364,12 +362,32 @@ fn a_lost_race() {
         assert_eq!(post(&client, "/", r#"{"email":"a"}"#).await.status().code(), 204);
         bench.fake.reply(answers(&[true]));
         let by_rule = post(&client, "/", r#"{"email":"a"}"#).await;
+        let violation = |constraint| DriverError::new(FailureKind::UniqueViolation).with_constraint(constraint);
         bench.fake.reply(answers(&[false]));
-        let violation = DriverError::new(FailureKind::UniqueViolation).with_constraint("users_email_unique");
-        bench.fake.reply(Err(violation));
+        bench.fake.reply(Err(violation("users_email_unique")));
         let by_index = post(&client, "/", r#"{"email":"a"}"#).await;
         assert_eq!(told(&by_index), [format!("email: {}", TAKEN)]);
         assert_eq!(by_index.text().unwrap(), by_rule.text().unwrap());
+        let others = [
+            violation("users_name_unique"),
+            violation("old_users_email_unique"),
+            violation("PRIMARY"),
+            // A check or a foreign key can have the name too.
+            DriverError::new(FailureKind::CheckViolation).with_constraint("users_email_unique"),
+            DriverError::new(FailureKind::UniqueViolation),
+            DriverError::new(FailureKind::Deadlock),
+        ];
+        for other in others {
+            bench.fake.reply(answers(&[false]));
+            bench.fake.reply(Err(other.clone()));
+            let reply = post(&client, "/", r#"{"email":"a"}"#).await;
+            let error = reply.error().unwrap();
+            assert_eq!(error.status().code(), 500);
+            let kept = DatabaseError::of(error).unwrap();
+            assert_eq!((kept.kind(), kept.constraint()), (Some(other.kind()), other.constraint()));
+        }
+        let conflict = refuse_taken(Error::of(Status::CONFLICT), "users_email_unique", "email");
+        assert_eq!(conflict.status(), Status::CONFLICT);
     });
 }
 

@@ -7,13 +7,13 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use beasync::sync::Mutex as AsyncMutex;
-use beasync::Handle;
+use beasync::{join_all, Handle};
 use rattlebell__pool_async::TakeError;
 use rattlebell__rattlevel_app::Stopwatch;
 
 use crate::caller::{Caller, ConnectionFacts};
 use crate::driver::DriverError;
-use crate::error::DatabaseError;
+use crate::error::{ConnectionFault, DatabaseError};
 use crate::event::Listeners;
 use crate::loan::Loan;
 use crate::names::Connections;
@@ -96,7 +96,7 @@ impl Registry {
 
     /// Why an address gives no connection, for each that gives none.
     #[unconfined]
-    pub(crate) async fn check(&self) -> Vec<DatabaseError> {
+    pub(crate) async fn check(&self) -> Vec<ConnectionFault> {
         let mut faults = Vec::new();
         for (_, named) in self.connections.list() {
             faults.extend(named.check().await);
@@ -104,13 +104,12 @@ impl Registry {
         faults
     }
 
-    /// Ends the transactions of a test, or closes the pools once the last commit is through.
+    /// Ends the transactions of a test, or closes the pools once the last commit is through. All of them close at once:
+    /// one whose connection is still in use keeps no other one lending.
     #[unconfined]
     pub(crate) async fn close(&self) {
         self.tasks.wait().await;
-        for (_, named) in self.connections.list() {
-            named.close().await;
-        }
+        join_all(self.connections.list().into_iter().map(|(_, named)| named.close()).collect()).await;
         // A pool waits for the connection of a transaction that is still open, and that one may commit then.
         self.tasks.wait().await;
     }
@@ -151,7 +150,7 @@ impl Named {
             Access::Read => self.addresses.take_reader(caller).await,
             Access::Write => self.addresses.writer.take().await,
         };
-        taken.map_err(|cause| self.without_connection(cause))
+        taken.map_err(|cause| DatabaseError::NoConnection { connection: self.facts.name, cause })
     }
 
     /// The transaction of the test, where all calls run in one. The first call begins it.
@@ -172,11 +171,11 @@ impl Named {
     }
 
     #[unconfined]
-    async fn check(&self) -> Vec<DatabaseError> {
+    async fn check(&self) -> Vec<ConnectionFault> {
         let mut faults = Vec::new();
         for pool in self.addresses.pools() {
             if let Err(cause) = pool.take().await {
-                faults.push(self.without_connection(cause));
+                faults.push(ConnectionFault::new(self.facts.name, cause));
             }
         }
         faults
@@ -192,13 +191,7 @@ impl Named {
             }
             return;
         }
-        for pool in self.addresses.pools() {
-            pool.close().await;
-        }
-    }
-
-    fn without_connection(&self, cause: TakeError<DriverError>) -> DatabaseError {
-        DatabaseError::NoConnection { connection: self.facts.name, cause }
+        join_all(self.addresses.pools().into_iter().map(|pool| pool.close()).collect()).await;
     }
 }
 
