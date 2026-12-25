@@ -16,6 +16,10 @@ here does a package promise what does not compile, write text that a database re
 promises of those in memory, have so many modules that their order needs a check, and give on what others hold, with a
 README that builds a whole application.
 
+**Differs:** a release tag takes the verdict of the run of CI on `main` for its commit, which
+`scripts/has-passed-on-main.mjs` finds for `.github/workflows/publish.yml`. A release here gives many packages their
+tags on one commit, and the whole CI, which each tag runs there, takes about an hour.
+
 ## The rules of a package
 
 1. **A plain Rattle root, the code in dialect modules.** `src/lib.rt` is plain Rattle and holds only the crate doc,

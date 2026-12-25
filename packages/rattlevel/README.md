@@ -1102,8 +1102,9 @@ prelude is no hindrance in a file that uses both.
   to match. Do not list one of the six beside this one: in another version its types are other types, and the compiler
   says that a `Database` is no `Database`.
 - **A package beside this one names the core packages too.** Raise them together with this one.
-- **`bell check`, the verified build, accepts less than `bell build`.** A program that passes its tests can stay
-  undecided there, and the message names a place that is not always the cause. An application meets three forms first:
+- **`bell check`, the verified build, accepts less than `bell build`.** A program that passes its tests can be
+  refused or stay undecided there, and the message names a place that is not always the cause. An application meets three
+  forms first:
   - A `const` whose value calls a function, as `Duration::from_secs(60)`. Write a function in its place.
   - A variable that keeps a call with a reference to a `const` table, as `let call = send(&FIELDS);`. Await the call
     where you write it.

@@ -177,7 +177,7 @@ CI on your pull request gives the verdict.
 3. Wait for the run of CI on `main` for that merge to pass. Then tag the merge, not the tip of the branch, with
    `<name>-v<version>`, such as `rattlevel_http-v0.1.0`, and push the tag.
 4. `.github/workflows/publish.yml` takes the verdict of that run. For a tag on a commit whose run on `main` has not
-   passed, or is still at work, it runs the whole check of CI itself, most of an hour. Then, in the environment
+   passed, or is still at work, it runs the whole check of CI itself, about an hour. Then, in the environment
    `release`, it checks the tag with `scripts/check-tag.sh`, which refuses a version without its section in the
    changelog and one whose changelog leaves out a pull request of the package that the tag holds, and runs
    `bell publish` in the package folder. No token is stored: bell publishes through the trusted publisher of the
