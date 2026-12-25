@@ -6,4 +6,4 @@ What changed for a user of `rattlebell__rattlevel` in each release, the newest f
 
 ### Features
 
-- add the package rattlebell__rattlevel (#?)
+- add the package rattlebell__rattlevel (#80)
