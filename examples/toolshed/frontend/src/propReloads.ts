@@ -15,6 +15,7 @@ export const startPropReloads = (params: {
   timer: Pick<Window, 'setTimeout' | 'clearTimeout'>;
   only: string[];
 }): PropReloads => {
+  let isStopped = false;
   let isStale = false;
   let runningVisits = 0;
   let timeout: number | null = null;
@@ -48,6 +49,11 @@ export const startPropReloads = (params: {
   };
 
   const request = () => {
+    // A channel that the page left before it was subscribed keeps its listeners, and the next page may take it up.
+    if (isStopped) {
+      return;
+    }
+
     isStale = true;
     timeout ??= params.timer.setTimeout(reloadProps, COLLECT_MS);
   };
@@ -80,6 +86,7 @@ export const startPropReloads = (params: {
   });
 
   const stop = () => {
+    isStopped = true;
     stopHearingStart();
     stopHearingFinish();
     cancelReload?.();

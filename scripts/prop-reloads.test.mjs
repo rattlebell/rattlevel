@@ -144,4 +144,14 @@ describe('the reloads of the props after a change', () =>
 
     assert.deepEqual(readCancelled(), [true]);
   });
+
+  it('asks for nothing once it stopped', (test) =>
+  {
+    const { propReloads, hearChange, reloads } = startReloads(test);
+
+    propReloads.stop();
+    hearChange();
+
+    assert.equal(reloads.length, 0);
+  });
 });

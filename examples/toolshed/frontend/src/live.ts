@@ -4,6 +4,7 @@ import Pusher from 'pusher-js';
 import { useEffect } from 'react';
 
 import { startPropReloads } from './propReloads';
+import { hearToolChanges } from './toolChanges';
 
 let openedEcho: Echo<'pusher'> | null = null;
 
@@ -36,7 +37,7 @@ export const useToolChanges = (shed: number, only: string[]): void => {
   useEffect(() => {
     const echo = openEcho(key);
     const reloads = startPropReloads({ router: router, timer: window, only: names.split(',') });
-    echo.private(`sheds.${shed}`).listen('.tool.changed', reloads.request);
+    hearToolChanges(echo.private(`sheds.${shed}`), reloads.request);
 
     return () => {
       echo.leave(`sheds.${shed}`);
