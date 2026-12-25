@@ -701,7 +701,9 @@ let application = build_application(&config).replace(mailer);
   that lacks something fails in the test as it does at work.
 - A scoped service is replaced in each request. What asks for it outside of one stays a fault.
 - A type that nobody registered, a second value for one type, and a service that this package gives itself are faults
-  of the start. A test reads the log by a `Logger` of its own, and the events by `record_events`.
+  of the start.
+- A test reads the log by a `LogRecorder`, which `.log(Logger::to(recorder.clone()))` hands to the application and
+  whose `text()` is all that was written, and the events by `record_events`.
 
 ## What an application has to know
 
