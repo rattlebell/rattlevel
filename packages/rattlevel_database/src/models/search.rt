@@ -20,6 +20,7 @@ use crate::models::query::ModelQuery;
 use crate::models::search::engine::{Document, Hits, Lookup, SearchEngine, SearchIndex};
 use crate::models::table_row::{check_column, TableRow};
 use crate::registry::Access;
+use crate::to_statement::ToStatement;
 
 pub(crate) mod database;
 pub(crate) mod engine;
@@ -73,9 +74,9 @@ impl Search {
     /// The rows of the query that the text finds, the best first and `limit` at most, each with what the query loads.
     ///
     /// The conditions and the scopes of the query hold whatever the engine says. Its orders and its limit do not count,
-    /// since the engine says which row is better. Give it no offset, no groups, and no `distinct`. An engine with an
-    /// index of its own knows nothing of the conditions, so of the `limit` rows that it finds the query may leave some
-    /// out, and there are fewer.
+    /// since the engine says which row is better. An offset or groups are an error, whatever the text, and give it no
+    /// `distinct`. An engine with an index of its own knows nothing of the conditions, so of the `limit` rows that it
+    /// finds the query may leave some out, and there are fewer.
     ///
     /// The text may come from a client as it is. Its words count up to the 16th, and as long as they have 256
     /// characters together; the rest is cut, though never within a word. One without a letter or a digit finds nothing,
@@ -89,12 +90,15 @@ impl Search {
         limit: u32,
     ) -> HttpResult<Vec<L::Item>> {
         let columns = searched_columns::<M>()?;
+        let loads = query.loads().clone();
+        let query = without_order(query.without_loads());
+        // Paging refuses what would leave out rows that the engine found, as an offset does. No page is read here, so
+        // its size is of no matter.
+        database.build_first_page(query.rows(database)?, &by_key::<M>(), PORTION)?;
         let lookup = Lookup::of(M::index(), text, limit, columns, database.dialect());
         let Some(lookup) = lookup.filter(|_| limit > 0) else {
             return Ok(Vec::new());
         };
-        let loads = query.loads().clone();
-        let query = without_order(query.without_loads());
         let rows = match self.engine.find(&lookup).await? {
             Hits::Matching { condition, relevance } => {
                 best_first(query.filter(condition), relevance, limit).all(database).await?
@@ -114,7 +118,8 @@ impl Search {
     /// too, else the document of the old key stays in the index.
     ///
     /// The write stands where the engine fails, so its error goes into the log and not to the caller. A value that a
-    /// scope needs and the `Database` does not carry is an error of this call.
+    /// scope needs and the `Database` does not carry is an error of this call, and so is a statement that cannot be
+    /// built.
     ///
     /// Over an engine without an index, such as `DatabaseSearch`, it tells the errors of the call and asks nothing, and
     /// so do `remove` and `put_all`. An application keeps its listener when it changes the engine.
@@ -123,10 +128,12 @@ impl Search {
         searched_columns::<M>()?;
         let key = key_value(row)?;
         let query = M::query().filter(M::key_column().eq(row.key())).rows(database)?;
-        if self.engine.index().is_none() {
+        // What is wrong with the statement is told now, and not in the log behind the commit.
+        query.to_statement_for_one(database.dialect()).map_err(DatabaseError::from)?;
+        let Some(index) = self.engine.index() else {
             return Ok(());
-        }
-        let work = put_stored::<M>(self.engine.clone(), database.clone(), query, key);
+        };
+        let work = put_stored::<M>(index, database.clone(), query, key);
         Ok(database.after_commit(work).await?)
     }
 
@@ -136,10 +143,10 @@ impl Search {
     #[unconfined]
     pub async fn remove<M: Searchable>(&self, database: &Database, row: &M) -> HttpResult<()> {
         let key = key_value(row)?;
-        if self.engine.index().is_none() {
+        let Some(index) = self.engine.index() else {
             return Ok(());
-        }
-        let work = remove_key(self.engine.clone(), M::index(), key);
+        };
+        let work = remove_key(index, M::index(), key);
         Ok(database.after_commit(work).await?)
     }
 
@@ -151,19 +158,25 @@ impl Search {
     ///
     /// Outside of a transaction an error ends it and goes to the caller, since a command that left an index half full
     /// has to say so. The portions before stay, and another run writes them anew. Within a transaction it waits for the
-    /// commit, as `put` does, and an error goes into the log, since nobody is left to hear it.
+    /// commit, as `put` does, and an error goes into the log, since nobody is left to hear it. What is wrong with the
+    /// query is an error of this call there too.
     #[unconfined]
     pub async fn put_all<M: Searchable>(&self, database: &Database, query: ModelQuery<M>) -> HttpResult<()> {
         searched_columns::<M>()?;
         let query = query.rows(database)?;
-        let keyset = Keyset::new().ascending(M::key_column());
+        let keyset = by_key::<M>();
         // What is wrong with the query is told now, and not in the log behind the commit.
-        query.clone().cursor_paginate(&keyset, PORTION, None).map_err(DatabaseError::from)?;
+        let first = database.build_first_page(query.clone(), &keyset, PORTION)?;
+        // Each portion behind the first one binds the key of the row before it too.
+        let (found, max) = (first.parameters().len() + 1, database.dialect().max_parameters());
+        if found > max {
+            return Err(DatabaseError::from(BuildError::TooManyParameters { found, max }).into());
+        }
         let Some(index) = self.engine.index() else {
             return Ok(());
         };
         if database.is_in_transaction() {
-            let work = put_behind::<M>(self.engine.clone(), database.clone(), query, keyset);
+            let work = put_behind::<M>(index, database.clone(), query, keyset);
             return Ok(database.after_commit(work).await?);
         }
         // An address that is only read may be behind, and an old state would stay in the index.
@@ -186,6 +199,11 @@ fn searched_columns<M: Searchable>() -> Result<Vec<Expr>, DatabaseError> {
 
 fn key_value<M: Model>(row: &M) -> Result<Value, DatabaseError> {
     Ok(row.key().to_value()?)
+}
+
+/// The order of the rows by their key alone.
+fn by_key<M: Model>() -> Keyset {
+    Keyset::new().ascending(M::key_column())
 }
 
 fn without_order<M: TableRow>(query: ModelQuery<M>) -> ModelQuery<M> {
@@ -232,14 +250,11 @@ fn key_of_another_type<M: Model>() -> Error {
 /// Puts the row as it is stored now, or takes its key out of the index where the query finds none.
 #[unconfined]
 async fn put_stored<M: Searchable>(
-    engine: Arc<dyn SearchEngine>,
+    index: Arc<dyn SearchIndex>,
     database: Database,
     query: Query,
     key: Value,
 ) -> HttpResult<()> {
-    let Some(index) = engine.index() else {
-        return Ok(());
-    };
     let row: Option<M> = database.behind_commit().first(&query).await?;
     match row {
         Some(row) => index.put(&documents_of(&[row])?).await,
@@ -248,28 +263,22 @@ async fn put_stored<M: Searchable>(
 }
 
 #[unconfined]
-async fn remove_key(engine: Arc<dyn SearchEngine>, name: &'static str, key: Value) -> HttpResult<()> {
-    match engine.index() {
-        Some(index) => index.remove(name, &[key]).await,
-        None => Ok(()),
-    }
+async fn remove_key(index: Arc<dyn SearchIndex>, name: &'static str, key: Value) -> HttpResult<()> {
+    index.remove(name, &[key]).await
 }
 
 #[unconfined]
 async fn put_behind<M: Searchable>(
-    engine: Arc<dyn SearchEngine>,
+    index: Arc<dyn SearchIndex>,
     database: Database,
     query: Query,
     keyset: Keyset,
 ) -> HttpResult<()> {
-    match engine.index() {
-        Some(index) => put_portions::<M>(index, database.behind_commit().chunks(query, &keyset, PORTION)).await,
-        None => Ok(()),
-    }
+    put_portions::<M>(index, database.behind_commit().chunks(query, &keyset, PORTION)).await
 }
 
 #[unconfined]
-async fn put_portions<M: Searchable>(index: &dyn SearchIndex, mut rows: Chunks<M>) -> HttpResult<()> {
+async fn put_portions<M: Searchable>(index: Arc<dyn SearchIndex>, mut rows: Chunks<M>) -> HttpResult<()> {
     while let Some(portion) = rows.next().await? {
         index.put(&documents_of(&portion)?).await?;
     }

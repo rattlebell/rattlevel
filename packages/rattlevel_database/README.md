@@ -1075,8 +1075,8 @@ async fn search_posts(
 
 `find` gives the items of the query, the best first and 20 at most. **The query of the caller reads the rows, whatever
 an engine says**, so its filters and its scopes hold, and an index that names the row of another tenant shows nothing of
-it. Its orders and its limit do not count, since the engine says which row is better. Give it no offset, no groups, and
-no `distinct`.
+it. Its orders and its limit do not count, since the engine says which row is better. An offset or groups are an error,
+whatever the text is, and give it no `distinct`.
 
 The text may come from a client as it is: no mark in it is an operator. Its words count up to the 16th, and as long as
 they have 256 characters together. The rest is cut, though never within a word. A text without a letter or a digit finds
@@ -1097,6 +1097,8 @@ nothing. So an application can keep the listener below when it changes the engin
 - The index has exactly the columns of `searched`, in their order.
 - On PostgreSQL `DatabaseSearch::new().language(SearchLanguage::new("english")?)` takes the forms of a word as one. The
   index names the same language.
+- **MySQL and MariaDB search committed rows alone.** Within a transaction the search finds neither a row that this one
+  inserted nor the new words of one that it updated, not even behind a savepoint. It finds them behind the commit.
 
 ### Over an index beside the database
 
@@ -1106,7 +1108,7 @@ One type can be both:
 | Trait | Method | Has to |
 | --- | --- | --- |
 | `SearchEngine` | `find(&lookup)` | give `Hits::Keys`, the keys of the rows for `text()`, the best first and `limit()` at most |
-| `SearchEngine` | `index()` | give the `SearchIndex` that it keeps, or `None` where it searches the tables themselves |
+| `SearchEngine` | `index()` | give the `SearchIndex` that it keeps in an `Arc`, since it is told behind the commit, or `None` where it searches the tables themselves |
 | `SearchIndex` | `put(&documents)` | take each document in place of the one with its `index()` and its `key()` |
 | `SearchIndex` | `remove(index, &keys)` | take the documents out, where one that is not there is no error |
 
@@ -1178,6 +1180,8 @@ savepoint there, and still acts as one: its work of `after_commit` runs at its c
   second connection for it. Code that writes for each row it reads takes `chunks`, which leaves room for it here too.
 - A call that is cut ends the transaction of the test, with all that ran before, and so does a change of the schema on
   MySQL and MariaDB.
+- On MySQL and MariaDB `DatabaseSearch` finds none of the rows that the test wrote, since their full text search knows
+  committed rows alone. Take `MemorySearch` for such a test.
 
 **Without one**, `FakeDriver` answers what the test told it and keeps what it was asked:
 
