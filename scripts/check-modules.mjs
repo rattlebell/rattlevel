@@ -1,16 +1,15 @@
 import { dirname } from 'node:path';
 
-import { readFiles, reportFaults } from './root-check.mjs';
+import {
+  bracedSeveralPattern,
+  findCratePaths,
+  readFiles,
+  reportFaults,
+  unreadStartPattern,
+} from './root-check.mjs';
 
-// The forms of a use line with braces that name several modules: a group at its top, or a group that holds a path.
-const bracedSeveralPattern = /\buse crate::(?:\{|[\w:]*\{[^}]*::)/u;
-// A path below `crate`. A `$crate::` path of a macro is left out: it is read where the macro is expanded, which this
-// scan does not follow.
-const cratePathPattern = /(?<!\$)\bcrate::((?:\w+::)+(?:\w+|\*)?|\w+|\*)/gu;
 // A group of names below a path, such as `crate::r::{a, B}`. Nested groups are refused by bracedSeveralPattern.
 const groupedNamesPattern = /(?<!\$)\bcrate::([\w:]*?)::\{([^{}]*)\}/gu;
-// The two starts of a path that name no module file: that of the parent, and the crate under another name.
-const unreadStartPattern = /\bsuper::|(?<=\buse )crate(?= as\b)/u;
 // A child module, which the module that lists it names by a line of its own.
 const childPattern = /^(?:pub(?:\([^)]*\))? )?mod (\w+);/gmu;
 // An item that a module declares. It starts at column 0, since one inside an `impl` or a block is none of the module.
@@ -57,7 +56,7 @@ const judgeModuleFile = (textsByFile, macroFiles, file, text) =>
   // One name can be a module and a macro at once, and then a path of it uses the files of both.
   const usedFilesOf = (path) =>
     [moduleFileOf(path), macroFiles.get(`${source}/${path}`)].filter((usedFile) => usedFile !== undefined);
-  const paths = [...text.matchAll(cratePathPattern)].map((match) => match[1]);
+  const paths = findCratePaths(text);
   const faults = [];
 
   if (bracedSeveralPattern.test(text))
