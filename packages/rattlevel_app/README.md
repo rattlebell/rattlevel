@@ -87,8 +87,9 @@ config! {
   hands it on as an argument.
 - A section with a rule over several variables writes its `FromEnv` by hand. A `FieldReader` reads them and keeps what
   the variables and the rule have wrong, so that these faults come at once too.
-- A section with the trait `OptionalSection` may be left out, as an `Option` of it. It says by `is_set` whether one of
-  its variables is set. Where none is, the field is `None`, and where one is, every fault of the section is told.
+- A section with the trait `OptionalSection` may be left out, as an `Option` of it. It says whether one of its variables
+  is set, as by `["SEARCH_URL", "SEARCH_KEY"].iter().any(|key| env.is_set(key))`. Where none is, the field is `None`,
+  and where one is, every fault of the section is told.
 - `ServerAddress` is the section for where the application listens: an IP address with its port, as `APP_ADDRESS` says,
   or `127.0.0.1:8000`, which this machine alone reaches. `socket` gives it for `run` and `main`.
 - `Env::load` reads the variables of the process and below them those of the file `.env` in the folder the process runs

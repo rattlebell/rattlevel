@@ -14,7 +14,7 @@ version may break the API.
 
 ```rust
 use beasync::Handle;
-use rattlebell__rattlevel_app::{config, sockets, Application, Env, FromEnv, Log, Service, Services};
+use rattlebell__rattlevel_app::{config, sockets, Application, Env, FromEnv, Log, ServerAddress, Service, Services};
 use rattlebell__rattlevel_database::{Database, DatabaseSettings, Databases};
 use rattlebell__rattlevel_http::{Path, Result, Router, Routes};
 use rattlebell__rattlevel_mysql::{mysql_connector, MySqlConfig};
@@ -25,7 +25,7 @@ mysql_connector!(Connecting, Stream);
 
 config! {
     pub struct AppConfig {
-        pub address: String = "APP_ADDRESS" or "127.0.0.1:8000".to_string(),
+        pub address: ServerAddress,
         pub database: MySqlConfig,
     }
 }
@@ -57,7 +57,7 @@ fn build_application(config: &AppConfig) -> Application {
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let config = AppConfig::from_env(&Env::load()?)?;
-    build_application(&config).run::<Listening>(config.address.parse()?)?;
+    build_application(&config).run::<Listening>(config.address.socket())?;
     Ok(())
 }
 ```
