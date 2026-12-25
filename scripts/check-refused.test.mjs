@@ -36,7 +36,7 @@ const checkProgram = async (program) =>
 {
   const packages = { rattlebell__hex: { path: '../packages/hex' } };
   const files = {
-    'node_modules/.bin/bell': bell,
+    'bin/bell': bell,
     'packages/hex/rattlebell.json': '{}',
     'tests/rattlebell.json': JSON.stringify({ dependencies: packages }),
     'tests/rattlebell.lock': JSON.stringify({ packages: packages }),
@@ -45,7 +45,7 @@ const checkProgram = async (program) =>
 
   const { status, stderr } = await withTestScript(
     files,
-    [process.execPath, 'scripts/check-refused.mjs'],
+    [process.execPath, 'scripts/check-refused.mjs', 'bin/bell'],
     {},
     ({ waitForExit }) => waitForExit(),
   );
@@ -70,7 +70,7 @@ describe('check-refused.mjs', () =>
 
     assert.deepEqual(run, {
       status: 1,
-      stderr: 'refused/hex/program.rt:1: refused with "no `other` here", and due is "no `one`"\n',
+      stderr: 'tests/refused/hex/program.rt:1: refused with "no `other` here", and due is "no `one`"\n',
     });
   });
 
@@ -81,8 +81,8 @@ describe('check-refused.mjs', () =>
     assert.deepEqual(run, {
       status: 1,
       stderr:
-        'refused/hex/program.rt:1: not refused with "no `one`"\n' +
-        'refused/hex/program.rt:2: refused with "no `two` here"\n',
+        'tests/refused/hex/program.rt:1: not refused with "no `one`"\n' +
+        'tests/refused/hex/program.rt:2: refused with "no `two` here"\n',
     });
   });
 
@@ -90,7 +90,7 @@ describe('check-refused.mjs', () =>
   {
     assert.deepEqual(await checkProgram('one(); //~ no `one`\n'), {
       status: 1,
-      stderr: 'refused/hex/program.rt: builds\n',
+      stderr: 'tests/refused/hex/program.rt: builds\n',
     });
   });
 
@@ -98,7 +98,7 @@ describe('check-refused.mjs', () =>
   {
     assert.deepEqual(await checkProgram('one();\n//! 1: no `one` here\n'), {
       status: 1,
-      stderr: 'refused/hex/program.rt: names no error\n',
+      stderr: 'tests/refused/hex/program.rt: names no error\n',
     });
   });
 });

@@ -5,11 +5,16 @@ import { itJudgesFiles } from './test-root-check.mjs';
 // The path of a file of the package hex, as the check names it.
 const inSource = (path) => `packages/hex/src/${path}`;
 
+const dialectLine = '#![dialect(Rust)]\n';
+
 // One test: the check of these files under packages/hex/src prints these fault lines and no other, and accepts the
-// files when there is none.
+// files when there is none. Each file but lib.rt gets the line of the dialect before its text.
 const itJudges = (name, files, faultLines) =>
 {
-  const sourceFiles = Object.entries(files).map(([path, text]) => [inSource(path), text]);
+  const sourceFiles = Object.entries(files).map(([path, text]) => [
+    inSource(path),
+    path === 'lib.rt' ? text : dialectLine + text,
+  ]);
 
   itJudgesFiles('check-modules.mjs', name, Object.fromEntries(sourceFiles), faultLines);
 };
@@ -25,6 +30,59 @@ const throughListerFault = (path, named) =>
 
 describe('check-modules.mjs', () =>
 {
+  const noDialectCases = [
+    { name: 'a module without it', text: 'pub struct A;\n' },
+    { name: 'a module with it below another line', text: `\n${dialectLine}` },
+    { name: 'a module with more on the line', text: '#![dialect(Rust)] // Rust\n' },
+  ];
+
+  for (const testCase of noDialectCases)
+  {
+    itJudgesFiles(
+      'check-modules.mjs',
+      `refuses a module that does not start with the line of the dialect, for ${testCase.name}`,
+      { [inSource('lib.rt')]: 'mod a;\n', [inSource('a.rt')]: testCase.text },
+      [
+        `${inSource('a.rt')}: does not start with #![dialect(Rust)], ` +
+          'which rule 1 asks of every module but src/lib.rt',
+      ],
+    );
+  }
+
+  const unsafeCases = [
+    { name: 'a block', text: 'fn read() -> u8 {\n    unsafe { READ }\n}\n' },
+    { name: 'an impl', text: 'unsafe impl Send for A {}\n' },
+    { name: 'a block behind a comment', text: 'fn read() -> u8 {\n    unsafe /* fine */ { READ }\n}\n' },
+    { name: 'a block below a comment', text: 'fn read() -> u8 {\n    unsafe // fine\n    { READ }\n}\n' },
+    { name: 'a block between two texts', text: String.raw`fn read() { say("\""); unsafe { say("") } }` },
+    { name: 'a block between two quotes', text: `fn read() { say('"'); unsafe { say('"') } }` },
+    { name: 'a block between two lifetimes', text: `fn read<'a>() { unsafe { READ as &'a u8 } }` },
+  ];
+
+  for (const testCase of unsafeCases)
+  {
+    itJudges(`refuses unsafe in a module, for ${testCase.name}`, { 'lib.rt': 'mod a;\n', 'a.rt': testCase.text }, [
+      `${inSource('a.rt')}: holds unsafe, which rule 6 forbids`,
+    ]);
+  }
+
+  itJudges('refuses unsafe in src/lib.rt', { 'lib.rt': 'unsafe impl Send for A {}\n' }, [
+    `${inSource('lib.rt')}: holds unsafe, which rule 6 forbids`,
+  ]);
+
+  const saidUnsafeCases = [
+    { name: 'a comment above a function', text: '// Nothing here is unsafe\nfn read() {}\n' },
+    { name: 'a comment over lines', text: '/* Nothing here is\nunsafe { } */\nfn read() {}\n' },
+    { name: 'a text', text: 'const LINK: &str = "about:invalid#unsafe-url";\n' },
+    { name: 'a raw text that holds a quote', text: 'const CODE: &str = r#"say("unsafe { }")"#;\n' },
+    { name: 'a longer name', text: 'fn is_unsafe() {}\n' },
+  ];
+
+  for (const testCase of saidUnsafeCases)
+  {
+    itJudges(`passes the word unsafe outside of code, for ${testCase.name}`, { 'a.rt': testCase.text }, []);
+  }
+
   itJudges(
     'refuses two modules that use each other by super::',
     {

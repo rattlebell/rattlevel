@@ -12,7 +12,6 @@
 # scripts/check-verified-build.sh, scripts/check-databases.sh, and scripts/check-redis.sh are the other checks.
 set -eu
 . "$(dirname "$0")/shared.sh"
-bell="$root/node_modules/.bin/bell"
 
 finish() {
   status=$?
@@ -27,7 +26,7 @@ step="test the scripts"
 node --test "$root"/scripts/*.test.mjs "$root"/scripts/release/*.test.mjs
 
 step="find bell"
-[ -x "$bell" ] || fail "no bell at node_modules/.bin/bell: run pnpm install --frozen-lockfile"
+find_bell
 
 step="name every package in README.md"
 # The section alone, since a later one can link a package too.
@@ -111,28 +110,9 @@ for dir in "$root"/packages/*/; do
   done
 done
 
-step="hold each module of a package to the dialect and to no unsafe"
-faults=$(node -e '
-  const { globSync, readFileSync } = require("node:fs");
-  const { join } = require("node:path");
-  const root = process.argv[1];
-  const unsafeUse = /\bunsafe\s*(?:[{(]|fn\b|impl\b|trait\b|extern\b)/;
-  const found = [];
-  for (const file of globSync("packages/*/src/**/*.rt", { cwd: root }).sort()) {
-    const text = readFileSync(join(root, file), "utf8");
-    // The plain root is src/lib.rt alone; every other module starts with the dialect line.
-    const plainRoot = file.split("/").slice(2).join("/") === "src/lib.rt";
-    if (!plainRoot && text.split("\n", 1)[0].replace(/\r$/, "") !== "#![dialect(Rust)]")
-      found.push(`${file}: does not start with #![dialect(Rust)], which rule 1 asks of every module but src/lib.rt`);
-    if (unsafeUse.test(text)) found.push(`${file}: holds unsafe, which rule 6 forbids`);
-  }
-  console.log(found.join("\n"));
-' "$root")
-[ -z "$faults" ] || { printf "%s\n" "$faults" >&2; fail "the modules named above break rules 1 and 6 of CONTRIBUTING.md"; }
-
-step="refuse a circle of modules"
+step="hold each module of a package to its rules"
 node "$root/scripts/check-modules.mjs" ||
-  fail "the modules named above break rule 10 of CONTRIBUTING.md"
+  fail "the modules named above break the rules of CONTRIBUTING.md that each line names"
 
 step="give on in rattlevel what the core packages show"
 node "$root/scripts/check-given-on.mjs" ||
@@ -173,5 +153,5 @@ else
 fi
 
 step="hold the refused programs to their errors"
-node "$root/scripts/check-refused.mjs"
+node "$root/scripts/check-refused.mjs" "$bell"
 echo "check.sh: every package passed"

@@ -5,6 +5,7 @@ import {
   findCratePaths,
   readFiles,
   reportFaults,
+  toBareCode,
   unreadStartPattern,
 } from './root-check.mjs';
 
@@ -57,7 +58,19 @@ const judgeModuleFile = (textsByFile, macroFiles, file, text) =>
   const usedFilesOf = (path) =>
     [moduleFileOf(path), macroFiles.get(`${source}/${path}`)].filter((usedFile) => usedFile !== undefined);
   const paths = findCratePaths(text);
+  const isRootFile = file === `${source}/lib.rt`;
   const faults = [];
+
+  if (!isRootFile && !/^#!\[dialect\(Rust\)\]\r?(?:\n|$)/u.test(text))
+  {
+    faults.push(`${file}: does not start with #![dialect(Rust)], which rule 1 asks of every module but src/lib.rt`);
+  }
+
+  // The word is a keyword, so in code it stands for nothing else.
+  if (/\bunsafe\b/u.test(toBareCode(text)))
+  {
+    faults.push(`${file}: holds unsafe, which rule 6 forbids`);
+  }
 
   if (bracedSeveralPattern.test(text))
   {
@@ -105,7 +118,6 @@ const judgeModuleFile = (textsByFile, macroFiles, file, text) =>
   }
 
   // A module uses each child it lists, since it can give on what that child holds. The root lists no child here.
-  const isRootFile = file === `${source}/lib.rt`;
   const listedFiles = isRootFile
     ? []
     : [...text.matchAll(childPattern)].map((match) => `${file.slice(0, -'.rt'.length)}/${match[1]}.rt`);

@@ -1,24 +1,29 @@
-// Holds each program in tests/refused to the errors its comments name, with no argument: a line that ends in
-// `//~ <text>` is refused, by errors that all hold the text, and no other line is refused. So what a type of a package
-// keeps out stays out. Each program builds in place of src/main.rt, with the manifest and the lock of the test program,
-// in the folder .rattlebell of the root, which no commit holds. Exit 0 is a pass.
+// Holds each program in tests/refused to the errors its comments name, with the path of bell as its argument: a line
+// that ends in `//~ <text>` is refused, by errors that all hold the text, and no other line is refused. So what a type
+// of a package keeps out stays out. Each program builds in place of src/main.rt, with the manifest and the lock of the
+// test program, in the folder .rattlebell of the root, which no commit holds. Exit 0 is a pass.
 import { spawnSync } from 'node:child_process';
-import { copyFileSync, globSync, mkdirSync, readFileSync, rmSync } from 'node:fs';
-import { join } from 'node:path';
+import { copyFileSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
+import { join, resolve } from 'node:path';
 
-import { reportFaults, root } from './root-check.mjs';
+import { readFiles, reportFaults, root } from './root-check.mjs';
 
-const testsFolder = join(root, 'tests');
+const [bellArgument] = process.argv.slice(2);
+
+if (bellArgument === undefined)
+{
+  throw new Error('usage: node scripts/check-refused.mjs <bell>');
+}
+
+// Bell runs in the folder of the project, where a relative path of the caller would lead elsewhere.
+const bellPath = resolve(bellArgument);
 // Beside tests/, so that the paths of the manifest and the lock lead to the packages from here too.
 const projectFolder = join(root, '.rattlebell');
 const programPath = join(projectFolder, 'src', 'main.rt');
 
 const runBell = (...bellArguments) =>
 {
-  const run = spawnSync(join(root, 'node_modules', '.bin', 'bell'), bellArguments, {
-    cwd: projectFolder,
-    encoding: 'utf8',
-  });
+  const run = spawnSync(bellPath, bellArguments, { cwd: projectFolder, encoding: 'utf8' });
 
   if (run.error)
   {
@@ -35,7 +40,7 @@ const installProject = () =>
 
   for (const file of ['rattlebell.json', 'rattlebell.lock'])
   {
-    copyFileSync(join(testsFolder, file), join(projectFolder, file));
+    copyFileSync(join(root, 'tests', file), join(projectFolder, file));
   }
 
   for (const bellArguments of [['toolchain', 'install'], ['install']])
@@ -57,24 +62,23 @@ const parseErrors = (output) =>
 };
 
 // The texts that the comments of a program name, by the number of their line.
-const parseDueTexts = (source) =>
+const parseDueTexts = (program) =>
 {
-  const lines = source.split('\n').map((line, index) => [index + 1, line.split('//~ ')[1]]);
+  const lines = program.split('\n').map((line, index) => [index + 1, line.split('//~ ')[1]]);
 
   return new Map(lines.filter(([, text]) => text !== undefined));
 };
 
-const findFaults = (file) =>
+const findFaults = ({ file, text: program }) =>
 {
-  const source = readFileSync(join(testsFolder, file), 'utf8');
-  const dueTexts = parseDueTexts(source);
+  const dueTexts = parseDueTexts(program);
 
   if (dueTexts.size === 0)
   {
     return [`${file}: names no error`];
   }
 
-  copyFileSync(join(testsFolder, file), programPath);
+  writeFileSync(programPath, program);
 
   const build = runBell('build');
 
@@ -108,17 +112,17 @@ const findFaults = (file) =>
 
 const checkRefused = () =>
 {
-  const files = globSync('refused/**/*.rt', { cwd: testsFolder }).sort();
+  const programs = readFiles('tests/refused/**/*.rt');
 
   installProject();
 
-  const faults = files.flatMap(findFaults);
+  const faults = programs.flatMap(findFaults);
 
   reportFaults(faults);
 
   if (faults.length === 0)
   {
-    console.log(`check-refused.mjs: ${files.length} programs are refused as they say`);
+    console.log(`check-refused.mjs: ${programs.length} programs are refused as they say`);
   }
 };
 
