@@ -577,10 +577,13 @@ fn main() -> Result<ExitCode, Box<dyn Error>> {
 
 ### Commands of other packages
 
-A package gives its commands as `Commands`, such as `queue:work`, and an application adds them by `join`:
+A package gives its commands as `Commands`, such as `queue:work` and `migrate`, and an application adds them by `join`:
 
 ```rust
-Commands::new().add("guests:count", "Counts the guests.", count_guests).join(rattlevel_queue::commands(&jobs()))
+Commands::new()
+    .add("guests:count", "Counts the guests.", count_guests)
+    .join(rattlevel_queue::commands(&jobs()))
+    .join(rattlevel_database::migrations::commands(migrations, seeders))
 ```
 
 - A name is ASCII letters, digits, `-`, `_`, and `:`, so those of a package share a first part. Two of one name are a
