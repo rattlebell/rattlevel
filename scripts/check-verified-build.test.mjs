@@ -3,10 +3,10 @@ import { describe, it } from 'node:test';
 
 import { withTestScript } from './release/test-repository.mjs';
 
-// A docker that runs the script of a container on the machine, with a home of its own and with the checkout at the
-// place it comes from. It takes the folder of the cache only by an absolute path, since a relative one names a volume
-// of the real docker, and keeps it below the folder of COMMAND_LOG. INTERRUPTED_PROGRAM names a program at which Ctrl-C
-// reaches the script that asked for the container.
+// A docker that knows the image checker alone and runs the script of a container on the machine, with a home of its own
+// and with the checkout, and the bell in it, at the place it comes from. It takes the folder of the cache only by an
+// absolute path, since a relative one names a volume of the real docker, and keeps it below the folder of COMMAND_LOG.
+// INTERRUPTED_PROGRAM names a program at which Ctrl-C reaches the script that asked for the container.
 const docker = `#!/usr/bin/env bash
 set -eu
 shift
@@ -24,6 +24,7 @@ while [[ $1 == --* ]]; do
   esac
   shift 2
 done
+[ "$1" = checker ]
 shift
 if [ "$entrypoint" != sh ]; then
   echo "$entrypoint $*" >>"$COMMAND_LOG"
@@ -33,6 +34,7 @@ if [ "\${INTERRUPTED_PROGRAM:-}" = "$PROGRAM" ]; then
   kill -INT "$PPID"
   exit 130
 fi
+BELL=\${BELL/#\\/checkout/$checkout}
 script=\${2//\\/checkout/$checkout}
 script=\${script//\\/bazel-disk-cache/\${cache:-/no-cache}}
 shift 2
@@ -56,8 +58,17 @@ case $1 in
 esac
 `;
 
+// The bell a checkout pins, as pnpm installs it, whose code names the image of a check.
+const installedBell = {
+  'package.json': '{ "devDependencies": { "rattlebell": "0.8.0" } }',
+  'node_modules/.bin/bell': bell,
+  'node_modules/rattlebell/package.json': '{ "version": "0.8.0" }',
+  'node_modules/rattlebell/dist/bell.mjs': '  BAZEL_CONTAINER_IMAGE = "checker";\n',
+};
+
 // Two packages, the name of one of which starts with that of the other and has two modules of tests, and two examples.
 const checkoutFiles = {
+  ...installedBell,
   'packages/hex/rattlebell.json': '{}',
   'packages/hex_text/rattlebell.json': '{}',
   'tests/rattlebell.lock': '{}',
@@ -72,7 +83,7 @@ const checkoutFiles = {
 // change of an owner that it asked for.
 const checkVerifiedBuild = (scriptArguments, files, environment = {}) =>
   withTestScript(
-    { 'bin/docker': docker, 'bin/bell': bell, ...files },
+    { 'bin/docker': docker, ...files },
     ['scripts/check-verified-build.sh', ...scriptArguments],
     environment,
     async ({ waitForExit, readCommands }) => ({
@@ -93,6 +104,7 @@ describe('check-verified-build.sh', () =>
 
   for (const { packageCount, exampleCount, jobCount } of jobsCases)
   {
+    // Without a bell, since CI asks for the jobs before it installs one.
     it(`deals ${packageCount} packages and ${exampleCount} examples out to ${jobCount} of 8 jobs`, async () =>
     {
       const parts = [
@@ -223,7 +235,27 @@ describe('check-verified-build.sh', () =>
 
   const jobsUsage = /usage: scripts\/check-verified-build\.sh jobs <limit>$/mu;
 
+  const { 'node_modules/.bin/bell': _, ...filesWithoutBell } = checkoutFiles;
+
   const refusedCases = [
+    {
+      name: 'a checkout without a bell',
+      scriptArguments: [],
+      files: filesWithoutBell,
+      text: /no bell at node_modules\/\.bin\/bell: run pnpm install --frozen-lockfile$/mu,
+    },
+    {
+      name: 'a bell of another version than package.json pins',
+      scriptArguments: [],
+      files: { ...checkoutFiles, 'node_modules/rattlebell/package.json': '{ "version": "0.3.0" }' },
+      text: /bell 0\.3\.0 is installed, but package\.json pins 0\.8\.0: run pnpm install --frozen-lockfile$/mu,
+    },
+    {
+      name: 'a bell that names no image',
+      scriptArguments: [],
+      files: { ...checkoutFiles, 'node_modules/rattlebell/dist/bell.mjs': '' },
+      text: /the installed bell names no BAZEL_CONTAINER_IMAGE$/mu,
+    },
     {
       name: 'a part that the checkout does not hold',
       scriptArguments: ['packages/hex', 'packages/he'],
