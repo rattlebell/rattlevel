@@ -869,7 +869,7 @@ input! {
 - **A list is one question** for all its items, and each that is refused has a fault at its place, such as `tags[2]`.
   Put a `max_length` before it, which bounds the work. A list too long for one statement takes several, in one go.
 - Whether two values are the same is up to the database, by the collation of the column. NULL passes both rules.
-- A value that the database cannot hold, such as a text with a zero byte on PostgreSQL, is in no row, and a client that
+- A value that the database cannot hold, such as an integer beyond an `i64` on SQLite, is in no row, and a client that
   sends one gets the answer of the rule. As a key of `except` or `except_in_path` it leaves out no row, and with one in
   the condition of `filter` no row counts.
 - The faults have the names `unique` and `exists`, for `Messages`.
