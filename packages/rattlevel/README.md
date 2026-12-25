@@ -413,28 +413,15 @@ connector!(Connecting, Stream);
 pub database: PostgresConfig,
 ```
 
-Then come the functions that open and close the connections, and a command for the migrations:
+Then come the function that opens the connections, and the list of the migrations:
 
 ```rust
 async fn open_databases(config: PostgresConfig, handle: Handle, log: Log) -> Result<Databases> {
     Ok(Databases::open(&handle, &log, DatabaseSettings::new(config.connection(&handle, Connecting)))?)
 }
 
-async fn close_databases(databases: Databases) -> Result<()> {
-    databases.close().await;
-    Ok(())
-}
-
 fn migrations() -> Vec<Migration> {
     walks::migrations()
-}
-
-async fn migrate(databases: Databases, console: Console) -> Result<()> {
-    let migrator = Migrator::new(databases.database(), migrations())?;
-    for moved in migrator.run(MigrationCommand::Run).await? {
-        console.line(&moved.to_string())?;
-    }
-    Ok(())
 }
 ```
 
@@ -442,11 +429,16 @@ async fn migrate(databases: Databases, console: Console) -> Result<()> {
 
 ```rust
 .services(Services::new().value(config.database.clone()).single(open_databases).scoped(Database::for_request))
-.commands(Commands::new().add("migrate", "Brings the tables up to date.", migrate))
-.on_stop(close_databases)
+.commands(migrations::commands(migrations, Vec::new))
+.on_stop(Databases::close)
 ```
 
-`value` hands over what is there already, `single` makes a service once, and `scoped` makes one for each request.
+- `value` hands over what is there already, `single` makes a service once, and `scoped` makes one for each request.
+- `migrations::commands` of the framework gives the program the command `migrate` and those beside it. It takes your
+  function `migrations`, and a second one that lists the **seeders**, which fill tables with rows to begin with. The
+  club has none, and `Vec::new` gives the empty list.
+- `on_stop` names what runs when the program stops. `Databases::close` waits for what still runs, and closes the
+  connections.
 
 The program has two things to do now, serve and migrate, so `main` calls `main` of the application in the place of
 `run`. It looks at the first word after the name of the program:
@@ -469,8 +461,7 @@ use rattlebell__rattlevel::app::{
 ```
 
 ```rust
-use rattlebell__rattlevel::console::{Commands, Console};
-use rattlebell__rattlevel::database::migrations::{Migration, MigrationCommand, Migrator};
+use rattlebell__rattlevel::database::migrations::{self, Migration};
 use rattlebell__rattlevel::database::{DatabaseSettings, Databases};
 ```
 
@@ -490,14 +481,17 @@ DATABASE_URL=postgresql://club:…@localhost/club
 .rattlebell/build/club
 ```
 
+`migrate` shows each migration that ran. `migrate:status` shows where each one stands, and `migrate:rollback` takes back
+the last ones.
+
 What goes wrong the first time:
 
-| You see                                                                                  | Because                                                       |
-| ---------------------------------------------------------------------------------------- | ------------------------------------------------------------- |
-| `DATABASE_URL: not set`                                                                  | the program runs in another folder than that of `.env`        |
-| `the application has faults: … needs the service …, which nobody registered`             | a service is asked for, and no line of `.services` makes it   |
-| the server starts, and `/walks` is a 500 whose line in the log says `gave no connection` | the database is down: the first query connects, not the start |
-| a 500 whose line in the log says that a relation does not exist                          | `migrate` did not run on this database                        |
+| You see                                                                                  | Because                                                                              |
+| ---------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------ |
+| `DATABASE_URL: not set`                                                                  | the program runs in another folder than that of `.env`                               |
+| `the application has faults: … needs the service …, which nobody registered`             | a service is asked for, and no line of `.services` makes it                          |
+| the server starts, and `/walks` is a 500 whose line in the log says `gave no connection` | the database is down: the first query connects, not the start                        |
+| a 500 whose line in the log says that a relation does not exist                          | `migrate` did not run on this database: `migrate:status` shows what is still pending |
 
 The visitor of a 500 sees `Internal Server Error` alone. The cause stands in the log.
 
@@ -520,7 +514,7 @@ use rattlebell__rattlevel::auth::{
 use rattlebell__rattlevel::cache::{Cache, MemoryStore, RateLimiter};
 use rattlebell__rattlevel::console::Console;
 use rattlebell__rattlevel::database::migrations::{Migration, Steps};
-use rattlebell__rattlevel::database::rules::unique;
+use rattlebell__rattlevel::database::rules::{refuse_taken, unique};
 use rattlebell__rattlevel::database::Databases;
 use rattlebell__rattlevel::http::Html;
 use rattlebell__rattlevel::prelude::*;
@@ -665,7 +659,8 @@ fn main() -> Result<ExitCode, Box<dyn Error>> {
 ```
 
 Leave the line of `test` out until [A test](#a-test). `Error` is `std::error::Error` here, in the place of the one of
-the prelude, by the line `use std::error::Error;`. Once the routes below stand too, build the program and make the key:
+the prelude, by the line `use std::error::Error;`, and `Commands` comes from `rattlebell__rattlevel::console`. Once
+the routes below stand too, build the program and make the key:
 
 ```sh
 .rattlebell/build/club make-key
@@ -718,7 +713,8 @@ async fn join_club(
         Member::password_hash().set(hash_of(&credentials)),
         Member::stamp().set(credentials.stamp().as_str()),
     ];
-    let member = Member::create(&database, row).await?;
+    let created = Member::create(&database, row).await;
+    let member = created.map_err(|error| refuse_taken(error, "members_email_unique", "email"))?;
     auth.sign_in(&member).await?;
     auth.intended_or("/walks/new")
 }
@@ -748,6 +744,9 @@ pub fn define_routes(routes: &mut Routes) {
 ```
 
 - The rules behind `then` run once the others hold. `unique` asks the table whether somebody has the address already.
+- `refuse_taken` stands beside `unique` because two who join with one address at once both pass the rule: the index of
+  the table, whose name is `members_email_unique`, then refuses the second one, who gets the answer of the rule and no
+  500.
 - `Secret` keeps the password out of the log, and `expose` hands it over.
 - `intended_or` leads back to the page that asked for the sign in, and else to its argument.
 - `SignedIn<Member>` as an argument is the member. A guest gets a 401 there.
