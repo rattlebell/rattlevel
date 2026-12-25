@@ -95,7 +95,7 @@ check_program() {
       cd "project/$PROGRAM"
       bell toolchain install --proof-kit --frozen-lockfile
       bell install --frozen-lockfile
-      [ ! -e src/main.rt ] || cp src/main.rt "$HOME/main.rt"
+      cp src/main.rt "$HOME/main.rt"
       status=0
       for check in $CHECKS; do
         echo "$check:"
@@ -110,7 +110,7 @@ check_program() {
           } | sort -nu | cut -d: -f2- >src/main.rt
         elif [ "$check" = packages ]; then
           echo "fn main() {}" >src/main.rt
-        elif [ -e "$HOME/main.rt" ]; then
+        else
           cp "$HOME/main.rt" src/main.rt
         fi
         bell check "$@" || {
@@ -131,8 +131,6 @@ if [ -n "$packages" ]; then
   check_program tests "packages $(test_modules_of $packages)" "$@"
 fi
 for example in $(printf '%s\n' "${parts[@]}" | grep '^examples/'); do
-  # The manifest of one without src/main.rt names another root, which stands as it is.
-  if [ -e "$example/src/main.rt" ]; then checks="packages $example"; else checks=$example; fi
-  check_program "$example" "$checks" "$@"
+  check_program "$example" "packages $example" "$@"
 done
 exit "$status"
