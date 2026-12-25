@@ -509,10 +509,9 @@ The framework knows no table of users, so you say what a member is and how to fi
 ```rust
 use rattlebell__rattlevel::app::{Background, Secret, Services};
 use rattlebell__rattlevel::auth::{
-    Account, AppKey, AppKeys, Auth, Credentials, PasswordHash, Passwords, Records, SignedIn, Stamp, Users,
+    Account, AppKeys, Auth, Credentials, PasswordHash, Passwords, Records, SignedIn, Stamp, Users,
 };
 use rattlebell__rattlevel::cache::{Cache, MemoryStore, RateLimiter};
-use rattlebell__rattlevel::console::Console;
 use rattlebell__rattlevel::database::migrations::{Migration, Steps};
 use rattlebell__rattlevel::database::rules::{refuse_taken, unique};
 use rattlebell__rattlevel::database::Databases;
@@ -621,11 +620,6 @@ pub fn services(keys: &AppKeys) -> Services {
         .single(open_limiter)
         .single(open_members)
 }
-
-pub async fn make_key(console: Console) -> Result<()> {
-    let key = AppKey::generate().map_err(|error| Error::internal(&error.to_string()))?;
-    console.line(&format!("APP_KEY={}", key.to_text()))
-}
 ```
 
 - `Records::in_memory()` keeps the sessions in the program, so a restart signs everybody out. Several programs side by
@@ -640,13 +634,12 @@ pub async fn make_key(console: Console) -> Result<()> {
 pub keys: AppKeys,
 ```
 
-The command that makes the key cannot need the key, so `main` asks for it before it reads the settings:
+`auth::commands` gives the command `make-key`, which makes the key. It cannot need the key, so `main` asks for it before
+it reads the settings:
 
 ```rust
 fn lone_commands() -> Commands {
-    Commands::new()
-        .add("make-key", "Makes a key for APP_KEY.", members::make_key)
-        .add("test", "Checks the application.", checks::check)
+    auth::commands().add("test", "Checks the application.", checks::check)
 }
 
 fn main() -> Result<ExitCode, Box<dyn Error>> {
@@ -658,8 +651,8 @@ fn main() -> Result<ExitCode, Box<dyn Error>> {
 }
 ```
 
-Leave the line of `test` out until [A test](#a-test). `Error` is `std::error::Error` here, in the place of the one of
-the prelude, by the line `use std::error::Error;`, and `Commands` comes from `rattlebell__rattlevel::console`. Once
+Leave the `.add(…)` of `test` out until [A test](#a-test). `Error` is `std::error::Error` here, in the place of the one
+of the prelude, by the line `use std::error::Error;`, and `Commands` comes from `rattlebell__rattlevel::console`. Once
 the routes below stand too, build the program and make the key:
 
 ```sh
@@ -780,7 +773,7 @@ use std::time::Duration;
 ```
 
 ```rust
-use rattlebell__rattlevel::auth::{remove_ended_records, AppKeys, Authorize, Csrf, Guard, Sessions};
+use rattlebell__rattlevel::auth::{self, remove_ended_records, AppKeys, Authorize, Csrf, Guard, Sessions};
 ```
 
 `define_club` takes the place of `walks::define_routes`, which names the same addresses, so take that one out, and
@@ -1059,7 +1052,7 @@ async fn check_mail(handle: &Handle) -> Result<()> {
 }
 ```
 
-`main.rt` gets `mod checks;`, and `lone_commands` its line of `test`. Build the program, and run it:
+`main.rt` gets `mod checks;`, and `lone_commands` its `.add(…)` of `test`. Build the program, and run it:
 
 ```sh
 .rattlebell/build/club test
