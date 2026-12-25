@@ -9,19 +9,22 @@ version may break the API.
 
 ## Example
 
-`bell add @rattlebell/rattlevel_postgres` adds it. A program names `beasync` among its own dependencies too, since
-`beasync_connector!` writes the sockets of `beasync` into it, over the `Stream` that `sockets!` declared:
+`bell add @rattlebell/rattlevel_postgres` adds it. What opens its connections is declared by `connector!` of
+[`rattlevel_app`][rattlevel_app], whose README says more of it:
 
 ```rust
-use beasync::Handle;
-use rattlebell__rattlevel_app::{config, sockets, Application, Env, FromEnv, Log, ServerAddress, Service, Services};
+#![dialect(Rust)]
+
+use rattlebell__rattlevel_app::{
+    config, connector, sockets, Application, Env, FromEnv, Handle, Log, ServerAddress, Service, Services,
+};
 use rattlebell__rattlevel_database::{Database, DatabaseSettings, Databases};
 use rattlebell__rattlevel_http::{Path, Result, Router, Routes};
-use rattlebell__rattlevel_postgres::{beasync_connector, PostgresConfig};
+use rattlebell__rattlevel_postgres::PostgresConfig;
 use rattlebell__rattlevel_query::{col, table};
 
 sockets!(Listening, Stream);
-beasync_connector!(Connecting, Stream);
+connector!(Connecting, Stream);
 
 config! {
     pub struct AppConfig {
@@ -61,8 +64,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 ```
-
-A program without `sockets!` declares the `Stream` by `beasync_sockets!(Stream)` of this package.
 
 ## Configuration
 
@@ -188,7 +189,7 @@ The lock is over with the use of the connection at the latest, and with the proc
 **LISTEN** takes a connection of its own, which `config.server()` opens with the login and the TLS of the others:
 
 ```rust
-use rattlebell__rattlevel_postgres::rattlebell__postgres_async::{self as client, Channel, Error, Heard, OpenError};
+use rattlebell__rattlevel_postgres::rattlebell__postgres_async::{self as client, Channel, Heard};
 
 async fn hear_orders(config: PostgresConfig, handle: Handle, log: Log) -> Result<()> {
     let database = client::Database::new(&handle, Connecting, config.server());
@@ -197,12 +198,14 @@ async fn hear_orders(config: PostgresConfig, handle: Handle, log: Log) -> Result
         match subscription.next().await {
             Ok(Heard::Listening) => log.info("read all that waits in the table"),
             Ok(Heard::Notification(heard)) => log.with("order", heard.payload).info("read this one"),
-            Err(error @ Error::Open(OpenError::Refused(_))) => return Err(error.into()),
             Err(error) => log.with_error(&error.into()).warn("the next call connects again"),
         }
     }
 }
 ```
+
+The loop never gives up, also where the server refuses the login, as one does that is about to start again. The pause
+before each further attempt grows from 100 milliseconds to 30 seconds.
 
 What was sent while the connection was broken is lost, and `Heard::Listening` comes after each break. So keep the work
 in a table and take a notification as the bell. One goes out by `select pg_notify('orders', '7')` on a `Database`, in a
@@ -272,6 +275,7 @@ PostgreSQL from version 15 on. The tests of the repository run on 15 and 18.
 
 Apache License 2.0, see [LICENSE](LICENSE).
 
+[rattlevel_app]: https://rattlebell.com/packages/rattlebell__rattlevel_app
 [rattlevel_database]: https://rattlebell.com/packages/rattlebell__rattlevel_database
 [rattlevel_query]: https://rattlebell.com/packages/rattlebell__rattlevel_query
 [postgres_async]: https://rattlebell.com/packages/rattlebell__postgres_async

@@ -14,7 +14,11 @@ It speaks to Redis from 6.2 up to 8, and to Valkey from 7.2 up to 9. CI runs the
 
 ## Example
 
+`bell add @rattlebell/rattlevel_redis` adds it:
+
 ```rust
+#![dialect(Rust)]
+
 use std::time::Duration;
 
 use rattlebell__rattlevel_app::{
@@ -98,6 +102,8 @@ fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
   it would count for nothing. `REDIS_DB` can stand beside it, and counts before the database of the URL.
 - A limit of 0 is a fault, since no call would get an answer then.
 - Every fault comes at once, by its key and never with its value.
+- **An application that also works without Redis** has the section as `Option<RedisConfig>`. It is `None` where none of
+  these variables is set, so one that runs with the defaults of the table sets `REDIS_HOST` at least.
 - A section read from an `Env::prefixed("SHOP")` has all of them behind that prefix, such as `SHOP_REDIS_URL`, and its
   faults name them so.
 - What has no variable is set in the program: `config.redis.with_settings(|name, settings| …)` changes the settings of

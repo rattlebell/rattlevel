@@ -9,12 +9,14 @@ version may break the API.
 
 ## Example
 
-`bell add @rattlebell/rattlevel_mysql` adds it. A program names `beasync` among its own dependencies too, since
-`mysql_connector!` writes the sockets of `beasync` into it, over the `Stream` that `sockets!` declared:
+`bell add @rattlebell/rattlevel_mysql` adds it. What opens its connections is declared by `mysql_connector!`:
 
 ```rust
-use beasync::Handle;
-use rattlebell__rattlevel_app::{config, sockets, Application, Env, FromEnv, Log, ServerAddress, Service, Services};
+#![dialect(Rust)]
+
+use rattlebell__rattlevel_app::{
+    config, sockets, Application, Env, FromEnv, Handle, Log, ServerAddress, Service, Services,
+};
 use rattlebell__rattlevel_database::{Database, DatabaseSettings, Databases};
 use rattlebell__rattlevel_http::{Path, Result, Router, Routes};
 use rattlebell__rattlevel_mysql::{mysql_connector, MySqlConfig};
@@ -62,11 +64,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
-`mysql_connector!` stands in the place that `beasync_connector!` has with other drivers. It writes the same connector,
-and beside it the calls of the client that the driver makes, since the verified build refuses a library that awaits
-them. The connector serves every other client too. A program without `sockets!` declares the `Stream` by
-`beasync_sockets!(Stream)` of this package. One with sockets of another kind implements `MySqlConnector` for their
-connector and gives `Connecting::calls()` there, since the calls are the same over each socket.
+`mysql_connector!` declares the connector that `connector!` of [`rattlevel_app`][rattlevel_app] does, whose README says
+more of it. It writes beside it the calls of the client that the driver makes, since the verified build refuses a
+library that awaits them. A program that has a connector already adds the calls to it by its name alone:
+
+```rust
+connector!(Connecting, Stream);
+mysql_connector!(Connecting);
+```
+
+That can also be a type of the program which is a `Connector` over sockets of another kind.
 
 ## Configuration
 
@@ -295,6 +302,7 @@ MySQL from version 8.4 on, and MariaDB from 10.11 on. The tests of the repositor
 
 Apache License 2.0, see [LICENSE](LICENSE).
 
+[rattlevel_app]: https://rattlebell.com/packages/rattlebell__rattlevel_app
 [rattlevel_database]: https://rattlebell.com/packages/rattlebell__rattlevel_database
 [rattlevel_query]: https://rattlebell.com/packages/rattlebell__rattlevel_query
 [mysql_async]: https://rattlebell.com/packages/rattlebell__mysql_async

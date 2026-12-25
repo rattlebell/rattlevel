@@ -13,6 +13,7 @@ use rattlebell__http_async::{self as http_async, Aborted, BodyFault, Headers, In
 
 use crate::boxed::Boxed;
 use crate::error::Error;
+use crate::exclusive::Exclusive;
 
 /// How many bytes a body may have where nothing sets another limit: 2 MiB.
 const DEFAULT_LIMIT: usize = 2_097_152;
@@ -140,8 +141,19 @@ enum Content {
     Stream {
         /// `None` while nobody knows it.
         length: Option<u64>,
-        produce: Produce,
+        produce: Exclusive<Produce>,
     },
+}
+
+impl Content {
+    fn stream<W, P>(length: Option<u64>, write: W) -> Content
+    where
+        W: FnOnce(BodyWriter) -> P + Send + 'static,
+        P: Future<Output = Result<(), Aborted>> + Send + 'static,
+    {
+        let produce: Produce = Box::new(move |writer| Box::pin(write(writer)));
+        Content::Stream { length, produce: Exclusive::new(produce) }
+    }
 }
 
 impl Body {
@@ -160,7 +172,7 @@ impl Body {
         W: FnOnce(BodyWriter) -> P + Send + 'static,
         P: Future<Output = Result<(), Aborted>> + Send + 'static,
     {
-        Body { content: Content::Stream { length: None, produce: Box::new(move |writer| Box::pin(write(writer))) } }
+        Body { content: Content::stream(None, write) }
     }
 
     /// The same with a length the client gets first. The server cuts the connection where `write` hands over another
@@ -170,18 +182,20 @@ impl Body {
         W: FnOnce(BodyWriter) -> P + Send + 'static,
         P: Future<Output = Result<(), Aborted>> + Send + 'static,
     {
-        let produce: Produce = Box::new(move |writer| Box::pin(write(writer)));
-        Body { content: Content::Stream { length: Some(length), produce } }
+        Body { content: Content::stream(Some(length), write) }
     }
 
     #[unconfined]
     pub(crate) fn into_wire(self) -> http_async::Body {
-        match self.content {
-            Content::Bytes(bytes) => http_async::Body::from(bytes),
-            Content::Stream { length: Some(length), produce } => {
+        let (length, produce) = match self.content {
+            Content::Bytes(bytes) => return http_async::Body::from(bytes),
+            Content::Stream { length, produce } => (length, produce.into_inner()),
+        };
+        match length {
+            Some(length) => {
                 http_async::Body::sized(length, move |writer| produce(BodyWriter { sink: Sink::Wire(writer) }))
             }
-            Content::Stream { length: None, produce } => http_async::Body::stream(move |writer| {
+            None => http_async::Body::stream(move |writer| {
                 let writing = produce(BodyWriter { sink: Sink::Wire(writer) });
                 async move {
                     writing.await?;
@@ -197,7 +211,7 @@ impl Body {
     pub(crate) async fn collect(self) -> Result<Vec<u8>, Aborted> {
         let (length, produce) = match self.content {
             Content::Bytes(bytes) => return Ok(bytes),
-            Content::Stream { length, produce } => (length, produce),
+            Content::Stream { length, produce } => (length, produce.into_inner()),
         };
         let buffer = Arc::new(Mutex::new(Vec::new()));
         let writer = BodyWriter { sink: Sink::Memory(buffer.clone()) };
