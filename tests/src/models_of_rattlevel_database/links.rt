@@ -100,16 +100,23 @@ fn reply_links(bench: &Bench, links: &[PostTag]) {
     bench.fake.reply(rows(links));
 }
 
-fn begin(dialect: Dialect) -> &'static str {
+/// The begin of a call on its own: at read committed, whatever the server has as its default.
+fn begin(dialect: Dialect) -> &'static [&'static str] {
     match dialect {
-        Dialect::Postgres => "begin",
-        Dialect::Sqlite => "begin immediate",
-        _ => "start transaction",
+        Dialect::Postgres => &["begin isolation level read committed"],
+        Dialect::Sqlite => &["begin immediate"],
+        _ => &["set transaction isolation level read committed", "start transaction"],
     }
 }
 
+/// The begin of the caller, and the savepoint of a call within that transaction.
+fn begin_within(dialect: Dialect) -> [String; 2] {
+    let begin = if dialect == Dialect::Postgres { "begin" } else { "start transaction" };
+    [begin, "savepoint rattlevel_2"].map(str::to_string)
+}
+
 /// The two reads in front of the writes, with the condition behind the key of the parent. The parent alone is locked.
-fn reads(dialect: Dialect, condition: &str) -> [String; 3] {
+fn reads(dialect: Dialect, condition: &str) -> [String; 2] {
     let lock = match dialect {
         Dialect::Postgres => " for no key update",
         Dialect::Sqlite => "",
@@ -118,15 +125,20 @@ fn reads(dialect: Dialect, condition: &str) -> [String; 3] {
     let parent = "select `posts`.`id` from `posts` where `posts`.`id` = ? limit ?";
     let links = [" from `post_tag` where `post_tag`.`post_id` = ?", condition].concat();
     [
-        begin(dialect).to_string(),
         quote(dialect, &[parent, lock].concat()),
         ["select ", &columns_of::<PostTag>(dialect), &quote(dialect, &links)].concat(),
     ]
 }
 
-/// The texts of the reads, the writes, and the commit.
+/// The texts of a call on its own up to its writes.
+fn begun(dialect: Dialect, condition: &str) -> Vec<String> {
+    let begin = begin(dialect).iter().map(|text| text.to_string());
+    begin.chain(reads(dialect, condition)).collect()
+}
+
+/// The texts of a call on its own: the reads, the writes, and the commit.
 fn due(dialect: Dialect, condition: &str, writes: &[&str]) -> Vec<String> {
-    let mut texts = reads(dialect, condition).to_vec();
+    let mut texts = begun(dialect, condition);
     texts.extend(writes.iter().map(|write| quote(dialect, write)));
     // PostgreSQL is asked first whether the transaction can still commit.
     let commit: &[&str] = if dialect == Dialect::Postgres { &["select 1", "commit"] } else { &["commit"] };
@@ -302,8 +314,11 @@ fn a_parent_that_is_gone() {
             bench.fake.reply(rows::<PostTag>(&[]));
             let error = Post::tags().sync(&bench.database(), &post(1), [id(7)]).await.err().unwrap();
             assert_eq!(error.status(), Status::NOT_FOUND);
-            let [begin, parent, _] = reads(dialect, "");
-            assert_eq!(bench.fake.texts(), [begin, parent, "rollback".to_string()]);
+            let mut texts = begun(dialect, "");
+            // The links are not read any more.
+            texts.pop();
+            texts.push("rollback".to_string());
+            assert_eq!(bench.fake.texts(), texts);
         });
     }
 }
@@ -316,7 +331,7 @@ fn a_failure_in_the_middle() {
             bench.fake.reply(failed(FailureKind::ForeignKeyViolation));
             assert!(Post::tags().sync(&bench.database(), &post(1), [id(7)]).await.is_err());
             // It is not run again.
-            let mut texts = reads(dialect, "").to_vec();
+            let mut texts = begun(dialect, "");
             texts.extend([DELETE, INSERT, "rollback"].map(|text| quote(dialect, text)));
             assert_eq!(bench.fake.texts(), texts);
         });
@@ -325,7 +340,7 @@ fn a_failure_in_the_middle() {
 
 /// The texts of a run whose insert the unique index refuses.
 fn refused(dialect: Dialect) -> Vec<String> {
-    let mut texts = reads(dialect, TWO_KEYS).to_vec();
+    let mut texts = begun(dialect, TWO_KEYS);
     texts.extend([INSERT, "rollback"].map(|text| quote(dialect, text)));
     texts
 }
@@ -369,13 +384,14 @@ fn linked_from_the_other_side_within_a_transaction() {
             assert_synced(&synced, &[], &[], &[]);
             transaction.commit().await.unwrap();
 
-            let [begin, parent, links] = reads(dialect, TWO_KEYS);
+            let [parent, links] = reads(dialect, TWO_KEYS);
             let latest = |condition: &str| {
-                let [_, _, plain] = reads(dialect, condition);
+                let [_, plain] = reads(dialect, condition);
                 reads_twice.then(|| [plain.as_str(), " for update"].concat())
             };
             let (savepoint, release) = ("savepoint rattlevel_2", "release savepoint rattlevel_2");
-            let mut texts = vec![begin, savepoint.to_string(), parent.clone(), links.clone()];
+            let mut texts = begin_within(dialect).to_vec();
+            texts.extend([parent.clone(), links.clone()]);
             texts.extend(latest(ONE_KEY));
             texts.push(quote(dialect, INSERT));
             texts.extend(["rollback to savepoint rattlevel_2", release, savepoint].map(str::to_string));
@@ -417,8 +433,9 @@ async fn read_of(bench: &Bench, database: &Database, call: Call) -> String {
         Call::Sync => drop(tags.sync(database, &post, [id(7)]).await.unwrap()),
         Call::SyncWith => drop(tags.sync_with(database, &post, [(id(7), at_position(1))]).await.unwrap()),
     }
-    // The begin or the savepoint and the lock of the parent come first.
-    bench.fake.texts()[before + 2].clone()
+    // The lock of the parent is the read in front of it.
+    let texts = bench.fake.texts();
+    texts[before..].iter().filter(|text| text.starts_with("select")).nth(1).unwrap().clone()
 }
 
 /// A plain read within a transaction of the caller may show an old snapshot on MySQL and MariaDB, and one with a lock
@@ -429,7 +446,7 @@ fn the_latest_links_within_a_transaction() {
         on_bench(dialect, |bench| async move {
             for call in CALLS {
                 let is_sync = matches!(call, Call::Sync | Call::SyncWith);
-                let [_, _, plain] = reads(dialect, if is_sync { "" } else { ONE_KEY });
+                let [_, plain] = reads(dialect, if is_sync { "" } else { ONE_KEY });
                 assert_eq!(read_of(&bench, &bench.database(), call).await, plain, "{:?} on its own", call);
 
                 let is_locked = matches!(dialect, Dialect::MySql | Dialect::MariaDb)
@@ -446,9 +463,10 @@ fn the_latest_links_within_a_transaction() {
 /// The texts of an `attach` of one key within a transaction of the caller on MySQL or MariaDB, whose plain read found
 /// the link, up to the commit of the caller.
 fn due_after_two_reads(dialect: Dialect, write: &str) -> Vec<String> {
-    let [begin, parent, plain] = reads(dialect, ONE_KEY);
+    let [parent, plain] = reads(dialect, ONE_KEY);
     let latest = [plain.as_str(), " for update"].concat();
-    let mut texts = vec![begin, "savepoint rattlevel_2".to_string(), parent, plain, latest];
+    let mut texts = begin_within(dialect).to_vec();
+    texts.extend([parent, plain, latest]);
     texts.extend([write, "release savepoint rattlevel_2", "commit"].map(str::to_string));
     texts
 }
@@ -490,8 +508,8 @@ fn attached_by_one_read() {
             bench.fake.reply(changed(1));
             let synced = Post::tags().attach(&transaction, &post(1), [id(7)]).await.unwrap();
             assert_synced(&synced, &[id(7)], &[], &[]);
-            let [begin, parent, plain] = reads(dialect, ONE_KEY);
-            let mut texts = vec![begin, "savepoint rattlevel_2".to_string(), parent, plain];
+            let mut texts = begin_within(dialect).to_vec();
+            texts.extend(reads(dialect, ONE_KEY));
             texts.extend([INSERT, "release savepoint rattlevel_2"].map(str::to_string));
             assert_eq!(bench.fake.texts(), texts);
             transaction.commit().await.unwrap();
