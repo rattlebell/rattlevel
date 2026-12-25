@@ -1,14 +1,12 @@
 import { readFileSync } from 'node:fs';
 import { basename, join } from 'node:path';
 
-import { readFiles, reportFaults, root } from './root-check.mjs';
+import { readFiles, reportFaults, root, toBareCode } from './root-check.mjs';
 
 const givingPackage = 'packages/rattlevel';
 const callingFolder = 'examples/tour/src';
 const corePrefix = 'rattlebell__rattlevel_';
 
-// A comment up to the end of its line. A `//` within a word, as in the text of an address, starts none.
-const commentPattern = /(?:^|(?<=\s))\/\/.*$/gmu;
 // What a module shows: a module, a name, a group of names, or everything below a path. Its attributes stand before it.
 const shownPattern =
   /^((?:#\[[^\]]*\]\s*)*)pub (?:mod (\w+)|use (\w+(?:::\w+)*)(?:::(?:\{(\s*\w+(?:,\s*\w+)*,?\s*)\}|(\*)))?);/gmu;
@@ -51,8 +49,7 @@ const findUnreadLines = (text) =>
   return [...text.matchAll(publicLinePattern)].filter((match) => !readStarts.has(match.index)).map((match) => match[0]);
 };
 
-const readUncommentedFiles = (patterns) =>
-  readFiles(patterns).map(({ file, text }) => ({ file, text: text.replaceAll(commentPattern, '') }));
+const readCodeFiles = (patterns) => readFiles(patterns).map(({ file, text }) => ({ file, text: toBareCode(text) }));
 
 // The macros for an application that the sources declare, each with its file.
 const readMacros = (sources) =>
@@ -80,8 +77,8 @@ const readCorePackage = (crates, crate) =>
 {
   const folder = `packages/${crate.slice('rattlebell__'.length)}/src`;
   const isOfAnotherCore = ({ path, name }) => crates.includes(path.split('::')[0]) || crates.includes(name);
-  const roots = readUncommentedFiles(`${folder}/lib.rt`);
-  const macros = readMacros(readUncommentedFiles(`${folder}/**/*.rt`));
+  const roots = readCodeFiles(`${folder}/lib.rt`);
+  const macros = readMacros(readCodeFiles(`${folder}/**/*.rt`));
   const shown = roots.flatMap(({ file, text }) =>
     readShown(text)
       .filter((item) => !item.isHidden && !isOfAnotherCore(item))
@@ -113,7 +110,7 @@ const findUnreadFaults = (sources) =>
 const readGivingModules = () =>
 {
   const rootFile = `${givingPackage}/src/lib.rt`;
-  const files = readUncommentedFiles(`${givingPackage}/src/*.rt`);
+  const files = readCodeFiles(`${givingPackage}/src/*.rt`);
   const shownModules = files
     .filter(({ file }) => file === rootFile)
     .flatMap(({ text }) => readShown(text))
@@ -140,7 +137,7 @@ const findGivenOnFaults = () =>
   const corePackages = crates.map((crate) => readCorePackage(crates, crate));
   const { modules, unshownFiles } = readGivingModules();
   const givenNames = findGivenNames(modules, corePackages);
-  const callingText = readUncommentedFiles(`${callingFolder}/**/*.rt`).map(({ text }) => text).join('\n');
+  const callingText = readCodeFiles(`${callingFolder}/**/*.rt`).map(({ text }) => text).join('\n');
 
   const packageFaults = corePackages.flatMap(({ crate, roots, macros, items }) =>
   {

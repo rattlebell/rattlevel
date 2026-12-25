@@ -49,15 +49,39 @@ describe('check-modules.mjs', () =>
     );
   }
 
-  itJudges(
-    'refuses unsafe in any module, and passes a comment that holds the word',
-    {
-      'lib.rt': 'mod a;\nmod b;\nunsafe impl Send for A {}\n',
-      'a.rt': 'pub fn read() -> u8 {\n    unsafe { READ }\n}\n',
-      'b.rt': '// Holds nothing unsafe.\n',
-    },
-    ['a.rt', 'lib.rt'].map((path) => `${inSource(path)}: holds unsafe, which rule 6 forbids`),
-  );
+  const unsafeCases = [
+    { name: 'a block', text: 'fn read() -> u8 {\n    unsafe { READ }\n}\n' },
+    { name: 'an impl', text: 'unsafe impl Send for A {}\n' },
+    { name: 'a block behind a comment', text: 'fn read() -> u8 {\n    unsafe /* fine */ { READ }\n}\n' },
+    { name: 'a block below a comment', text: 'fn read() -> u8 {\n    unsafe // fine\n    { READ }\n}\n' },
+    { name: 'a block between two texts', text: String.raw`fn read() { say("\""); unsafe { say("") } }` },
+    { name: 'a block between two quotes', text: `fn read() { say('"'); unsafe { say('"') } }` },
+    { name: 'a block between two lifetimes', text: `fn read<'a>() { unsafe { READ as &'a u8 } }` },
+  ];
+
+  for (const testCase of unsafeCases)
+  {
+    itJudges(`refuses unsafe in a module, for ${testCase.name}`, { 'lib.rt': 'mod a;\n', 'a.rt': testCase.text }, [
+      `${inSource('a.rt')}: holds unsafe, which rule 6 forbids`,
+    ]);
+  }
+
+  itJudges('refuses unsafe in src/lib.rt', { 'lib.rt': 'unsafe impl Send for A {}\n' }, [
+    `${inSource('lib.rt')}: holds unsafe, which rule 6 forbids`,
+  ]);
+
+  const saidUnsafeCases = [
+    { name: 'a comment above a function', text: '// Nothing here is unsafe\nfn read() {}\n' },
+    { name: 'a comment over lines', text: '/* Nothing here is\nunsafe { } */\nfn read() {}\n' },
+    { name: 'a text', text: 'const LINK: &str = "about:invalid#unsafe-url";\n' },
+    { name: 'a raw text that holds a quote', text: 'const CODE: &str = r#"say("unsafe { }")"#;\n' },
+    { name: 'a longer name', text: 'fn is_unsafe() {}\n' },
+  ];
+
+  for (const testCase of saidUnsafeCases)
+  {
+    itJudges(`passes the word unsafe outside of code, for ${testCase.name}`, { 'a.rt': testCase.text }, []);
+  }
 
   itJudges(
     'refuses two modules that use each other by super::',

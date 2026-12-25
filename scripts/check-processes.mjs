@@ -6,6 +6,7 @@ import { dirname, resolve } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 
 import { drivePusher } from './drive-pusher.mjs';
+import { reportFaults } from './root-check.mjs';
 
 // How a process with an application starts and ends: the example hello, and the applications that the test program is
 // with an argument. No program of Rattle can hold it, since none can start a process, send a signal, or open a
@@ -523,19 +524,12 @@ const checkProcesses = async () =>
   const outcomes = await Promise.all(cases.map((processCase, index) => runCase(processCase, ports[index])));
   const faults = outcomes.filter((outcome) => outcome !== undefined);
 
-  for (const fault of faults)
+  reportFaults(faults.map((fault) => `check-processes.mjs: ${fault}`));
+
+  if (faults.length === 0)
   {
-    console.error(`check-processes.mjs: ${fault}`);
+    console.log(`check-processes.mjs: ${cases.length} cases passed`);
   }
-
-  if (faults.length > 0)
-  {
-    process.exitCode = 1;
-
-    return;
-  }
-
-  console.log(`check-processes.mjs: ${cases.length} cases passed`);
 };
 
 await checkProcesses();

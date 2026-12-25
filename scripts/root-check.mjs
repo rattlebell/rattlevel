@@ -1,5 +1,5 @@
-// What the scripts share that judge the files of the checkout they stand in: its root, how they read its files and the
-// paths of a module, and how they tell the faults.
+// What the scripts share that judge the files of the checkout they stand in: its root, how they read its files, the code
+// of a module, and the paths in it, and how they tell the faults.
 import { globSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 
@@ -19,6 +19,15 @@ export const unreadStartPattern = /\bsuper::|(?<=\buse )crate(?= as\b)/u;
 
 // The paths below `crate` that the text of a module names, without that start: `r::{a, B}` gives `r::`.
 export const findCratePaths = (text) => [...text.matchAll(cratePathPattern)].map((match) => match[1]);
+
+// A comment or a literal of a text or of a character, whichever starts first, since each can hold the start of the
+// other. A lifetime such as 'a has no second quote behind its first letter, so it is none.
+const commentOrLiteralPattern =
+  /\/\/.*|\/\*[\s\S]*?\*\/|\b[bc]?r(#*)"[\s\S]*?"\1|"(?:[^"\\]|\\[\s\S])*"|'(?:[^'\\\n]|\\.[^'\n]*)'/gu;
+
+// The code of a module alone: without its comments, and with each literal emptied.
+export const toBareCode = (text) =>
+  text.replaceAll(commentOrLiteralPattern, (match) => (match.startsWith('/') ? ' ' : '""'));
 
 // Each file below the root that one of the patterns names, in the order of the paths.
 export const readFiles = (patterns) =>
