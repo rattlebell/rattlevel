@@ -506,9 +506,12 @@ file.
 - A file that somebody uploaded goes out by `files.send(&name).await?.as_download(&shown_name)`, so that the browser
   saves it. A page or an SVG among such files would run its scripts in the name of the site.
 - `keep` writes an `Upload` right into the folder and gives the name that it drew, which nobody guesses and which ends as
-  the content does. The file is there whole or not at all, and no file is replaced. Store that name, and never the one
-  of the client. An upload that is no `FileKind` is a 415, so let the rule `file_kind` judge the field before.
-- `remove` removes a file by its name. One that is not there is no fault. It touches no folder and no link.
+  the content does. The name is given once the whole file is on the disk, and no file is replaced. Store that name, and
+  never the one of the client. An upload that is no `FileKind` is a 415, so let the rule `file_kind` judge the field
+  before. No part of a file stays after an error, nor where the call is dropped before its end. A process that is killed
+  in the middle can leave a part of a file under a name that nobody got.
+- `remove` removes a file by its name. One that is not there is no fault, and a name that `send` refuses is the same
+  404, such as that of a hidden file, a folder, or a link that leads out of the folder. Every folder and link stays.
 
   ```rust
   let photo = files.keep(&new.photo).await?;
