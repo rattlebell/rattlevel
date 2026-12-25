@@ -49,9 +49,9 @@ for dir in "$root"/packages/*/; do
   # refuses the call without its mod line.
   grep -Fqx "    $name::run();" "$root/tests/src/main.rt" ||
     fail "packages/$name: tests/src/main.rt does not call $name::run(); on a line of its own"
-  # The verified build of the tests of one package leaves out each line that names another, so it would prove a line
-  # that names two for neither.
-  ! grep -Fw "$name" "$root/tests/src/main.rt" |
+  # The verified build of the tests of one package leaves out the modules of every other one, so a line whose code names
+  # two builds for neither. A comment may name several, each of which keeps the line.
+  ! sed 's@//.*@@' "$root/tests/src/main.rt" | grep -Fw "$name" |
     grep -Fw -f <(ls "$root/packages" | grep -Fvx "$name") ||
     fail "packages/$name: the line above of tests/src/main.rt names another package too, so give each a line of its own"
   # It leaves out the tests of the package too where it checks those of another.

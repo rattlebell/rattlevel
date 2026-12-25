@@ -127,6 +127,18 @@ describe('check-verified-build.sh', () =>
     ]);
   });
 
+  it('keeps a line that names several packages for each of them alone', async () =>
+  {
+    const { status, stderr, commands } = await checkVerifiedBuild(['packages/hex', 'packages/hex_text', 'packages/url'], {
+      ...checkoutFiles,
+      'packages/url/rattlebell.json': '{}',
+      'tests/src/main.rt': 'mod codec; // for hex and hex_text\nmod hex;\nmod hex_text;\nmod support;\nmod url;\n',
+    });
+
+    assert.deepEqual({ status, stderr }, { status: 0, stderr: '' });
+    assert.deepEqual(commands, ['check: codec hex support', 'check: codec hex_text support', 'check: support url']);
+  });
+
   it('checks only the parts it is given, and hands each other argument to bell', async () =>
   {
     const { status, stderr, commands } = await checkVerifiedBuild(

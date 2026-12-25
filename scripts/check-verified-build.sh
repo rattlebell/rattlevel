@@ -20,8 +20,9 @@
 # BAZEL_DISK_CACHE names a folder in which Bazel keeps the result of each step that passed, under the hash of all the
 # step read, and looks for it before it runs one. The folder is given to the user of the image.
 #
-# The test program is checked a package at a time, each time without the lines of its main.rt that name another package,
-# since the proofs of all its tests at once outgrow the 16 GB of memory a runner of CI has.
+# The test program is checked a package at a time, since the proofs of all its tests at once outgrow the 16 GB of memory
+# a runner of CI has: each time without the lines of its main.rt that name other packages and not that one. A line that
+# names several is kept for each of them.
 set -eu
 . "$(dirname "$0")/shared.sh"
 
@@ -98,7 +99,11 @@ check_program() {
           for other in ../packages/*/; do
             [ "$other" = "../$part/" ] || basename "$other"
           done >"$HOME/others"
-          grep -vwFf "$HOME/others" "$HOME/main.rt" >src/main.rt
+          # The number of each line keeps them in order, and a line that both commands print is kept once.
+          {
+            grep -nvwFf "$HOME/others" "$HOME/main.rt" || true
+            grep -nwF "$(basename "$part")" "$HOME/main.rt" || true
+          } | sort -nu | cut -d: -f2- >src/main.rt
         fi
         bell check "$@" || {
           status=$((status ? status : $?))
