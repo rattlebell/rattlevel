@@ -20,8 +20,11 @@
 # BAZEL_DISK_CACHE names a folder in which Bazel keeps the result of each step that passed, under the hash of all the
 # step read, and looks for it before it runs one. The folder is given to the user of the image.
 #
-# The test program is checked a package at a time, each time without the lines of its main.rt that name another package,
-# since the proofs of all its tests at once outgrow the 16 GB of memory a runner of CI has.
+# The test program is checked a module of tests at a time, each time without the lines of its main.rt that name another
+# one, since the proofs of all its tests at once outgrow the 16 GB of memory a runner of CI has. Most packages have one
+# module, and the doc of main.rt says when a package has more. Before the first one it is checked without the lines of
+# any, which proves the packages themselves: a proof takes the memory it finds free, so the one of the tests of a large
+# package would run out of it beside the one of that package.
 set -eu
 . "$(dirname "$0")/shared.sh"
 
@@ -68,16 +71,16 @@ fi
 
 status=0
 
-# Checks the parts of one program, whose names are the second argument, in a container of its own, which takes its build
+# Runs the checks of one program, whose names are the second argument, in a container of its own, which takes its build
 # with it. One fills about 15 GB with the proof kit, and in one container each example would add 7 GB.
 check_program() {
   program=$1
-  program_parts=$2
+  checks=$2
   shift 2
   # TINI_KILL_PROCESS_GROUP makes the init of --init pass Ctrl-C on to bell below the shell, so it still reports what it
   # decided.
   docker run --rm --init --platform linux/amd64 --user checker --env HOME=/home/checker \
-    --env TINI_KILL_PROCESS_GROUP=1 --env PROGRAM="$program" --env PARTS="$program_parts" \
+    --env TINI_KILL_PROCESS_GROUP=1 --env PROGRAM="$program" --env CHECKS="$checks" --env MODULES="${modules:-}" \
     --volume "$root:/checkout:ro" ${cache_mount[@]+"${cache_mount[@]}"} --workdir /home/checker \
     --entrypoint sh "$checker_image" -euc '
       mkdir project
@@ -92,17 +95,17 @@ check_program() {
       bell install --frozen-lockfile
       [ "$PROGRAM" != tests ] || cp src/main.rt "$HOME/main.rt"
       status=0
-      for part in $PARTS; do
-        echo "$part:"
+      for check in $CHECKS; do
+        echo "$check:"
         if [ "$PROGRAM" = tests ]; then
-          for other in ../packages/*/; do
-            [ "$other" = "../$part/" ] || basename "$other"
+          for module in $MODULES; do
+            [ "$module" = "$check" ] || echo "$module"
           done >"$HOME/others"
           grep -vwFf "$HOME/others" "$HOME/main.rt" >src/main.rt
         fi
         bell check "$@" || {
           status=$((status ? status : $?))
-          echo "$part: the verified build failed" >&2
+          echo "$check: the verified build failed" >&2
         }
       done
       exit "$status"
@@ -111,8 +114,12 @@ check_program() {
 
 # Ctrl-C ends the program that runs, and without this the next one would start.
 trap 'exit 130' INT
-packages=$(printf '%s\n' "${parts[@]}" | grep '^packages/' || true)
-[ -z "$packages" ] || check_program tests "$packages" "$@"
+packages=$(printf '%s\n' "${parts[@]}" | sed -n 's|^packages/||p')
+if [ -n "$packages" ]; then
+  modules=$(test_modules_of $(ls packages))
+  # No module has the name packages, so that check leaves out the lines of each.
+  check_program tests "packages $(test_modules_of $packages)" "$@"
+fi
 for example in $(printf '%s\n' "${parts[@]}" | grep '^examples/'); do
   check_program "$example" "$example" "$@"
 done

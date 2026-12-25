@@ -1,30 +1,61 @@
 #![dialect(Rust)]
 
-//! The one place that writes a row with a key: it reads the moment, runs what `change` decides, and gives the row as it
-//! is stored.
+//! The one place that writes a row with a key: it reads the moment, runs what `change` decides, tells the listeners,
+//! and gives the row as it is stored.
 
+use std::any::Any;
+use std::future::Future;
+
+use rattlebell__rattlevel_app::Events;
 use rattlebell__rattlevel_http::{Error, Result as HttpResult};
 use rattlebell__rattlevel_query::{Assignment, Dynamic, Operand, RowLock, Value};
 
 use crate::database::{found_or_404, Database};
 use crate::driver::FailureKind;
 use crate::error::DatabaseError;
-use crate::models::model::change::{with_key, RowChange, Write};
+use crate::models::events::{Audience, EventOf, ModelEvent, Timing};
+use crate::models::model::change::{with_key, RowChange, Write, Written};
 use crate::models::model::Model;
 use crate::models::moment::Moment;
 use crate::transaction::Transaction;
 
+/// What is to be done for a change.
+enum Plan<M> {
+    /// Nothing, since an update writes no other value than this row has.
+    Unchanged(M),
+    /// To write it.
+    Write(Planned<M>),
+}
+
+/// A change of which everything is known but what the server says to it.
+struct Planned<M> {
+    change: RowChange<M>,
+    write: Write,
+    /// Without anybody who hears of it, the write needs no transaction for them.
+    told: Option<Told<M>>,
+}
+
+/// Who hears of a change, and what before it is written.
+struct Told<M> {
+    listeners: Events,
+    /// `None` for a change that tells nothing before it.
+    before: Option<ModelEvent<M>>,
+}
+
 /// Writes the change, and gives the row as it is stored: `None` where the row is gone, and behind a delete. Where the
-/// row comes back by a second statement, a transaction makes both one write.
+/// row comes back by a second statement, or somebody hears of it, a transaction makes all of it one write.
 #[unconfined]
 pub(crate) async fn change_row<M: Model>(database: &Database, change: RowChange<M>) -> HttpResult<Option<M>> {
-    let write = change.into_write(&Moment::read()?, database.dialect())?;
-    if !write.has_two_statements() {
-        return Ok(run_write(database, write).await?);
+    let planned = match plan(database, change)? {
+        Plan::Unchanged(row) => return Ok(Some(row)),
+        Plan::Write(planned) => planned,
+    };
+    if planned.told.is_none() && !planned.write.has_two_statements() {
+        return Ok(run_write::<M>(database, planned.write).await?.into_row());
     }
     let transaction = database.begin().await?;
-    let outcome = run_write(&transaction, write).await;
-    transaction.end_by(outcome.map_err(Error::from)).await
+    let outcome = write_and_tell(&transaction, planned).await;
+    transaction.end_by(outcome).await
 }
 
 /// The same for a change that needs the row: one that is gone is a 404 for the client.
@@ -65,11 +96,15 @@ pub(crate) async fn create_unless_taken<M: Model>(
     database: &Database,
     row: Vec<Assignment>,
 ) -> HttpResult<Insertion<M>> {
-    let write = RowChange::Create(row).into_write(&Moment::read()?, database.dialect())?;
+    let planned = match plan(database, RowChange::Create(row))? {
+        Plan::Unchanged(row) => return Ok(Insertion::Done(row)),
+        Plan::Write(planned) => planned,
+    };
     let transaction = database.begin().await?;
-    let outcome =
-        run_write(&transaction, write).await.and_then(|row| row.ok_or(DatabaseError::NoRow(M::type_name())));
-    end_insertion(transaction, outcome.map_err(Error::from)).await
+    let outcome = write_and_tell(&transaction, planned).await;
+    // A listener that meets such an index itself does so on a connection of its own, so its error is none of these.
+    let row = outcome.and_then(|row| Ok(row.ok_or(DatabaseError::NoRow(M::type_name()))?));
+    end_insertion(transaction, row).await
 }
 
 /// The row with the key as it is stored now, whatever the scopes of the model say.
@@ -82,24 +117,84 @@ pub(crate) async fn read_row<M: Model>(
     database.first(&query).await
 }
 
+/// The listeners of the model, or `None` where nobody is to hear of a write.
+fn listeners_of<M: Model>(database: &Database) -> Result<Option<Events>, DatabaseError> {
+    if M::Event::timing() == Timing::Never {
+        return Ok(None);
+    }
+    match database.carried().get::<Audience>() {
+        Ok(Audience::Listeners(events)) => Ok(Some(events.clone())),
+        Ok(Audience::Nobody) => Ok(None),
+        Err(_) => Err(DatabaseError::NoListeners(M::type_name())),
+    }
+}
+
+/// Prepares the change, and asks the server nothing. Listeners that are missing are told before anything else, also for
+/// an update that writes nothing.
 #[unconfined]
-async fn run_write<M: Model>(database: &Database, write: Write<M>) -> Result<Option<M>, DatabaseError> {
+fn plan<M: Model>(database: &Database, change: RowChange<M>) -> HttpResult<Plan<M>> {
+    let listeners = listeners_of::<M>(database)?;
+    if let Some(row) = change.unchanged() {
+        return Ok(Plan::Unchanged(row.clone()));
+    }
+    let values = change.values(&Moment::read()?)?;
+    let told = listeners.map(|listeners| Told { listeners, before: change.event_before(&values) });
+    let write = change.write(values, database.dialect())?;
+    Ok(Plan::Write(Planned { change, write, told }))
+}
+
+/// Runs the change in the transaction, with what the listeners hear before and behind it.
+#[unconfined]
+async fn write_and_tell<M: Model>(transaction: &Database, planned: Planned<M>) -> HttpResult<Option<M>> {
+    let Planned { change, write, told } = planned;
+    let Some(Told { listeners, before }) = told else {
+        return Ok(run_write::<M>(transaction, write).await?.into_row());
+    };
+    if let Some(event) = before {
+        listeners.fire(M::Event::of(event)).await?;
+    }
+    let written = run_write::<M>(transaction, write).await?;
+    if let Some(event) = change.into_event_after(&written) {
+        tell_after::<M>(transaction, listeners, event).await?;
+    }
+    Ok(written.into_row())
+}
+
+#[unconfined]
+async fn tell_after<M: Model>(transaction: &Database, listeners: Events, event: ModelEvent<M>) -> HttpResult<()> {
+    let event = M::Event::of(event);
+    match M::Event::timing() {
+        Timing::Never => Ok(()),
+        Timing::BeforeCommit => listeners.fire(event).await,
+        Timing::AfterCommit => Ok(transaction.after_commit(tell(listeners, event)).await?),
+    }
+}
+
+#[unconfined]
+fn tell<E: Any + Clone + Send + Sync>(
+    listeners: Events,
+    event: E,
+) -> impl Future<Output = HttpResult<()>> + Send + 'static {
+    async move { listeners.fire(event).await }
+}
+
+#[unconfined]
+async fn run_write<M: Model>(database: &Database, write: Write) -> Result<Written<M>, DatabaseError> {
     let key = match write {
-        Write::Unneeded(row) => return Ok(Some(row)),
         Write::Unread(statement) => {
-            database.run(&statement).await?;
-            return Ok(None);
+            let count = database.run(&statement).await?;
+            return Ok(if count == 0 { Written::Gone } else { Written::Unread });
         }
-        Write::Answered(statement) => return database.first(&statement).await,
+        Write::Answered(statement) => return Ok(Written::of(database.first(&statement).await?)),
         Write::UpdateAndRead { update, key, has_new_key } => {
             // How many rows it changed says nothing of a row that had the values already, so the read tells. A row that
             // is found always differs in a new key: without one, the row with that key is another one.
             if database.run(&update).await? == 0 && has_new_key {
-                return Ok(None);
+                return Ok(Written::Gone);
             }
             // The update saw the latest rows, and a plain read would see those of the snapshot of the transaction.
             let latest = with_key::<M>(key).lock(RowLock::for_update());
-            return database.first(&latest.select(M::columns())).await;
+            return Ok(Written::of(database.first(&latest.select(M::columns())).await?));
         }
         Write::InsertAndRead { insert, key } => {
             database.run(&insert).await?;
@@ -112,5 +207,5 @@ async fn run_write<M: Model>(database: &Database, write: Write<M>) -> Result<Opt
         }
     };
     // Without its row the insert is taken back, so this is an error of the transaction.
-    read_row(database, key).await?.map(Some).ok_or(DatabaseError::NoRow(M::type_name()))
+    read_row(database, key).await?.map(Written::Row).ok_or(DatabaseError::NoRow(M::type_name()))
 }

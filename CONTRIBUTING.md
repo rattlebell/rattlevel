@@ -77,9 +77,11 @@ stores on a server to the promises of those in memory, and have so many modules 
    need none.
 
    **Differs:** a package here has more parts than one of `rattlebell/io`, so its `run` calls one submodule per part,
-   `tests/src/<name>/<part>.rt`. And what a package promises not to compile, such as a comparison of a column with a
-   value of a wrong type, stands in a program in `tests/refused/<name>/`, where the comment `//~ <text>` on a line says
-   which error the compiler gives there. `scripts/check-refused.mjs` holds each program to exactly these errors.
+   `tests/src/<name>/<part>.rt`. A part that needs a verified build of its own, as the doc of `tests/src/main.rt` says,
+   stands beside them as `tests/src/<part>_of_<name>.rt`. And what a package promises not to compile, such as a
+   comparison of a column with a value of a wrong type, stands in a program in `tests/refused/<name>/`, where the
+   comment `//~ <text>` on a line says which error the compiler gives there. `scripts/check-refused.mjs` holds each
+   program to exactly these errors.
 
    **Differs:** `scripts/check-processes.mjs`, which `scripts/check.sh` runs on x86-64 Linux, starts programs as
    processes, sends them signals, answers them on a terminal, and judges their end, since `std` can do none of the
@@ -145,7 +147,8 @@ These have no counterpart in `rattlebell/io`, whose packages stand alone. Here o
 
 CI holds every package, the tests of each package, and each example to `bell check`, the verified build of bell.
 "Checking it on your machine" in the README says how to run it, and the doc of `tests/src/main.rt` what the check of one
-package at a time asks of the test program.
+module of tests at a time asks of the test program. The proof of a module of some 13,000 lines fills the memory of a
+runner of CI, so one that nears that gives a part away.
 
 **Differs:** CI runs the parts of `scripts/check-verified-build.sh`, a package or an example each, in jobs side by side,
 since a framework has more of them than one job can prove in the time between two merges. A new folder under `packages/`
@@ -158,9 +161,9 @@ program into every function it can reach. So a new form counts as accepted only 
 With the bell of the image `scripts/check-verified-build.sh` runs in, which calls itself 0.3.0, the verified build
 leaves a crate undecided, and so fails, at forms that `bell build` takes. `rattlebell/io` found the first two:
 
-- **A constant in two forms**: a `const` whose value calls a `const fn`, and a `const` table whose rows name another
-  `const`. The log shows the fault as "the codegen interfaces don't describe" a generated name. Write such a value out
-  and hold it by a test.
+- **A constant in three forms**: a `const` whose value calls a `const fn`, a `const` table whose rows name another
+  `const`, and a `const` of the type `RangeInclusive`. The log shows the fault as "the codegen interfaces don't
+  describe" a generated name, or the type. Write such a value out and hold it by a test, and a range as its two ends.
 - **A library that names a socket future of `beasync`**, the one of `TcpStream::read`, `write`, and what calls them, and
   of `TcpListener::accept`. The log says "the MIR of" the crate "fails its type check". A program that names the same
   future is accepted. So a package that needs sockets is generic over the traits `Listener`, `Connector`, and `Socket`

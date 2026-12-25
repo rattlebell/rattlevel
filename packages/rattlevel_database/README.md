@@ -68,6 +68,7 @@ stands, and in the transaction of a test too.
 | `on(name)` | the `Database` on another connection |
 | `with_deadline(..)` | the same with another deadline for each call |
 | `with(value)`, `carried()` | the same with a value for the scopes of models, and the values it has, see "Scopes" |
+| `with_events(events)`, `without_events()` | the same with those who hear of the models it writes, see "Events" |
 | `hold()` | the same on one connection, for what belongs to a session of the server |
 | `raw()` | the connection of the driver itself |
 
@@ -245,6 +246,7 @@ Each field is a column and becomes a function that gives it: `Post::title()` is 
 | --- | --- | --- |
 | `table = "posts"` | the struct | the table. Every model names it |
 | `scopes(OfTenant)` | the struct | the conditions that hold for every query, see "Scopes" |
+| `events = PostEvent`, and `after_commit` behind it | the struct | the event that tells of each write, see "Events" |
 | `key` | a field of a type below | which column tells a row from every other one |
 | `created` | a `DateTime` or an `Option` of it | the program writes the time with the first write of a row |
 | `updated` | the same | the program writes the time with each write of a row |
@@ -263,7 +265,7 @@ The derive takes a struct with named fields and no type parameters, each field a
 field of two columns, write what it writes. `table!` gives the columns:
 
 ```rust
-use rattlebell__rattlevel_database::{KeyOrigin, Model, ModelKey, Moment, ScopeEntry, Stamps, TableRow};
+use rattlebell__rattlevel_database::{KeyOrigin, Model, ModelKey, Moment, NoEvents, ScopeEntry, Stamps, TableRow};
 
 table! { pub struct Prices("prices") { id: i64, amount: i64, currency: String } }
 
@@ -321,6 +323,7 @@ impl TableRow for Price {
 
 impl Model for Price {
     type Key = i64;
+    type Event = NoEvents;
 
     fn key_column() -> Expr<i64> {
         Prices::id()
@@ -458,6 +461,9 @@ let post = post.restore(&database).await?;
 post.delete_for_good(&database).await?;
 ```
 
+Where two requests delete one row by `Model::delete`, the later one changes nothing and is no error, so the row keeps
+the time of the first.
+
 **A unique index counts the deleted rows too**, so the slug of a deleted post stays taken. Where it is to be free again,
 the index has to leave them out. PostgreSQL and SQLite have an index over a part of the rows for that:
 
@@ -524,9 +530,10 @@ async fn database_of_tenant(
     databases: Databases,
     log: Log,
     context: Context,
+    events: Events,
     parts: RequestParts,
 ) -> Result<Database> {
-    let database = Database::for_request(databases, log, context).await?;
+    let database = Database::for_request(databases, log, context, events).await?;
     Ok(match parts.extensions().get::<Tenant>() {
         Some(tenant) => database.with(tenant.clone()),
         None => database,
@@ -678,6 +685,58 @@ comments.
 
 A type of your own with the trait `Related` loads something else beside the rows, such as what another service knows of
 them, and goes into `with` as a relationship does.
+
+### Events
+
+With `events = PostEvent` on the struct a model tells the listeners of the application what happens to its rows:
+
+```rust
+#[derive(Debug, Clone, Model)]
+#[database(table = "posts", events = PostEvent)]
+pub struct Post {
+    …
+}
+
+async fn guard_posts(PostEvent(event): PostEvent) -> Result<()> {
+    match event {
+        ModelEvent::Deleting(post) if post.votes > 100 => Err(Error::of(Status::CONFLICT)),
+        _ => Ok(()),
+    }
+}
+
+Application::new(Router::new().routes(define_routes))
+    .services(Services::new().value(databases).scoped(Database::for_request))
+    .listeners(Listeners::new().on(guard_posts))
+```
+
+The derive declares `pub struct PostEvent(pub ModelEvent<Post>)`, a type of its own for each model.
+
+| Write | Told before it | Told once it is written |
+| --- | --- | --- |
+| `create`, and a new row of `first_or_create`, `update_or_create`, or a factory | `Creating`, the values | `Created`, the row |
+| `update`, `save`, `increment`, `decrement`, and the update of `update_or_create` | `Updating`, the row and the values | `Updated`, the row before and after |
+| `delete`, `delete_for_good` | `Deleting`, the row | `Deleted`, the row |
+| `restore` | | `Restored`, the row |
+| a write by a query, `insert_all`, `upsert`, and the links of many to many | | |
+
+- **An `Err` of a listener refuses the write**, and goes to whoever called it. Each write with events has a transaction,
+  a savepoint within one, so an `Err` behind the statement takes the row back too. A listener that stands in the list by
+  `on_or_log` refuses nothing.
+- **`events = PostEvent, after_commit`** has the listeners hear of a written row once the outermost transaction is
+  committed, and never where it rolls back. Their `Err` goes into the log. This is the place for a mail, a job, and
+  whatever reads the row. What stands before a write is told before it all the same.
+- **A listener stands outside of the transaction.** It takes `Databases`, and never the `Database` of the request. So it
+  asks on a connection of its own, which sees no change before the commit, and waits until its deadline where it writes
+  to a row that the transaction holds. What has to stand or fall with the write belongs beside it, in one `transaction`.
+- **The writes in the last row tell nothing**, since they read no model. Where each row has to be told, read the rows by
+  `chunks` and write them one by one.
+- An update without a value that differs writes nothing and tells nothing, and a delete whose row is gone, or was
+  deleted softly before, tells no `Deleted`.
+- `Database::for_request` brings the listeners of the application. Any other `Database`, such as that of a tick or of a
+  job, gets them by `with_events(events)`, or writes in silence by `without_events()`, such as for an import. **A model
+  with events on a `Database` with neither is the error `DatabaseError::NoListeners`**, since nobody would notice that
+  the listeners are missing.
+- In a test `Application::record_events(&recorder)` keeps what was told, and no listener runs.
 
 ### Encrypted values
 
@@ -926,6 +985,65 @@ call has the deadline of the `Database`, so give a long one `with_deadline(None)
 A `Database` in a transaction is refused by `DatabaseError::InTransaction`, since what is said to stay would go with
 that one. The one of `in_test_transaction` is taken, so a test can fill its database by them.
 
+## Factories
+
+A factory makes rows of a model for a test and for a seeder. A function of the model gives it, with a value for each
+field out of a `Fake`:
+
+```rust
+impl Post {
+    pub fn factory() -> Factory<Post> {
+        Factory::new(|fake| Post {
+            id: fake.uuid(),
+            user_id: 0,
+            slug: format!("post-{}", fake.count()),
+            title: fake.words(4),
+            body: Some(fake.paragraph()),
+            votes: fake.number(0..=20),
+            created_at: fake.time(),
+            updated_at: fake.time(),
+            deleted_at: None,
+        })
+    }
+}
+
+let mut fake = Fake::from_seed(7);
+let drafts = Post::factory().state(|post| post.votes = 0).make_many(&mut fake, 3);
+
+async fn seed_posts(database: Database) -> Result<()> {
+    let posts = Post::factory().attached(Post::tags(), 2, Tag::factory());
+    let users = User::factory().children(User::posts(), 3, posts);
+    users.create_many(&database.without_events(), &mut Fake::from_seed(7), 20).await?;
+    Ok(())
+}
+```
+
+| Call | Does |
+| --- | --- |
+| `state(\|post\| ..)` | changes each row |
+| `sequence(\|post, place\| ..)` | changes each row by its place in the call, from 0 |
+| `parent(Post::author(), ada)` | one parent for all rows, which is a row that is there or the factory of one |
+| `children(User::posts(), 3, factory)` | writes rows that hold the key of each row |
+| `attached(Post::tags(), 2, factory)` | writes rows, and links them to each row |
+| `after_create(\|database, post\| async move { .. })` | runs behind each row, such as for links with values |
+| `make(&mut fake)`, `make_many(&mut fake, 3)` | rows in memory, without what is related |
+| `create(&database, &mut fake)`, `create_many(&database, &mut fake, 3)` | rows that are written with all that is related |
+
+- **`create` goes through `Model::create`**, one insert for each row, so the listeners hear of it. All of a call runs in
+  one transaction, and an error leaves none of it. For very many rows without anything related, `make_many` and
+  `insert_all` ask less.
+- **A key that the server makes is left out of the insert**, whatever the factory says. So `make` gives a row with the
+  key of the factory, and `create` one with its own.
+- A factory writes its `parent` once for a call, and none where the rows are the children of another factory by that
+  column, or where the call writes no row. A later `parent` by a column takes the place of the earlier one, so a call
+  can name another than the default of the model.
+- **The same seed gives the same values**, in the order in which they are asked for, so a test that fails does so again.
+  An `email` stands at `example.com`, which reaches nobody. `count` and `email` never repeat within one `Fake`, for
+  what a unique index holds, and every other value can.
+- **A `Fake` is no source for a secret**: whoever knows the seed knows every value.
+- In a library a function that calls `parent`, `children`, `attached`, or `after_create` takes the mark `#[unconfined]`,
+  since the factory it gives holds what will be written.
+
 ## In a test
 
 **With a database**, `in_test_transaction()` gives `Databases` whose every call runs in one transaction that is never
@@ -1138,7 +1256,9 @@ values and have neither. The same holds for what a relationship is made of: `Rel
 scope, and `NoKind` and `NextKind` are the list of models that `kinds!` writes, so none of them has a value. Neither
 have the four types that a model written by hand names: a `ScopeEntry` holds a function, `Stamps` hold expressions,
 which have no comparison, a `KeyOrigin` can hold a `Value`, whose comparison is only loose, and the key of a row, and a
-`Moment` holds the random bytes of a key.
+`Moment` holds the random bytes of a key. A `Factory` holds closures, and a `ParentRow` can hold a `Factory`, so they
+have neither too. A `ModelEvent` holds assignments, so it has a `Debug` and no comparison. The event that the derive
+declares has no `Debug`, since it would show the row.
 
 ## Not here
 
