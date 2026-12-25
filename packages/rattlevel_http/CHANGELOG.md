@@ -20,4 +20,4 @@ What changed for a user of `rattlebell__rattlevel_http` in each release, the new
 - say of a name that it has not the form its list asks for (#58)
 - add AnyConnector, the connector of a program for several clients (#53)
 - test as a browser does, and keep uploads (#79)
-- refuse a zero byte in a text of an input, and help a page written by hand to show texts (#?)
+- refuse a zero byte in a text of an input, help a page show texts, and let a future hold a response (#?)
