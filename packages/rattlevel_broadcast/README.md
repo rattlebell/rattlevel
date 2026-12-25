@@ -279,8 +279,9 @@ let services = Services::new().single(open_relay).single(server.relay_from::<Sho
 ```
 
 - **The relay is a service**, here the `ShopRelay` that the factory `open_relay` gives, so it is opened at the start
-  with what it needs, and other parts of the application can take it too. One that nobody registered is a fault of the
-  start. `limits` comes before `relay_from`, which gives a `RelayedServer`, the factory of the same `Sockets`.
+  with what it needs. One that nobody registered is a fault of the start. It belongs to the server alone, which receives
+  every text of it: another part of the application that needs a relay registers one of a type of its own.
+- `limits` comes before `relay_from`, which gives a `RelayedServer`, the factory of the same `Sockets`.
 - **Without `relay_from` a server is for one process.** It then has a `MemoryRelay` of its own, and takes none from the
   services. A relay between processes implements the trait `Relay` alone, `publish` and `receive` over texts, and
   nothing of this package has to be known there. Publish and subscribe of `rattlevel_redis` is meant for it, and its
