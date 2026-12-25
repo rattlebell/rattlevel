@@ -269,15 +269,16 @@ queue.with(&database).dispatch(reminder.unique(format!("reminder-{}", guest.id))
   it does not take, is a failed job at once. Where the provider is down, the mail comes again after ten seconds,
   doubling up to an hour, or after the pause that the provider named where that is longer. It fails after 12 attempts,
   which last some three and a half hours, and more with such pauses. An attempt may take ten minutes.
-- **A provider takes only so many mails in a second**, and one that it turns away has lost an attempt. So give mails that
-  go out by the thousand a queue of their own, and that one a worker with few `jobs_at_once`.
+- **A provider takes only so many mails in a second**, and one that it turns away has lost an attempt. So mails that go
+  out by the thousand are a job of the application, as below, on a queue of their own and behind the `RateLimited` of
+  `rattlevel_queue`, which holds a mail back without taking an attempt.
 - **A mail of the default mailer goes by the default one of the worker**, so a change of `MAIL_MAILER` holds for the
   mails that wait too. A mail of `mailer.via("ses")?.job(..)` goes by `ses`: keep that one defined until its mails are
   gone, since a mail whose mailer nothing defines is a failed job.
 - Nobody gets the `Receipt` of a queued mail.
 
 **A job of the application holds a `SendMail`** where the handler of the package does not fit: for other attempts,
-another deadline, or the mailer of a second `Mailers`, which the service `Mailer` does not know:
+another deadline, a middleware, or the mailer of a second `Mailers`, which the service `Mailer` does not know:
 
 ```rust
 #[derive(Serialize, Deserialize)]
