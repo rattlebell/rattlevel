@@ -1,16 +1,322 @@
 //! The checks of the loans.
 
-use rattlebell__rattlevel::app::Handle;
-use rattlebell__rattlevel::prelude::*;
+use std::time::Duration;
 
-use crate::bench::Bench;
+use rattlebell__rattlevel::app::beasync::{join, join_all};
+use rattlebell__rattlevel::app::Handle;
+use rattlebell__rattlevel::http::{DateTime, Method};
+use rattlebell__rattlevel::prelude::*;
+use rattlebell__rattlevel::query::Date;
+use rattlebell__rattlevel::testing::{Browser, Reply};
+use rattlebell__rattlevel_broadcast::Channel;
+use rattlebell__rattlevel_view::PageObject;
+
+use crate::bench::{address_of, Bench};
+use crate::loans::days::{self, day_after, today};
+use crate::loans::mails::{LoanConfirmed, LoanDue, RemindBorrower, RemindBorrowers};
+use crate::loans::rows::Loan;
+use crate::sheds::{open_shed, Membership, Role, Shed};
+use crate::tools::{Kind, Tool};
 
 /// What holds without a server.
 pub async fn check_without_server(_handle: &Handle) -> Result<()> {
-    Ok(())
+    days::check()
 }
 
 /// What a visitor does, on the server of the bench.
-pub async fn check(_bench: &Bench) -> Result<()> {
+pub async fn check(bench: &Bench) -> Result<()> {
+    let street = Street::open(bench).await?;
+    check_schedule(bench).await?;
+    check_who_may_borrow(bench, &street).await?;
+    check_form(bench, &street).await?;
+    check_mail_and_refusal(bench, &street).await?;
+    check_races(bench, &street).await?;
+    check_bringing_back(bench, &street).await?;
+    check_taking_away(bench, &street).await?;
+    check_reminders(bench, &street).await
+}
+
+/// Lets somebody who joined under the name share the shed.
+pub async fn add_member(bench: &Bench, shed: &Shed, name: &str) -> Result<()> {
+    let person = bench.id_of(name).await?;
+    let row = [
+        Membership::shed_id().set(shed.id),
+        Membership::person_id().set(person),
+        Membership::role().set(Role::Member),
+    ];
+    Membership::create(&bench.database(), row).await?;
     Ok(())
+}
+
+pub async fn add_tool(bench: &Bench, shed: &Shed, name: &str, description: &str, kind: Kind) -> Result<Tool> {
+    let row = [
+        Tool::shed_id().set(shed.id),
+        Tool::name().set(name),
+        Tool::description().set(description),
+        Tool::kind().set(kind),
+    ];
+    Tool::create(&bench.database(), row).await
+}
+
+/// The day so many days from today.
+pub fn day_from_today(days: i64) -> Result<Date> {
+    let today = today()?;
+    day_after(DateTime::new(today.year(), today.month(), today.day(), 0, 0, 0, 0)?, days)
+}
+
+/// Lends the tool past the form, which takes no day that is over.
+pub async fn lend_until(bench: &Bench, tool: &Tool, name: &str, days: i64) -> Result<Loan> {
+    let row = [
+        Loan::tool_id().set(tool.id),
+        Loan::person_id().set(bench.id_of(name).await?),
+        Loan::due_on().set(day_from_today(days)?),
+    ];
+    Loan::create(&bench.database(), row).await
+}
+
+/// A shed with its people, and somebody who does not share it.
+struct Street {
+    shed: Shed,
+    keeper: Browser,
+    borrower: Browser,
+    neighbour: Browser,
+    stranger: Browser,
+}
+
+impl Street {
+    async fn open(bench: &Bench) -> Result<Street> {
+        let keeper = bench.join("Loans Keeper").await?;
+        let shed = open_shed(&bench.database(), "Loans Lane", bench.id_of("Loans Keeper").await?).await?;
+        let (borrower, neighbour) = (bench.join("Loans Bo").await?, bench.join("Loans Nele").await?);
+        add_member(bench, &shed, "Loans Bo").await?;
+        add_member(bench, &shed, "Loans Nele").await?;
+        Ok(Street { shed, keeper, borrower, neighbour, stranger: bench.join("Loans Stranger").await? })
+    }
+
+    async fn add_tool(&self, bench: &Bench, name: &str) -> Result<Tool> {
+        add_tool(bench, &self.shed, name, "", Kind::Hand).await
+    }
+}
+
+fn path_of(tool: &Tool) -> String {
+    format!("/sheds/{}/tools/{}", tool.shed_id, tool.id)
+}
+
+async fn borrow(browser: &Browser, tool: &Tool, due_on: &str) -> Result<Reply> {
+    let request = Request::builder(Method::Post, &format!("{}/loan", path_of(tool)));
+    browser.send(request.header("accept", "text/html").form(&[("due_on", due_on)])).await
+}
+
+async fn delete(browser: &Browser, path: &str) -> Result<Reply> {
+    browser.send(Request::builder(Method::Delete, path).header("accept", "text/html")).await
+}
+
+async fn bring_back(browser: &Browser, tool: &Tool) -> Result<Reply> {
+    delete(browser, &format!("{}/loan", path_of(tool))).await
+}
+
+async fn count_open(bench: &Bench, tool: &Tool) -> Result<u64> {
+    Loan::open_of_tool().of(tool).count(&bench.database()).await
+}
+
+/// The text of the page that a refusal shows.
+fn read_refusal(reply: &Reply) -> Result<String> {
+    PageObject::read(reply)?.prop_as("message")
+}
+
+/// Holds the reply to the redirect of a browser to the path.
+fn assert_leads_to(reply: &Reply, path: &str) {
+    assert_eq!((reply.status(), reply.header("location")), (Status::SEE_OTHER, Some(path)), "{:?}", reply.error());
+}
+
+async fn check_schedule(bench: &Bench) -> Result<()> {
+    let listed = bench.command(&["schedule:list"]).await?;
+    let line = listed.lines().find(|line| line.contains("remind-borrowers")).unwrap_or("");
+    assert!(line.contains("08:00"), "the reminder has another time: {}", listed);
+    Ok(())
+}
+
+async fn check_who_may_borrow(bench: &Bench, street: &Street) -> Result<()> {
+    let tool = street.add_tool(bench, "Ladder").await?;
+    let day = day_from_today(7)?.to_string();
+    assert_leads_to(&borrow(&bench.guest(), &tool, &day).await?, "/sign-in");
+    assert_eq!(borrow(&street.stranger, &tool, &day).await?.status(), Status::NOT_FOUND);
+
+    // The tool of a shed that the member does not share, by the address of one that they do.
+    let other = open_shed(&bench.database(), "Loans Other", bench.id_of("Loans Stranger").await?).await?;
+    let theirs = add_tool(bench, &other, "Drill", "", Kind::Power).await?;
+    let misled = Tool { shed_id: street.shed.id, ..theirs.clone() };
+    assert_eq!(borrow(&street.borrower, &misled, &day).await?.status(), Status::NOT_FOUND);
+    assert_eq!(count_open(bench, &theirs).await?, 0);
+
+    assert_leads_to(&borrow(&street.borrower, &tool, &day).await?, &path_of(&tool));
+    assert_eq!(count_open(bench, &tool).await?, 1);
+    Ok(())
+}
+
+async fn check_form(bench: &Bench, street: &Street) -> Result<()> {
+    let tool = street.add_tool(bench, "Saw").await?;
+    let (yesterday, too_late) = (day_from_today(-1)?.to_string(), day_from_today(61)?.to_string());
+    for wrong in [yesterday.as_str(), too_late.as_str(), "", "soon", "2026-02-30"] {
+        let refused = borrow(&street.borrower, &tool, wrong).await?;
+        assert_eq!(refused.status(), Status::UNPROCESSABLE_CONTENT, "until {:?}", wrong);
+    }
+    assert_eq!(count_open(bench, &tool).await?, 0);
+    for right in [0, 60] {
+        let day = day_from_today(right)?.to_string();
+        assert_leads_to(&borrow(&street.borrower, &tool, &day).await?, &path_of(&tool));
+        assert_leads_to(&bring_back(&street.borrower, &tool).await?, &path_of(&tool));
+    }
+    Ok(())
+}
+
+/// The mail and the message to the pages of the shed belong to a loan that stands, and to none that was refused.
+async fn check_mail_and_refusal(bench: &Bench, street: &Street) -> Result<()> {
+    bench.work().await?;
+    let tool = street.add_tool(bench, "Wheelbarrow").await?;
+    let day = day_from_today(3)?.to_string();
+    let channel = Channel::private(&format!("sheds.{}", street.shed.id))?;
+    let count_told = || bench.broadcasts().named("tool.changed").on(&channel).count();
+    let told = count_told();
+
+    let form = Request::builder(Method::Post, &format!("{}/loan", path_of(&tool))).header("x-socket-id", "12.34");
+    assert_leads_to(&street.borrower.send(form.form(&[("due_on", &day)])).await?, &path_of(&tool));
+    let refused = borrow(&street.neighbour, &tool, &day).await?;
+    assert_eq!(refused.status(), Status::CONFLICT);
+    assert_eq!(read_refusal(&refused)?, "Somebody has this tool. It is free once it is back.");
+    assert_eq!(count_told(), told + 1, "the pages of the shed hear of the one loan");
+    let last = bench.broadcasts().messages().last().and_then(|message| message.left_out());
+    assert_eq!(last.map(|page| page.to_string()).as_deref(), Some("12.34"), "the page that caused it hears it too");
+
+    let worked = bench.work().await?;
+    assert!(worked.starts_with("1 done, 0 to come again, 0 failed"), "one job for the one loan: {}", worked);
+    let mails = bench.mails().of::<LoanConfirmed>().with_text("Wheelbarrow");
+    assert!(mails.clone().to(&address_of("Loans Nele")).is_empty(), "a mail for a loan that was refused");
+    let mails = mails.to(&address_of("Loans Bo")).with_text("Loans Lane").with_text(&day);
+    assert_eq!(mails.count(), 1);
+    assert_eq!(bench.link_to("Loans Bo")?, path_of(&tool));
+    Ok(())
+}
+
+/// Two at once, many times: two who borrow, and one who borrows beside a keeper who takes the tool away.
+async fn check_races(bench: &Bench, street: &Street) -> Result<()> {
+    let day = day_from_today(1)?.to_string();
+    for round in 0..15 {
+        let tool = street.add_tool(bench, "Raced").await?;
+        let replies = join_all(vec![borrow(&street.borrower, &tool, &day), borrow(&street.neighbour, &tool, &day)]);
+        assert_eq!(read_codes(replies.await)?, [303, 409], "two who borrow, round {}", round);
+        assert_eq!(count_open(bench, &tool).await?, 1);
+    }
+    for round in 0..15 {
+        let tool = street.add_tool(bench, "Raced away").await?;
+        let path = path_of(&tool);
+        let (borrowing, removing) = (borrow(&street.borrower, &tool, &day), delete(&street.keeper, &path));
+        let (borrowed, removed) = join(borrowing, removing).await;
+        let codes = (borrowed?.status().code(), removed?.status().code());
+        assert!(matches!(codes, (303, 409) | (404, 303)), "borrowed and taken away, round {}: {:?}", round, codes);
+        assert_eq!(count_open(bench, &tool).await?, u64::from(codes.0 == 303));
+    }
+    Ok(())
+}
+
+/// The status of each reply, the smallest first.
+fn read_codes(replies: Vec<Result<Reply>>) -> Result<Vec<u16>> {
+    let mut codes = Vec::new();
+    for reply in replies {
+        codes.push(reply?.status().code());
+    }
+    codes.sort();
+    Ok(codes)
+}
+
+async fn check_bringing_back(bench: &Bench, street: &Street) -> Result<()> {
+    let tool = street.add_tool(bench, "Rake").await?;
+    let day = day_from_today(5)?.to_string();
+    let never_lent = bring_back(&street.borrower, &tool).await?;
+    assert_eq!(never_lent.status(), Status::CONFLICT);
+
+    for helper in [&street.borrower, &street.keeper] {
+        assert_leads_to(&borrow(&street.borrower, &tool, &day).await?, &path_of(&tool));
+        assert_leads_to(&bring_back(&bench.guest(), &tool).await?, "/sign-in");
+        assert_eq!(bring_back(&street.stranger, &tool).await?.status(), Status::NOT_FOUND);
+        let refused = bring_back(&street.neighbour, &tool).await?;
+        assert_eq!(refused.status(), Status::FORBIDDEN, "somebody else brings it back");
+        assert_eq!(read_refusal(&refused)?, "Only whoever has the tool or a keeper may bring it back.");
+        assert_eq!(count_open(bench, &tool).await?, 1);
+
+        assert_leads_to(&bring_back(helper, &tool).await?, &path_of(&tool));
+        assert_eq!(count_open(bench, &tool).await?, 0);
+        let twice = bring_back(helper, &tool).await?;
+        assert_eq!((twice.status(), read_refusal(&twice)?.as_str()), (Status::CONFLICT, "This tool is back already."));
+    }
+    let kept = Loan::query().filter(Loan::tool_id().eq(tool.id)).count(&bench.database()).await?;
+    assert_eq!(kept, 2, "a loan that is over stays as a row");
+    Ok(())
+}
+
+async fn check_taking_away(bench: &Bench, street: &Street) -> Result<()> {
+    let tool = street.add_tool(bench, "Mower").await?;
+    let (path, day) = (path_of(&tool), day_from_today(5)?.to_string());
+    borrow(&street.borrower, &tool, &day).await?;
+    assert_leads_to(&delete(&bench.guest(), &path).await?, "/sign-in");
+    assert_eq!(delete(&street.stranger, &path).await?.status(), Status::NOT_FOUND);
+    assert_eq!(delete(&street.borrower, &path).await?.status(), Status::FORBIDDEN);
+    assert_eq!(delete(&street.keeper, &path).await?.status(), Status::CONFLICT, "somebody has it");
+
+    bring_back(&street.borrower, &tool).await?;
+    assert_leads_to(&delete(&street.keeper, &path).await?, &format!("/sheds/{}/tools", street.shed.id));
+    assert_eq!(delete(&street.keeper, &path).await?.status(), Status::NOT_FOUND);
+    assert_eq!(borrow(&street.borrower, &tool, &day).await?.status(), Status::NOT_FOUND);
+    let is_kept = Tool::query().only_deleted().filter(Tool::id().eq(tool.id)).exists(&bench.database()).await?;
+    assert!(is_kept, "the row is gone");
+    Ok(())
+}
+
+/// Runs the job of a morning, and gives how many reminders of the tool went to the person so far.
+async fn count_reminders(bench: &Bench, tool: &str, name: &str) -> Result<usize> {
+    bench.queue().dispatch(RemindBorrowers {}).await?;
+    let worked = bench.work().await?;
+    assert!(worked.contains(" 0 to come again, 0 failed"), "{}", worked);
+    let mails = bench.mails().of::<LoanDue>().to(&address_of(name));
+    Ok(mails.with_text(tool).with_text("Loans Lane").count())
+}
+
+async fn check_reminders(bench: &Bench, street: &Street) -> Result<()> {
+    bench.join("Loans Gone").await?;
+    let (due, late) = (street.add_tool(bench, "Due Axe").await?, street.add_tool(bench, "Late Pump").await?);
+    let early = street.add_tool(bench, "Early Spade").await?;
+    lend_until(bench, &due, "Loans Bo", 0).await?;
+    // Whoever left the shed still has its tool.
+    lend_until(bench, &late, "Loans Gone", -2).await?;
+    lend_until(bench, &early, "Loans Bo", 1).await?;
+
+    let day = day_from_today(-2)?.to_string();
+    for (round, sent) in [("the first morning", 1), ("the same morning again", 1)] {
+        assert_eq!(count_reminders(bench, "Due Axe", "Loans Bo").await?, sent, "{}", round);
+        assert_eq!(count_reminders(bench, "Late Pump", "Loans Gone").await?, sent, "{}", round);
+        assert_eq!(count_reminders(bench, "Early Spade", "Loans Bo").await?, 0, "{}", round);
+    }
+    let late_mails = bench.mails().of::<LoanDue>().to(&address_of("Loans Gone"));
+    assert_eq!(late_mails.with_text(&day).count(), 1, "the mail names another day");
+
+    bring_back(&street.borrower, &due).await?;
+    bench.wait(Duration::from_secs(24 * 3600));
+    assert_eq!(count_reminders(bench, "Late Pump", "Loans Gone").await?, 2, "the next morning");
+    assert_eq!(count_reminders(bench, "Due Axe", "Loans Bo").await?, 1, "it is back");
+
+    // The tool comes back between the job of the morning and the reminder.
+    bench.wait(Duration::from_secs(24 * 3600));
+    let loan = end_open(bench, &late).await?;
+    bench.queue().dispatch(RemindBorrower { loan }).await?;
+    assert_eq!(count_reminders(bench, "Late Pump", "Loans Gone").await?, 2, "a reminder of a loan that is over");
+    Ok(())
+}
+
+/// Ends the open loan of the tool, and gives its id.
+async fn end_open(bench: &Bench, tool: &Tool) -> Result<i64> {
+    let database = bench.database();
+    let loan = Loan::open_of_tool().of(tool).one(&database).await?;
+    let now = DateTime::from_system_time(std::time::SystemTime::now())?;
+    Loan::query().filter(Loan::id().eq(loan.id)).update(&database, Loan::returned_at().set(now)).await?;
+    Ok(loan.id)
 }

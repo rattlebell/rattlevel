@@ -1,0 +1,176 @@
+//! The mails to whoever has a tool: one that confirms the loan, and one on each morning from its last day on.
+
+use std::time::Duration;
+
+use rattlebell__rattlevel::database::Databases;
+use rattlebell__rattlevel::prelude::*;
+use rattlebell__rattlevel::query::{Date, Keyset};
+use rattlebell__rattlevel::queue::{Attempt, Dispatch, Job, JobOptions, Queue};
+use rattlebell__rattlevel_mail::{Address, MailTemplates, Mailable, Mailer, Message, Record};
+
+use crate::accounts::Person;
+use crate::loans::days::today;
+use crate::loans::rows::Loan;
+use crate::names::{ShowTool, Urgent};
+use crate::sheds::Shed;
+use crate::tools::Tool;
+
+/// The templates of the mails, each with its name.
+pub const MAILS: &[(&str, &str)] = &[
+    (
+        "loan-confirmed",
+        r#"{% extends "mail.layout" %}
+{% block preheader %}Yours until {{ day }}{% endblock %}
+{% block content %}
+<p>Hello {{ name }},</p>
+<p>you have the tool {{ tool }} of the shed {{ shed }} until {{ day }}.</p>
+{% component "mail.button" url=url %}See the tool{% endcomponent %}
+{% endblock %}"#,
+    ),
+    (
+        "loan-due",
+        r#"{% extends "mail.layout" %}
+{% block preheader %}Its last day is {{ day }}{% endblock %}
+{% block content %}
+<p>Hello {{ name }},</p>
+<p>you still have the tool {{ tool }} of the shed {{ shed }}. The last day of the loan is {{ day }}.</p>
+<p>Please bring it back, so that somebody else can take it.</p>
+{% endblock %}"#,
+    ),
+];
+
+/// How many loans the job of the morning reads at a time.
+const PORTION: u32 = 100;
+
+/// How long a loan has no second reminder. It is less than a day, so that a morning that comes early sends one too.
+const PAUSE: Duration = Duration::from_secs(20 * 3600);
+
+#[derive(Serialize, Deserialize)]
+pub struct ConfirmLoan {
+    pub loan: i64,
+}
+
+impl Job for ConfirmLoan {
+    const NAME: &'static str = "confirm-loan";
+
+    fn options() -> JobOptions {
+        JobOptions::new().queue(Urgent)
+    }
+}
+
+/// The job of each morning, which dispatches a `RemindBorrower` for each loan that is due.
+#[derive(Serialize, Deserialize)]
+pub struct RemindBorrowers {}
+
+impl Job for RemindBorrowers {
+    const NAME: &'static str = "remind-borrowers";
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct RemindBorrower {
+    pub loan: i64,
+}
+
+impl Job for RemindBorrower {
+    const NAME: &'static str = "remind-borrower";
+
+    fn options() -> JobOptions {
+        JobOptions::new().queue(Urgent)
+    }
+}
+
+pub async fn confirm_loan(
+    job: ConfirmLoan,
+    attempt: Attempt,
+    databases: Databases,
+    urls: Urls,
+    mailer: Mailer,
+) -> Result<()> {
+    let Some(lent) = Lent::find(&databases.database(), job.loan).await? else { return Ok(()) };
+    let url = urls.absolute(&urls.path(ShowTool, (lent.shed.id, lent.tool.id))?)?;
+    let to = Address::parse(&lent.borrower.email)?;
+    mailer.send(&LoanConfirmed { id: format!("confirm-loan-{}", attempt.id()), to, lent, url }).await?;
+    Ok(())
+}
+
+/// Where it runs again, the loans that were dispatched already have their key, so nobody gets a second mail.
+pub async fn remind_borrowers(_job: RemindBorrowers, databases: Databases, queue: Queue) -> Result<()> {
+    let database = databases.database();
+    let is_due = Loan::returned_at().is_null() & Loan::due_on().le(today()?);
+    let keyset = Keyset::new().ascending(Loan::id());
+    let mut portions = Loan::query().filter(is_due).chunks(&database, &keyset, PORTION)?;
+    while let Some(loans) = portions.next().await? {
+        let remind = |loan: Loan| Dispatch::of(RemindBorrower { loan: loan.id }).unique_for(loan.id, PAUSE);
+        queue.dispatch_all(loans.into_iter().map(remind).collect()).await?;
+    }
+    Ok(())
+}
+
+/// It asks nothing of a membership: whoever left the shed still has its tool.
+pub async fn remind_borrower(
+    job: RemindBorrower,
+    attempt: Attempt,
+    databases: Databases,
+    mailer: Mailer,
+) -> Result<()> {
+    let Some(lent) = Lent::find(&databases.database(), job.loan).await? else { return Ok(()) };
+    let to = Address::parse(&lent.borrower.email)?;
+    mailer.send(&LoanDue { id: format!("remind-borrower-{}", attempt.id()), to, lent }).await?;
+    Ok(())
+}
+
+/// What a mail tells of a loan that is not over.
+struct Lent {
+    borrower: Person,
+    tool: Tool,
+    shed: Shed,
+    due_on: Date,
+}
+
+impl Lent {
+    async fn find(database: &Database, loan: i64) -> Result<Option<Lent>> {
+        let is_open = Loan::id().eq(loan) & Loan::returned_at().is_null();
+        let beside = (Loan::tool().required(), Loan::borrower().required());
+        let found = Loan::query().filter(is_open).with(beside).first(database).await?;
+        let Some((loan, (tool, borrower))) = found else { return Ok(None) };
+        let shed = Shed::find_or_404(database, tool.shed_id).await?;
+        Ok(Some(Lent { borrower, tool, shed, due_on: loan.due_on }))
+    }
+
+    fn values(&self) -> Record {
+        Record::new()
+            .with("name", self.borrower.name.as_str())
+            .with("tool", self.tool.name.as_str())
+            .with("shed", self.shed.name.as_str())
+            .with("day", self.due_on.to_string())
+    }
+}
+
+pub struct LoanConfirmed {
+    /// The same in each attempt of the job, so that a provider sends the mail once.
+    id: String,
+    to: Address,
+    lent: Lent,
+    url: String,
+}
+
+impl Mailable for LoanConfirmed {
+    fn message(&self, templates: &MailTemplates) -> Result<Message> {
+        let html = templates.render("loan-confirmed", self.lent.values().with("url", self.url.as_str()))?;
+        Ok(Message::new("You borrowed a tool").id(&self.id).to(self.to.clone()).html(html))
+    }
+}
+
+pub struct LoanDue {
+    /// The same in each attempt of the job, and another one on each morning.
+    id: String,
+    to: Address,
+    lent: Lent,
+}
+
+impl Mailable for LoanDue {
+    fn message(&self, templates: &MailTemplates) -> Result<Message> {
+        let html = templates.render("loan-due", self.lent.values())?;
+        Ok(Message::new("Please bring the tool back").id(&self.id).to(self.to.clone()).html(html))
+    }
+}
