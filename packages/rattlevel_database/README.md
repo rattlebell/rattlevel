@@ -651,8 +651,8 @@ Post::tags().attach_with(&database, &post, [(news, PostTag::position().set(1))])
   `IsolationLevel::ReadCommitted`, the default there.
 - On MySQL and MariaDB a foreign key locks the rows it names too, so two calls from both sides can end in a deadlock,
   as can two that lock their links. `retry_transaction` calls anew after one. It does so after that error of MariaDB
-  too, which `attach_with` and `sync_with` can meet outside of a transaction as well, where a call from the other side
-  changes a link between their read and their write.
+  too, which every call but `attach` can meet outside of a transaction as well, where a call from the other side changes
+  a link between its read and its write.
 - **A key from a request is not looked up.** A foreign key refuses one that is no row, but knows no scope. So read the
   keys by `Tag::find_many` first where a client may not see every tag.
 - A relationship that `filter` or `limit` narrowed writes no links, and says so by an error: whether a link that it does
