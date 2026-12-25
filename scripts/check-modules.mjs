@@ -1,6 +1,6 @@
 import { dirname } from 'node:path';
 
-import { readFiles, reportFaults } from './root-check.mjs';
+import { readFiles, reportFaults, toBareCode } from './root-check.mjs';
 
 // The forms of a use line with braces that name several modules: a group at its top, or a group that holds a path.
 const bracedSeveralPattern = /\buse crate::(?:\{|[\w:]*\{[^}]*::)/u;
@@ -9,8 +9,6 @@ const bracedSeveralPattern = /\buse crate::(?:\{|[\w:]*\{[^}]*::)/u;
 const cratePathPattern = /(?<!\$)\bcrate::((?:\w+::)+(?:\w+|\*)?|\w+|\*)/gu;
 // A group of names below a path, such as `crate::r::{a, B}`. Nested groups are refused by bracedSeveralPattern.
 const groupedNamesPattern = /(?<!\$)\bcrate::([\w:]*?)::\{([^{}]*)\}/gu;
-// What `unsafe` opens in code, so that a comment may hold the word.
-const unsafeUsePattern = /\bunsafe\s*(?:[{(]|fn\b|impl\b|trait\b|extern\b)/u;
 // The two starts of a path that name no module file: that of the parent, and the crate under another name.
 const unreadStartPattern = /\bsuper::|(?<=\buse )crate(?= as\b)/u;
 // A child module, which the module that lists it names by a line of its own.
@@ -68,7 +66,8 @@ const judgeModuleFile = (textsByFile, macroFiles, file, text) =>
     faults.push(`${file}: does not start with #![dialect(Rust)], which rule 1 asks of every module but src/lib.rt`);
   }
 
-  if (unsafeUsePattern.test(text))
+  // The word is a keyword, so in code it stands for nothing else.
+  if (/\bunsafe\b/u.test(toBareCode(text)))
   {
     faults.push(`${file}: holds unsafe, which rule 6 forbids`);
   }
