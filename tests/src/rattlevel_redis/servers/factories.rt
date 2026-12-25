@@ -1,0 +1,40 @@
+//! The factories of the package in one application against a real server: each store they open keeps its keys there.
+
+use rattlebell__rattlevel_app::{Cache, Limit, Locks, Log, RateLimiter, Services};
+use rattlebell__rattlevel_auth::{remove_ended_records, Records};
+use rattlebell__rattlevel_redis::rattlebell__redis_async::{Command, Request};
+use rattlebell__rattlevel_redis::{open_cache, open_locks, open_records, LastingRedis, Redis};
+
+use super::{config, with_server, Bench};
+use crate::support::{bare_application, hour, service_of, soon, start_with_caller};
+
+pub fn run() {
+    with_server(one_application);
+}
+
+async fn one_application(bench: Bench) {
+    let lasting = Services::new().single(LastingRedis::open).single(open_locks).single(open_records);
+    let redis = bench.open(config("factories:")).await;
+    let services = lasting.value(redis).single(open_cache).single(RateLimiter::over);
+    let application = bare_application(&bench.output).services(services).on_stop(Redis::close);
+    let (started, caller) = start_with_caller(&bench.handle, application).await;
+
+    let cache: Cache = service_of(&caller);
+    cache.put("k", &1u8, hour()).await.unwrap();
+    let limiter: RateLimiter = service_of(&caller);
+    let limits = [Limit::new("login", 1, hour())];
+    assert!(!limiter.take(&limits).await.unwrap().is_exceeded());
+    let locks: Locks = service_of(&caller);
+    assert!(locks.take("report", hour()).await.unwrap().is_some());
+    // There is none yet, but the server has to say so.
+    let (records, log): (Records, Log) = (service_of(&caller), service_of(&caller));
+    remove_ended_records(records, log).await.unwrap();
+
+    let pattern = Command::new("KEYS").arg(b"factories:*");
+    let mut keys: Vec<String> = bench.admin.run(Request::new(pattern)).await.unwrap();
+    keys.sort();
+    let kinds: Vec<&str> = keys.iter().filter_map(|key| key.split(':').nth(1)).collect();
+    assert_eq!(kinds, ["count", "lock", "value"], "{:?}", keys);
+    drop(caller);
+    soon(&bench.handle, "the stop", started.stop()).await.unwrap();
+}

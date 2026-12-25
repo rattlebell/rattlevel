@@ -22,10 +22,10 @@ It speaks to Redis from 6.2 up to 8, and to Valkey from 7.2 up to 9. CI runs the
 use std::time::Duration;
 
 use rattlebell__rattlevel_app::{
-    config, sockets, Application, Background, Cache, Env, FromEnv, Handle, ServerAddress, Service, Services, Tracer,
+    config, sockets, Application, Cache, Env, FromEnv, Handle, ServerAddress, Service, Services, Tracer,
 };
 use rattlebell__rattlevel_http::{Result, Router, Routes};
-use rattlebell__rattlevel_redis::{redis_connector, Redis, RedisConfig, RedisStore};
+use rattlebell__rattlevel_redis::{open_cache, redis_connector, Redis, RedisConfig};
 
 sockets!(Listening, Stream);
 redis_connector!(Connecting, Stream);
@@ -40,10 +40,6 @@ config! {
 
 async fn open_redis(handle: Handle, config: AppConfig, tracer: Tracer) -> Result<Redis> {
     Ok(Redis::open(&handle, Connecting, &config.redis, tracer).await?)
-}
-
-async fn open_cache(redis: Redis, background: Background) -> Result<Cache> {
-    Ok(Cache::new(RedisStore::new(redis), background))
 }
 
 async fn count_words() -> Result<u64> {
@@ -124,7 +120,7 @@ impl FromEnv for Connections {
     }
 }
 
-async fn open_cache(redis: Redis, background: Background) -> Result<Cache> {
+async fn open_named_cache(redis: Redis, background: Background) -> Result<Cache> {
     Ok(Cache::new(RedisStore::new(redis.connection("cache")?), background))
 }
 ```
@@ -160,13 +156,12 @@ of one application that shall not see each other.
 
 ## The cache, the counters, and the rate limit
 
-`RedisStore` is a `CacheStore`, so everything that `rattlevel_app` says of a `Cache` holds, and its counters are exact
-for all processes. A rate limiter stands on such a cache:
+`open_cache` is the factory of a `Cache` over the default connection. Its `RedisStore` is a `CacheStore`, so everything
+that `rattlevel_app` says of a `Cache` holds, and its counters are exact for all processes. A rate limiter stands on
+such a cache:
 
 ```rust
-async fn open_limiter(redis: Redis, background: Background) -> Result<RateLimiter> {
-    Ok(RateLimiter::new(Cache::new(RedisStore::new(redis), background)))
-}
+let services = services.single(open_redis).single(open_cache).single(RateLimiter::over);
 ```
 
 - Each entry has an end. A key without one is none of the store: nothing is read there, and a counter starts anew over
@@ -196,13 +191,12 @@ The locks, the sessions, and the queue take a `LastingRedis`, a connection whose
 the same connection, so an application asks its server once for all of them:
 
 ```rust
-async fn open_lasting(redis: Redis) -> Result<LastingRedis> {
-    Ok(LastingRedis::open(redis).await?)
-}
+let services = services.single(LastingRedis::open).single(open_locks).single(open_records);
 ```
 
 - **`LastingRedis::open` asks the server for its policy.** Every `maxmemory-policy` but `noeviction` is an `Err`, also
-  on a server without a limit of its memory, which may get one later. A server that does not tell is an `Err` too.
+  on a server without a limit of its memory, which may get one later. A server that does not tell is an `Err` too. The
+  `RedisFault` stands among the extensions of the error.
 - `LastingRedis::unchecked(redis)` asks nothing. It is for a server that refuses `INFO` and of which you know that it
   throws out no key.
 - **What the server keeps on its disk is not asked.** One without persistence loses everything with its process, and one
@@ -211,11 +205,7 @@ async fn open_lasting(redis: Redis) -> Result<LastingRedis> {
 
 ## The locks
 
-```rust
-async fn open_locks(redis: LastingRedis, handle: Handle) -> Result<Locks> {
-    Ok(Locks::new(RedisLocks::new(redis), handle))
-}
-```
+`open_locks` is the factory of the `Locks` over the `LastingRedis`. Their store is a `RedisLocks`:
 
 - **A lock lives on one server.** A restart or a failover that loses it lets two hold it at once. Where that must not
   happen, have the place that is written to refuse the older of two writers.
@@ -225,14 +215,10 @@ async fn open_locks(redis: LastingRedis, handle: Handle) -> Result<Locks> {
 ## The sessions
 
 `RedisRecords` is a `RecordStore` of `rattlevel_auth`, which keeps its sessions there, and whatever else the secret of a
-client opens:
+client opens. `open_records` is the factory of the `Records` over it:
 
 ```rust
-async fn open_records(redis: LastingRedis) -> Result<Records> {
-    Ok(Records::new(RedisRecords::new(redis)))
-}
-
-let services = Services::new().value(config).single(open_redis).single(open_lasting).single(open_records);
+let services = Services::new().value(config).single(open_redis).single(LastingRedis::open).single(open_records);
 Application::new(router)
     .services(services)
     .every("ended records", Duration::from_secs(600), remove_ended_records)
@@ -304,9 +290,7 @@ async fn open_queue(redis: LastingRedis) -> Result<Queue> {
 pages that are connected to another, as "Several processes" in the README of `rattlevel_broadcast` shows:
 
 ```rust
-async fn open_relay(redis: Redis) -> Result<RedisRelay> {
-    Ok(RedisRelay::open(redis).await?)
-}
+let services = services.single(open_redis).single(RedisRelay::open);
 ```
 
 - **It listens once it is open**, over a connection of its own beside those of the pool. An application whose server
@@ -319,7 +303,8 @@ async fn open_relay(redis: Redis) -> Result<RedisRelay> {
 - **The channel is `relay:` and the number of the database**, behind the prefix. Publish and subscribe of Redis knows no
   databases, so the number keeps two applications apart that share a server by them.
 - **A user of the server needs the right to the channel and to `CLIENT INFO`**, such as by `&shop:relay:*` and
-  `+client|info` in its rules. Without one of them `RedisRelay::open` is an `Err`.
+  `+client|info` in its rules. Without one of them `RedisRelay::open` is an `Err`, whose extensions hold the
+  `RedisFault`.
 - The connection ends with the last clone of the relay and not with `Redis::close`, after which `publish` is an `Err`.
 - The relay writes no key, so its server may be one that throws out keys, such as that of the cache.
 

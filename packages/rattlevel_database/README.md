@@ -34,17 +34,12 @@ async fn place_order(Service(database): Service<Database>, Json(order): Json<New
     Ok(Json(id.unwrap_or(0)))
 }
 
-async fn close_databases(databases: Databases) -> Result<()> {
-    databases.close().await;
-    Ok(())
-}
-
 // In the start of the application, with the driver of its database:
 let settings = DatabaseSettings::new(ConnectionSettings::new(driver)).slow_after(Duration::from_millis(500));
 let databases = Databases::open(&handle, &log, settings)?;
 Application::new(Router::new().routes(define_routes))
     .services(Services::new().value(databases).scoped(Database::for_request))
-    .on_stop(close_databases)
+    .on_stop(Databases::close)
 ```
 
 ## A `Database`
@@ -91,7 +86,12 @@ A statement is what a builder of `rattlevel_query` is, a `Raw`, or a `Statement`
 **What goes wrong** is a `DatabaseError`. `kind()` gives the `FailureKind` on which a program acts, such as
 `UniqueViolation`, `ForeignKeyViolation`, `Deadlock`, or `ConnectionLost`, and `constraint()` the name of what was
 violated, where the server tells it. By `?` in a handler it is a 500 whose text goes into the log and not to the client.
-The text shows the statement with its placeholders, and never a value.
+That text, `log_text()`, shows the statement with its placeholders, and never a value.
+
+- **The fault stays behind the `Error` that `?` makes**, out of a model and a transaction too.
+  `DatabaseError::of(&error)` gives it to a handler or a middleware that acts on its `kind()`.
+- **It goes into no `Box<dyn Error>`**, since it has no `Display`: with one, `?` would keep its text alone. Where a
+  `main` or a script gives a boxed error, take the text by `map_err(|error| error.log_text())?`.
 
 This package calls code of the application: the hook of `on_call`, the closures of `transaction` and
 `retry_transaction`, the work of `after_commit`, and what a type does as a `FromRow` or a `ToStatement`. A panic there
@@ -118,7 +118,11 @@ The pool is [`pool_async`][pool_async], one for each address, whose `Limits` and
   keeps for good reads from the writer for ever after its first write, so let such a service keep the `Databases` and
   ask it for a `database()` each time.
 - **Nothing is connected at the start**, so an application starts without its database, and each call says then what is
-  missing. `Databases::check()` as a hook of `on_start` asks each address, for one that is to fail instead.
+  missing. `Databases::check()` in a hook of `on_start` asks each address, for one that is to fail instead, and gives a
+  `ConnectionFault` for each that gives no connection.
+- **`Databases::close` is a hook of the stop as it is.** It lends no connection from then on, on no address, and waits
+  for each that is in use, as long as the stop has. The commands of a console run no hook of the stop, and their
+  connections end with the process.
 
 ## Transactions
 
@@ -837,6 +841,45 @@ async fn list_posts(Service(database): Service<Database>, list: ListRequest) -> 
 The key stands last in the order, since two posts can have one time. With `with` before it, each item of the page is a
 row beside what was loaded for it. All else is as "Lists of pages" says.
 
+### Users who sign in
+
+`users!` makes a model the users of [`rattlevel_auth`][rattlevel_auth]:
+
+```rust
+use rattlebell__rattlevel_database::{users, Model};
+
+#[derive(Clone, Model)]
+#[database(table = "members")]
+pub struct Member {
+    #[database(key)]
+    pub id: i64,
+    pub email: String,
+    pub password_hash: Option<String>,
+    pub stamp: String,
+}
+
+users! { pub struct Members of Member by email; }
+
+let services = services.value(databases).single(Members::open);
+```
+
+`Members` is then the service that `Guard<Members>` and `Auth<Members>` ask, and `SignedIn<Member>` gives the user.
+
+- **The struct needs a key and the fields `password_hash`, an `Option<String>`, and `stamp`, a `String`.** Where one is
+  missing the compiler names it at the `users!`. A `rename` gives the column another name.
+- **The column behind `by` holds the `sign_in_name` of the name**, that function of `rattlevel_auth`: small letters
+  without blanks around them. The name that somebody types is looked up so, whatever the case it came in. Store what the
+  function gives, or nobody finds the user, and give the column a unique index.
+- **The name is the same byte for byte**, also where the collation of the column takes two for one, as the default one
+  of MySQL and MariaDB does with and without an accent. Else each spelling of a name would have tries of its own.
+- **A change of the credentials is one `UPDATE`**, which writes nothing where another one came first.
+- **The kind of the users has the name of the table**, at most 32 small letters, digits, and underscores, or the
+  application does not start. It stands in each session, so another name of the table signs everybody out.
+- Every scope holds. So a user who is deleted softly is signed out, and does not sign in.
+- It asks the default connection, and there the writer alone: a copy that is a moment behind would sign out whoever has
+  just joined or has a new password. So each request of somebody who is signed in asks the writer once.
+- `users!` works in a program and not in a library.
+
 ## Rules for an input
 
 The module `rules` holds two rules for `input!` that ask the database, behind `then`:
@@ -878,23 +921,23 @@ input! {
 both hear that the value is free. So give the column a unique index, and answer the insert that lost as the rule does:
 
 ```rust
-match database.run(&table(Users).insert([row])).await {
-    Err(error) if error.constraint() == Some("users_email_unique") => {
-        Err(InputErrors::new(vec![InputFault::new(taken()).in_key("email")]).into_error())
-    }
-    other => Ok(other.map(|_| Status::CREATED)?),
-}
+let created = User::create(&database, new_user).await;
+let user = created.map_err(|error| refuse_taken(error, "users_email_unique", "email"))?;
 ```
 
-`rules::taken()` and `rules::unknown()` are the two faults, the second one for a foreign key whose row went away.
-`constraint()` is the name of the index where the server tells it.
+`rules::refuse_taken` turns the violation of that one unique constraint into the 422 of the field, and gives every other
+error back as it is. The name of the key stands without its table, on MySQL too. The error of a `Database` takes an
+`into()` before it: `refuse_taken(error.into(), ..)`.
+
+`rules::taken()` and `rules::unknown()` are the two faults, the second one for a foreign key whose row went away, which
+`DatabaseError::of(&error)` tells by its `kind()` and its `constraint()`.
 
 ## Migrations
 
 The module `migrations` changes the schema step by step, each step once on every database.
 
 ```rust
-use rattlebell__rattlevel_database::migrations::{Migration, MigrationCommand, Migrator, RollBack, Steps};
+use rattlebell__rattlevel_database::migrations::{self, Migration, Steps};
 use rattlebell__rattlevel_query::schema::{alter, create, drop, id, string, unique};
 
 fn create_users(steps: &mut Steps) {
@@ -910,13 +953,42 @@ fn add_slugs(steps: &mut Steps) {
     steps.work("give each post a slug", fill_slugs); // an async function of a `Database`
 }
 
-let migrator = Migrator::new(databases.database(), vec![
-    Migration::new("2026_12_24_create_users", create_users, drop_users),
-    Migration::one_way("2026_12_27_add_slugs", add_slugs),
-])?;
-for moved in migrator.run(MigrationCommand::Run).await? {
-    println!("{} in batch {}", moved, moved.batch());
+fn list_migrations() -> Vec<Migration> {
+    vec![
+        Migration::new("2026_12_24_create_users", create_users, drop_users),
+        Migration::one_way("2026_12_27_add_slugs", add_slugs),
+    ]
 }
+
+// In the start of the application, whose console has the commands then:
+application.commands(Commands::new().join(migrations::commands(list_migrations, list_seeders)))
+```
+
+`migrations::commands` takes the two lists as functions, that of the migrations and that of the [seeders](#seeders), and
+the service `Databases` of the application, on whose default connection its commands work:
+
+| Command of the console | Does |
+| --- | --- |
+| `migrate` | runs what did not run yet, and shows each migration with its batch and how long it took |
+| `migrate:status` | shows where each migration stands |
+| `migrate:rollback [--steps N]` | takes back the last batch, or the last `N` |
+| `migrate:fresh [--force]` | drops all that the database holds, and runs all |
+| `seed [NAME]` | runs the seeders, or the one of the name |
+
+- **`migrate:fresh` asks before it drops**, and drops nothing without a yes: it fails then, so that no script goes on as
+  if the database was empty. Where nobody can answer, it takes `--force`.
+- `migrate:rollback` and `seed` ask nothing. They say in a line what they are about to do, and do it.
+- A migration that fails ends the command with an error, behind the list of those that ran before it and stay.
+- With `--json` the tables of the migrations are JSON on the standard output, and the lines go to the standard error.
+- A seeder of the command gets a `Database` without events, so one that writes a model with events says by `with_events`
+  or `without_events` who hears of it.
+
+A `Migrator` does the same for a program, over any connection and with more commands. It gives values and prints
+nothing:
+
+```rust
+let migrator = Migrator::new(databases.database(), list_migrations())?;
+let moved = migrator.run(MigrationCommand::Run).await?;
 ```
 
 - **The list is the order.** Nothing finds a migration by itself, and a name that is empty, stands there twice, or has
@@ -924,9 +996,9 @@ for moved in migrator.run(MigrationCommand::Run).await? {
   name never changes once it ran anywhere.
 - `up` and `down` only write down what is to happen: `change` takes a change of the schema, `run` a statement, and
   `work` an async function that reads before it writes. So a preview calls them too. `one_way` has no `down`.
-- Each command gives values, the migrations it moved with their direction and batch, and prints nothing.
+- `Migrator::run` gives the migrations it moved, with their direction and batch.
 
-| Command | Does |
+| `MigrationCommand` | Does |
 | --- | --- |
 | `Run` | what did not run yet, as one batch |
 | `RunStepwise` | the same, each in a batch of its own |
@@ -974,7 +1046,12 @@ for moved in migrator.run(MigrationCommand::Run).await? {
 ## Seeders
 
 ```rust
-let seeders = Seeders::new(vec![Seeder::new("countries", seed_countries), Seeder::new("users", seed_users)])?;
+fn list_seeders() -> Vec<Seeder> {
+    vec![Seeder::new("countries", seed_countries), Seeder::new("users", seed_users)]
+}
+
+// What the command `seed` of `migrations::commands` does, for a program:
+let seeders = Seeders::new(list_seeders())?;
 seeders.run(&databases.database()).await?;
 seeders.run_one(&databases.database(), "users").await?;
 ```
@@ -985,7 +1062,7 @@ what is missing alone, by `or_ignore`, or empty its tables first.
 
 Each runs in a transaction, so one that fails leaves nothing, and those before it stay: `SeedError` names both. A seeder
 with a `truncate` takes `outside_transaction()` on MySQL and MariaDB, where that statement ends the transaction. Each
-call has the deadline of the `Database`, so give a long one `with_deadline(None)`.
+call has the deadline of the `Database`, so give a long one `with_deadline(None)`, as the command `seed` does.
 
 A `Database` in a transaction is refused by `DatabaseError::InTransaction`, since what is said to stay would go with
 that one. The one of `in_test_transaction` is taken, so a test can fill its database by them.
@@ -1369,7 +1446,8 @@ value of a statement or a row. `Migrator`, `Migration`, `Steps`, `Seeder`, and `
 so they are no values either, and neither is a `RowRule` of the module `rules`, which holds closures. The `Debug` of
 `ListRequest`, `Listing`, and `PageLink` shows no item and nothing that a client sent. `MigrationError`,
 `MigrationFault`, `StepFault`, and `SeedError` can hold an `Error` of `rattlevel_http`, which has no comparison, so they
-have none, and their `Debug` shows the text of their `Display`.
+have none, and their `Debug` shows the text of their `Display`. A `DatabaseError` is a value without a `Display`, for
+the reason that "What goes wrong" gives.
 
 Of the models, `Encrypted` has no comparison, since two texts of one value differ, and its `Debug` shows nothing of it.
 `Carried` holds values of any type, so it has neither a comparison nor a `Debug`. A `ModelQuery` is a statement under
@@ -1398,7 +1476,8 @@ leaves its text out, which came from a client.
 - No order by a number over a relationship, and no condition on one but `exists`.
 - No key of a model over several columns.
 - No engine of a search that is a service of its own, and no queue before an index.
-- No commands of a console: a migrator and the seeders give values that such a command prints.
+- No command for a preview of the migrations, and none for another connection than the default one: a `Migrator` does
+  both in a command of the application.
 - No HTML for the links of a list: `page_links` gives what a template shows.
 - No prepared statement that a program holds by hand: the driver keeps them.
 
@@ -1406,5 +1485,6 @@ leaves its text out, which came from a client.
 
 Apache License 2.0, see [LICENSE](LICENSE).
 
+[rattlevel_auth]: https://rattlebell.com/packages/rattlebell__rattlevel_auth
 [rattlevel_query]: https://rattlebell.com/packages/rattlebell__rattlevel_query
 [pool_async]: https://rattlebell.com/packages/rattlebell__pool_async

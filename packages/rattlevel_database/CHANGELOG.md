@@ -15,3 +15,5 @@ What changed for a user of `rattlebell__rattlevel_database` in each release, the
 - give the driver of a server its variables, the first word of a statement, and what follows a transaction (#66)
 - add the events of models, and factories that make rows of them (#71)
 - add the search of models by a text, over the database itself or over an index that it keeps in step (#75)
+- add the commands of the migrations and seeders, keep the fault behind an `Error`, and tell a value that is taken (#87)
+- make a model the users of a sign in by `users!` (#87)

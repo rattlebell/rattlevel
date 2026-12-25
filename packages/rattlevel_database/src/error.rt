@@ -1,11 +1,12 @@
 #![dialect(Rust)]
 
-//! Why a call on a `Database` gave no result.
+//! Why a call on a `Database` gave no result, and why an address gave no connection.
 
+use std::fmt;
 use std::lang::rust::native::{Eq, Hash, Ord, PartialEq, PartialOrd};
 
 use rattlebell__pool_async::TakeError;
-use rattlebell__rattlevel_http::impl_display;
+use rattlebell__rattlevel_http::{impl_fault, Error};
 use rattlebell__rattlevel_query::{BuildError, Dialect, PageError, RowError, Statement};
 
 use crate::driver::{DriverError, FailureKind};
@@ -13,8 +14,11 @@ use crate::event::{show_texts, texts_of};
 
 /// Why a call on a `Database` gave no result.
 ///
-/// Its text names statements with their placeholders, tables, and constraints, and never a value, so it may stand in a
-/// log. `?` turns it into a 500 of `rattlebell__rattlevel_http`, whose client sees nothing of it.
+/// `?` turns it into a 500 of `rattlebell__rattlevel_http`: its client sees nothing of it, the log gets `log_text`, and
+/// `DatabaseError::of` reads it behind that error.
+///
+/// It has no `Display`, since `?` would keep the text alone of an error with one. So it is no `std::error::Error`, and
+/// goes into no `Box<dyn Error>`: a `main` turns it into its text by `map_err(|error| error.log_text())`.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum DatabaseError {
     /// The statement cannot be built for the database.
@@ -29,12 +33,7 @@ pub enum DatabaseError {
     /// The query cannot be read in pages.
     Page(PageError),
     /// No connection was there to run it.
-    NoConnection {
-        /// The name of the connection in the settings.
-        connection: &'static str,
-        /// Why.
-        cause: TakeError<DriverError>,
-    },
+    NoConnection(ConnectionFault),
     /// The server did not run it, or nobody knows whether it did.
     Statement {
         /// The text of the statement with its placeholders. Several that ran in one go stand behind each other, and one
@@ -77,6 +76,16 @@ pub enum DatabaseError {
 }
 
 impl DatabaseError {
+    /// The fault of the database behind the error of a request, a job, or a hook. `None` where the error came from
+    /// elsewhere, or where somebody made a new one of its text.
+    ///
+    /// ```
+    /// if DatabaseError::of(&error).and_then(DatabaseError::kind) == Some(FailureKind::LockUnavailable) { … }
+    /// ```
+    pub fn of(error: &Error) -> Option<&DatabaseError> {
+        error.extensions().get::<DatabaseError>()
+    }
+
     /// That of statements which were run in one go.
     pub(crate) fn of_statements(statements: &[Statement], error: DriverError) -> DatabaseError {
         DatabaseError::Statement { text: show_texts(&texts_of(statements)), error }
@@ -92,38 +101,94 @@ impl DatabaseError {
         self.driver_error().and_then(|error| error.constraint())
     }
 
+    /// What went wrong, for a log and for a person who runs a command. It names statements with their placeholders,
+    /// tables, and constraints, and never a value.
+    pub fn log_text(&self) -> String {
+        match self {
+            DatabaseError::Build(error) => format!("the statement cannot be built: {}", error),
+            DatabaseError::OtherDialect { built_for, dialect } => {
+                format!("a statement for {} cannot run on {}", built_for, dialect)
+            }
+            DatabaseError::Page(error) => format!("the query cannot be read in pages: {}", error),
+            DatabaseError::NoConnection(fault) => fault.to_string(),
+            DatabaseError::Statement { text, error } => format!("{}, in the statement {:?}", error, text),
+            DatabaseError::TransactionUnclear(error) => {
+                format!("nobody knows whether the transaction still stands: {}", error)
+            }
+            DatabaseError::Row(error) => format!("a row cannot be read: {}", error),
+            DatabaseError::UnknownConnection(name) => format!("no database is named {:?}", name),
+            DatabaseError::Ended => "the transaction or the held connection has ended".to_string(),
+            DatabaseError::ConnectionBusy => {
+                "a stream of rows or a raw connection still has the connection for itself".to_string()
+            }
+            DatabaseError::InnerTransactionOpen => "a transaction within this one is still open".to_string(),
+            DatabaseError::NestedOptions => "a transaction within another one can have no options".to_string(),
+            DatabaseError::InTransaction => {
+                "it has transactions of its own, and cannot run on a database that is in one".to_string()
+            }
+            DatabaseError::NotCarried(name) => {
+                format!("the database carries no value of the type {}, which a scope asks for", name)
+            }
+            DatabaseError::NoKey(name) => format!("a row of {} has no key, which the caller has to name", name),
+            DatabaseError::UnknownKey(name) => {
+                format!("a row of {} cannot be read again: its key is no value, and the server tells none", name)
+            }
+            DatabaseError::NoRow(name) => format!("the server gave no row of {} back for its insert", name),
+            DatabaseError::NoListeners(name) => {
+                format!("a write of {} has no listeners: the database got neither events nor their silence", name)
+            }
+        }
+    }
+
     fn driver_error(&self) -> Option<&DriverError> {
         match self {
-            DatabaseError::Statement { error, .. }
-            | DatabaseError::TransactionUnclear(error)
-            | DatabaseError::NoConnection { cause: TakeError::Open(error), .. } => Some(error),
+            DatabaseError::Statement { error, .. } | DatabaseError::TransactionUnclear(error) => Some(error),
+            DatabaseError::NoConnection(fault) => match fault.cause() {
+                TakeError::Open(error) => Some(error),
+                _ => None,
+            },
             _ => None,
         }
     }
 }
 
-impl_display!(DatabaseError {
-    Build(error) => "the statement cannot be built: {}", error;
-    OtherDialect { built_for, dialect } => "a statement for {} cannot run on {}", built_for, dialect;
-    Page(error) => "the query cannot be read in pages: {}", error;
-    NoConnection { connection, cause } => "the database {:?} gave no connection: {}", connection, cause;
-    Statement { text, error } => "{}, in the statement {:?}", error, text;
-    TransactionUnclear(error) => "nobody knows whether the transaction still stands: {}", error;
-    Row(error) => "a row cannot be read: {}", error;
-    UnknownConnection(name) => "no database is named {:?}", name;
-    Ended => "the transaction or the held connection has ended";
-    ConnectionBusy => "a stream of rows or a raw connection still has the connection for itself";
-    InnerTransactionOpen => "a transaction within this one is still open";
-    NestedOptions => "a transaction within another one can have no options";
-    InTransaction => "it has transactions of its own, and cannot run on a database that is in one";
-    NotCarried(name) => "the database carries no value of the type {}, which a scope asks for", name;
-    NoKey(name) => "a row of {} has no key, which the caller has to name", name;
-    UnknownKey(name) => "a row of {} cannot be read again: its key is no value, and the server tells none", name;
-    NoRow(name) => "the server gave no row of {} back for its insert", name;
-    NoListeners(name) => "a write of {} has no listeners: the database got neither events nor their silence", name;
-});
+/// The 500 of a request, with `log_text` as its detail. The fault stays with it, where `DatabaseError::of` finds it.
+impl From<DatabaseError> for Error {
+    fn from(error: DatabaseError) -> Error {
+        Error::internal(&error.log_text()).with_extension(error)
+    }
+}
 
-impl std::error::Error for DatabaseError {}
+/// Why an address of the settings gave no connection, as `Databases::check` and `DatabaseError::NoConnection` tell it.
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct ConnectionFault {
+    connection: &'static str,
+    cause: TakeError<DriverError>,
+}
+
+impl ConnectionFault {
+    pub(crate) fn new(connection: &'static str, cause: TakeError<DriverError>) -> ConnectionFault {
+        ConnectionFault { connection, cause }
+    }
+
+    /// The name of the connection in the settings.
+    pub fn connection(&self) -> &'static str {
+        self.connection
+    }
+
+    /// Why.
+    pub fn cause(&self) -> &TakeError<DriverError> {
+        &self.cause
+    }
+}
+
+impl fmt::Display for ConnectionFault {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "the database {:?} gave no connection: {}", self.connection, self.cause)
+    }
+}
+
+impl_fault!(ConnectionFault);
 
 impl From<BuildError> for DatabaseError {
     fn from(error: BuildError) -> DatabaseError {

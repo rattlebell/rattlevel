@@ -3,7 +3,8 @@
 //! The part of the protocol of Inertia that is the same for every route.
 
 use rattlebell__rattlevel_http::{
-    Body, Error, IntoResponse, Method, Middleware, Next, Redirect, Request, Response, Result, RouteFacts, Status,
+    name_media_type, Body, Error, IntoResponse, Method, Middleware, Next, Redirect, ReloadRule, Request, Response,
+    Result, RouteFacts, Status,
 };
 
 use crate::inertia::app::InertiaApp;
@@ -20,7 +21,11 @@ use crate::inertia::visit::{own_address, ReadVisit, Visit};
 /// - turns a redirect to another site into a 409, on which the client leaves for it, since its request could not follow
 ///   there. A handler gives `Redirect::away` as for any other request;
 /// - turns a redirect with a fragment into a 409, on which the client makes the visit to it, since a browser that
-///   follows a redirect does not tell the client of the fragment.
+///   follows a redirect does not tell the client of the fragment;
+/// - turns a page of HTML that is none of Inertia, such as a `View`, into a 409 where a `GET` got it, on which the
+///   browser loads that page itself. So a link of the client, or a redirect after a form, can lead to one, and so can a
+///   prefetch or a partial reload, such as one whose session is over and which ends at a login. The handler runs once
+///   more for the browser. An error keeps the answer, so that its status and its text for the log stay with it.
 ///
 /// Every response says `vary: x-inertia`, since the client gets JSON where a browser gets HTML.
 #[derive(Clone)]
@@ -48,11 +53,18 @@ impl HandleInertia {
         }
         request.extensions_mut().insert(ReadVisit { visit: visit.clone() });
         let method = request.method().clone();
-        let response = next.run(request).await;
-        match visit {
-            Some(visit) => turn_redirect(response, &page, &method, visit.is_prefetch),
-            None => Ok(response),
+        let Some(visit) = visit else {
+            return Ok(next.run(request).await);
+        };
+        let reload = if method == Method::Get { Some(ReloadRule::new(is_plain_page)) } else { None };
+        if let Some(rule) = reload {
+            request.extensions_mut().insert(rule);
         }
+        let response = next.run(request).await;
+        if reload.is_some_and(|rule| rule.holds_for(&response)) {
+            return hand_to_client(response, "x-inertia-location", &page);
+        }
+        turn_redirect(response, &page, &method, visit.is_prefetch)
     }
 }
 
@@ -72,12 +84,19 @@ impl Middleware for HandleInertia {
     }
 }
 
+/// Whether the response is a page of HTML that the client of Inertia cannot show: no page of Inertia, no redirect,
+/// whose body nobody reads, and no error.
+fn is_plain_page(response: &Response) -> bool {
+    let headers = response.headers();
+    let is_html = name_media_type(headers.text("content-type").unwrap_or_default()) == "text/html";
+    let is_of_inertia = headers.get("x-inertia").is_some();
+    is_html && !is_of_inertia && response.redirect_location().is_none() && response.error().is_none()
+}
+
 /// The redirect of the page as the client of Inertia can follow it. Its other headers stay, such as the cookie of a
 /// session.
 fn turn_redirect(response: Response, page: &str, method: &Method, is_prefetch: bool) -> Result<Response> {
-    let is_redirect = matches!(response.status().code(), 301 | 302 | 303 | 307 | 308);
-    let location = response.headers().text("location").filter(|_| is_redirect);
-    let Some(target) = location.map(|location| read_target(page, location)) else {
+    let Some(target) = response.redirect_location().map(|location| read_target(page, location)) else {
         return Ok(response);
     };
     if Redirect::to(&target).is_err() {

@@ -346,6 +346,13 @@ const buildCases = (hello, tests) => [
     judge: endByItself(0, /^a*\n\S+ INFO {2}app: behind it\n$/u),
   },
   {
+    // One migration ran before, whose row cannot be told, and the fault of the output does not hide the other one.
+    name: 'a migration that fails while the output is full',
+    path: '/bin/sh',
+    programArguments: ['-c', '"$0" migrate >/dev/full', tests],
+    judge: endByItself(1, /^error: the migration "teams" failed: the server refused it, /u),
+  },
+  {
     name: 'a command at a signal',
     path: tests,
     programArguments: ['wait'],

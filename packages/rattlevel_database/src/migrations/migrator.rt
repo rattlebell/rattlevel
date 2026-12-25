@@ -50,6 +50,12 @@ pub struct Migrator {
     lock_wait: Duration,
 }
 
+/// A migration that ran or was taken back, and how long that took.
+pub(crate) struct TimedMove {
+    pub(crate) moved: MigrationMove,
+    pub(crate) took: Duration,
+}
+
 impl Migrator {
     /// A migrator over the list, or every name of it that is empty, stands there twice, or has more than the 255
     /// characters that the record keeps. It asks the database nothing yet.
@@ -90,19 +96,32 @@ impl Migrator {
     /// `Database` of `hold` too, whose each later call is `DatabaseError::Ended` then.
     #[unconfined]
     pub async fn run(&self, command: MigrationCommand) -> Result<Vec<MigrationMove>, MigrationError> {
+        let mut timed = Vec::new();
+        let outcome = self.run_into(command, &mut timed).await;
+        let moved = timed.into_iter().map(|timed| timed.moved).collect();
+        match outcome {
+            Ok(()) => Ok(moved),
+            Err(fault) => Err(MigrationError::new(moved, fault)),
+        }
+    }
+
+    /// Does what the command says as `run` does, and leaves in `moved` each migration it ran or took back, those before
+    /// a failure too.
+    #[unconfined]
+    pub(crate) async fn run_into(
+        &self,
+        command: MigrationCommand,
+        moved: &mut Vec<TimedMove>,
+    ) -> Result<(), MigrationFault> {
         self.database.check_outside_transaction()?;
         if self.database.is_on_test_ground() {
             return Err(DatabaseError::InTransaction.into());
         }
         let held = self.hold().await?;
         let lock = self.take_lock(&held).await?;
-        let mut moved = Vec::new();
-        let outcome = self.run_locked(&held, command, &mut moved).await;
+        let outcome = self.run_locked(&held, command, moved).await;
         lock.leave().await;
-        match outcome {
-            Ok(()) => Ok(moved),
-            Err(fault) => Err(MigrationError::new(moved, fault)),
-        }
+        outcome
     }
 
     /// What the command would run on the database as it is now. It takes no lock and only reads.
@@ -186,7 +205,7 @@ impl Migrator {
         &self,
         held: &Database,
         command: MigrationCommand,
-        moved: &mut Vec<MigrationMove>,
+        moved: &mut Vec<TimedMove>,
     ) -> Result<(), MigrationFault> {
         let is_fresh = command == MigrationCommand::Fresh;
         let ran = if is_fresh { None } else { self.read_ran(held).await? };
@@ -206,9 +225,11 @@ impl Migrator {
                 }
                 Direction::Down => remove_from_record(&self.record, migration.name()).build(held.dialect()),
             };
-            let outcome = make_move(held, planned, &row?).await;
+            let row = row?;
+            let stopwatch = Stopwatch::start();
+            let outcome = make_move(held, planned, &row).await;
             if matches!(&outcome, Ok(()) | Err(Stopped { is_moved: true, .. })) {
-                moved.push(migration.clone());
+                moved.push(TimedMove { moved: migration.clone(), took: stopwatch.elapsed() });
             }
             outcome.map_err(|stopped| {
                 MigrationFault::Failed { name: migration.name().to_string(), fault: stopped.fault }

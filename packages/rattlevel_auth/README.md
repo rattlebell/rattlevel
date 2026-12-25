@@ -75,13 +75,26 @@ config! {
 let services = Services::new().value(config.keys.clone());
 ```
 
-A key is 32 random bytes as 43 characters. Give the application a command that makes one:
+A key is 32 random bytes as 43 characters. The command `make-key` makes one. The configuration cannot be read without a
+key, so `run_alone` of `rattlevel_app` runs the command before that:
 
 ```rust
-if std::env::args().nth(1).as_deref() == Some("make-key") {
-    println!("APP_KEY={}", AppKey::generate()?.to_text());
+fn build_application(config: &AppConfig) -> Application {
+    Application::new(router).services(services).commands(rattlevel_auth::commands())
+}
+
+fn main() -> Result<ExitCode, Box<dyn Error>> {
+    if let Some(code) = rattlevel_auth::commands().run_alone() {
+        return Ok(code);
+    }
+    let config = AppConfig::from_env(&Env::load()?)?;
+    Ok(build_application(&config).main::<Listening>(config.address.socket()))
 }
 ```
+
+It writes the line `APP_KEY=…` to the standard output and nothing else. Put it into the `.env` as a line of its own:
+`make-key >> .env` does so where the file ends with a line break, and else joins the key to its last line. A program
+that makes a key itself calls `AppKey::generate`, whose `KeyDrawFault` goes up by `?`.
 
 To change it, put the new one into `APP_KEY` and the old one into `APP_PREVIOUS_KEYS`, a list with commas. What the old
 one wrote is still read, and nobody is signed out. `Decrypted::is_by_current_key` says which stored texts to encrypt
@@ -197,7 +210,8 @@ async fn show_form(errors: FieldErrors, flash: Flash) -> Result<Html<String>> {
 `Sessions` can stand around a middleware that makes another answer of a redirect, such as `HandleInertia` of
 `rattlevel_view`, or behind it. Where it stands around one, it learns the target from the `Redirect` in the extensions
 of the response. A middleware that lets the browser load a page anew by an answer of its own puts a `Redirect` to that
-page there, or what waited for the page is gone.
+page there, or what waited for the page is gone. Behind `HandleInertia` what waited for a page of HTML that the client
+of Inertia cannot show is kept for the browser, which loads that page itself.
 
 The old input stands in the session for so long, so wrap a field that nobody may read there in `Secret`, as
 `rattlevel_http` says.
@@ -209,7 +223,27 @@ Customers and staff take one `Sessions` each, on a group of routes of their own 
 
 ## Users
 
-The package knows no table. An application says who its users are and where they stand, by two traits:
+An application says who its users are and where they stand. For users in a table the macro `users!` of
+[`rattlevel_database`][rattlevel_database] does, over a model:
+
+```rust
+#[derive(Clone, Model)]
+#[database(table = "customers")]
+pub struct Customer {
+    #[database(key)]
+    pub id: i64,
+    pub mail: String,
+    pub password_hash: Option<String>,
+    pub stamp: String,
+}
+
+users! { pub struct Customers of Customer by mail; }
+
+let services = services.value(databases).single(Customers::open);
+```
+
+This package itself knows no table. For users who stand anywhere else an application writes the two traits by hand,
+which `users!` writes there:
 
 ```rust
 #[derive(Clone)]
@@ -231,7 +265,7 @@ impl Account for Customer {
     }
 }
 
-/// The service that finds them, such as a struct with the pool of a database.
+/// The service that finds them, such as a struct with the client of another server.
 impl Users for Customers {
     type User = Customer;
 
@@ -243,14 +277,27 @@ impl Users for Customers {
 }
 ```
 
+`replace_credentials` writes in one step of the store, and only where the old ones still stand.
+
 What finds or changes users names the service, such as `Guard<Customers>` and `Auth<Customers>`, and what is about one
 of them names its type, such as `SignedIn<Customer>` and `ApiTokens<Customer>`.
 
 `Credentials` are two columns of text beside a user: the `PasswordHash`, where there is one, and the **stamp**, a
-random text that `Credentials::begin` draws. `Passwords::hash` makes the hash, and `PasswordHash::from_stored` reads
-that of the column. Everything that rests on a user holds the stamp of the moment it was made in, and is worth nothing
-once the user has another one. So one write ends all of it at once, in every process and in a session that no store
-holds:
+random text that `Credentials::begin` draws for a new user. `Passwords::hash` makes the hash,
+`Credentials::stored_hash` gives it as the text of its column, and `PasswordHash::from_stored` reads that back:
+
+```rust
+let credentials = Credentials::begin(Some(passwords.hash(&form.password).await?))?;
+let row = [
+    Customer::mail().set(sign_in_name(&form.mail)),
+    Customer::password_hash().set(credentials.stored_hash()),
+    Customer::stamp().set(credentials.stamp().as_str()),
+];
+let customer = Customer::create(&database, row).await?;
+```
+
+Everything that rests on a user holds the stamp of the moment it was made in, and is worth nothing once the user has
+another one. So one write ends all of it at once, in every process and in a session that no store holds:
 
 - `Auth::change_password`, `Auth::sign_out_others`, `PasswordResets::reset`, and the theft of a cookie that `remember`
   set give a new stamp. That ends every other session, every remembered browser, and every token for a new password.
@@ -265,23 +312,23 @@ A request whose session rests on another stamp goes on as that of a guest, with 
 of the session and the cookie of the browser as they are, since another request of the same browser may be the one that
 changes the password, and is about to write both.
 
-`Auth::attempt` hands `find_by_name` the name as the client sent it, and counts the tries for a name without the case of
-its letters and the blanks around it. Where a lookup finds one user by names that differ in more than that, such as with
-and without the dots of a mail address, hand `attempt` the one form of them, or each spelling has tries of its own.
+**A name has one form, which `sign_in_name` gives**: in small letters, and without the blanks around it. The store holds
+that form, so whoever writes a name writes it by this function, as above, or nobody finds that user again.
+`Auth::attempt` counts the tries for a name by it, and hands `find_by_name` the name as the client sent it, which looks
+it up by the same form, as `users!` does. Where a lookup by hand finds one user by names that differ in more than that,
+such as with and without the dots of a mail address or an accent, hand `attempt` the one form of them, or each spelling
+has tries of its own.
 
 ## The sign in
 
 ```rust
-async fn open_limiter(background: Background) -> Result<RateLimiter> {
-    Ok(RateLimiter::new(Cache::new(MemoryStore::new(), background)))
-}
-
 let services = Services::new()
     .value(Records::in_memory())
     .value(config.keys.clone())
-    .value(customers)
+    .value(databases)
+    .single(Customers::open)
     .single(Passwords::start)
-    .single(open_limiter);
+    .single(RateLimiter::in_memory);
 
 routes.middleware(Sessions::in_records()).middleware(Csrf::new()).middleware(<Guard<Customers>>::by_session());
 
@@ -312,8 +359,8 @@ form comes from.
 
 - **`attempt` tells nobody who has an account.** A name that nobody has takes the time of a wrong password and fails
   alike. `?` makes the failure a 422 or a 429, and leads a browser back to the form, whose `FieldErrors` have the text
-  under an empty path. A handler that puts it beside a field or keeps the name in the form matches on `SignInFailure`,
-  as below.
+  under an empty path. `beside` puts it beside a field, and a handler that keeps the name in the form matches on
+  `SignInFailure`, both as below.
 - **Tries are bounded** by the `RateLimiter` of `rattlevel_app`: 5 a minute for a name from one address, 60 a minute
   from an address, and 100 an hour for a name from everywhere. Every try counts, a right one and one that the server
   fails to judge among them, and the right password ends the first of the three alone. Whoever spends the 100 of
@@ -331,16 +378,23 @@ form comes from.
   the token only where the answer is no 101.
 - What an action does shows in `SignedIn` and `Identity` from the next request on.
 
-The form of a sign in that says what was wrong beside the field of the name, and still has the name:
+`beside` puts the text of the failure beside a field of the form, in the `FieldErrors` of the page and in the JSON of
+any other client. The status stays, and so does `retry-after`:
+
+```rust
+auth.attempt(&form.mail, &form.password).await.map_err(|failure| failure.beside("mail"))?;
+```
+
+A form that has a text of its own there, and still has the name:
 
 ```rust
 let tried = auth.attempt(&form.mail, &form.password).await;
 if let Err(SignInFailure::Refused) = &tried {
     let kind = FaultKind::new("sign_in", "The mail or the password is wrong.");
-    let errors = InputErrors::new(vec![InputFault::new(kind).in_key("mail")]);
+    let errors = InputErrors::of_field("mail", kind);
     return Err(errors.with_old_input(vec![("mail".to_string(), form.mail)]).into_error());
 }
-tried?;
+tried.map_err(|failure| failure.beside("mail"))?;
 ```
 
 Two kinds of users, such as customers and staff, are two types with `Account`, each with its `Users`, a `Guard`, and
@@ -389,6 +443,38 @@ a token carries stands in the store as it is, and of the state a hash alone.
 
 The mail itself is the part of the application. Answer a request for a new password alike whether somebody has the
 address or not, and bound how often it is asked.
+
+A job has no request to take the two out of, so it makes them by `new` from the services. What it issues, a handler
+takes:
+
+```rust
+async fn ask_reset(Service(queue): Service<Queue>, Form(form): Form<AskReset>) -> Result<Redirect> {
+    queue.dispatch(SendReset { mail: form.mail }).await?;
+    Ok(Redirect::to("/reset/sent")?)
+}
+
+async fn send_reset(
+    job: SendReset,
+    customers: Customers,
+    records: Records,
+    passwords: Passwords,
+    mailer: Mailer,
+) -> Result<()> {
+    let Some(customer) = customers.find_by_name(&job.mail).await? else {
+        return Ok(());
+    };
+    let token = PasswordResets::new(customers, records, passwords)?.issue(&customer).await?;
+    mailer.send(&ResetMail { customer, token }).await?;
+    Ok(())
+}
+```
+
+- **The token stands in no queue**, since the job draws it when it runs. The answer comes before anybody looks for the
+  address, so its time does not say either who has an account.
+- Another attempt at the job draws another token, and the one before stays good until the first of them is used.
+- `new` holds the names of a purpose and of its users to what the start asks of a route, and gives an `Err` for one that
+  is malformed or that of the resets. No start sees a purpose that a job alone uses, so let a test make its tokens.
+- A worker in a process of its own needs `Records` in a store that both processes share.
 
 ## Rights
 
@@ -523,10 +609,12 @@ match passwords.verify(&password, &hash).await? {
 - No check of a hash of bcrypt, since no published package has it: such a text is a wrong password. `PasswordResets` is
   the way out for the users of an older application.
 - No mail: the application sends the link with the token.
-- No store over a database or Redis: they come with the packages that hold the connection.
+- No store over a database or Redis, neither of the users nor of the records: they come with the packages that hold the
+  connection.
 
 ## License
 
 Apache License 2.0, see [LICENSE](LICENSE).
 
 [rattlevel_app]: https://rattlebell.com/packages/rattlebell__rattlevel_app
+[rattlevel_database]: https://rattlebell.com/packages/rattlebell__rattlevel_database

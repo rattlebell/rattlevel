@@ -414,28 +414,15 @@ connector!(Connecting, Stream);
 pub database: PostgresConfig,
 ```
 
-Then come the functions that open and close the connections, and a command for the migrations:
+Then come the function that opens the connections, and the list of the migrations:
 
 ```rust
 async fn open_databases(config: PostgresConfig, handle: Handle, log: Log) -> Result<Databases> {
     Ok(Databases::open(&handle, &log, DatabaseSettings::new(config.connection(&handle, Connecting)))?)
 }
 
-async fn close_databases(databases: Databases) -> Result<()> {
-    databases.close().await;
-    Ok(())
-}
-
 fn migrations() -> Vec<Migration> {
     walks::migrations()
-}
-
-async fn migrate(databases: Databases, console: Console) -> Result<()> {
-    let migrator = Migrator::new(databases.database(), migrations())?;
-    for moved in migrator.run(MigrationCommand::Run).await? {
-        console.line(&moved.to_string())?;
-    }
-    Ok(())
 }
 ```
 
@@ -443,11 +430,16 @@ async fn migrate(databases: Databases, console: Console) -> Result<()> {
 
 ```rust
 .services(Services::new().value(config.database.clone()).single(open_databases).scoped(Database::for_request))
-.commands(Commands::new().add("migrate", "Brings the tables up to date.", migrate))
-.on_stop(close_databases)
+.commands(migrations::commands(migrations, Vec::new))
+.on_stop(Databases::close)
 ```
 
-`value` hands over what is there already, `single` makes a service once, and `scoped` makes one for each request.
+- `value` hands over what is there already, `single` makes a service once, and `scoped` makes one for each request.
+- `migrations::commands` of the framework gives the program the command `migrate` and those beside it. It takes your
+  function `migrations`, and a second one that lists the **seeders**, which fill tables with rows to begin with. The
+  club has none, and `Vec::new` gives the empty list.
+- `on_stop` names what runs when the program stops. `Databases::close` waits for what still runs, and closes the
+  connections.
 
 The program has two things to do now, serve and migrate, so `main` calls `main` of the application in the place of
 `run`. It looks at the first word after the name of the program:
@@ -470,8 +462,7 @@ use rattlebell__rattlevel::app::{
 ```
 
 ```rust
-use rattlebell__rattlevel::console::{Commands, Console};
-use rattlebell__rattlevel::database::migrations::{Migration, MigrationCommand, Migrator};
+use rattlebell__rattlevel::database::migrations::{self, Migration};
 use rattlebell__rattlevel::database::{DatabaseSettings, Databases};
 ```
 
@@ -491,14 +482,17 @@ DATABASE_URL=postgresql://club:…@localhost/club
 .rattlebell/build/club
 ```
 
+`migrate` shows each migration that ran. `migrate:status` shows where each one stands, and `migrate:rollback` takes back
+the last ones.
+
 What goes wrong the first time:
 
-| You see                                                                                  | Because                                                       |
-| ---------------------------------------------------------------------------------------- | ------------------------------------------------------------- |
-| `DATABASE_URL: not set`                                                                  | the program runs in another folder than that of `.env`        |
-| `the application has faults: … needs the service …, which nobody registered`             | a service is asked for, and no line of `.services` makes it   |
-| the server starts, and `/walks` is a 500 whose line in the log says `gave no connection` | the database is down: the first query connects, not the start |
-| a 500 whose line in the log says that a relation does not exist                          | `migrate` did not run on this database                        |
+| You see                                                                                  | Because                                                                              |
+| ---------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------ |
+| `DATABASE_URL: not set`                                                                  | the program runs in another folder than that of `.env`                               |
+| `the application has faults: … needs the service …, which nobody registered`             | a service is asked for, and no line of `.services` makes it                          |
+| the server starts, and `/walks` is a 500 whose line in the log says `gave no connection` | the database is down: the first query connects, not the start                        |
+| a 500 whose line in the log says that a relation does not exist                          | `migrate` did not run on this database: `migrate:status` shows what is still pending |
 
 The visitor of a 500 sees `Internal Server Error` alone. The cause stands in the log.
 
@@ -511,18 +505,15 @@ and the server knows whose it is. Here everybody sees the walks, and members alo
 
 ### The members
 
-The framework knows no table of users, so you say what a member is and how to find one. This begins `src/members.rt`:
+The framework brings no table of users, so you write one, and say by which column somebody signs in. This begins
+`src/members.rt`:
 
 ```rust
-use rattlebell__rattlevel::app::{Background, Secret, Services};
-use rattlebell__rattlevel::auth::{
-    Account, AppKey, AppKeys, Auth, Credentials, PasswordHash, Passwords, Records, SignedIn, Stamp, Users,
-};
-use rattlebell__rattlevel::cache::{Cache, MemoryStore, RateLimiter};
-use rattlebell__rattlevel::console::Console;
+use rattlebell__rattlevel::app::{Secret, Services};
+use rattlebell__rattlevel::auth::{sign_in_name, users, AppKeys, Auth, Credentials, Passwords, Records, SignedIn};
+use rattlebell__rattlevel::cache::RateLimiter;
 use rattlebell__rattlevel::database::migrations::{Migration, Steps};
-use rattlebell__rattlevel::database::rules::unique;
-use rattlebell__rattlevel::database::Databases;
+use rattlebell__rattlevel::database::rules::{refuse_taken, unique};
 use rattlebell__rattlevel::http::Html;
 use rattlebell__rattlevel::prelude::*;
 use rattlebell__rattlevel::query::schema::{create, drop, id, string, text, unique as unique_index};
@@ -560,84 +551,36 @@ pub struct Member {
     pub stamp: String,
 }
 
-impl Account for Member {
-    const NAME: &'static str = "members";
-
-    fn id(&self) -> String {
-        self.id.to_string()
-    }
-
-    fn credentials(&self) -> Credentials {
-        Credentials::new(self.password_hash.as_deref().map(PasswordHash::from_stored), Stamp::new(&self.stamp))
-    }
-}
-
-/// The text of the hash, as its column holds it.
-fn hash_of(credentials: &Credentials) -> Option<String> {
-    credentials.password_hash().map(|hash| hash.as_str().to_string())
-}
-
-/// The service that finds the members.
-#[derive(Clone)]
-pub struct Members(Databases);
-
-impl Users for Members {
-    type User = Member;
-
-    async fn find(&self, id: &str) -> Result<Option<Member>> {
-        let Ok(id) = id.parse::<i64>() else { return Ok(None) };
-        Member::find(&self.0.database(), id).await
-    }
-
-    async fn find_by_name(&self, name: &str) -> Result<Option<Member>> {
-        Member::query().filter(Member::email().eq(name.trim().to_lowercase())).first(&self.0.database()).await
-    }
-
-    async fn replace_credentials(&self, id: &str, old: &Credentials, new: &Credentials) -> Result<bool> {
-        let Ok(id) = id.parse::<i64>() else { return Ok(false) };
-        let is_unchanged = Member::id().eq(id)
-            & Member::stamp().eq(old.stamp().as_str())
-            & !Member::password_hash().is_distinct_from(hash_of(old));
-        let row = [Member::password_hash().set(hash_of(new)), Member::stamp().set(new.stamp().as_str())];
-        Ok(Member::query().filter(is_unchanged).update(&self.0.database(), row).await? == 1)
-    }
-}
+users! { pub struct Members of Member by email; }
 ```
 
+- **`users!`** writes the service `Members`, which finds a member by the key or, for the sign in, by the `email`. The
+  struct needs the fields `password_hash` and `stamp` under these names, or the program does not compile.
+- The name that somebody types at the sign in is looked up by its `sign_in_name`: in small letters, and without the
+  blanks around it. So the column behind `by` holds that form too, which `join_club` below writes. A name that is
+  stored as it was typed may never be found again.
 - The table holds a **hash** of the password, from which nobody gets the password back.
 - The **stamp** is a random text beside it. Each session remembers the stamp it began with, so a new one signs the
   member out everywhere. A new password brings a new stamp.
-- `replace_credentials` writes only where the old values still stand, so two changes at once do not undo each other.
+- Of two changes of a password at once, one is written and the other is not, so neither undoes half of the other.
+- A member whose row is gone is signed out with the next request.
 
 ### The services and the key
 
 ```rust
-async fn open_members(databases: Databases) -> Result<Members> {
-    Ok(Members(databases))
-}
-
-async fn open_limiter(background: Background) -> Result<RateLimiter> {
-    Ok(RateLimiter::new(Cache::new(MemoryStore::new(), background)))
-}
-
 pub fn services(keys: &AppKeys) -> Services {
     Services::new()
         .value(keys.clone())
         .value(Records::in_memory())
         .single(Passwords::start)
-        .single(open_limiter)
-        .single(open_members)
-}
-
-pub async fn make_key(console: Console) -> Result<()> {
-    let key = AppKey::generate().map_err(|error| Error::internal(&error.to_string()))?;
-    console.line(&format!("APP_KEY={}", key.to_text()))
+        .single(RateLimiter::in_memory)
+        .single(Members::open)
 }
 ```
 
 - `Records::in_memory()` keeps the sessions in the program, so a restart signs everybody out. Several programs side by
   side need one place for them: [`rattlevel_redis`][rattlevel_redis] has it.
-- The `RateLimiter` slows down whoever tries passwords.
+- The `RateLimiter` slows down whoever tries passwords. This one counts in the program too.
 - The **key of the application** protects what the application hands to a browser. Whoever has it can forge that, so it
   stands in `.env` and never in git.
 
@@ -647,13 +590,12 @@ pub async fn make_key(console: Console) -> Result<()> {
 pub keys: AppKeys,
 ```
 
-The command that makes the key cannot need the key, so `main` asks for it before it reads the settings:
+`auth::commands` gives the command `make-key`, which makes the key. It cannot need the key, so `main` asks for it before
+it reads the settings:
 
 ```rust
 fn lone_commands() -> Commands {
-    Commands::new()
-        .add("make-key", "Makes a key for APP_KEY.", members::make_key)
-        .add("test", "Checks the application.", checks::check)
+    auth::commands().add("test", "Checks the application.", checks::check)
 }
 
 fn main() -> Result<ExitCode, Box<dyn Error>> {
@@ -665,8 +607,9 @@ fn main() -> Result<ExitCode, Box<dyn Error>> {
 }
 ```
 
-Leave the line of `test` out until [A test](#a-test). `Error` is `std::error::Error` here, in the place of the one of
-the prelude, by the line `use std::error::Error;`. Once the routes below stand too, build the program and make the key:
+Leave the `.add(…)` of `test` out until [A test](#a-test). `Error` is `std::error::Error` here, in the place of the one
+of the prelude, by the line `use std::error::Error;`, and `Commands` comes from `rattlebell__rattlevel::console`. Once
+the routes below stand too, build the program and make the key:
 
 ```sh
 .rattlebell/build/club make-key
@@ -680,7 +623,7 @@ Make it once: another key signs everybody out, unless the old one goes into `APP
 ```rust
 input! {
     struct Joining by Anyone {
-        email: String = [required, email, lowercase, max_length(254)] then [unique(Member::email())],
+        email: String = [required, email, max_length(254)] then [unique(Member::email())],
         password: Secret<String> = [required, min_length(12)],
     }
 }
@@ -715,11 +658,12 @@ async fn join_club(
 ) -> Result<Redirect> {
     let credentials = Credentials::begin(Some(passwords.hash(form.password.expose()).await?))?;
     let row = [
-        Member::email().set(form.email),
-        Member::password_hash().set(hash_of(&credentials)),
+        Member::email().set(sign_in_name(&form.email)),
+        Member::password_hash().set(credentials.stored_hash()),
         Member::stamp().set(credentials.stamp().as_str()),
     ];
-    let member = Member::create(&database, row).await?;
+    let created = Member::create(&database, row).await;
+    let member = created.map_err(|error| refuse_taken(error, "members_email_unique", "email"))?;
     auth.sign_in(&member).await?;
     auth.intended_or("/walks/new")
 }
@@ -749,6 +693,10 @@ pub fn define_routes(routes: &mut Routes) {
 ```
 
 - The rules behind `then` run once the others hold. `unique` asks the table whether somebody has the address already.
+- `refuse_taken` stands beside `unique` because the rule may miss an address that is taken: two who join with it at
+  once both pass, and so may somebody who types it with capitals, since the rule compares the text as it was typed. The
+  index of the table, whose name is `members_email_unique`, then refuses the second one, who gets the answer of the
+  rule and no 500.
 - `Secret` keeps the password out of the log, and `expose` hands it over.
 - `intended_or` leads back to the page that asked for the sign in, and else to its argument.
 - `SignedIn<Member>` as an argument is the member. A guest gets a 401 there.
@@ -782,7 +730,7 @@ use std::time::Duration;
 ```
 
 ```rust
-use rattlebell__rattlevel::auth::{remove_ended_records, AppKeys, Authorize, Csrf, Guard, Sessions};
+use rattlebell__rattlevel::auth::{self, remove_ended_records, AppKeys, Authorize, Csrf, Guard, Sessions};
 ```
 
 `define_club` takes the place of `walks::define_routes`, which names the same addresses, so take that one out, and
@@ -1061,7 +1009,7 @@ async fn check_mail(handle: &Handle) -> Result<()> {
 }
 ```
 
-`main.rt` gets `mod checks;`, and `lone_commands` its line of `test`. Build the program, and run it:
+`main.rt` gets `mod checks;`, and `lone_commands` its `.add(…)` of `test`. Build the program, and run it:
 
 ```sh
 .rattlebell/build/club test

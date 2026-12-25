@@ -140,6 +140,10 @@ These have no counterpart in `rattlebell/io`, whose packages stand alone. Here o
    public function gives as its `Err` goes through the macro `impl_fault!` beside it, which makes it a
    `std::error::Error` whose `Debug` shows its `Display`, so that a `main` takes it by `?` and prints it readably.
    `impl_display!` writes that `Display` from one text for each variant.
+
+   A fault that has to stay readable behind the `Error` of `rattlevel_http` is the exception, such as `DatabaseError` of
+   `rattlevel_database`: it has no `Display`, but a function `log_text` and a `From` of its own, which puts the fault
+   among the extensions of the `Error`. With a `Display`, the `?` of a handler would keep its text alone.
 5. **No detail of an internal error reaches a client**, and no value a client sent reaches the log, since it may be
    personal. An error keeps the two texts apart. `impl_text_form!` writes the `Serialize` and the `Deserialize` of a
    value that goes as its text. Its error is the text of the fault that `FromStr` gives, so that fault names nothing of
@@ -169,9 +173,11 @@ program into every function it can reach. So a new form counts as accepted only 
 With the bell of the image `scripts/check-verified-build.sh` runs in, which calls itself 0.3.0, the verified build
 leaves a crate undecided, and so fails, at forms that `bell build` takes. `rattlebell/io` found the first two:
 
-- **A constant in three forms**: a `const` whose value calls a `const fn`, a `const` table whose rows name another
-  `const`, and a `const` of the type `RangeInclusive`. The log shows the fault as "the codegen interfaces don't
-  describe" a generated name, or the type. Write such a value out and hold it by a test, and a range as its two ends.
+- **A constant in four forms**: a `const` whose value calls a `const fn`, a `const` table whose rows name another
+  `const`, a `const` whose value is that of a trait, as `<Member as Named>::NAME`, and a `const` of the type
+  `RangeInclusive`. The log shows the fault as "the codegen interfaces don't describe" a generated name, or the type.
+  Write such a value out and hold it by a test, and a range as its two ends. A `const` whose value is that of a module
+  or of a type, as `Member::NAME`, is accepted.
 - **A library that names a socket future of `beasync`**, the one of `TcpStream::read`, `write`, and what calls them, and
   of `TcpListener::accept`. The log says "the MIR of" the crate "fails its type check". A program that names the same
   future is accepted. So a package that needs sockets is generic over the traits `Listener`, `Connector`, and `Socket`

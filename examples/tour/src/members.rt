@@ -2,15 +2,11 @@
 
 //! The members of the club, and how they sign in.
 
-use rattlebell__rattlevel::app::{Background, Secret, Services};
-use rattlebell__rattlevel::auth::{
-    Account, AppKey, AppKeys, Auth, Credentials, PasswordHash, Passwords, Records, SignedIn, Stamp, Users,
-};
-use rattlebell__rattlevel::cache::{Cache, MemoryStore, RateLimiter};
-use rattlebell__rattlevel::console::Console;
+use rattlebell__rattlevel::app::{Secret, Services};
+use rattlebell__rattlevel::auth::{sign_in_name, users, AppKeys, Auth, Credentials, Passwords, Records, SignedIn};
+use rattlebell__rattlevel::cache::RateLimiter;
 use rattlebell__rattlevel::database::migrations::{Migration, Steps};
-use rattlebell__rattlevel::database::rules::unique;
-use rattlebell__rattlevel::database::Databases;
+use rattlebell__rattlevel::database::rules::{refuse_taken, unique};
 use rattlebell__rattlevel::http::Html;
 use rattlebell__rattlevel::prelude::*;
 use rattlebell__rattlevel::query::schema::{create, drop, id, string, text, unique as unique_index};
@@ -47,74 +43,20 @@ pub struct Member {
     pub stamp: String,
 }
 
-impl Account for Member {
-    const NAME: &'static str = "members";
-
-    fn id(&self) -> String {
-        self.id.to_string()
-    }
-
-    fn credentials(&self) -> Credentials {
-        Credentials::new(self.password_hash.as_deref().map(PasswordHash::from_stored), Stamp::new(&self.stamp))
-    }
-}
-
-/// The text of the hash, as its column holds it.
-fn hash_of(credentials: &Credentials) -> Option<String> {
-    credentials.password_hash().map(|hash| hash.as_str().to_string())
-}
-
-/// The service that finds the members.
-#[derive(Clone)]
-pub struct Members(Databases);
-
-impl Users for Members {
-    type User = Member;
-
-    async fn find(&self, id: &str) -> Result<Option<Member>> {
-        let Ok(id) = id.parse::<i64>() else { return Ok(None) };
-        Member::find(&self.0.database(), id).await
-    }
-
-    async fn find_by_name(&self, name: &str) -> Result<Option<Member>> {
-        Member::query().filter(Member::email().eq(name.trim().to_lowercase())).first(&self.0.database()).await
-    }
-
-    async fn replace_credentials(&self, id: &str, old: &Credentials, new: &Credentials) -> Result<bool> {
-        let Ok(id) = id.parse::<i64>() else { return Ok(false) };
-        let is_unchanged = Member::id().eq(id)
-            & Member::stamp().eq(old.stamp().as_str())
-            & !Member::password_hash().is_distinct_from(hash_of(old));
-        let row = [Member::password_hash().set(hash_of(new)), Member::stamp().set(new.stamp().as_str())];
-        Ok(Member::query().filter(is_unchanged).update(&self.0.database(), row).await? == 1)
-    }
-}
-
-async fn open_members(databases: Databases) -> Result<Members> {
-    Ok(Members(databases))
-}
-
-async fn open_limiter(background: Background) -> Result<RateLimiter> {
-    Ok(RateLimiter::new(Cache::new(MemoryStore::new(), background)))
-}
+users! { pub struct Members of Member by email; }
 
 pub fn services(keys: &AppKeys) -> Services {
     Services::new()
         .value(keys.clone())
         .value(Records::in_memory())
         .single(Passwords::start)
-        .single(open_limiter)
-        .single(open_members)
-}
-
-pub async fn make_key(console: Console) -> Result<()> {
-    let key = AppKey::generate().map_err(|error| Error::internal(&error.to_string()))?;
-    console.line(&format!("APP_KEY={}", key.to_text()))
+        .single(RateLimiter::in_memory)
+        .single(Members::open)
 }
 
 input! {
     struct Joining by Anyone {
-        email: String = [required, email, lowercase, max_length(254)] then [unique(Member::email())],
+        email: String = [required, email, max_length(254)] then [unique(Member::email())],
         password: Secret<String> = [required, min_length(12)],
     }
 }
@@ -149,11 +91,12 @@ async fn join_club(
 ) -> Result<Redirect> {
     let credentials = Credentials::begin(Some(passwords.hash(form.password.expose()).await?))?;
     let row = [
-        Member::email().set(form.email),
-        Member::password_hash().set(hash_of(&credentials)),
+        Member::email().set(sign_in_name(&form.email)),
+        Member::password_hash().set(credentials.stored_hash()),
         Member::stamp().set(credentials.stamp().as_str()),
     ];
-    let member = Member::create(&database, row).await?;
+    let created = Member::create(&database, row).await;
+    let member = created.map_err(|error| refuse_taken(error, "members_email_unique", "email"))?;
     auth.sign_in(&member).await?;
     auth.intended_or("/walks/new")
 }
