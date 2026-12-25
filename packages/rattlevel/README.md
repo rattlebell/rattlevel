@@ -191,7 +191,8 @@ pub fn define_routes(routes: &mut Routes) {
 }
 ```
 
-The router takes any number of such functions: `Router::new().routes(define_routes).routes(pages::define_routes)`.
+The router takes any number of such functions, so `build_application` names this one too:
+`Router::new().routes(define_routes).routes(pages::define_routes)`.
 
 **`Html` escapes nothing.** Put a name that somebody typed into it, and they can put a script into your page. So this
 way is for a page or two whose texts are your own.
@@ -225,8 +226,9 @@ async fn show_places(views: Views) -> View {
 }
 ```
 
-The application reads the templates once, at the start, by a line in the chain of `build_application`. The next but one
-section says what such a service is:
+Its address is one more line of `pages::define_routes`, `routes.get("/places", show_places);`. The application reads the
+templates once, at the start, by a line in the chain of `build_application`, for which `main.rt` takes `Services` from
+`rattlebell__rattlevel::app`. The next but one section says what such a service is:
 
 ```rust
 .services(Services::new().single(pages::read_views))
@@ -269,8 +271,8 @@ pub async fn show_walk_form(errors: FieldErrors) -> Html<String> {
     page("A new walk", &format!("{}{}", list_errors(&errors), WALK_FORM))
 }
 
-async fn take_walk(log: Log, Valid(walk): Valid<NewWalk>) -> Result<Redirect> {
-    log.with("kilometres", walk.kilometres).info("a walk came in");
+async fn take_walk(log: Log, Valid(_walk): Valid<NewWalk>) -> Result<Redirect> {
+    log.info("a walk came in");
     Ok(Redirect::to("/")?)
 }
 
@@ -280,11 +282,16 @@ pub fn define_routes(routes: &mut Routes) {
 }
 ```
 
+`main.rt` gets two lines for it: `mod form;`, and `.routes(form::define_routes)` behind the other two in
+`build_application`. Each file from here on needs its `mod` line in `main.rt` too.
+
 - **`by Anyone`** says who may send this input. Leave it out and the input does not compile, so nobody forgets the
   question.
 - **A redirect follows the form.** A page as the answer to a `POST` is sent again when the visitor reloads it, and the
   walk with it.
 - **Only the fields of the struct reach you.** A request that adds `is_admin=true` adds nothing.
+- **The log names the event, and nothing of what was sent.** What somebody typed may be personal, and a log is read by
+  many.
 
 A program that asks for JSON gets a wrong field as a 422:
 
@@ -383,8 +390,9 @@ pub fn define_routes(routes: &mut Routes) {
 
 - The list goes out as JSON, since the titles are what somebody typed. A template shows them as a page.
 - `ShownWalk` is a struct of its own, so a column you add later, such as a phone number, is not public by accident.
-- These routes take the place of `form::define_routes`. Name both and the start fails with
-  `the routes "/walks" and "/walks" answer the same requests`.
+- In `main.rt`, `.routes(walks::define_routes)` takes the place of `.routes(form::define_routes)`. Name both and the
+  start fails with `the routes "/walks" and "/walks" answer the same requests`. `take_walk` and `define_routes` of
+  `form.rt` have done their work, so take them out.
 
 ### The connections as a service
 
@@ -507,8 +515,7 @@ The framework knows no table of users, so you say what a member is and how to fi
 ```rust
 use rattlebell__rattlevel::app::{Background, Secret, Services};
 use rattlebell__rattlevel::auth::{
-    Account, AppKey, AppKeys, Auth, Authorize, Credentials, Csrf, Guard, PasswordHash, Passwords, Records, Sessions,
-    SignedIn, Stamp, Users,
+    Account, AppKey, AppKeys, Auth, Credentials, PasswordHash, Passwords, Records, SignedIn, Stamp, Users,
 };
 use rattlebell__rattlevel::cache::{Cache, MemoryStore, RateLimiter};
 use rattlebell__rattlevel::console::Console;
@@ -521,7 +528,7 @@ use rattlebell__rattlevel::query::schema::{create, drop, id, string, text, uniqu
 use rattlebell__rattlevel::validation::FieldErrors;
 ```
 
-From your own files it takes `form::{list_errors, show_walk_form}`, `pages::page`, and `walks::{add_walk, list_walks}`.
+From your own files it takes `form::list_errors` and `pages::page`.
 
 ```rust
 fn create_members(steps: &mut Steps) {
@@ -633,7 +640,7 @@ pub async fn make_key(console: Console) -> Result<()> {
 - The **key of the application** protects what the application hands to a browser. Whoever has it can forge that, so it
   stands in `.env` and never in git.
 
-`ClubConfig` reads it from the variable `APP_KEY`:
+`ClubConfig` reads it from the variable `APP_KEY`, by a type that `main.rt` takes from `rattlebell__rattlevel::auth`:
 
 ```rust
 pub keys: AppKeys,
@@ -658,14 +665,14 @@ fn main() -> Result<ExitCode, Box<dyn Error>> {
 ```
 
 Leave the line of `test` out until [A test](#a-test). `Error` is `std::error::Error` here, in the place of the one of
-the prelude. Then make the key:
+the prelude, by the line `use std::error::Error;`. Once the routes below stand too, build the program and make the key:
 
 ```sh
-.rattlebell/build/club make-key >> .env
+.rattlebell/build/club make-key
 ```
 
-Without it every other command ends with `APP_KEY: not set`. Make it once: another key signs everybody out, unless the
-old one goes into `APP_PREVIOUS_KEYS`.
+Put the line it prints into `.env`, on a line of its own. Without it every other command ends with `APP_KEY: not set`.
+Make it once: another key signs everybody out, unless the old one goes into `APP_PREVIOUS_KEYS`.
 
 ### The forms and the routes
 
@@ -731,47 +738,78 @@ async fn show_me(SignedIn(member): SignedIn<Member>) -> String {
 }
 
 pub fn define_routes(routes: &mut Routes) {
-    routes.middleware(Sessions::in_records()).middleware(Csrf::new()).middleware(<Guard<Members>>::by_session());
     routes.get("/join", show_joining);
     routes.post("/join", join_club);
     routes.get("/sign-in", show_signing_in);
     routes.post("/sign-in", sign_in);
     routes.post("/sign-out", sign_out);
     routes.get("/me", show_me);
+}
+```
+
+- The rules behind `then` run once the others hold. `unique` asks the table whether somebody has the address already.
+- `Secret` keeps the password out of the log, and `expose` hands it over.
+- `intended_or` leads back to the page that asked for the sign in, and else to its argument.
+- `SignedIn<Member>` as an argument is the member. A guest gets a 401 there.
+
+These are the pages of the account alone. `main.rt` puts them together with the walks:
+
+```rust
+fn define_club(routes: &mut Routes) {
+    routes.middleware(Sessions::in_records()).middleware(Csrf::new()).middleware(<Guard<Members>>::by_session());
+    members::define_routes(routes);
     routes.get("/walks", list_walks);
-    routes.group(|members| {
-        members.middleware(Authorize::signed_in_or_to("/sign-in"));
-        members.get("/walks/new", show_walk_form);
-        members.post("/walks", add_walk);
+    routes.group(|signed_in| {
+        signed_in.middleware(Authorize::signed_in_or_to("/sign-in"));
+        signed_in.get("/walks/new", show_walk_form);
+        signed_in.post("/walks", add_walk);
     });
 }
 ```
 
 - A **middleware** runs before the handlers of its routes. `Sessions` finds the session, `Csrf` refuses a form that a
   page of another site sent, and `Guard` finds the member. They stand in this order, since each needs the one before.
-- The rules behind `then` run once the others hold. `unique` asks the table whether somebody has the address already.
-- `Secret` keeps the password out of the log, and `expose` hands it over.
-- `intended_or` leads back to the page that asked for the sign in, and else to its argument.
-- `SignedIn<Member>` as an argument is the member. A guest gets a 401 there, and the group leads them to `/sign-in`.
+- The **group** has a middleware of its own, which leads a guest to `/sign-in`.
+- These routes stand in `main.rt` because a module that others use names nothing of theirs: `news.rt` will use
+  `members.rt`, and so none of the two files needs the other in turn.
 
-This `define_routes` takes the place of `walks::define_routes`, since it names the same addresses. In `main.rt`:
+`main.rt` takes `Members` from your `members.rt`, `show_walk_form` from `form.rt`, and `add_walk` and `list_walks` from
+`walks.rt`. The rest comes from here:
 
 ```rust
-Application::new(Router::new().routes(pages::define_routes).routes(members::define_routes))
+use std::time::Duration;
 ```
+
+```rust
+use rattlebell__rattlevel::auth::{remove_ended_records, AppKeys, Authorize, Csrf, Guard, Sessions};
+```
+
+`define_club` takes the place of `walks::define_routes`, which names the same addresses, so take that one out, and
+`show_walk_form` out of the `use` line of `walks.rt`. The greeting of the first section goes too, with its
+`define_routes`:
+
+```rust
+Application::new(Router::new().routes(pages::define_routes).routes(define_club))
+```
+
+Two more lines go to the end of the chain:
 
 ```rust
 .services(members::services(&config.keys))
 .every("ended records", Duration::from_secs(600), remove_ended_records)
 ```
 
-`every` runs a function again and again beside the server. This one forgets the sessions that are over. It comes from
-`auth`, as `AppKeys` does. And the list of the migrations grows by those of the members:
+`every` runs a function again and again beside the server. This one forgets the sessions that are over.
+
+And the list of the migrations grows by those of the members. The function `migrations` begins with these two lines now,
+and gives the list by a last line, `migrations`:
 
 ```rust
 let mut migrations = walks::migrations();
 migrations.extend(members::migrations());
 ```
+
+Then build the program, make the key as above, and run `migrate` again.
 
 What goes wrong the first time:
 
@@ -799,6 +837,9 @@ use rattlebell__rattlevel::app::Services;
 use rattlebell__rattlevel::database::Databases;
 use rattlebell__rattlevel::prelude::*;
 use rattlebell__rattlevel::queue::{DatabaseQueue, Dispatch, Job, Jobs, Queue, QueueSettings, Worker, WorkerSettings};
+```
+
+```rust
 use rattlebell__rattlevel_mail::{Address, MailTemplates, Mailable, Mailer, Message};
 ```
 
@@ -834,7 +875,11 @@ async fn tell_member(job: TellMember, databases: Databases, mailer: Mailer) -> R
     mailer.send(&WalkMail { id, to: Address::parse(&member.email)?, title: walk.title }).await?;
     Ok(())
 }
+```
 
+That is the job and what it does. The rest of the file says who runs it, and adds a walk together with its jobs:
+
+```rust
 pub fn jobs() -> Jobs {
     Jobs::new().on(tell_member)
 }
@@ -873,8 +918,8 @@ pub async fn add_walk(
 - **One job for each mail.** One job for all of them would begin from the first member again when the tenth mail fails.
 - **`transaction`** makes the walk and its jobs one step: both stand in the database, or neither does.
 
-`members.rt` takes `add_walk` from `news` now, in the place of the one of `walks`. In `main.rt` the mailer is a service
-too, whose settings are one more line of `ClubConfig`:
+`main.rt` takes `add_walk` from `news.rt` from now on, which is a change of its `use` line, and the one of `walks.rt`
+can go. The mailer is a service too, whose settings are one more line of `ClubConfig`:
 
 ```rust
 pub mail: MailConfig,
@@ -888,12 +933,16 @@ async fn open_mailer(config: MailConfig, handle: Handle, log: Log) -> Result<Mai
 }
 ```
 
+`main.rt` names these, of which it has the `Router` already:
+
 ```rust
 use rattlebell__rattlevel::queue;
 use rattlebell__rattlevel::routing::Router;
 use rattlebell__rattlevel_mail::rattlebell__http_client_async::{Client, Settings};
 use rattlebell__rattlevel_mail::{MailConfig, MailTemplates, Mailer};
 ```
+
+And three more lines go to the end of the chain:
 
 ```rust
 .services(Services::new().value(config.mail.clone()).single(open_mailer))
@@ -946,9 +995,6 @@ use rattlebell__rattlevel::log::Logger;
 use rattlebell__rattlevel::prelude::*;
 use rattlebell__rattlevel::query::{Dialect, Value};
 use rattlebell__rattlevel::queue::{MemoryQueue, Queue, QueueSettings};
-```
-
-```rust
 use rattlebell__rattlevel::testing::{Client, FakeDriver};
 use rattlebell__rattlevel_mail::{Address, Mailers, Outbox};
 ```
@@ -1013,6 +1059,8 @@ async fn check_mail(handle: &Handle) -> Result<()> {
     Ok(())
 }
 ```
+
+`main.rt` gets `mod checks;`, and `lone_commands` its line of `test`. Build the program, and run it:
 
 ```sh
 .rattlebell/build/club test
