@@ -19,7 +19,7 @@ export type Invitation = { id: number; email: string; sent_on: string };
 export type ToolCard = { id: number; name: string; kind: Kind; photo_url: string | null; due_on: string | null };
 
 /** Who has the tool. `may_return` says whether the person who asks may bring it back. */
-export type Loan = { borrower: string; due_on: string; is_late: boolean; may_return: boolean };
+export type Loan = { id: number; borrower: string; due_on: string; is_late: boolean; may_return: boolean };
 
 export type Tool = {
   id: number;
