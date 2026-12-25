@@ -1,16 +1,220 @@
 //! The checks of the shelf.
 
 use rattlebell__rattlevel::app::Handle;
+use rattlebell__rattlevel::database::driver::Answer;
+use rattlebell__rattlevel::http::{DateTime, Method};
 use rattlebell__rattlevel::prelude::*;
+use rattlebell__rattlevel::query::Value;
+use rattlebell__rattlevel::testing::{Browser, FakeDriver};
+use rattlebell__rattlevel_view::PageObject;
 
-use crate::bench::Bench;
+use crate::bench::{fake_driver, Bench};
+use crate::loans::checks::{add_member, add_tool, day_from_today, lend_until};
+use crate::sheds::{open_shed, Shed};
+use crate::tools::{Kind, Tool};
 
 /// What holds without a server.
-pub async fn check_without_server(_handle: &Handle) -> Result<()> {
-    Ok(())
+pub async fn check_without_server(handle: &Handle) -> Result<()> {
+    check_count_of_queries(handle).await
 }
 
 /// What a visitor does, on the server of the bench.
-pub async fn check(_bench: &Bench) -> Result<()> {
+pub async fn check(bench: &Bench) -> Result<()> {
+    let keeper = bench.join("Shelf Keeper").await?;
+    let shed = open_shed(&bench.database(), "Shelf Street", bench.id_of("Shelf Keeper").await?).await?;
+    let member = bench.join("Shelf Mia").await?;
+    add_member(bench, &shed, "Shelf Mia").await?;
+    fill_shelf(bench, &shed).await?;
+    check_list(bench, &shed, &member).await?;
+    check_filter(&shed, &member).await?;
+    check_broken_query(&shed, &member).await?;
+    check_page_of_tool(bench, &shed, &keeper, &member).await
+}
+
+/// How many statements a page of the list takes, however many tools stand on it: the person, the shed, their role, the
+/// count, the tools, and the loans of all of them.
+const STATEMENTS_OF_A_PAGE: usize = 6;
+
+async fn check_count_of_queries(handle: &Handle) -> Result<()> {
+    let driver = fake_driver();
+    let bench = Bench::over_driver(handle, &driver).await?;
+    driver.reply(Ok(Answer::of_rows(&["answer_0"], vec![vec![Value::Bool(false)]])?));
+    driver.reply(Ok(answer_person()?));
+    let ada = bench.join("Shelf Ada").await?;
+    for count in [1, 12] {
+        let before = driver.texts().len();
+        answer_list(&driver, count)?;
+        let reply = ada.get("/sheds/1/tools").await?;
+        assert_eq!(reply.status(), Status::OK, "{:?} after {:?}", reply.error(), driver.texts());
+        let page = PageObject::read(&reply)?;
+        assert_eq!(page.component(), "Tools/Index");
+        assert_eq!(read_names(&page).len() as i64, count);
+        assert_eq!(driver.texts().len() - before, STATEMENTS_OF_A_PAGE, "a list of {} tools", count);
+    }
+    bench.stop().await
+}
+
+fn text(text: &str) -> Value {
+    Value::Text(text.to_string())
+}
+
+fn long_ago() -> Result<Value> {
+    Ok(Value::Timestamp(DateTime::new(2026, 12, 25, 8, 0, 0, 0)?))
+}
+
+fn answer_person() -> Result<Answer> {
+    let columns = ["id", "name", "email", "password_hash", "stamp", "created_at"];
+    let row = vec![Value::BigInt(1), text("Shelf Ada"), text("ada"), Value::Null, text("a stamp"), long_ago()?];
+    Ok(Answer::of_rows(&columns, vec![row])?)
+}
+
+/// What a page with so many tools asks for, each of which somebody has.
+fn answer_list(driver: &FakeDriver, count: i64) -> Result<()> {
+    driver.reply(Ok(answer_person()?));
+    let shed = vec![Value::BigInt(1), text("Shelf Street"), long_ago()?];
+    driver.reply(Ok(Answer::of_rows(&["id", "name", "created_at"], vec![shed])?));
+    let membership = vec![Value::BigInt(1), Value::BigInt(1), Value::BigInt(1), text("member"), long_ago()?];
+    let columns = ["id", "shed_id", "person_id", "role", "created_at"];
+    driver.reply(Ok(Answer::of_rows(&columns, vec![membership])?));
+    driver.reply(Ok(Answer::of_rows(&["count"], vec![vec![Value::BigInt(count)]])?));
+
+    let (mut tools, mut loans) = (Vec::new(), Vec::new());
+    for id in 1..=count {
+        let words = [text("Saw"), text(""), text("hand"), Value::Null, long_ago()?, Value::Null];
+        tools.push([vec![Value::BigInt(id), Value::BigInt(1)], words.to_vec()].concat());
+        let ids = vec![Value::BigInt(id), Value::BigInt(id), Value::BigInt(2)];
+        // Behind the columns of a loan stands the key by which it goes to its tool.
+        let rest = vec![Value::Date(day_from_today(1)?), Value::Null, long_ago()?, Value::BigInt(id)];
+        loans.push([ids, rest].concat());
+    }
+    let columns = ["id", "shed_id", "name", "description", "kind", "photo", "created_at", "deleted_at"];
+    driver.reply(Ok(Answer::of_rows(&columns, tools)?));
+    let columns = ["id", "tool_id", "person_id", "due_on", "returned_at", "created_at", "parent"];
+    driver.reply(Ok(Answer::of_rows(&columns, loans)?));
+    Ok(())
+}
+
+/// Fourteen tools: twelve chisels, a drill that somebody has, and a hoe with a photo.
+async fn fill_shelf(bench: &Bench, shed: &Shed) -> Result<()> {
+    for number in 1..=12 {
+        add_tool(bench, shed, &format!("Chisel {:02}", number), "Keep it 100% dry", Kind::Hand).await?;
+    }
+    let drill = add_tool(bench, shed, "Drill", "With a box of bits", Kind::Power).await?;
+    lend_until(bench, &drill, "Shelf Mia", -1).await?;
+    let hoe = add_tool(bench, shed, "Hoe", "For the beds", Kind::Garden).await?;
+    let is_hoe = Tool::query().filter(Tool::id().eq(hoe.id));
+    is_hoe.update(&bench.database(), Tool::photo().set("hoe.png")).await?;
+    Ok(())
+}
+
+async fn read_list(browser: &Browser, shed: &Shed, query: &str) -> Result<PageObject> {
+    let reply = browser.get(&format!("/sheds/{}/tools{}", shed.id, query)).await?;
+    assert_eq!(reply.status(), Status::OK, "{}: {:?}", query, reply.error());
+    PageObject::read(&reply)
+}
+
+/// The names on the page, in their order.
+fn read_names(page: &PageObject) -> Vec<String> {
+    (0..).map_while(|place| page.prop_as(&format!("tools.data.{}.name", place)).ok()).collect()
+}
+
+async fn check_list(bench: &Bench, shed: &Shed, member: &Browser) -> Result<()> {
+    let path = format!("/sheds/{}/tools", shed.id);
+    assert_eq!(bench.guest().get(&path).await?.status(), Status::UNAUTHORIZED);
+    assert_eq!(bench.join("Shelf Stranger").await?.get(&path).await?.status(), Status::NOT_FOUND);
+
+    let first = read_list(member, shed, "").await?;
+    assert_eq!(first.component(), "Tools/Index");
+    assert_eq!(first.prop_as::<String>("shed.name")?, "Shelf Street");
+    assert_eq!(first.prop_as::<String>("shed.role")?, "member");
+    let numbers = ["tools.current_page", "tools.last_page", "tools.total"].map(|path| first.prop_as::<u64>(path).ok());
+    assert_eq!(numbers, [Some(1), Some(2), Some(14)]);
+    assert_eq!((read_names(&first).len(), read_names(&first)[0].as_str()), (12, "Chisel 01"));
+    assert_eq!(first.prop_as::<Option<String>>("tools.prev_page_url")?, None);
+
+    let next: String = first.prop_as("tools.next_page_url")?;
+    let second = PageObject::read(&member.get(&next).await?)?;
+    assert_eq!(read_names(&second), ["Drill", "Hoe"]);
+    assert_eq!(second.prop_as::<String>("tools.data.0.kind")?, "power");
+    assert_eq!(second.prop_as::<String>("tools.data.0.due_on")?, day_from_today(-1)?.to_string());
+    assert_eq!(second.prop_as::<Option<String>>("tools.data.0.photo_url")?, None);
+    assert_eq!(second.prop_as::<Option<String>>("tools.data.1.due_on")?, None);
+    let hoe: i64 = second.prop_as("tools.data.1.id")?;
+    assert_eq!(second.prop_as::<String>("tools.data.1.photo_url")?, format!("{}/{}/photo", path, hoe));
+    Ok(())
+}
+
+async fn check_filter(shed: &Shed, member: &Browser) -> Result<()> {
+    for (query, names) in [
+        ("?search=drILL", vec!["Drill"]),
+        ("?search=the+beds", vec!["Hoe"]),
+        ("?search=nothing", vec![]),
+        ("?kind=garden", vec!["Hoe"]),
+        ("?kind=power&free=1", vec![]),
+        ("?search=o&kind=power&free=0", vec!["Drill"]),
+    ] {
+        assert_eq!(read_names(&read_list(member, shed, query).await?), names, "{}", query);
+    }
+    // A sign that is a wildcard in the database stands for itself.
+    assert_eq!(read_list(member, shed, "?search=%25").await?.prop_as::<u64>("tools.total")?, 12);
+    for query in ["?free=true", "?free=1", "?free=on"] {
+        let page = read_list(member, shed, query).await?;
+        assert_eq!((page.prop_as("tools.total")?, page.prop_as("filter.free")?), (13u64, true), "{}", query);
+    }
+    let page = read_list(member, shed, "?search=&kind=&free=&page=").await?;
+    assert_eq!((page.prop_as("tools.total")?, page.prop_as("filter.free")?), (14u64, false), "empty values");
+    assert_eq!(page.prop_as::<Option<String>>("filter.search")?, None);
+    assert_eq!(page.prop_as::<Option<String>>("filter.kind")?, None);
+
+    let page = read_list(member, shed, "?search=dry&kind=hand&free=1&other=1&page=2").await?;
+    assert_eq!(page.prop_as::<String>("filter.search")?, "dry");
+    assert_eq!(page.prop_as::<String>("filter.kind")?, "hand");
+    let back: String = page.prop_as("tools.prev_page_url")?;
+    assert!(back.ends_with("?search=dry&kind=hand&free=1&page=1"), "a link loses the filter: {}", back);
+    Ok(())
+}
+
+async fn check_broken_query(shed: &Shed, member: &Browser) -> Result<()> {
+    for query in ["?kind=wood", "?free=perhaps", "?page=two", "?page=0", "?search=a&search=b", "?search=%00"] {
+        let request = Request::builder(Method::Get, &format!("/sheds/{}/tools{}", shed.id, query));
+        let reply = member.send(request.header("accept", "text/html")).await?;
+        let status = reply.status().code();
+        assert!(status == 400 || status == 422, "{} is a {}", query, status);
+        assert_eq!(PageObject::read(&reply)?.component(), "Error", "{}", query);
+    }
+    Ok(())
+}
+
+async fn check_page_of_tool(bench: &Bench, shed: &Shed, keeper: &Browser, member: &Browser) -> Result<()> {
+    let drill = Tool::of_shed().of(shed).filter(Tool::name().eq("Drill")).one(&bench.database()).await?;
+    let path = format!("/sheds/{}/tools/{}", shed.id, drill.id);
+    assert_eq!(bench.guest().get(&path).await?.status(), Status::UNAUTHORIZED);
+    let stranger = bench.join("Shelf Passer").await?;
+    assert_eq!(stranger.get(&path).await?.status(), Status::NOT_FOUND);
+    // The tool of this shed is not one of another shed that the person shares.
+    let own = open_shed(&bench.database(), "Shelf Other", bench.id_of("Shelf Passer").await?).await?;
+    let misled = stranger.get(&format!("/sheds/{}/tools/{}", own.id, drill.id)).await?;
+    assert_eq!(misled.status(), Status::NOT_FOUND);
+
+    let other = bench.join("Shelf Otto").await?;
+    add_member(bench, shed, "Shelf Otto").await?;
+    for (browser, may_return) in [(member, true), (keeper, true), (&other, false)] {
+        let page = PageObject::read(&browser.get(&path).await?)?;
+        assert_eq!(page.component(), "Tools/Show");
+        assert_eq!(page.prop_as::<String>("tool.description")?, "With a box of bits");
+        assert_eq!(page.prop_as::<String>("tool.loan.borrower")?, "Shelf Mia");
+        assert_eq!(page.prop_as::<String>("tool.loan.due_on")?, day_from_today(-1)?.to_string());
+        assert!(page.prop_as::<bool>("tool.loan.is_late")?);
+        assert_eq!(page.prop_as::<bool>("tool.loan.may_return")?, may_return);
+        assert_eq!(page.prop_as::<String>("today")?, day_from_today(0)?.to_string());
+    }
+
+    let hoe = Tool::of_shed().of(shed).filter(Tool::name().eq("Hoe")).one(&bench.database()).await?;
+    let path = format!("/sheds/{}/tools/{}", shed.id, hoe.id);
+    assert!(PageObject::read(&member.get(&path).await?)?.prop_as::<Option<bool>>("tool.loan")?.is_none());
+    lend_until(bench, &hoe, "Shelf Mia", 0).await?;
+    let page = PageObject::read(&member.get(&path).await?)?;
+    assert!(!page.prop_as::<bool>("tool.loan.is_late")?, "the last day of a loan is not late yet");
+    assert_eq!(page.prop_as::<String>("tool.photo_url")?, format!("{}/photo", path));
     Ok(())
 }
