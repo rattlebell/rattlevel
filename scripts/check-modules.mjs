@@ -1,5 +1,6 @@
-import { globSync, readFileSync } from 'node:fs';
-import { dirname, join } from 'node:path';
+import { dirname } from 'node:path';
+
+import { readFiles, reportFaults } from './root-check.mjs';
 
 // The forms of a use line with braces that name several modules: a group at its top, or a group that holds a path.
 const bracedSeveralPattern = /\buse crate::(?:\{|[\w:]*\{[^}]*::)/u;
@@ -154,14 +155,10 @@ const findCircleFaults = (usedBy) =>
   return faults;
 };
 
-// The faults of the modules of the packages under the root, in the order of their files, circles last.
-const findModuleFaults = (root) =>
+// The faults of the modules of the packages, in the order of their files, circles last.
+const findModuleFaults = () =>
 {
-  const textsByFile = new Map(
-    globSync('packages/*/src/**/*.rt', { cwd: root })
-      .sort()
-      .map((file) => [file, readFileSync(join(root, file), 'utf8')]),
-  );
+  const textsByFile = new Map(readFiles('packages/*/src/**/*.rt').map(({ file, text }) => [file, text]));
   const macroFiles = findMacroFiles(textsByFile);
   const judgements = [...textsByFile].map(([file, text]) => ({
     file,
@@ -174,27 +171,4 @@ const findModuleFaults = (root) =>
   return [...judgements.flatMap(({ faults }) => faults), ...findCircleFaults(usedBy)];
 };
 
-const checkModules = () =>
-{
-  if (process.argv.length !== 3)
-  {
-    console.error('check-modules.mjs: usage: node scripts/check-modules.mjs <root>, the root of the checkout');
-    process.exitCode = 1;
-
-    return;
-  }
-
-  const faults = findModuleFaults(process.argv[2]);
-
-  for (const fault of faults)
-  {
-    console.error(fault);
-  }
-
-  if (faults.length > 0)
-  {
-    process.exitCode = 1;
-  }
-};
-
-checkModules();
+reportFaults(findModuleFaults());
