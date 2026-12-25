@@ -504,8 +504,8 @@ queue have one slot in any case, by the hash tag `{queue}` in their names, unles
 - No function for each command: the client has them.
 - No pipeline and no transaction in a library yet, as "For packages that build on this one" says.
 - No wake-up for a job at the time it comes due, and no list of the members of a presence channel between processes.
-- No store for the runs of the workflows of `rattlevel_queue`. They belong into the database, also where the jobs that
-  drive them stand in a `RedisQueue`.
+- No store for the runs of the workflows of `rattlevel_queue` yet. They stand in a database, also where the jobs that
+  drive them stand in a `RedisQueue`. A store over Redis can come later beside what stands.
 
 ## License
 
