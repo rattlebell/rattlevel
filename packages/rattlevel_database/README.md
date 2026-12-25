@@ -1388,6 +1388,9 @@ leaves its text out, which came from a client.
 
 - No driver: each is a package of its own.
 - No relationship that loads at its first use, and none over several columns.
+- No many to many with a parent of several kinds, and nothing that loads behind such a parent: call `load` for the rows
+  of each kind.
+- No order by a number over a relationship, and no condition on one but `exists`.
 - No key of a model over several columns.
 - No engine of a search that is a service of its own, and no queue before an index.
 - No commands of a console: a migrator and the seeders give values that such a command prints.
