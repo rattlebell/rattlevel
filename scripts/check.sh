@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # The check of the repository that builds and tests, the same on a machine and in CI, with no
-# argument: the tests of the scripts pass; every package is linked under "The packages" in README.md, is wired
-# into the test program, depends on nothing but packages of the scope rattlebell and beasync at its one version,
+# argument: the tests of the scripts pass, among them those of dev.sh, of the pages, and of the order of the slices
+# of examples/toolshed; every package is linked under "The packages" in README.md, is wired into the test
+# program, depends on nothing but packages of the scope rattlebell and beasync at its one version,
 # carries the root LICENSE and proofs/Lib.antt, starts each module but src/lib.rt with the dialect line, holds
 # no unsafe and no circle of modules, and passes the local rules of a publish; rattlevel gives on what the core
 # packages show, and each Rust block of its README stands in a source that is compiled; then each example pins the

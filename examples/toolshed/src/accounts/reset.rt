@@ -1,0 +1,145 @@
+//! A new password by the link of a mail, for whoever forgot theirs.
+
+use std::time::Duration;
+
+use rattlebell__rattlevel::app::Secret;
+use rattlebell__rattlevel::auth::{sign_in_name, Auth, PasswordResets, Passwords, Records, Session, Users};
+use rattlebell__rattlevel::cache::{Limit, RateLimiter};
+use rattlebell__rattlevel::http::{IntoResponse, RequestParts};
+use rattlebell__rattlevel::prelude::*;
+use rattlebell__rattlevel::queue::{Job, JobOptions, Queue};
+use rattlebell__rattlevel_mail::{Address, MailTemplates, Mailable, Mailer, Message, Record};
+use rattlebell__rattlevel_view::{Head, View, Views};
+
+use crate::accounts::entry::START;
+use crate::accounts::people::People;
+use crate::accounts::{ADDRESS_LENGTH, GREATEST_PASSWORD, LEAST_PASSWORD, PASSWORDS_DIFFER};
+use crate::names::{self, NewPassword, Urgent};
+
+/// The page with the form for a link, to which a link that is good for nothing leads too.
+pub const ASK_PATH: &str = "/forgot-password";
+
+/// The templates of the mails, each with its name.
+pub const MAILS: &[(&str, &str)] = &[(
+    "password-reset",
+    r#"{% extends "mail.layout" %}
+{% block preheader %}The link is good for an hour.{% endblock %}
+{% block content %}
+<p>Hello {{ name }},</p>
+<p>somebody asked for a new password for your account.</p>
+{% component "mail.button" url=url %}Choose a new password{% endcomponent %}
+<p>The link is good for an hour, and once. If it was not you, leave this mail as it is: your password stays.</p>
+{% endblock %}"#,
+)];
+
+input! {
+    pub struct AskReset by Anyone {
+        pub email: String = [required, email, max_length(ADDRESS_LENGTH)],
+    }
+}
+
+input! {
+    pub struct ChoosePassword by Anyone {
+        pub password: Secret<String> = [required, min_length(LEAST_PASSWORD), max_length(GREATEST_PASSWORD)],
+        pub password_again: Secret<String> = [required, same(password) => PASSWORDS_DIFFER],
+    }
+}
+
+pub async fn show_ask_reset(views: Views) -> View {
+    views.view(names::ForgotPassword).head(Head::new().title("Forgot your password"))
+}
+
+/// The answer is the same whether somebody has the address or not, and so is its time, since the job alone looks.
+pub async fn ask_reset(
+    session: Session,
+    parts: RequestParts,
+    Service(limiter): Service<RateLimiter>,
+    Service(queue): Service<Queue>,
+    Valid(form): Valid<AskReset>,
+) -> Result<Redirect> {
+    let (email, hour) = (sign_in_name(&form.email), Duration::from_hours(1));
+    let of_address = Limit::new("password resets of an address", 3, hour).by(&email);
+    let of_client = Limit::new("password resets of a client", 10, hour).by_client(parts.client_ip());
+    limiter.take(&[of_address, of_client]).await?.admit()?;
+    queue.dispatch(SendPasswordReset { email }).await?;
+    session.flash("status", &"If this address has an account, a mail with a link is on its way.")?;
+    Ok(Redirect::to(ASK_PATH)?)
+}
+
+pub async fn show_new_password(
+    session: Session,
+    resets: PasswordResets<People>,
+    views: Views,
+    Path(token): Path<String>,
+) -> Result<Response> {
+    if resets.find(&token).await?.is_none() {
+        return Ok(offer_new_link(&session)?.into_response());
+    }
+    let page = views.view(names::ChooseNewPassword).head(Head::new().title("Choose a new password"));
+    Ok(page.with("least", &LEAST_PASSWORD).into_response())
+}
+
+pub async fn set_new_password(
+    auth: Auth<People>,
+    session: Session,
+    resets: PasswordResets<People>,
+    Path(token): Path<String>,
+    Valid(form): Valid<ChoosePassword>,
+) -> Result<Redirect> {
+    let Some(person) = resets.reset(&token, form.password.expose()).await? else {
+        return offer_new_link(&session);
+    };
+    auth.sign_in(&person).await?;
+    session.flash("status", &"Your new password is set.")?;
+    auth.intended_or(START)
+}
+
+/// Leads whoever has a link that is over, used, or none to the form for another one, which says why.
+fn offer_new_link(session: &Session) -> Result<Redirect> {
+    session.flash("status", &"This link is not good any more. Ask for a new one here.")?;
+    Ok(Redirect::to(ASK_PATH)?)
+}
+
+/// It holds the address as somebody typed it, since nobody looked yet whose it is. The token is drawn once it runs.
+#[derive(Serialize, Deserialize)]
+pub struct SendPasswordReset {
+    email: String,
+}
+
+impl Job for SendPasswordReset {
+    const NAME: &'static str = "send-password-reset";
+
+    fn options() -> JobOptions {
+        JobOptions::new().queue(Urgent)
+    }
+}
+
+/// Each attempt draws another token, so the mail has no id that stays.
+pub async fn send_password_reset(
+    job: SendPasswordReset,
+    people: People,
+    records: Records,
+    passwords: Passwords,
+    urls: Urls,
+    mailer: Mailer,
+) -> Result<()> {
+    let Some(person) = people.find_by_name(&job.email).await? else { return Ok(()) };
+    let token = PasswordResets::new(people, records, passwords)?.issue(&person).await?;
+    let url = urls.absolute(&urls.path(NewPassword, (token,))?)?;
+    mailer.send(&PasswordResetMail { to: Address::parse(&person.email)?, name: person.name, url }).await?;
+    Ok(())
+}
+
+pub struct PasswordResetMail {
+    to: Address,
+    name: String,
+    url: String,
+}
+
+impl Mailable for PasswordResetMail {
+    fn message(&self, templates: &MailTemplates) -> Result<Message> {
+        let values = Record::new().with("name", self.name.as_str()).with("url", self.url.as_str());
+        let html = templates.render("password-reset", values)?;
+        Ok(Message::new("Choose a new password").to(self.to.clone()).html(html))
+    }
+}

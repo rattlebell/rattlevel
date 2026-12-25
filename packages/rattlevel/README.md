@@ -1102,8 +1102,18 @@ prelude is no hindrance in a file that uses both.
   to match. Do not list one of the six beside this one: in another version its types are other types, and the compiler
   says that a `Database` is no `Database`.
 - **A package beside this one names the core packages too.** Raise them together with this one.
+- **`bell check`, the verified build, accepts less than `bell build`.** A program that passes its tests can stay
+  undecided there, and the message names a place that is not always the cause. An application meets three forms first:
+  - A `const` whose value calls a function, as `Duration::from_secs(60)`. Write a function in its place.
+  - A variable that keeps a call with a reference to a `const` table, as `let call = send(&FIELDS);`. Await the call
+    where you write it.
+  - An `async fn` that borrows at an `await` from a value that is not `Sync`. Take what you need out of it before.
 
-[`examples/tour`][tour] is this club as a program, a file for each section, with its test.
+  ["The verified build"][verified build] lists every form that we know, each with its way out. The proof of a whole
+  application takes memory, some 10 GB for [`examples/toolshed`][toolshed].
+
+[`examples/tour`][tour] is this club as a program, a file for each section, with its test. `examples/toolshed` is a
+whole application, with a frontend in React, mails, uploads, and changes that reach open pages.
 
 ## License
 
@@ -1122,4 +1132,6 @@ Apache License 2.0, see [LICENSE](LICENSE).
 [rattlevel_queue]: https://rattlebell.com/packages/rattlebell__rattlevel_queue
 [rattlevel_redis]: https://rattlebell.com/packages/rattlebell__rattlevel_redis
 [rattlevel_view]: https://rattlebell.com/packages/rattlebell__rattlevel_view
+[toolshed]: https://github.com/rattlebell/rattlevel/tree/main/examples/toolshed
 [tour]: https://github.com/rattlebell/rattlevel/tree/main/examples/tour
+[verified build]: https://github.com/rattlebell/rattlevel/blob/main/CONTRIBUTING.md#the-verified-build

@@ -152,8 +152,10 @@ A type of the application implements `Broadcast` and says all that the pages get
   application is a moment, and for one beside it a request. Who need not wait fires the event in the `Background`.
 - `Broadcaster::send(&event)` does the same without a listener, and `Message::new(name, channels, payload)` with
   `Broadcaster::deliver` sends what is no event.
-- `CausingSocket` reads the header `X-Socket-ID` of the request, which `laravel-echo` adds to the requests of axios,
-  jQuery, and Turbo, and Inertia to its own. A page that asks by `fetch` writes `echo.socketId()` there itself.
+- `CausingSocket` reads the header `X-Socket-ID` of the request. `laravel-echo` adds it to the requests of axios,
+  jQuery, and Turbo. Inertia adds it to its own once the page has said where the id comes from, by
+  `socketId.resolveUsing(() => echo.socketId() ?? null)` with the `socketId` of `@inertiajs/react`, and without that
+  line the page hears of its own changes. A page that asks by `fetch` writes `echo.socketId()` there itself.
 
 ## Channels
 
