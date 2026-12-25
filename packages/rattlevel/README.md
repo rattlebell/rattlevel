@@ -1120,9 +1120,8 @@ You add each of them in the same steps, as the club did with PostgreSQL and mail
 1. `bell add @rattlebell/<name>` puts it into the manifest.
 2. `use rattlebell__<name>::…` names its types. They are not in the modules above.
 3. Its settings are one line in `config!`, such as `pub mail: MailConfig`, and its README lists their variables.
-4. What talks to a server takes the `Connecting` of `connector!`. For Redis you add the line
-   `redis_connector!(Connecting);` behind that. MySQL has a macro in place of it, `mysql_connector!`, which needs
-   `beasync` in your manifest.
+4. What talks to a server takes the `Connecting` of `connector!`. For MySQL and Redis you add one line behind that,
+   `mysql_connector!(Connecting);` and `redis_connector!(Connecting);`.
 5. A function makes its service, and `.services(…)` registers it.
 
 ## The prelude
