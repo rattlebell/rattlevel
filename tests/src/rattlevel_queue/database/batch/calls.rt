@@ -8,7 +8,7 @@ use rattlebell__serialize::json::to_string;
 
 use crate::database_tests::{answering, changed, text, Reply};
 use crate::rattlevel_queue::database::support::{
-    batch_row, bound_rows, dropped_rows, due_rows, ending_row, following_row, told,
+    batch_row, bound_rows, dropped_rows, due_rows, ending_row, following_row, rows_behind, told,
 };
 use crate::rattlevel_queue::fakes::{count_of, on_store, parameters_of};
 use crate::stores::queues::{at, batch_id, chain_of, claim, fail, follower, id, ids_of, job, order, push_of, within};
@@ -159,40 +159,47 @@ fn named_twice_in_a_retry() {
     assert!(written[0][1..3] == [PostgresParameter::Int8(1), PostgresParameter::Int8(1)]);
 }
 
-/// A claim that drops the jobs of two batches, meets two broken rows of a third one, and gives the job behind them. It
-/// has locked each job before a batch, and every batch in the order of the ids before a key, so that no two claims wait
-/// for each other.
+/// A claim that drops the jobs of two batches, meets two broken rows of a third one, and gives the job behind them. The
+/// transaction that locks a batch looks for no job by an index with a lock. It has locked each job before a batch, and
+/// every batch in the order of the ids before a key, so that no two claims wait for each other.
 fn locks_of_a_claim() {
     let batch = |number: u8| Value::Uuid(batch_id(number).uuid());
     let nameless = |number: u8| (number, "name", Value::Null);
-    let whole = (5, "errors", Value::Int(0));
-    let due = vec![(1, "batch_id", batch(3)), nameless(2), (3, "batch_id", batch(2)), nameless(4), whole];
+    let whole = || (5, "errors", Value::Int(0));
+    let due = vec![(1, "batch_id", batch(3)), nameless(2), (3, "batch_id", batch(2)), nameless(4), whole()];
     let cancelled = Ok(Answer::of_rows(&["id"], vec![vec![batch(3)], vec![batch(2)]]).unwrap());
     let is_cancelled = || batch_row(&[("is_cancelled", Value::Bool(true))]);
     let is_open = || batch_row(&[("allows_failures", Value::Bool(true))]);
     let broken = || ending_row(&[of_batch(1), ("frees_key", Value::Bool(true))]);
     let looks = [told(Value::Bool(true)), due_rows(due), cancelled];
-    let dropped = [dropped_rows(&[(3, "b"), (7, "a")]), changed(2), dropped_rows(&[(1, "b")]), changed(1)];
-    let jobs = dropped.into_iter().chain([broken(), broken()]);
+    let two = [rows_behind(&[7]), dropped_rows(&[(3, "b"), (7, "a")]), changed(2)];
+    let one = [rows_behind(&[]), dropped_rows(&[(1, "b")]), changed(1)];
+    let jobs = two.into_iter().chain(one).chain([broken(), broken()]);
     let batches = [is_open(), is_cancelled(), is_cancelled()];
     let counts = [changed(1), changed(1), changed(1), changed(1)];
     let ends = || [is_open(), changed(1), changed(1), following_row(&[]), changed(1)];
     let replies = looks.into_iter().chain(jobs).chain(batches).chain(counts).chain(ends()).chain(ends());
-    let fake = answering(Dialect::Postgres, replies.chain([changed(1)]));
+    let again = [told(Value::Bool(true)), due_rows(vec![whole()]), changed(1)];
+    let fake = answering(Dialect::Postgres, replies.chain(again));
     let claimed = on_store(&fake, |store, _| async move { store.claim(&order(9), at(0)).await.unwrap() });
     assert_eq!(ids_of(&claimed), [id(5)]);
     let steps: Vec<&str> = fake.texts().iter().map(|text| step_of(text)).collect();
+    let before = ["look", "begin", "take", "find batches", "end", "end"];
     let within = [
-        "look", "begin", "lock jobs", "find batches", "lock jobs", "drop", "lock jobs", "drop", "lock job", "lock job",
+        "begin", "find jobs", "lock jobs", "drop", "find jobs", "lock jobs", "drop", "lock job", "lock job",
         "lock batch", "lock batch", "lock batch", "free", "free", "count", "count",
     ];
     let of_broken = ["lock batch", "free", "fail", "follow", "count"];
-    let after = ["lease", "end", "end"];
-    assert_eq!(steps, [&within[..], &of_broken, &of_broken, &after].concat());
+    let after = ["end", "end", "look", "begin", "take", "lease", "end", "end"];
+    assert_eq!(steps, [&before[..], &within, &of_broken, &of_broken, &after].concat());
     let of_batches = parameters_of(&fake, "from \"job_batches\" where \"id\" = $2 for update");
     let locked: Vec<&PostgresParameter> = of_batches.iter().map(|parameters| &parameters[1]).collect();
     let id_of = |number: u8| PostgresParameter::Uuid(batch_id(number).uuid());
     assert!(locked == [&id_of(1), &id_of(2), &id_of(3), &id_of(1), &id_of(1)]);
+    // The claim drops the jobs that it met, also where it finds no others behind them.
+    let of_jobs = parameters_of(&fake, "\"weight\" from \"jobs\" where \"id\" in");
+    assert!(of_jobs[0][1..3] == [PostgresParameter::Int8(3), PostgresParameter::Int8(7)]);
+    assert!(of_jobs[1][1] == PostgresParameter::Int8(1) && of_jobs[1].len() + 1 == of_jobs[0].len());
     // The keys of a batch go in their order, as a push takes them.
     let freed = parameters_of(&fake, "from \"job_keys\" where \"key\" in");
     assert!(freed[0][..2] == ["a", "b"].map(|key| PostgresParameter::Text(key.to_string())));
@@ -203,7 +210,9 @@ fn step_of(text: &str) -> &'static str {
     let steps = [
         ("select exists", "look"),
         ("begin", "begin"),
-        ("limit", "lock jobs"),
+        ("order by", "take"),
+        ("skip locked", "lock jobs"),
+        ("limit", "find jobs"),
         ("and \"is_cancelled\" =", "find batches"),
         ("delete from \"jobs\"", "drop"),
         ("delete from \"job_keys\"", "free"),
