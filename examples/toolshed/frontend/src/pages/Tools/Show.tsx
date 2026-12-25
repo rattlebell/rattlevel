@@ -1,7 +1,7 @@
 import { Link, useForm } from '@inertiajs/react';
 import type { ReactNode, SubmitEvent } from 'react';
 
-import { buildToolAddress, buildToolsAddress } from '../../addresses';
+import { buildLoansAddress, buildToolAddress, buildToolsAddress } from '../../addresses';
 import { useToolChanges } from '../../live';
 import { Day } from '../../parts/Day';
 import { DeleteButton } from '../../parts/DeleteButton';
@@ -64,7 +64,7 @@ const OpenLoan = ({ address, loan }: { address: string; loan: Loan }): ReactNode
 
 const ToolPage = ({ shed, tool, today }: Pages['Tools/Show']): ReactNode => {
   const address = buildToolAddress(shed.id, tool.id);
-  const loanAddress = `${address}/loan`;
+  const loansAddress = buildLoansAddress(shed.id, tool.id);
   useToolChanges(shed.id, ['tool']);
 
   return (
@@ -75,9 +75,9 @@ const ToolPage = ({ shed, tool, today }: Pages['Tools/Show']): ReactNode => {
           <p className="hint">{kindLabels[tool.kind]}</p>
           <p className="description">{tool.description}</p>
           {tool.loan === null ? (
-            <BorrowForm address={loanAddress} today={today} />
+            <BorrowForm address={loansAddress} today={today} />
           ) : (
-            <OpenLoan address={loanAddress} loan={tool.loan} />
+            <OpenLoan address={`${loansAddress}/${tool.loan.id}`} loan={tool.loan} />
           )}
           {shed.role === 'keeper' && tool.loan === null && (
             <section>
