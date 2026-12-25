@@ -5,8 +5,9 @@
 # does not run, and leaves it running, since a server may have come to use it.
 #
 # It needs Docker, Node.js, and pnpm. The first start writes the file .env, and makes a container for the database that
-# DATABASE_URL names there, PostgreSQL or MySQL. That container keeps its rows until somebody removes it. The program
-# runs in the network of the container, the same on every machine, and so finds the database on the loopback interface.
+# DATABASE_URL names there, PostgreSQL or MySQL. That container keeps its rows until somebody removes it. After a swap
+# of DATABASE_URL the one of the other database is stopped first, since both take the port 8000. The program runs in the
+# network of the container, the same on every machine, and so finds the database on the loopback interface.
 set -eu
 . "$(dirname "$0")/../../scripts/shared.sh"
 here="$root/examples/toolshed"
@@ -51,11 +52,13 @@ END
 case $(sed -n 's/^DATABASE_URL=//p' "$settings") in
   postgres://* | postgresql://*)
     container=toolshed-dev-postgres
+    other_container=toolshed-dev-mysql
     image=postgres:18
     is_ready="pg_isready --host 127.0.0.1"
     ;;
   mysql://*)
     container=toolshed-dev-mysql
+    other_container=toolshed-dev-postgres
     image=mysql:9
     is_ready="mysqladmin --host 127.0.0.1 --protocol tcp ping"
     ;;
@@ -71,16 +74,24 @@ finish() {
 # A command starts no Vite, and leaves the container running.
 [ "$#" -gt 0 ] || trap finish EXIT
 
-# Left to itself, the image of PostgreSQL asks nobody on the loopback interface for the password, and a client that has
-# one takes no session of a server that did not prove to know it.
-if ! docker container inspect "$container" >/dev/null 2>&1; then
-  docker run --detach --name "$container" --publish 127.0.0.1:8000:8000 \
-    --env POSTGRES_PASSWORD="$password" --env POSTGRES_DB=toolshed \
-    --env POSTGRES_INITDB_ARGS=--auth-host=scram-sha-256 \
-    --env MYSQL_ROOT_PASSWORD="$password" --env MYSQL_DATABASE=toolshed "$image" >/dev/null
-  is_started=true
-elif [ "$(docker container inspect --format '{{.State.Running}}' "$container")" != true ]; then
-  docker start "$container" >/dev/null
+# Whether the container is there and runs.
+is_running() {
+  [ "$(docker container inspect --format '{{.State.Running}}' "$1" 2>/dev/null)" = true ]
+}
+
+if ! is_running "$container"; then
+  # Both publish the port 8000, so only one of them runs at a time.
+  ! is_running "$other_container" || docker stop "$other_container" >/dev/null
+  if docker container inspect "$container" >/dev/null 2>&1; then
+    docker start "$container" >/dev/null
+  else
+    # Left to itself, the image of PostgreSQL asks nobody on the loopback interface for the password, and a client that
+    # has one takes no session of a server that did not prove to know it.
+    docker run --detach --name "$container" --publish 127.0.0.1:8000:8000 \
+      --env POSTGRES_PASSWORD="$password" --env POSTGRES_DB=toolshed \
+      --env POSTGRES_INITDB_ARGS=--auth-host=scram-sha-256 \
+      --env MYSQL_ROOT_PASSWORD="$password" --env MYSQL_DATABASE=toolshed "$image" >/dev/null
+  fi
   is_started=true
 fi
 wait_for_server "$container" docker exec "$container" $is_ready

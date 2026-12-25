@@ -7,11 +7,12 @@ import { withTestScript } from './release/test-repository.mjs';
 
 const devScript = readFileSync(join(import.meta.dirname, '../examples/toolshed/dev.sh'), 'utf8');
 
-// A docker with the container of the database, which runs where IS_RUNNING says true, and whose server answers.
+// A docker with the containers of both databases, of which the one that RUNNING_CONTAINER names runs, and whose servers
+// answer.
 const docker = `#!/usr/bin/env bash
 set -eu
 case "$1 $2" in
-  "container inspect") [ "$3" != --format ] || echo "$IS_RUNNING" ;;
+  "container inspect") [ "$3" != --format ] || { [ "$5" = "$RUNNING_CONTAINER" ] && echo true || echo false; } ;;
   start* | stop*) echo "$*" >>"$COMMAND_LOG" ;;
 esac
 `;
@@ -29,46 +30,64 @@ const files = {
   'bin/pnpm': nothing,
   'scripts/run-program.sh': runProgram,
   'examples/toolshed/dev.sh': devScript,
-  'examples/toolshed/.env': 'DATABASE_URL=postgres://localhost/toolshed\n',
   'examples/toolshed/.rattlebell/build/toolshed': nothing,
   'examples/toolshed/frontend/node_modules/.bin/vite': '#!/usr/bin/env bash\nexec sleep 60\n',
 };
 
-const start = 'start toolshed-dev-postgres';
-const stop = 'stop toolshed-dev-postgres';
+const POSTGRES_CONTAINER = 'toolshed-dev-postgres';
+const MYSQL_CONTAINER = 'toolshed-dev-mysql';
+
+const commandRun = 'program examples/toolshed workflow:list';
 const serverRuns = ['migrate', 'seed', ''].map((task) => `program examples/toolshed ${task}`.trimEnd());
 
 const cases = [
   {
-    name: 'leaves the container running that a command started',
+    name: 'leaves the container running that a command started, and stops none where none runs',
     scriptArguments: ['workflow:list'],
-    isRunning: false,
-    commands: [start, 'program examples/toolshed workflow:list'],
+    database: 'postgres',
+    runningContainer: '',
+    commands: [`start ${POSTGRES_CONTAINER}`, commandRun],
   },
   {
     name: 'stops the container that the server started',
     scriptArguments: [],
-    isRunning: false,
-    commands: [start, ...serverRuns, stop],
+    database: 'postgres',
+    runningContainer: '',
+    commands: [`start ${POSTGRES_CONTAINER}`, ...serverRuns, `stop ${POSTGRES_CONTAINER}`],
   },
   {
     name: 'leaves the container running that ran before the server',
     scriptArguments: [],
-    isRunning: true,
+    database: 'postgres',
+    runningContainer: POSTGRES_CONTAINER,
     commands: serverRuns,
+  },
+  {
+    name: 'stops the container of PostgreSQL before that of MySQL starts',
+    scriptArguments: ['workflow:list'],
+    database: 'mysql',
+    runningContainer: POSTGRES_CONTAINER,
+    commands: [`stop ${POSTGRES_CONTAINER}`, `start ${MYSQL_CONTAINER}`, commandRun],
+  },
+  {
+    name: 'stops the container of MySQL before that of PostgreSQL starts',
+    scriptArguments: ['workflow:list'],
+    database: 'postgres',
+    runningContainer: MYSQL_CONTAINER,
+    commands: [`stop ${MYSQL_CONTAINER}`, `start ${POSTGRES_CONTAINER}`, commandRun],
   },
 ];
 
 describe('dev.sh of toolshed', () =>
 {
-  for (const { name, scriptArguments, isRunning, commands } of cases)
+  for (const { name, scriptArguments, database, runningContainer, commands } of cases)
   {
     it(name, async () =>
     {
       await withTestScript(
-        files,
+        { ...files, 'examples/toolshed/.env': `DATABASE_URL=${database}://localhost/toolshed\n` },
         ['examples/toolshed/dev.sh', ...scriptArguments],
-        { IS_RUNNING: String(isRunning) },
+        { RUNNING_CONTAINER: runningContainer },
         async ({ waitForExit, readCommands }) =>
         {
           const { status, stderr } = await waitForExit();
