@@ -1,0 +1,205 @@
+//! Each `FailureKind` that every server can give, by a failure of the server itself, and that no error holds a value.
+
+use std::time::Duration;
+
+use rattlebell__rattlevel_database::driver::DriverError;
+use rattlebell__rattlevel_database::{DatabaseError, FailureKind};
+use rattlebell__rattlevel_query::schema::{
+    check, create, foreign_key, integer, primary_key, string, unique, ReferenceAction,
+};
+use rattlebell__rattlevel_query::{col, set, table, RowLock};
+
+use crate::database_tests::{one_connection, raw};
+use crate::driver_tests::bench::{driver_error, on_bench, on_bench_with, on_one_connection, Bench, DATABASE};
+use crate::driver_tests::server::{ConnectionNeeds, TestServer};
+
+/// What stands in every value that fails here.
+const SECRET: &str = "4711";
+
+/// The code of the server for each failure of these tests, and what differs beside it.
+pub struct ServerFailures {
+    pub unique: &'static str,
+    pub foreign_key: &'static str,
+    pub check: &'static str,
+    /// For a column that an insert does not name.
+    pub not_null: &'static str,
+    pub missing_table: &'static str,
+    pub misspelled: &'static str,
+    /// For a text that is no number in a column of numbers.
+    pub misfit: &'static str,
+    /// For a row that another transaction holds, where nobody waits for it.
+    pub locked: &'static str,
+    pub cancelled: &'static str,
+    /// The name of the primary key of the table `pets`.
+    pub primary_key: &'static str,
+    /// Whether the connection goes on behind an answer beyond the limit of the client.
+    pub keeps_connection: bool,
+    pub no_server: Unreachable,
+    pub wrong_password: Unreachable,
+    pub missing_database: Unreachable,
+}
+
+/// What the driver says of a server that it does not reach.
+pub struct Unreachable {
+    pub detail: &'static str,
+    /// The code of the server, where one answered.
+    pub code: Option<&'static str>,
+}
+
+pub fn run(server: &TestServer, failures: &ServerFailures) {
+    on_bench(server, |bench| async move {
+        constraints(&bench, failures).await;
+        refused_statements(&bench, failures).await;
+        taken_lock(&bench, failures).await;
+        cancelled(&bench, failures).await;
+        lost_in_use(&bench).await;
+    });
+    on_one_connection(server, |bench| async move { too_late(&bench).await });
+    too_large(server, failures.keeps_connection);
+    unreachable_servers(server, failures);
+}
+
+/// The error of the driver. No text of the call shows a value.
+pub fn read<T>(outcome: Result<T, DatabaseError>) -> DriverError {
+    if let Err(error) = &outcome {
+        for text in [error.to_string(), format!("{:?}", error)] {
+            assert!(!text.contains(SECRET), "{}", text);
+        }
+    }
+    driver_error(outcome)
+}
+
+/// What the error says as one line.
+pub fn describe(error: &DriverError) -> (FailureKind, Option<&str>, Option<&str>) {
+    (error.kind(), error.code(), error.constraint())
+}
+
+async fn constraints(bench: &Bench, codes: &ServerFailures) {
+    bench.change(&create("owners").add(integer("id")).add(primary_key("id"))).await;
+    let owner = foreign_key("owner_id", "owners.id").named("pets_owner_fkey").on_delete(ReferenceAction::Restrict);
+    let pets = create("pets")
+        .add(integer("id"))
+        .add(primary_key("id"))
+        .add(string("name", 80))
+        .add(unique("name").named("pets_name_key"))
+        .add(integer("age").nullable())
+        .add(check("pets_age_check", col("age").lt(100)))
+        .add(integer("owner_id").nullable())
+        .add(owner);
+    bench.change(&pets).await;
+    let database = bench.database();
+    database.run(&table("owners").insert([set! { id: 1 }])).await.unwrap();
+    database.run(&table("pets").insert([set! { id: 1, name: "4711", age: 1, owner_id: 1 }])).await.unwrap();
+    let unique = |constraint| (FailureKind::UniqueViolation, Some(codes.unique), Some(constraint));
+    let check = (FailureKind::CheckViolation, Some(codes.check), Some("pets_age_check"));
+    let foreign_key = (FailureKind::ForeignKeyViolation, Some(codes.foreign_key), Some("pets_owner_fkey"));
+    let refused = [
+        (set! { id: 2, name: "4711" }, unique("pets_name_key")),
+        (set! { id: 1, name: "b" }, unique(codes.primary_key)),
+        (set! { id: 2, name: "b", age: 4711 }, check),
+        (set! { id: 2, name: "b", owner_id: 4711 }, foreign_key),
+        (set! { id: 4711 }, (FailureKind::NotNullViolation, Some(codes.not_null), None)),
+    ];
+    for (pet, due) in refused {
+        assert_eq!(describe(&read(database.run(&table("pets").insert([pet])).await)), due);
+    }
+    // A server can have a code of its own for a row that `restrict` keeps, so only the kind is the same.
+    let kept = read(database.run(&table("owners").delete()).await);
+    assert_eq!((kept.kind(), kept.constraint()), (FailureKind::ForeignKeyViolation, Some("pets_owner_fkey")));
+}
+
+async fn refused_statements(bench: &Bench, codes: &ServerFailures) {
+    let database = bench.database();
+    let missing = read(database.run(&table("nowhere")).await);
+    assert_eq!(describe(&missing), (FailureKind::Other, Some(codes.missing_table), None));
+    let misspelled = read(database.run(&raw("selec")).await);
+    assert_eq!(describe(&misspelled), (FailureKind::Other, Some(codes.misspelled), None));
+    // The server repeats such a value in its words.
+    let misfit = table("pets").insert([set! { id: "x4711", name: "c" }]);
+    assert_eq!(describe(&read(database.run(&misfit).await)), (FailureKind::Other, Some(codes.misfit), None));
+    assert_eq!(bench.ask("select 'fine'").await, "fine");
+}
+
+async fn taken_lock(bench: &Bench, codes: &ServerFailures) {
+    let locked = |lock| table("pets").filter(col("id").eq(1)).lock(lock);
+    let holder = bench.database().begin().await.unwrap();
+    holder.run(&locked(RowLock::for_update())).await.unwrap();
+    let refused = read(bench.database().run(&locked(RowLock::for_update().no_wait())).await);
+    assert_eq!(describe(&refused), (FailureKind::LockUnavailable, Some(codes.locked), None));
+    holder.roll_back().await.unwrap();
+}
+
+/// The deadline of a call ends the statement at the server too, and its connection goes on.
+async fn too_late(bench: &Bench) {
+    let sleep = bench.server.sleep;
+    let number = bench.number_of(&bench.database()).await;
+    let hasty = bench.database().with_deadline(Duration::from_millis(50));
+    assert_eq!(read(hasty.run(&raw(sleep)).await).kind(), FailureKind::TimedOut);
+    assert_eq!(bench.number_of(&bench.database()).await, number);
+    assert!(!bench.is_active(sleep).await);
+}
+
+/// By somebody else, who sits at the server.
+async fn cancelled(bench: &Bench, codes: &ServerFailures) {
+    let sleep = bench.server.sleep;
+    let outcome = bench.end_statement(sleep, bench.database().run(&raw(sleep))).await;
+    assert_eq!(describe(&read(outcome)), (FailureKind::Cancelled, Some(codes.cancelled), None));
+}
+
+/// The server ends the connection in the middle of a statement, and the next call has another one.
+async fn lost_in_use(bench: &Bench) {
+    let sleep = bench.server.sleep;
+    let database = bench.database();
+    let outcome = bench.end_connection(sleep, database.run(&raw(sleep))).await;
+    assert_eq!(read(outcome).kind(), FailureKind::ConnectionLost);
+    assert_eq!(bench.ask("select 'fine'").await, "fine");
+
+    // A transaction is lost with it, and what runs behind it does not run alone.
+    let owner = |id: i32| table("owners").insert([set! { id: id }]);
+    let transaction = database.begin().await.unwrap();
+    transaction.run(&owner(2)).await.unwrap();
+    let outcome = bench.end_connection(sleep, transaction.run(&raw(sleep))).await;
+    assert_eq!(read(outcome).kind(), FailureKind::ConnectionLost);
+    assert!(transaction.run(&owner(3)).await.is_err());
+    assert!(transaction.commit().await.is_err());
+    assert_eq!(database.count(&table("owners")).await, Ok(1));
+}
+
+/// An answer beyond the limit of the client fails its call alone: the next one has the same connection or another one.
+fn too_large(server: &TestServer, keeps_connection: bool) {
+    let needs = ConnectionNeeds {
+        limits: one_connection(),
+        answer_limit: Some(100_000),
+        ..ConnectionNeeds::of(DATABASE)
+    };
+    on_bench_with(server, needs, |bench| async move {
+        let database = bench.database();
+        let number = bench.number_of(&database).await;
+        let numbers = bench.server.numbers.replace("{}", "1000");
+        let long = raw(&["select repeat('x', 400) from ", &numbers].concat());
+        assert_eq!(read(database.run(&long).await).kind(), FailureKind::AnswerTooLarge);
+        assert_eq!(bench.number_of(&database).await == number, keeps_connection);
+    });
+}
+
+fn unreachable_servers(server: &TestServer, failures: &ServerFailures) {
+    let of_the_tests = || ConnectionNeeds::of(DATABASE);
+    let refused = [
+        (ConnectionNeeds { port: Some(1), ..of_the_tests() }, &failures.no_server),
+        (ConnectionNeeds { password: Some("x4711"), ..of_the_tests() }, &failures.wrong_password),
+        (ConnectionNeeds::of("x4711"), &failures.missing_database),
+    ];
+    for (needs, due) in refused {
+        let error = on_bench_with(server, needs, why_unreachable);
+        assert_eq!((error.detail(), error.code()), (Some(due.detail), due.code));
+    }
+}
+
+/// Why the server of the bench is not reached, which `check` at a start says as a call does.
+pub async fn why_unreachable(bench: Bench) -> DriverError {
+    let error = read(bench.database().run(&raw("select 1")).await);
+    assert_eq!(error.kind(), FailureKind::Unreachable);
+    let start = bench.databases.check().await.err().unwrap().to_string();
+    assert!(start.contains(&error.to_string()) && !start.contains(SECRET), "{}", start);
+    error
+}

@@ -1,0 +1,162 @@
+#![dialect(Rust)]
+
+//! The servers over the network that an application speaks to, and what its variables say of them, for the package of a
+//! driver.
+//!
+//! A driver keeps `Servers` as its configuration, or reads them as a section of it, and gives its login alone: what its
+//! URL says, what it is without one, and how each variable goes into it. So the variables, the rules by which they are
+//! refused, and the way to a server that is only read are the same for each driver.
+
+mod address;
+mod login;
+
+use std::lang::rust::native::{Eq, Hash, Ord, PartialEq, PartialOrd};
+
+use rattlebell__pool_async::Limits;
+use rattlebell__rattlevel_app::{ConfigErrors, Env, FieldReader, FromEnv, Secret};
+use rattlebell__serialize::{Deserialize, Error, Source};
+
+use crate::driver::Driver;
+use crate::server::address::ReadHosts;
+use crate::server::login::read_login;
+use crate::settings::{read_limits, ConnectionSettings};
+
+pub use address::{is_own_machine, ServerAddress};
+pub use login::{has_parameter, LoginParts, ServerLogin};
+
+/// The server that is written to, with the login of the driver, those that are only read, and the limits of the pool of
+/// each. The package of a driver keeps it behind a type of its own, whose functions speak of its client.
+///
+/// Its variables are the same whatever the kind of the server. From `env.prefixed("DATABASE")` these are:
+///
+/// - `DATABASE_URL`, or in its place `DATABASE_HOST`, `_PORT`, `_USER`, and `_NAME`: the login.
+/// - `DATABASE_PASSWORD`: the password, also beside a URL that has none.
+/// - `DATABASE_TLS`: `require` or `disable`.
+/// - `DATABASE_TLS_ROOTS`: a file with the authorities to trust.
+/// - `DATABASE_PREPARED_STATEMENTS`: how many statements a connection keeps.
+/// - `DATABASE_READ_HOSTS`: the servers that are only read, `db-2,db-3:5433,[::1]:5432`.
+/// - `DATABASE_POOL_CONNECTIONS` and the other limits that `read_limits` names.
+///
+/// One that says what the URL says too is a fault, also where both say the same, since nobody who reads the two could
+/// tell which one counts. Every fault comes at once, in this order.
+///
+/// It holds the password with the login, so it has no `Debug` and no comparison.
+#[derive(Clone)]
+pub struct Servers<L> {
+    login: L,
+    readers: Vec<ServerAddress>,
+    limits: Limits,
+}
+
+impl<L> Servers<L> {
+    /// The server of the login alone, with a pool of the default `Limits`.
+    pub fn new(login: L) -> Servers<L> {
+        Servers { login, readers: Vec::new(), limits: Limits::default() }
+    }
+
+    /// Adds a server that is only read, such as a replica. Its login and all else are those of the first one.
+    pub fn reader(mut self, host: impl Into<String>, port: u16) -> Servers<L> {
+        self.readers.push(ServerAddress::new(host, port));
+        self
+    }
+
+    /// How many connections the pool of each server keeps, and for how long.
+    pub fn limits(mut self, limits: Limits) -> Servers<L> {
+        self.limits = limits;
+        self
+    }
+
+    /// The login to the server that is written to, with all that the variables said of it.
+    pub fn login(&self) -> &L {
+        &self.login
+    }
+
+    /// The same to change it, for what a driver reads beside the variables of every server.
+    pub fn login_mut(&mut self) -> &mut L {
+        &mut self.login
+    }
+}
+
+impl<L: ServerLogin> Servers<L> {
+    /// The connection to these servers, each opened by `open` with its login: first the one that is written to, then
+    /// those that are only read, in their order.
+    #[unconfined]
+    pub fn connection<D: Driver>(&self, open: impl Fn(L) -> D) -> ConnectionSettings {
+        let mut settings = ConnectionSettings::new(open(self.login.clone())).limits(self.limits);
+        for address in &self.readers {
+            let mut login = self.login.clone();
+            login.set_address(address);
+            settings = settings.reader(open(login));
+        }
+        settings
+    }
+}
+
+impl<L: ServerLogin> FromEnv for Servers<L> {
+    fn from_env(env: &Env) -> Result<Servers<L>, ConfigErrors> {
+        let mut reader = FieldReader::new(env);
+        let login = reader.keep(read_login::<L>(env));
+        let additions = LoginAdditions::read(&mut reader);
+        let readers = reader.read_optional("READ_HOSTS").map_or_else(Vec::new, |ReadHosts(readers)| readers);
+        let limits = reader.keep(read_limits(env));
+        reader.finish(login.zip(limits).map(|(login, limits)| {
+            let login = additions.put_into(login);
+            Servers { login, readers, limits }
+        }))
+    }
+}
+
+/// What the variables say of a login beside the URL or its parts.
+struct LoginAdditions {
+    password: Option<Secret<String>>,
+    tls: Option<TlsChoice>,
+    roots: Option<String>,
+    prepared_statements: Option<usize>,
+}
+
+impl LoginAdditions {
+    fn read(reader: &mut FieldReader<'_>) -> LoginAdditions {
+        LoginAdditions {
+            password: reader.read_optional("PASSWORD"),
+            tls: reader.read_optional("TLS"),
+            roots: reader.read_optional("TLS_ROOTS"),
+            prepared_statements: reader.read_optional("PREPARED_STATEMENTS"),
+        }
+    }
+
+    fn put_into<L: ServerLogin>(self, mut login: L) -> L {
+        if let Some(password) = &self.password {
+            login.set_password(password);
+        }
+        if let Some(choice) = self.tls {
+            login.set_tls(choice);
+        }
+        if let Some(path) = self.roots {
+            login.set_roots(path);
+        }
+        if let Some(count) = self.prepared_statements {
+            login.set_prepared_statements(count);
+        }
+        login
+    }
+}
+
+/// Whether a connection needs TLS, `require` or `disable` in a variable. There is no word between the two: a mode that
+/// goes on in the clear where TLS fails protects against nobody who stands on the way.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum TlsChoice {
+    /// It needs TLS, and fails without.
+    Require,
+    /// It goes in the clear.
+    Disable,
+}
+
+impl Deserialize for TlsChoice {
+    fn deserialize<S: Source>(source: S) -> Result<TlsChoice, Error> {
+        match String::deserialize(source)?.as_str() {
+            "require" => Ok(TlsChoice::Require),
+            "disable" => Ok(TlsChoice::Disable),
+            _ => Err(Error::custom("neither require nor disable")),
+        }
+    }
+}
