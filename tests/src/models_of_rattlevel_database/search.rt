@@ -1,10 +1,12 @@
 //! The search of models: what each engine asks, what the query of the caller keeps out whatever an engine says, and
 //! what an index holds behind a commit, a rollback, and an engine that fails.
 
+use std::sync::Arc;
+
 use rattlebell__rattlevel_app::{Events, Listeners, Recording, Services};
 use rattlebell__rattlevel_database::{
     Database, DatabaseSearch, DatabaseSettings, Databases, Document, Encrypted, FakeDriver, Hits, Lookup, MemorySearch,
-    Model, ModelEvent, Search, SearchEngine, SearchIndex, Searchable,
+    Model, ModelEvent, ModelQuery, Search, SearchEngine, SearchIndex, Searchable,
 };
 use rattlebell__rattlevel_http::{BoxedIn, Error, Result as HttpResult};
 use rattlebell__rattlevel_query::{Dialect, Expr, ExprList, FromValue, SearchLanguage, ToValue, Value};
@@ -13,7 +15,7 @@ use crate::database_tests::{changed, quote, text};
 use crate::fake_database::{detail_of, on_bench, on_bench_with, Bench};
 use crate::lawful::holds_laws;
 use crate::models_of_rattlevel_database::fixture::{
-    at, bound, note, post, post_id, related, rows, user, Note, Post, Tenant, User,
+    at, bound, germany, note, post, post_id, related, rows, user, Country, Note, Post, Tenant, User,
 };
 use crate::models_of_rattlevel_database::scopes::last_condition;
 use crate::support::{bare_application, service_of, start_with_caller, Steps};
@@ -40,8 +42,7 @@ pub fn run() {
     portions_behind_a_commit();
     portions_that_fail();
     kept_in_step_by_a_listener();
-    without_the_value_of_a_scope();
-    faults_of_a_model();
+    faults_of_a_call();
     without_an_index();
     columns_of_a_document();
     in_memory();
@@ -89,6 +90,17 @@ impl Searchable for Guide {
     }
 }
 
+/// Its key is a text, which not every database holds as it is.
+impl Searchable for Country {
+    fn index() -> &'static str {
+        "countries"
+    }
+
+    fn searched() -> Vec<Expr> {
+        Country::name().into_exprs()
+    }
+}
+
 /// It names a column of another table.
 impl Searchable for User {
     fn index() -> &'static str {
@@ -126,7 +138,7 @@ impl SearchEngine for Fixed {
         })
     }
 
-    fn index(&self) -> Option<&dyn SearchIndex> {
+    fn index(&self) -> Option<Arc<dyn SearchIndex>> {
         None
     }
 }
@@ -398,6 +410,8 @@ fn a_row_that_is_removed() {
         let (asked, kept) = (bench.fake.texts().len(), engine.clone());
         search.remove(&database, &post(1)).await.unwrap();
         assert_eq!(titles(&engine, "posts"), ["Post 2"]);
+        // It needs no value of a scope.
+        search.remove(&database, &note()).await.unwrap();
         let work = |database: Database| async move {
             search.remove(&database, &post(2)).await?;
             assert_eq!(kept.documents("posts").len(), 1);
@@ -477,13 +491,8 @@ fn portions_that_fail() {
         assert_eq!(detail_of(error), "the index does not answer");
         assert!(bench.output.lines().is_empty());
         bench.fake.reply(rows(&[post(1)]));
-        let kept = search.clone();
-        let work = |database: Database| async move { kept.put_all(&database, Post::query()).await };
+        let work = |database: Database| async move { search.put_all(&database, Post::query()).await };
         bench.database().transaction(work).await.unwrap();
-        assert_eq!(bench.output.lines().len(), 1);
-        // A query that cannot be read in portions is told by the call, within a transaction too.
-        let work = |database: Database| async move { search.put_all(&database, Post::query().limit(3)).await };
-        assert!(bench.database().transaction(work).await.is_err());
         assert_eq!(bench.output.lines().len(), 1);
     });
 }
@@ -552,51 +561,80 @@ fn kept_in_step_by_a_listener() {
     });
 }
 
-/// The call itself says so, in a transaction too, and no line in the log later.
-fn without_the_value_of_a_scope() {
-    on_bench(Dialect::Postgres, |bench| async move {
-        let (search, engine) = in_an_index();
-        let kept = search.clone();
-        let work = |database: Database| async move {
-            for outcome in [kept.put(&database, &note()).await, kept.put_all(&database, Note::query()).await] {
-                assert!(detail_of(outcome.err().unwrap()).contains("Tenant"));
-            }
-            Ok(())
-        };
-        bench.database().transaction(work).await.unwrap();
-        let database_search = Search::new(DatabaseSearch::new());
-        assert!(database_search.find(&bench.database(), Note::query(), "a", 5).await.is_err());
-        assert_eq!(bench.fake.texts(), ["begin", "select 1", "commit"]);
-        assert!(bench.output.lines().is_empty() && engine.documents("notes").is_empty());
-        // `remove` reads no row, so it needs none.
-        search.remove(&bench.database(), &note()).await.unwrap();
-    });
+/// Each fault of a call is told by the call itself, over every engine and in a transaction too, and by no line in the
+/// log later.
+fn faults_of_a_call() {
+    let (indexed, engine) = in_an_index();
+    for search in [Search::new(DatabaseSearch::new()), indexed] {
+        on_bench(Dialect::Postgres, |bench| async move {
+            refuse_each(&search, &bench.database()).await;
+            assert!(bench.fake.asked().is_empty());
+            let work = |database: Database| async move {
+                refuse_each(&search, &database).await;
+                Ok(())
+            };
+            bench.database().transaction(work).await.unwrap();
+            assert_eq!(bench.fake.texts(), ["begin", "select 1", "commit"]);
+            assert!(bench.output.lines().is_empty());
+        });
+    }
+    for index in ["posts", "users", "notes", "countries"] {
+        assert!(engine.documents(index).is_empty());
+    }
 }
 
-fn faults_of_a_model() {
-    on_bench(Dialect::Postgres, |bench| async move {
-        let (search, _) = in_an_index();
-        let database = bench.database();
-        let outcomes = [
-            search.put(&database, &user(1)).await,
-            search.put_all(&database, User::query()).await,
-            search.find(&database, User::query(), "a", 5).await.map(|_| ()),
-        ];
-        for outcome in outcomes {
-            assert!(detail_of(outcome.err().unwrap()).contains("posts.headline"));
-        }
-        assert!(bench.fake.asked().is_empty());
-    });
+/// Each call with each of its faults.
+async fn refuse_each(search: &Search, database: &Database) {
+    // PostgreSQL holds no text with a zero byte, so no statement with one can be built.
+    let unfit = || Post::query().filter(Post::title().eq("\0"));
+    let nameless = Country { code: "\0".to_string(), ..germany() };
+    // The first portion has its limit beside these and is full, and the next one has the key of the row before it too.
+    let full = Post::query().filter(Post::votes().is_in(0..65_534));
+    let faults = vec![
+        (search.put(database, &user(1)).await, "posts.headline"),
+        (search.put_all(database, User::query()).await, "posts.headline"),
+        (found(search, database, User::query(), "a").await, "posts.headline"),
+        (search.put(database, &note()).await, "Tenant"),
+        (search.put_all(database, Note::query()).await, "Tenant"),
+        (found(search, database, Note::query(), "a").await, "Tenant"),
+        (search.put_all(database, Post::query().limit(3)).await, "a limit or an offset of its own"),
+        (found(search, database, Post::query().offset(1), "a").await, "a limit or an offset of its own"),
+        // It does not hang on the text of a client.
+        (found(search, database, Post::query().offset(1), "%").await, "a limit or an offset of its own"),
+        (found(search, database, Post::query().group_by(Post::id()), "a").await, "computes its rows"),
+        (search.put(database, &nameless).await, "a zero byte"),
+        (search.put_all(database, unfit()).await, "a zero byte"),
+        (found(search, database, unfit(), "a").await, "a zero byte"),
+        (search.put_all(database, full).await, "65536 parameters are more than the 65535"),
+    ];
+    let untold: Vec<String> = faults.into_iter().filter_map(|(outcome, due)| untold(outcome, due)).collect();
+    assert!(untold.is_empty(), "{}", untold.join("\n"));
 }
 
-/// Over the database itself nothing is read or waited for, and a fault of the call is told all the same.
+/// What `find` gives for the text, without its rows.
+async fn found<M: Searchable>(
+    search: &Search,
+    database: &Database,
+    query: ModelQuery<M>,
+    text: &str,
+) -> HttpResult<()> {
+    search.find(database, query, text, 5).await.map(|_| ())
+}
+
+/// What the call gave in place of an error that says `due`.
+fn untold(outcome: HttpResult<()>, due: &str) -> Option<String> {
+    let given = outcome.err().map_or("no error".to_string(), detail_of);
+    if given.contains(due) { None } else { Some(format!("{} in place of {}", given, due)) }
+}
+
+/// Over the database itself nothing is read or waited for.
 fn without_an_index() {
     on_bench(Dialect::Postgres, |bench| async move {
         let search = Search::new(DatabaseSearch::new());
-        keep_in_step(&search, &bench.database()).await;
+        change_nothing(&search, &bench.database()).await;
         assert!(bench.fake.asked().is_empty());
         let work = |database: Database| async move {
-            keep_in_step(&search, &database).await;
+            change_nothing(&search, &database).await;
             Ok(())
         };
         bench.database().transaction(work).await.unwrap();
@@ -605,21 +643,15 @@ fn without_an_index() {
     });
 }
 
-/// Each call that keeps an index in step, once as it should be and once with each fault.
-async fn keep_in_step(search: &Search, database: &Database) {
+/// Each call that keeps an index in step, as it should be.
+async fn change_nothing(search: &Search, database: &Database) {
     search.put(database, &post(1)).await.unwrap();
     search.remove(database, &post(1)).await.unwrap();
     search.put_all(database, Post::query()).await.unwrap();
-    let faults = [
-        (search.put(database, &user(1)).await, "posts.headline"),
-        (search.put_all(database, User::query()).await, "posts.headline"),
-        (search.put(database, &note()).await, "Tenant"),
-        (search.put_all(database, Note::query()).await, "Tenant"),
-    ];
-    for (outcome, due) in faults {
-        assert!(detail_of(outcome.err().unwrap()).contains(due), "{}", due);
-    }
-    assert!(search.put_all(database, Post::query().limit(3)).await.is_err());
+    // The last parameters are for the limit of a portion and for the key of the row before it.
+    search.put_all(database, Post::query().filter(Post::votes().is_in(0..65_533))).await.unwrap();
+    // `remove` reads no row, so it needs no value of a scope.
+    search.remove(database, &note()).await.unwrap();
 }
 
 /// The columns that are searched and no other one, an encrypted one as it is stored.
@@ -660,7 +692,7 @@ fn in_memory() {
         let lookup = &asked[0];
         assert_eq!((lookup.index(), lookup.text(), lookup.limit()), ("posts", "Red fox", 5));
         assert_eq!((lookup.columns().len(), lookup.dialect()), (1, Dialect::Postgres));
-        assert_eq!(format!("{:?}", lookup), "Lookup(\"posts\", at most 5)");
+        assert_eq!(format!("{:?}", lookup), "Lookup { index: \"posts\", limit: 5, .. }");
     });
 }
 
