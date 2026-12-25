@@ -1076,8 +1076,9 @@ async fn check_mail(handle: &Handle) -> Result<()> {
   to name each that has no default: a new line in `ClubConfig` may need one here.
 - **A job that "is to come again"** failed in the test. A reply that lacks a column of the model is the usual cause.
 
-A row of a fake answer has the columns of the model, all of them. A test that signs in has to keep the cookie and to
-send the header that `Csrf` reads. [`examples/tour`][tour] does so for every page and form of this club.
+A row of a fake answer has the columns of the model, all of them. A test that signs in asks through a `Browser`, which
+`Browser::new(&client)` gives: it keeps the cookies, and sends the header that `Csrf` reads. [`examples/tour`][tour]
+does so for every page and form of this club.
 
 ## What comes from where
 
@@ -1099,7 +1100,7 @@ Each module holds what one task needs, whichever package it comes from:
 | `query`      | statements and the schema, for what a model does not say                                   | [`rattlevel_query`][rattlevel_query]                                          |
 | `auth`       | sessions, passwords, tokens, rights                                                        | [`rattlevel_auth`][rattlevel_auth]                                            |
 | `queue`      | jobs, the worker, a schedule, and workflows: work of several steps that outlives a restart | [`rattlevel_queue`][rattlevel_queue]                                          |
-| `testing`    | the `Client`, and what stands in for a database or a clock                                 | [`rattlevel_http`][rattlevel_http], [`rattlevel_database`][rattlevel_database] |
+| `testing`    | the `Client`, the `Browser`, and what stands in for a database or a clock                  | [`rattlevel_http`][rattlevel_http], [`rattlevel_database`][rattlevel_database] |
 
 What only some applications need is a package beside this one:
 
