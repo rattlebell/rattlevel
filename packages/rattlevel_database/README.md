@@ -867,14 +867,17 @@ let services = services.value(databases).single(Members::open);
 
 - **The struct needs a key and the fields `password_hash`, an `Option<String>`, and `stamp`, a `String`.** Where one is
   missing the compiler names it at the `users!`. A `rename` gives the column another name.
-- **The column behind `by` holds small letters without blanks around them.** The name that somebody types is looked up
-  so, whatever the case it came in. Write it by the rule `lowercase` of an input, and give it a unique index.
+- **The column behind `by` holds the `sign_in_name` of the name**, that function of `rattlevel_auth`: small letters
+  without blanks around them. The name that somebody types is looked up so, whatever the case it came in. Store what the
+  function gives, or nobody finds the user, and give the column a unique index.
+- **The name is the same byte for byte**, also where the collation of the column takes two for one, as the default one
+  of MySQL and MariaDB does with and without an accent. Else each spelling of a name would have tries of its own.
 - **A change of the credentials is one `UPDATE`**, which writes nothing where another one came first.
 - **The kind of the users has the name of the table**, at most 32 small letters, digits, and underscores, or the
   application does not start. It stands in each session, so another name of the table signs everybody out.
 - Every scope holds. So a user who is deleted softly is signed out, and does not sign in.
-- It asks the default connection. Where that reads from a copy, a new user and a new password are seen once the copy has
-  them.
+- It asks the default connection, and there the writer alone: a copy that is a moment behind would sign out whoever has
+  just joined or has a new password. So each request of somebody who is signed in asks the writer once.
 - `users!` works in a program and not in a library.
 
 ## Rules for an input
