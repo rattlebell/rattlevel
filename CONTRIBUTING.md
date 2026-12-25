@@ -211,6 +211,10 @@ leaves a crate undecided, and so fails, at forms that `bell build` takes. `rattl
   awaits it in a hook, a command, or a handler gets "no proof can be generated yet for sending this future". A variable
   lives to the end of its block, so do what awaits nothing in a plain function, as `Application::prepare` of
   `rattlevel_app` does with `check`. A test that spawns the future shows the fault, as `served_by_a_task` does.
+- **An `async fn` that holds a borrow of a value that is not `Sync` at an `await`**, such as a header of a reply that the
+  next request asks for. `bell build` takes it, and the fault is the one above, at the place that sends the future and
+  far from the one that holds the borrow. So a type that a caller may borrow from at an `await` is `Sync`, as `Exclusive`
+  of `rattlevel_http` makes a `Response`, and a test asks for it, as `responses_at_an_await` does.
 - **A function without `#[unconfined]` that drops a value whose `Drop` does IO**, also one it takes by value and passes
   on: `bell build` does not notice it. Mark each function such a value ends in, or hold the value behind a `Box<dyn Fn>`
   that a function with the mark makes, as `rattlevel_view` holds its `Client` of `http_client_async`.
