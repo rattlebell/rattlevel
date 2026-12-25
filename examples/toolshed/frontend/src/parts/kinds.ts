@@ -1,11 +1,13 @@
-import type { Kind } from '../types';
+export const kindLabels = { hand: 'Hand tool', power: 'Power tool', garden: 'Garden tool' };
 
-export const kindLabels: Record<Kind, string> = { hand: 'Hand tool', power: 'Power tool', garden: 'Garden tool' };
+export type Kind = keyof typeof kindLabels;
 
-const kinds: Kind[] = ['hand', 'power', 'garden'];
+const isKind = (text: string): text is Kind => {
+  return Object.hasOwn(kindLabels, text);
+};
 
-export const kindOptions = kinds.map((kind) => ({ kind, label: kindLabels[kind] }));
+export const kinds: Kind[] = Object.keys(kindLabels).filter(isKind);
 
 export const findKind = (text: string): Kind | null => {
-  return kinds.find((kind) => kind === text) ?? null;
+  return isKind(text) ? text : null;
 };

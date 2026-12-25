@@ -1,14 +1,15 @@
 #!/usr/bin/env bash
 # Starts the application for whoever works on it: its database, the server of Vite, and the program itself, whose pages
-# are at http://127.0.0.1:8000. Ctrl+C ends all three. With arguments it runs one command of the program instead, such
-# as dev.sh workflow:list, also beside a program at work.
+# are at http://127.0.0.1:8000. Ctrl+C ends each of the three that it started. With arguments it runs one command of the
+# program instead, such as dev.sh workflow:list, also beside a program at work. A command starts the database where it
+# does not run, and leaves it running, since a server may have come to use it.
 #
 # It needs Docker, Node.js, and pnpm. The first start writes the file .env, and makes a container for the database that
 # DATABASE_URL names there, PostgreSQL or MySQL. That container keeps its rows until somebody removes it. The program
 # runs in the network of the container, the same on every machine, and so finds the database on the loopback interface.
 set -eu
-here=$(CDPATH= cd -- "$(dirname "$0")" && pwd)
-root=$(CDPATH= cd -- "$here/../.." && pwd)
+. "$(dirname "$0")/../../scripts/shared.sh"
+here="$root/examples/toolshed"
 settings="$here/.env"
 photos="$here/photos"
 # That of the databases, which nobody but the program reaches.
@@ -16,14 +17,11 @@ password=toolshed
 postgres_login=postgres:$password
 mysql_login=root:$password
 
-fail() {
-  echo "dev.sh: $1" >&2
-  exit 1
-}
-
 for tool in docker node pnpm; do
   command -v "$tool" >/dev/null || fail "no $tool on the PATH"
 done
+[ "$#" -eq 0 ] || [ -x "$here/.rattlebell/build/toolshed" ] ||
+  fail "the program is not built yet: start dev.sh without an argument first"
 
 # 32 random bytes, as the command make-key of the program draws them.
 draw_secret() {
@@ -70,7 +68,8 @@ finish() {
   [ -z "$vite" ] || kill "$vite" 2>/dev/null || true
   [ -z "$is_started" ] || docker stop "$container" >/dev/null
 }
-trap finish EXIT
+# A command starts no Vite, and leaves the container running.
+[ "$#" -gt 0 ] || trap finish EXIT
 
 # Left to itself, the image of PostgreSQL asks nobody on the loopback interface for the password, and a client that has
 # one takes no session of a server that did not prove to know it.
@@ -84,12 +83,7 @@ elif [ "$(docker container inspect --format '{{.State.Running}}' "$container")" 
   docker start "$container" >/dev/null
   is_started=true
 fi
-attempts=0
-until docker exec "$container" $is_ready >/dev/null 2>&1; do
-  attempts=$((attempts + 1))
-  [ "$attempts" -lt 90 ] || fail "the database in the container $container does not answer"
-  sleep 1
-done
+wait_for_server "$container" docker exec "$container" $is_ready
 
 # The program with these arguments. IS_BUILT leaves out the build.
 run() {
@@ -98,7 +92,6 @@ run() {
 
 mkdir -p "$photos"
 if [ "$#" -gt 0 ]; then
-  [ -x "$here/.rattlebell/build/toolshed" ] || fail "the program is not built yet: start dev.sh without an argument first"
   IS_BUILT=true run "$@"
   exit
 fi

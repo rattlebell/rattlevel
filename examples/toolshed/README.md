@@ -28,6 +28,7 @@ names those before it alone: `accounts`, `sheds`, `tools`, `loans`, and `shelf`.
 | who may see and change a shed                    | `src/sheds/member.rt`                       | `rattlevel`                 |
 | an invitation that reminds and ends by itself    | `src/sheds/invitations.rt`                  | `rattlevel`, `_mail`        |
 | a form with a photo, and the photo behind a gate | `src/tools/adding.rt`, `photos.rt`          | `rattlevel`                 |
+| a change that may bring another photo            | `src/tools/changing.rt`                     | `rattlevel`                 |
 | a tool that two want at once                     | `src/loans/lending.rt`                      | `rattlevel`                 |
 | a mail by a job, and one of each morning         | `src/loans/mails.rt`                        | `rattlevel`, `_mail`        |
 | a list with search, filters, and pages           | `src/shelf/pages.rt`                        | `rattlevel`                 |
@@ -64,6 +65,9 @@ The READMEs of [`rattlevel_redis`](../../packages/rattlevel_redis/README.md),
 [`rattlevel_mail`](../../packages/rattlevel_mail/README.md), and
 [`rattlevel_broadcast`](../../packages/rattlevel_broadcast/README.md) list the others of their sections.
 
+**No variable sets a time zone.** Today, the last day of a loan, and 08:00, when the reminders of the morning go out,
+are by the clock of UTC.
+
 **MySQL in the place of PostgreSQL.** `.env` holds a second `DATABASE_URL` as a comment. Swap the two and start `dev.sh`
 again: it makes a container for that server beside the first. Nothing else of the application knows which one it is. The
 driver of SQLite, once there is one, becomes a variant more of `Server` in `src/config.rt`.
@@ -71,7 +75,8 @@ driver of SQLite, once there is one, becomes a variant more of `Server` in `src/
 ## Commands
 
 `examples/toolshed/dev.sh <command>` runs one, also beside a server at work: `migrate:status`, `schedule:list`,
-`workflow:list`, `queue:failed`, and so on. `help` lists them all.
+`workflow:list`, `queue:failed`, and so on. `help` lists them all. A command starts the database where it does not run,
+and leaves it running: `docker stop toolshed-dev-postgres` ends it, or `toolshed-dev-mysql` for MySQL.
 
 ## In production
 

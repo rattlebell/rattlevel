@@ -1,14 +1,20 @@
 //! The checks of the sheds.
 
+use std::time::Duration;
+
 use rattlebell__rattlevel::app::Handle;
+use rattlebell__rattlevel::database::driver::Answer;
 use rattlebell__rattlevel::http::Method;
 use rattlebell__rattlevel::prelude::*;
+use rattlebell__rattlevel::query::Value;
 use rattlebell__rattlevel::testing::{Browser, Reply};
 use rattlebell__rattlevel_mail::EmailBody;
 use rattlebell__rattlevel_view::PageObject;
 
-use crate::accounts::Person;
-use crate::bench::{address_of, fake_driver, Bench};
+use crate::bench::{
+    address_of, answer_member, answer_shed, answer_sign_up, assert_leads_to, assert_refused, check_guests, fake_driver,
+    long_ago, read_refusal, Bench,
+};
 use crate::sheds::invitations::days;
 use crate::sheds::member::Role;
 use crate::sheds::rows::{open_shed, Invitation, Membership, Shed};
@@ -16,7 +22,19 @@ use crate::sheds::rows::{open_shed, Invitation, Membership, Shed};
 /// What holds without a server.
 pub async fn check_without_server(handle: &Handle) -> Result<()> {
     check_roles();
-    check_guests(handle).await
+    let routes = [
+        (Method::Get, "/sheds"),
+        (Method::Post, "/sheds"),
+        (Method::Get, "/sheds/1"),
+        (Method::Put, "/sheds/1"),
+        (Method::Delete, "/sheds/1/members/1"),
+        (Method::Post, "/sheds/1/invitations"),
+        (Method::Delete, "/sheds/1/invitations/1"),
+        (Method::Get, "/invitations/1"),
+        (Method::Post, "/invitations/1"),
+    ];
+    check_guests(handle, &routes).await?;
+    check_late_taking_back(handle).await
 }
 
 /// What a visitor does, on the server of the bench.
@@ -30,6 +48,8 @@ pub async fn check(bench: &Bench) -> Result<()> {
     check_joining(bench).await?;
     check_link(bench).await?;
     check_reminder_and_end(bench).await?;
+    check_lost_reminder(bench).await?;
+    check_lost_first_mail(bench).await?;
     check_taking_back(bench).await?;
     // The runs that still wait come to their end, so the next slice finds a queue without work of this one.
     for _ in 0..2 {
@@ -44,27 +64,25 @@ fn check_roles() {
     assert!(!Role::Member.may_keep().is_allowed(), "a member may keep the shed");
 }
 
-/// Every route leads a guest to the sign in, before anything of the shed is read.
-async fn check_guests(handle: &Handle) -> Result<()> {
+/// What a keeper hears whose invitation is over by the time they take it back: the guest joined after the row was read,
+/// so the delete finds none.
+async fn check_late_taking_back(handle: &Handle) -> Result<()> {
     let driver = fake_driver();
     let bench = Bench::over_driver(handle, &driver).await?;
-    let routes = [
-        (Method::Get, "/sheds"),
-        (Method::Post, "/sheds"),
-        (Method::Get, "/sheds/1"),
-        (Method::Put, "/sheds/1"),
-        (Method::Delete, "/sheds/1/members/1"),
-        (Method::Post, "/sheds/1/invitations"),
-        (Method::Delete, "/sheds/1/invitations/1"),
-        (Method::Get, "/invitations/1"),
-        (Method::Post, "/invitations/1"),
-    ];
-    for (method, path) in routes {
-        let named = format!("{:?} {}", method, path);
-        let reply = send(&bench.guest(), method, path, &[]).await?;
-        assert_eq!((reply.status(), reply.header("location")), (Status::SEE_OTHER, Some("/sign-in")), "{}", named);
-    }
-    assert!(driver.asked().is_empty(), "a guest made the application ask the database");
+    answer_sign_up(&driver, "Shed Slow")?;
+    let keeper = bench.join("Shed Slow").await?;
+
+    answer_member(&driver, "Shed Slow", Role::Keeper)?;
+    answer_shed(&driver)?;
+    let email = Value::Text(address_of("Shed Quick"));
+    let invitation = vec![Value::BigInt(1), Value::BigInt(1), email, Value::Null, long_ago()?];
+    driver.reply(Ok(Answer::of_rows(&["id", "shed_id", "email", "run", "created_at"], vec![invitation])?));
+    driver.reply(Ok(Answer::new(Vec::new(), 0)));
+    let late = send(&keeper, Method::Delete, "/sheds/1/invitations/1", &[]).await?;
+    let asked = driver.texts();
+    assert!(asked.iter().any(|text| text.starts_with("delete from \"invitations\"")), "nothing was tried: {:?}", asked);
+    assert_eq!(late.status(), Status::NOT_FOUND, "an invitation that the guest took is taken back");
+    assert_eq!(read_refusal(&late)?, "This invitation is not open any more.");
     bench.stop().await
 }
 
@@ -73,45 +91,49 @@ async fn send(visitor: &Browser, method: Method, path: &str, fields: &[(&str, &s
     visitor.send(Request::builder(method, path).form(fields)).await
 }
 
-/// Holds the answer to the form to a 422 with this text beside the field.
-async fn assert_refused(visitor: &Browser, path: &str, field: (&str, &str), text: &str) -> Result<()> {
-    let request = Request::builder(Method::Post, path).header("accept", "application/json").form(&[field]);
-    let reply = visitor.send(request).await?;
-    assert_eq!(reply.status(), Status::UNPROCESSABLE_CONTENT, "{} took {:?}", path, field);
-    let said = format!("\"{}\":[\"{}\"]", field.0, text);
-    assert!(reply.text()?.contains(&said), "{} says {}", path, reply.text()?);
-    Ok(())
-}
-
 async fn status_of(visitor: &Browser, method: Method, path: &str) -> Result<Status> {
     Ok(send(visitor, method, path, &[]).await?.status())
 }
 
-async fn person_of(bench: &Bench, name: &str) -> Result<Person> {
-    Person::query().filter(Person::email().eq(address_of(name))).one(&bench.database()).await
-}
-
-/// A shed of the first person that the second one shares.
-async fn share_shed(bench: &Bench, name: &str, keeper: &str, member: &str) -> Result<(Shed, Membership)> {
+/// A shed of the keeper that the members share, all by the names under which they joined. The memberships come in the
+/// order of the names.
+pub async fn share_shed(
+    bench: &Bench,
+    name: &str,
+    keeper: &str,
+    members: &[&str],
+) -> Result<(Shed, Vec<Membership>)> {
     let database = bench.database();
-    let shed = open_shed(&database, name, person_of(bench, keeper).await?.id).await?;
-    let row = [
-        Membership::shed_id().set(shed.id),
-        Membership::person_id().set(person_of(bench, member).await?.id),
-        Membership::role().set(Role::Member),
-    ];
-    let membership = Membership::create(&database, row).await?;
-    Ok((shed, membership))
+    let shed = open_shed(&database, name, bench.id_of(keeper).await?).await?;
+    let mut memberships = Vec::new();
+    for member in members {
+        memberships.push(shed.add_member(&database, bench.id_of(member).await?, Role::Member).await?);
+    }
+    Ok((shed, memberships))
 }
 
-/// Has the keeper invite the person, runs what is due, and gives the row with the path of the link.
-async fn invite(bench: &Bench, keeper: &Browser, shed: &Shed, guest: &str) -> Result<(Invitation, String)> {
+/// Has the keeper invite the person, and gives the row. The mail waits for the next work.
+async fn ask_in(bench: &Bench, keeper: &Browser, shed: &Shed, guest: &str) -> Result<Invitation> {
     let path = format!("/sheds/{}/invitations", shed.id);
     let reply = send(keeper, Method::Post, &path, &[("email", &address_of(guest))]).await?;
     assert_eq!(reply.location()?, format!("/sheds/{}", shed.id), "{} is not invited", guest);
-    bench.work().await?;
     let row = Shed::invitations().of(shed).filter(Invitation::email().eq(address_of(guest)));
-    Ok((row.one(&bench.database()).await?, bench.link_to(guest)?))
+    row.one(&bench.database()).await
+}
+
+/// The same with what is due done, and with the path of the link.
+async fn invite(bench: &Bench, keeper: &Browser, shed: &Shed, guest: &str) -> Result<(Invitation, String)> {
+    let invitation = ask_in(bench, keeper, shed, guest).await?;
+    bench.work().await?;
+    Ok((invitation, bench.link_to(guest)?))
+}
+
+/// The line that `workflow:list` has for the run of the invitation.
+async fn show_run(bench: &Bench, invitation: &Invitation) -> Result<String> {
+    let runs = bench.command(&["workflow:list", "--limit", "1000"]).await?;
+    let run = invitation.run.clone().unwrap_or_default();
+    assert!(!run.is_empty(), "the invitation does not know its run");
+    Ok(runs.lines().find(|line| line.contains(&run)).unwrap_or_default().to_string())
 }
 
 fn count_mails(bench: &Bench, name: &str) -> usize {
@@ -137,7 +159,8 @@ async fn check_own_sheds(bench: &Bench) -> Result<()> {
     assert_eq!(page.prop_as::<String>("sheds.0.role")?, "keeper");
     let page = PageObject::read(&other.get("/sheds").await?)?;
     assert!(page.prop("sheds.0").is_none(), "somebody sees the sheds of others");
-    assert_refused(&owner, "/sheds", ("name", ""), "This field is required.").await
+    let nameless = Request::builder(Method::Post, "/sheds").form(&[("name", "")]);
+    assert_refused(&owner, nameless, "name", "This field is required.").await
 }
 
 /// To a stranger each route of a shed is that of one that is not there.
@@ -145,12 +168,12 @@ async fn check_membership(bench: &Bench) -> Result<()> {
     let _keeper = bench.join("Shed Keeper").await?;
     let member = bench.join("Shed Member").await?;
     let stranger = bench.join("Shed Stranger").await?;
-    let (shed, membership) = share_shed(bench, "Birch yard", "Shed Keeper", "Shed Member").await?;
+    let (shed, memberships) = share_shed(bench, "Birch yard", "Shed Keeper", &["Shed Member"]).await?;
     let page = format!("/sheds/{}", shed.id);
     let routes = [
         (Method::Get, page.clone()),
         (Method::Put, page.clone()),
-        (Method::Delete, format!("{}/members/{}", page, membership.id)),
+        (Method::Delete, format!("{}/members/{}", page, memberships[0].id)),
         (Method::Post, format!("{}/invitations", page)),
         (Method::Delete, format!("{}/invitations/1", page)),
     ];
@@ -167,7 +190,7 @@ async fn check_membership(bench: &Bench) -> Result<()> {
 async fn check_keeper(bench: &Bench) -> Result<()> {
     let keeper = bench.join("Shed Zoe").await?;
     let member = bench.join("Shed Abe").await?;
-    let (shed, _) = share_shed(bench, "Cedar yard", "Shed Zoe", "Shed Abe").await?;
+    let (shed, _) = share_shed(bench, "Cedar yard", "Shed Zoe", &["Shed Abe"]).await?;
     invite(bench, &keeper, &shed, "Shed Later").await?;
     let path = format!("/sheds/{}", shed.id);
 
@@ -176,15 +199,14 @@ async fn check_keeper(bench: &Bench) -> Result<()> {
     assert_eq!(members, ("Shed Abe".to_string(), "Shed Zoe".to_string()), "the members are not by name");
     let roles = (page.prop_as::<String>("members.0.role")?, page.prop_as::<String>("members.1.role")?);
     assert_eq!(roles, ("member".to_string(), "keeper".to_string()));
-    assert_eq!(page.prop_as::<i64>("members.0.person")?, person_of(bench, "Shed Abe").await?.id);
+    assert_eq!(page.prop_as::<i64>("members.0.person")?, bench.id_of("Shed Abe").await?);
     assert_eq!(page.prop_as::<String>("invitations.0.email")?, address_of("Shed Later"));
     assert_eq!(page.prop_as::<String>("invitations.0.sent_on")?.len(), "2026-12-25".len());
     let page = PageObject::read(&member.get(&path).await?)?;
     assert_eq!(page.prop_as::<String>("shed.role")?, "member");
     assert!(page.prop("invitations").is_some() && page.prop("invitations.0").is_none(), "a member sees who is invited");
 
-    let renamed = send(&keeper, Method::Put, &path, &[("name", "Cedar corner")]).await?;
-    assert_eq!((renamed.status(), renamed.location()?), (Status::SEE_OTHER, path.as_str()));
+    assert_leads_to(&send(&keeper, Method::Put, &path, &[("name", "Cedar corner")]).await?, &path);
     let page = PageObject::read(&keeper.get(&path).await?)?;
     assert_eq!(page.prop_as::<String>("shed.name")?, "Cedar corner");
     Ok(())
@@ -193,20 +215,18 @@ async fn check_keeper(bench: &Bench) -> Result<()> {
 async fn check_leaving(bench: &Bench) -> Result<()> {
     let keeper = bench.join("Shed Host").await?;
     let member = bench.join("Shed Leaver").await?;
-    let (shed, membership) = share_shed(bench, "Elm yard", "Shed Host", "Shed Leaver").await?;
-    let (other, _) = share_shed(bench, "Fir yard", "Shed Host", "Shed Leaver").await?;
-    let path = format!("/sheds/{}", shed.id);
+    let (shed, memberships) = share_shed(bench, "Elm yard", "Shed Host", &["Shed Leaver"]).await?;
+    let (other, _) = share_shed(bench, "Fir yard", "Shed Host", &["Shed Leaver"]).await?;
+    let (path, leaver) = (format!("/sheds/{}", shed.id), memberships[0].id);
 
-    let elsewhere = format!("/sheds/{}/members/{}", other.id, membership.id);
+    let elsewhere = format!("/sheds/{}/members/{}", other.id, leaver);
     assert_eq!(status_of(&keeper, Method::Delete, &elsewhere).await?, Status::NOT_FOUND, "a member of another shed");
     let own = Shed::memberships().of(&shed).filter(Membership::role().eq(Role::Keeper)).one(&bench.database()).await?;
     let refused = send(&keeper, Method::Delete, &format!("{}/members/{}", path, own.id), &[]).await?;
     assert_eq!(refused.status(), Status::CONFLICT);
-    let page = PageObject::read(&refused)?;
-    assert_eq!(page.prop_as::<String>("message")?, "A keeper cannot be taken out of the shed.");
+    assert_eq!(read_refusal(&refused)?, "A keeper cannot be taken out of the shed.");
 
-    let taken = send(&keeper, Method::Delete, &format!("{}/members/{}", path, membership.id), &[]).await?;
-    assert_eq!((taken.status(), taken.location()?), (Status::SEE_OTHER, path.as_str()));
+    assert_leads_to(&send(&keeper, Method::Delete, &format!("{}/members/{}", path, leaver), &[]).await?, &path);
     assert_eq!(member.get(&path).await?.status(), Status::NOT_FOUND, "who was taken out still sees the shed");
     Ok(())
 }
@@ -214,10 +234,11 @@ async fn check_leaving(bench: &Bench) -> Result<()> {
 async fn check_invited_addresses(bench: &Bench) -> Result<()> {
     let keeper = bench.join("Shed Inviter").await?;
     let _member = bench.join("Shed Sharer").await?;
-    let (shed, _) = share_shed(bench, "Gorse yard", "Shed Inviter", "Shed Sharer").await?;
+    let (shed, _) = share_shed(bench, "Gorse yard", "Shed Inviter", &["Shed Sharer"]).await?;
     let path = format!("/sheds/{}/invitations", shed.id);
+    let asking = |email: &str| Request::builder(Method::Post, &path).form(&[("email", email)]);
     let shares = "This person shares the shed already.";
-    assert_refused(&keeper, &path, ("email", "SHED.sharer@example.com"), shares).await?;
+    assert_refused(&keeper, asking("SHED.sharer@example.com"), "email", shares).await?;
 
     let written = send(&keeper, Method::Post, &path, &[("email", "Shed.Capital@Example.com")]).await?;
     assert_eq!(written.status(), Status::SEE_OTHER);
@@ -225,7 +246,7 @@ async fn check_invited_addresses(bench: &Bench) -> Result<()> {
     assert!(row.email == address_of("Shed Capital"), "the address is not in lower case");
     assert!(row.run.is_some(), "the row does not know its run");
     let invited = "This address is invited already.";
-    assert_refused(&keeper, &path, ("email", &address_of("Shed Capital")), invited).await?;
+    assert_refused(&keeper, asking(&address_of("Shed Capital")), "email", invited).await?;
 
     // Of two at once one is refused, by the rule or by the index, whichever hears of the other first.
     let fields = [("email", "shed.rush@example.com")];
@@ -246,14 +267,13 @@ async fn check_invited_addresses(bench: &Bench) -> Result<()> {
 /// The limit is that of the person, so another shed of theirs gives them no further mails.
 async fn check_limit_of_invitations(bench: &Bench) -> Result<()> {
     let keeper = bench.join("Shed Mailer").await?;
-    let person = person_of(bench, "Shed Mailer").await?.id;
-    let sheds = [
-        open_shed(&bench.database(), "Juniper yard", person).await?,
-        open_shed(&bench.database(), "Kale yard", person).await?,
-    ];
+    let (first, _) = share_shed(bench, "Juniper yard", "Shed Mailer", &[]).await?;
+    let (second, _) = share_shed(bench, "Kale yard", "Shed Mailer", &[]).await?;
+    let sheds = [first, second];
     for sent in 1..=21usize {
         let path = format!("/sheds/{}/invitations", sheds[sent % 2].id);
-        let status = send(&keeper, Method::Post, &path, &[("email", &format!("shed.{}@example.com", sent))]).await?.status();
+        let email = format!("shed.{}@example.com", sent);
+        let status = send(&keeper, Method::Post, &path, &[("email", &email)]).await?.status();
         let expected = if sent <= 20 { Status::SEE_OTHER } else { Status::TOO_MANY_REQUESTS };
         assert_eq!(status, expected, "invitation {} of a day", sent);
     }
@@ -264,7 +284,7 @@ async fn check_limit_of_invitations(bench: &Bench) -> Result<()> {
 async fn check_joining(bench: &Bench) -> Result<()> {
     let keeper = bench.join("Shed Warden").await?;
     let guest = bench.join("Shed Guest").await?;
-    let shed = open_shed(&bench.database(), "Hazel & Sons", person_of(bench, "Shed Warden").await?.id).await?;
+    let (shed, _) = share_shed(bench, "Hazel & Sons", "Shed Warden", &[]).await?;
     let (invitation, link) = invite(bench, &keeper, &shed, "Shed Guest").await?;
     let mails = bench.mails().to(&address_of("Shed Guest"));
     let Some(EmailBody::Written { text, .. }) = mails.emails().first().map(|mail| mail.body()) else {
@@ -286,10 +306,8 @@ async fn check_joining(bench: &Bench) -> Result<()> {
     assert_eq!(again.status(), Status::NOT_FOUND, "an invitation is taken twice");
 
     bench.work().await?;
-    let runs = bench.command(&["workflow:list", "--limit", "1000"]).await?;
-    let run = invitation.run.unwrap_or_default();
-    let line = runs.lines().find(|line| line.contains(&run)).unwrap_or_default();
-    assert!(!run.is_empty() && line.contains("  done"), "the run goes on after the guest joined: {:?}", line);
+    let line = show_run(bench, &invitation).await?;
+    assert!(line.contains("  done"), "the run goes on after the guest joined: {:?}", line);
     bench.wait(days(7));
     bench.work().await?;
     assert_eq!(count_mails(bench, "Shed Guest"), 1, "who joined is reminded");
@@ -300,22 +318,19 @@ async fn check_joining(bench: &Bench) -> Result<()> {
 async fn check_link(bench: &Bench) -> Result<()> {
     let keeper = bench.join("Shed Porter").await?;
     let thief = bench.join("Shed Thief").await?;
-    let shed = open_shed(&bench.database(), "Ivy yard", person_of(bench, "Shed Porter").await?.id).await?;
+    let (shed, _) = share_shed(bench, "Ivy yard", "Shed Porter", &[]).await?;
     let (invitation, link) = invite(bench, &keeper, &shed, "Shed Newcomer").await?;
     for method in [Method::Get, Method::Post] {
         let reply = send(&thief, method, &link, &[]).await?;
         assert_eq!(reply.status(), Status::FORBIDDEN, "the link opens for another address");
-        let message = PageObject::read(&reply)?.prop_as::<String>("message")?;
-        assert_eq!(message, "This invitation is for another address.");
+        assert_eq!(read_refusal(&reply)?, "This invitation is for another address.");
     }
 
     // Whoever has no account signs up on the way, and comes to the invitation by themselves.
     let newcomer = bench.guest();
     assert_eq!(send(&newcomer, Method::Get, &link, &[]).await?.location()?, "/sign-in");
-    let password = crate::bench::PASSWORD;
-    let address = address_of("Shed Newcomer");
-    let form = [("name", "Shed Newcomer"), ("email", &address), ("password", password), ("password_again", password)];
-    assert_eq!(newcomer.post_form("/sign-up", &form).await?.location()?, link, "the sign up forgets the invitation");
+    let signed_up = bench.sign_up(&newcomer, "Shed Newcomer").await?;
+    assert_eq!(signed_up.location()?, link, "the sign up forgets the invitation");
     for unsigned in [format!("/invitations/{}", invitation.id), format!("{}0", link)] {
         for method in [Method::Get, Method::Post] {
             let status = status_of(&newcomer, method, &unsigned).await?;
@@ -324,13 +339,8 @@ async fn check_link(bench: &Bench) -> Result<()> {
     }
 
     // A person who shares the shed by the time they join stays what they are.
-    let person = person_of(bench, "Shed Newcomer").await?.id;
-    let row = [
-        Membership::shed_id().set(shed.id),
-        Membership::person_id().set(person),
-        Membership::role().set(Role::Keeper),
-    ];
-    Membership::create(&bench.database(), row).await?;
+    let person = bench.id_of("Shed Newcomer").await?;
+    shed.add_member(&bench.database(), person, Role::Keeper).await?;
     assert_eq!(send(&newcomer, Method::Post, &link, &[]).await?.status(), Status::SEE_OTHER);
     let theirs = Shed::memberships().of(&shed).filter(Membership::person_id().eq(person));
     assert_eq!(theirs.one(&bench.database()).await?.role, Role::Keeper, "joining took a role away");
@@ -340,7 +350,7 @@ async fn check_link(bench: &Bench) -> Result<()> {
 async fn check_reminder_and_end(bench: &Bench) -> Result<()> {
     let keeper = bench.join("Shed Caller").await?;
     let guest = bench.join("Shed Sleeper").await?;
-    let shed = open_shed(&bench.database(), "Juniper yard", person_of(bench, "Shed Caller").await?.id).await?;
+    let (shed, _) = share_shed(bench, "Juniper yard", "Shed Caller", &[]).await?;
     let (invitation, first) = invite(bench, &keeper, &shed, "Shed Sleeper").await?;
     bench.wait(days(2));
     bench.work().await?;
@@ -363,11 +373,59 @@ async fn check_reminder_and_end(bench: &Bench) -> Result<()> {
     Ok(())
 }
 
+/// Lets a while pass in which a mail that failed is tried again, some times more than the run does.
+async fn wait_for_tries(bench: &Bench) -> Result<()> {
+    for _ in 0..4 {
+        bench.wait(Duration::from_mins(15));
+        bench.work().await?;
+    }
+    Ok(())
+}
+
+/// The reminder goes to nobody, and the invitation ends all the same.
+async fn check_lost_reminder(bench: &Bench) -> Result<()> {
+    let keeper = bench.join("Shed Rower").await?;
+    let (shed, _) = share_shed(bench, "Nettle yard", "Shed Rower", &[]).await?;
+    let (invitation, _) = invite(bench, &keeper, &shed, "Shed Unheard").await?;
+    bench.refuse_mails_to("Shed Unheard");
+    bench.wait(days(3));
+    bench.work().await?;
+    wait_for_tries(bench).await?;
+    assert!(has_invitation(bench, invitation.id).await?, "the invitation goes with its reminder");
+    bench.wait(days(4));
+    bench.work().await?;
+    assert!(!has_invitation(bench, invitation.id).await?, "the invitation stays after seven days");
+    let line = show_run(bench, &invitation).await?;
+    assert!(line.contains("  done"), "the run did not come to its end: {:?}", line);
+    assert_eq!(count_mails(bench, "Shed Unheard"), 1);
+    let log = bench.log();
+    assert!(log.contains("the guest of an invitation is not reminded"), "the log does not tell of the reminder");
+    assert!(!log.contains(&address_of("Shed Unheard")), "the log names the address");
+    Ok(())
+}
+
+/// Nobody knows of an invitation without its first mail, so it goes, and the address can be invited again.
+async fn check_lost_first_mail(bench: &Bench) -> Result<()> {
+    let keeper = bench.join("Shed Hopeful").await?;
+    let (shed, _) = share_shed(bench, "Oak yard", "Shed Hopeful", &[]).await?;
+    bench.refuse_mails_to("Shed Nowhere");
+    let invitation = ask_in(bench, &keeper, &shed, "Shed Nowhere").await?;
+    bench.work().await?;
+    assert!(has_invitation(bench, invitation.id).await?, "the invitation goes at the first error");
+    wait_for_tries(bench).await?;
+    assert!(!has_invitation(bench, invitation.id).await?, "the invitation stays without its mail");
+    let line = show_run(bench, &invitation).await?;
+    assert!(line.contains("  failed"), "the run did not fail: {:?}", line);
+    assert!(!bench.log().contains(&address_of("Shed Nowhere")), "the log names the address");
+    ask_in(bench, &keeper, &shed, "Shed Nowhere").await?;
+    Ok(())
+}
+
 async fn check_taking_back(bench: &Bench) -> Result<()> {
     let keeper = bench.join("Shed Doubter").await?;
     let guest = bench.join("Shed Unwanted").await?;
-    let shed = open_shed(&bench.database(), "Larch yard", person_of(bench, "Shed Doubter").await?.id).await?;
-    let other = open_shed(&bench.database(), "Maple yard", person_of(bench, "Shed Doubter").await?.id).await?;
+    let (shed, _) = share_shed(bench, "Larch yard", "Shed Doubter", &[]).await?;
+    let (other, _) = share_shed(bench, "Maple yard", "Shed Doubter", &[]).await?;
     let (invitation, link) = invite(bench, &keeper, &shed, "Shed Unwanted").await?;
     let elsewhere = format!("/sheds/{}/invitations/{}", other.id, invitation.id);
     assert_eq!(status_of(&keeper, Method::Delete, &elsewhere).await?, Status::NOT_FOUND, "one of another shed");
@@ -378,9 +436,7 @@ async fn check_taking_back(bench: &Bench) -> Result<()> {
     bench.wait(days(7));
     bench.work().await?;
     assert_eq!(count_mails(bench, "Shed Unwanted"), 1, "who is not invited any more is reminded");
-    let runs = bench.command(&["workflow:list", "--limit", "1000"]).await?;
-    let run = invitation.run.unwrap_or_default();
-    let line = runs.lines().find(|line| line.contains(&run)).unwrap_or_default();
+    let line = show_run(bench, &invitation).await?;
     assert!(line.contains("cancelled"), "the run was not cancelled: {:?}", line);
     invite(bench, &keeper, &shed, "Shed Unwanted").await?;
     Ok(())

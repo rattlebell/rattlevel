@@ -1,24 +1,32 @@
-//! What the checks of the slices stand on: the application at work without a socket, its visitors, and what stands in
-//! for the mails, the sockets, and the clock of the queue.
+//! What the checks of the slices stand on: the application at work without a socket, its visitors, what stands in for
+//! the mails, the sockets, and the clock of the queue, and what the checks of several slices ask.
 
+use std::collections::BTreeSet;
 use std::future::Future;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, SystemTime};
 
-use rattlebell__rattlevel::app::{Application, Env, FromEnv, Handle, Started};
+use rattlebell__rattlevel::app::{Application, ConfigErrors, Env, FromEnv, Handle, Started};
 use rattlebell__rattlevel::auth::Records;
+use rattlebell__rattlevel::database::driver::Answer;
 use rattlebell__rattlevel::database::{ConnectionSettings, DatabaseSettings, Databases};
-use rattlebell__rattlevel::http::DateTime;
+use rattlebell__rattlevel::http::{BoxedIn, DateTime, Method, RequestBuilder};
 use rattlebell__rattlevel::log::Logger;
 use rattlebell__rattlevel::prelude::*;
-use rattlebell__rattlevel::query::Dialect;
+use rattlebell__rattlevel::query::{DatabaseEnum, Dialect, Value};
 use rattlebell__rattlevel::queue::{DatabaseQueue, MemoryQueue, Queue, QueueSettings};
-use rattlebell__rattlevel::testing::{Browser, Client, FakeDriver, TestClock};
+use rattlebell__rattlevel::testing::{Browser, Client, FakeDriver, Reply, TestClock};
 use rattlebell__rattlevel_broadcast::{BroadcastRecorder, Broadcaster, SentMessages};
-use rattlebell__rattlevel_mail::{Address, EmailBody, Mailer, Mailers, Outbox, SentEmails};
+use rattlebell__rattlevel_mail::{
+    Address, Email, EmailBody, Mailer, Mailers, Outbox, Receipt, SendError, SentEmails, Transport,
+};
+use rattlebell__rattlevel_view::PageObject;
 
 use crate::accounts::Person;
-use crate::config::AppConfig;
+use crate::config::{AppConfig, JobRunner};
 use crate::names::SiteQueues;
+use crate::sheds::Role;
 use crate::sockets::Listening;
 
 /// The password of everybody who joins in a check.
@@ -33,9 +41,17 @@ const SITE: &str = "http://127.0.0.1:8000";
 /// The key of the checks, which protects nothing.
 const KEY: &str = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
 
-/// The configuration of a check. The frontend counts as served by Vite, so that a check needs no build of it.
+/// The configuration of a check, whose server runs no job, so that a check says when one runs.
 pub fn config_with(more: &[(&str, &str)]) -> Result<AppConfig> {
-    let photos = std::env::temp_dir().join(format!("toolshed-{}", std::process::id()));
+    let mut config = read_config(more)?;
+    config.job_runner = JobRunner::OwnProcesses;
+    Ok(config)
+}
+
+/// The configuration that the application reads from the variables of a check and from these. The frontend counts as
+/// served by Vite, so that a check needs no build of it.
+pub fn read_config(more: &[(&str, &str)]) -> Result<AppConfig, ConfigErrors> {
+    let photos = photo_folder();
     let photos = photos.to_string_lossy();
     let given = [
         ("APP_ENV", "testing"),
@@ -43,7 +59,6 @@ pub fn config_with(more: &[(&str, &str)]) -> Result<AppConfig> {
         ("APP_KEY", KEY),
         ("APP_VITE", "http://127.0.0.1:5173/build/"),
         ("APP_PHOTOS", &*photos),
-        ("APP_WORKS", "false"),
         ("TRUSTED_PROXIES", "10.0.0.0/8"),
         ("DATABASE_URL", "postgres://toolshed@127.0.0.1/toolshed"),
         ("MAIL_FROM", "Toolshed <toolshed@example.com>"),
@@ -52,7 +67,12 @@ pub fn config_with(more: &[(&str, &str)]) -> Result<AppConfig> {
         ("BROADCAST_APP_SECRET", "a secret of the checks"),
         ("BROADCAST_ORIGINS", SITE),
     ];
-    Ok(AppConfig::from_env(&Env::of(given.iter().chain(more).copied()))?)
+    AppConfig::from_env(&Env::of(given.iter().chain(more).copied()))
+}
+
+/// The folder of the photos in every check, one for each process.
+pub fn photo_folder() -> PathBuf {
+    std::env::temp_dir().join(format!("toolshed-{}", std::process::id()))
 }
 
 /// The application at work, and what a check knows of it beside its answers.
@@ -72,11 +92,12 @@ struct StandIns {
     /// Where there is no server, the database that a check tells its answers.
     databases: Option<Databases>,
     mailer: Mailer,
-    outbox: Outbox,
+    provider: MailProvider,
     broadcasts: BroadcastRecorder,
     records: Records,
     queue: Queue,
     clock: TestClock,
+    log: LogBook,
 }
 
 impl Bench {
@@ -104,17 +125,18 @@ impl Bench {
         fake: Option<Databases>,
         queue: QueueSettings,
     ) -> Result<Bench> {
-        let (outbox, clock) = (Outbox::new(), TestClock::at(DateTime::from_system_time(SystemTime::now())?));
-        let mailers = Mailers::new("outbox").with("outbox", outbox.clone());
+        let (provider, clock) = (MailProvider::new(), TestClock::at(DateTime::from_system_time(SystemTime::now())?));
+        let mailers = Mailers::new("outbox").with("outbox", provider.clone());
         let mailers = mailers.from(Address::parse("toolshed@example.com")?).templates(crate::mail_templates(&config)?);
         let stand_ins = StandIns {
             databases: fake,
             mailer: mailers.build(&silent().log())?,
-            outbox,
+            provider,
             broadcasts: BroadcastRecorder::new(),
             records: Records::in_memory(),
             queue: Queue::open(queue.names::<SiteQueues>().clock(clock.clone()))?,
             clock,
+            log: LogBook::new(),
         };
         let started = build(&config, &stand_ins)?.start(handle).await?;
         let client = Client::new(started.dispatcher().clone());
@@ -129,12 +151,18 @@ impl Bench {
     /// Somebody who signed up under the name, and is signed in. Their address is that of `address_of`, so every check
     /// takes names that no other one takes.
     pub async fn join(&self, name: &str) -> Result<Browser> {
-        let (browser, address) = (self.guest(), address_of(name));
-        let form = [("name", name), ("email", &address), ("password", PASSWORD), ("password_again", PASSWORD)];
-        let reply = browser.post_form("/sign-up", &form).await?;
+        let browser = self.guest();
+        let reply = self.sign_up(&browser, name).await?;
         assert_eq!(reply.status(), Status::SEE_OTHER, "{} cannot sign up: {:?}", name, reply.error());
         assert_ne!(reply.location()?, "/sign-up", "{} cannot sign up", name);
         Ok(browser)
+    }
+
+    /// Sends the form of the sign up under the name, with the address of `address_of`.
+    pub async fn sign_up(&self, browser: &Browser, name: &str) -> Result<Reply> {
+        let address = address_of(name);
+        let form = [("name", name), ("email", &address), ("password", PASSWORD), ("password_again", PASSWORD)];
+        browser.post_form("/sign-up", &form).await
     }
 
     /// Runs the jobs that are due, as a worker beside the server does, and gives the line that counts them.
@@ -171,7 +199,17 @@ impl Bench {
 
     /// The mails that went out so far.
     pub fn mails(&self) -> SentEmails {
-        self.stand_ins.outbox.sent()
+        self.stand_ins.provider.outbox.sent()
+    }
+
+    /// From now on no mail to the person goes out, and whoever sends one gets an error.
+    pub fn refuse_mails_to(&self, name: &str) {
+        self.stand_ins.provider.refused().insert(address_of(name));
+    }
+
+    /// The lines of the log so far, those of the commands among them.
+    pub fn log(&self) -> String {
+        self.stand_ins.log.text()
     }
 
     /// The path of the link in the last mail to the person.
@@ -209,9 +247,141 @@ pub fn address_of(name: &str) -> String {
     format!("{}@example.com", name.to_lowercase().replace(' ', "."))
 }
 
+/// Holds the reply to the redirect of a browser to the path.
+pub fn assert_leads_to(reply: &Reply, path: &str) {
+    assert_eq!((reply.status(), reply.header("location")), (Status::SEE_OTHER, Some(path)), "{:?}", reply.error());
+}
+
+/// The text of the page that a refusal shows.
+pub fn read_refusal(reply: &Reply) -> Result<String> {
+    PageObject::read(reply)?.prop_as("message")
+}
+
+/// Holds the answer to the request with its form to a 422 that says this text beside the field, and no other one there.
+pub async fn assert_refused(visitor: &Browser, request: RequestBuilder, field: &str, text: &str) -> Result<()> {
+    let reply = visitor.send(request.header("accept", "application/json")).await?;
+    assert_eq!(reply.status(), Status::UNPROCESSABLE_CONTENT, "the form is taken, and its {} with it", field);
+    let said = format!("\"{}\":[\"{}\"]", field, text);
+    assert!(reply.text()?.contains(&said), "the form says {}", reply.text()?);
+    Ok(())
+}
+
+/// Holds each route to the sign in for a guest, before anything of a shed is read.
+pub async fn check_guests(handle: &Handle, routes: &[(Method, &str)]) -> Result<()> {
+    let driver = fake_driver();
+    let bench = Bench::over_driver(handle, &driver).await?;
+    for (method, path) in routes {
+        let reply = bench.guest().send(Request::builder(method.clone(), path)).await?;
+        let led = (reply.status(), reply.header("location"));
+        assert_eq!(led, (Status::SEE_OTHER, Some("/sign-in")), "{:?} {}", method, path);
+    }
+    assert!(driver.asked().is_empty(), "a guest made the application ask the database");
+    bench.stop().await
+}
+
 /// A driver without a server, for `Bench::over_driver`.
 pub fn fake_driver() -> FakeDriver {
     FakeDriver::new(Dialect::Postgres)
+}
+
+/// The time of every row that a fake driver gives.
+pub fn long_ago() -> Result<Value> {
+    Ok(Value::Timestamp(DateTime::new(2026, 12, 25, 8, 0, 0, 0)?))
+}
+
+/// What `Bench::join` asks for: nobody has the address, and then the row of the person is written.
+pub fn answer_sign_up(driver: &FakeDriver, name: &str) -> Result<()> {
+    driver.reply(Ok(Answer::of_rows(&["answer_0"], vec![vec![Value::Bool(false)]])?));
+    answer_person(driver, name)
+}
+
+/// What each request to a page of the shed 1 asks for first: the person, the shed, and their role there.
+pub fn answer_member(driver: &FakeDriver, name: &str, role: Role) -> Result<()> {
+    answer_person(driver, name)?;
+    answer_shed(driver)?;
+    answer_role(driver, role)
+}
+
+/// The person 1, whom each request with a session asks for.
+pub fn answer_person(driver: &FakeDriver, name: &str) -> Result<()> {
+    let columns = ["id", "name", "email", "password_hash", "stamp", "created_at"];
+    let text = |text: &str| Value::Text(text.to_string());
+    let row = vec![Value::BigInt(1), text(name), text(&address_of(name)), Value::Null, text("a stamp"), long_ago()?];
+    driver.reply(Ok(Answer::of_rows(&columns, vec![row])?));
+    Ok(())
+}
+
+/// The shed 1.
+pub fn answer_shed(driver: &FakeDriver) -> Result<()> {
+    let row = vec![Value::BigInt(1), Value::Text("Mill Lane".to_string()), long_ago()?];
+    driver.reply(Ok(Answer::of_rows(&["id", "name", "created_at"], vec![row])?));
+    Ok(())
+}
+
+/// The membership of the person 1 in the shed 1.
+pub fn answer_role(driver: &FakeDriver, role: Role) -> Result<()> {
+    let role = Value::Text(role.text().to_string());
+    let row = vec![Value::BigInt(1), Value::BigInt(1), Value::BigInt(1), role, long_ago()?];
+    driver.reply(Ok(Answer::of_rows(&["id", "shed_id", "person_id", "role", "created_at"], vec![row])?));
+    Ok(())
+}
+
+/// What stands in for the provider of the mails: it keeps each one, but for those to an address that it refuses.
+#[derive(Clone)]
+struct MailProvider {
+    outbox: Outbox,
+    refused: Arc<Mutex<BTreeSet<String>>>,
+}
+
+impl MailProvider {
+    fn new() -> MailProvider {
+        MailProvider { outbox: Outbox::new(), refused: Arc::new(Mutex::new(BTreeSet::new())) }
+    }
+
+    fn refused(&self) -> MutexGuard<'_, BTreeSet<String>> {
+        self.refused.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn refuses(&self, email: &Email) -> bool {
+        let refused = self.refused();
+        email.recipients().into_iter().any(|address| refused.contains(address.email()))
+    }
+}
+
+impl Transport for MailProvider {
+    fn send<'a>(&'a self, email: &'a Email) -> BoxedIn<'a, Result<Receipt, SendError>> {
+        if self.refuses(email) {
+            return Box::pin(async { Err(SendError::Unreached { detail: "the check says so".to_string() }) });
+        }
+        self.outbox.send(email)
+    }
+}
+
+/// The lines that the application writes in a check.
+#[derive(Clone)]
+struct LogBook {
+    bytes: Arc<Mutex<Vec<u8>>>,
+}
+
+impl LogBook {
+    fn new() -> LogBook {
+        LogBook { bytes: Arc::new(Mutex::new(Vec::new())) }
+    }
+
+    fn text(&self) -> String {
+        String::from_utf8_lossy(&self.bytes.lock().unwrap_or_else(PoisonError::into_inner)).to_string()
+    }
+}
+
+impl std::io::Write for LogBook {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.bytes.lock().unwrap_or_else(PoisonError::into_inner).extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
 }
 
 fn silent() -> Logger {
@@ -220,7 +390,8 @@ fn silent() -> Logger {
 
 fn build(config: &AppConfig, stand_ins: &StandIns) -> Result<Application> {
     let built = crate::build_application(config).map_err(|fault| Error::internal(&fault.to_string()))?;
-    let application = built.log(silent()).replace(stand_ins.mailer.clone()).replace(stand_ins.queue.clone());
+    let log = Logger::to(stand_ins.log.clone());
+    let application = built.log(log).replace(stand_ins.mailer.clone()).replace(stand_ins.queue.clone());
     let application = match &config.redis {
         // What its processes share by Redis is what a check with one is about.
         Some(_) => application,

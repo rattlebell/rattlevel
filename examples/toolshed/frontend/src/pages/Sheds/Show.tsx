@@ -1,5 +1,5 @@
-import { Link, useForm } from '@inertiajs/react';
-import type { ReactNode, SubmitEvent } from 'react';
+import { Form, Link } from '@inertiajs/react';
+import type { ReactNode } from 'react';
 
 import { buildShedAddress, buildToolsAddress, SHEDS_ADDRESS } from '../../addresses';
 import { Day } from '../../parts/Day';
@@ -9,54 +9,37 @@ import { Frame } from '../../parts/Frame';
 import type { Invitation, Pages, Shed } from '../../types';
 
 const InvitationForm = ({ shed }: { shed: Shed }): ReactNode => {
-  const form = useForm({ email: '' });
-
-  const inviteGuest = (event: SubmitEvent<HTMLFormElement>) => {
-    event.preventDefault();
-    form.post(`${buildShedAddress(shed.id)}/invitations`, { preserveScroll: true, onSuccess: () => form.reset() });
-  };
-
   return (
-    <form onSubmit={inviteGuest}>
-      <Field label="Email of a neighbour" error={form.errors.email}>
-        {(attributes) => (
-          <input
-            {...attributes}
-            type="email"
-            value={form.data.email}
-            onChange={(event) => form.setData('email', event.target.value)}
-            autoComplete="off"
-            required
-          />
-        )}
-      </Field>
-      <button disabled={form.processing}>Invite</button>
-    </form>
+    <Form<{ email: string }>
+      action={`${buildShedAddress(shed.id)}/invitations`}
+      method="post"
+      options={{ preserveScroll: true }}
+      resetOnSuccess
+    >
+      {({ errors, processing }) => (
+        <>
+          <Field label="Email of a neighbour" error={errors.email}>
+            {(attributes) => <input {...attributes} name="email" type="email" autoComplete="off" required />}
+          </Field>
+          <button disabled={processing}>Invite</button>
+        </>
+      )}
+    </Form>
   );
 };
 
 const ShedNameForm = ({ shed }: { shed: Shed }): ReactNode => {
-  const form = useForm({ name: shed.name });
-
-  const renameShed = (event: SubmitEvent<HTMLFormElement>) => {
-    event.preventDefault();
-    form.put(buildShedAddress(shed.id), { preserveScroll: true });
-  };
-
   return (
-    <form onSubmit={renameShed}>
-      <Field label="Name of the shed" error={form.errors.name}>
-        {(attributes) => (
-          <input
-            {...attributes}
-            value={form.data.name}
-            onChange={(event) => form.setData('name', event.target.value)}
-            required
-          />
-        )}
-      </Field>
-      <button disabled={form.processing}>Rename</button>
-    </form>
+    <Form<{ name: string }> action={buildShedAddress(shed.id)} method="put" options={{ preserveScroll: true }}>
+      {({ errors, processing }) => (
+        <>
+          <Field label="Name of the shed" error={errors.name}>
+            {(attributes) => <input {...attributes} name="name" defaultValue={shed.name} required />}
+          </Field>
+          <button disabled={processing}>Rename</button>
+        </>
+      )}
+    </Form>
   );
 };
 

@@ -1,6 +1,6 @@
 import type { ReactNode } from 'react';
 
-import type { Kind } from '../types';
+import type { Kind } from './kinds';
 import { kindLabels } from './kinds';
 
 type ToolPhotoProps = { address: string | null; kind: Kind; description: string };
