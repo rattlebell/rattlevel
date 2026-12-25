@@ -274,12 +274,17 @@ A page is connected to one process, and an event can happen in another. So each 
 [`rattlevel_app`][rattlevel_app], and every process hands to its own pages what the relay brings:
 
 ```rust
-SocketServer::new(&config.broadcast, &channels, &config.pages).relay(relay)
+let server = SocketServer::new(&config.broadcast, &channels, &config.pages);
+let services = Services::new().single(open_relay).single(server.relay_from::<ShopRelay>()).single(open_broadcaster);
 ```
 
-- **`MemoryRelay` is the default, for one process.** One between processes implements the trait `Relay` alone, `publish`
-  and `receive` over texts, and nothing of this package has to be known there. Publish and subscribe of
-  `rattlevel_redis` is meant for it, and its README says why that package has no `Relay` yet.
+- **The relay is a service**, here the `ShopRelay` that the factory `open_relay` gives, so it is opened at the start
+  with what it needs, and other parts of the application can take it too. One that nobody registered is a fault of the
+  start. `limits` comes before `relay_from`, which gives a `RelayedServer`, the factory of the same `Sockets`.
+- **Without `relay_from` a server is for one process.** It then has a `MemoryRelay` of its own, and takes none from the
+  services. A relay between processes implements the trait `Relay` alone, `publish` and `receive` over texts, and
+  nothing of this package has to be known there. Publish and subscribe of `rattlevel_redis` is meant for it, and its
+  README says why that package has no `Relay` yet.
 - A command of the application is a process of its own. What it broadcasts reaches the pages by a relay between
   processes or by a server beside the application, and by a `MemoryRelay` nobody.
 - **A presence channel knows the pages of its own process alone.** Two processes would each tell their own members.
@@ -400,8 +405,9 @@ protocol as a page does: it connects, subscribes with the proof of the endpoint,
   values. That of a `ServerFrame` and a `ChannelEvent` shows all, since a test compares them. These two have no order,
   since the `Value` of the package `json` has none.
 - `BroadcastApp` holds a secret, so it has no comparison, and its `Debug` leaves the secret out. `Channels`,
-  `ChannelList`, `ChannelEntry`, `Broadcaster`, `BroadcastRecorder`, `PusherApi`, `SocketServer`, `Sockets`, and
-  `ProtocolClient` hold functions, sockets, or what their clones share, so they are no values and derive neither.
+  `ChannelList`, `ChannelEntry`, `Broadcaster`, `BroadcastRecorder`, `PusherApi`, `SocketServer`, `RelayedServer`,
+  `Sockets`, and `ProtocolClient` hold functions, sockets, or what their clones share, so they are no values and derive
+  neither.
 - `rattlebell__http_client_async` and `rattlebell__websocket_async` are given on, since their types stand in the API:
   the `Client` of `PusherApi`, and the ending of a connection in `ClientFault`.
 

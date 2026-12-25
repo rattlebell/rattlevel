@@ -2,6 +2,8 @@
 
 //! What an application lists for the server: the service that holds the connections, and the route that opens them.
 
+use std::any::Any;
+use std::marker::PhantomData;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -55,46 +57,41 @@ pub struct SocketServer {
     channels: Channels,
     pages: PageOrigins,
     limits: SocketLimits,
-    relay: Arc<dyn Relay>,
 }
 
 impl SocketServer {
     /// A server for one process, with the default of each limit.
-    #[unconfined]
     pub fn new(app: &BroadcastApp, channels: &Channels, pages: &PageOrigins) -> SocketServer {
         SocketServer {
             app: app.clone(),
             channels: channels.clone(),
             pages: pages.clone(),
             limits: SocketLimits::default(),
-            relay: Arc::new(MemoryRelay::new()),
         }
     }
 
     /// The same server with these limits.
-    #[unconfined]
     pub fn limits(self, limits: SocketLimits) -> SocketServer {
         SocketServer { limits, ..self }
     }
 
-    /// The same server for one of several processes, each of which hears by the relay what happens in the others. A
-    /// command of the application is such a process too: what it broadcasts reaches the pages by a relay between
+    /// The same server for one of several processes, each of which hears by the relay what happens in the others. The
+    /// relay is the service `R` of the application, and a fault of the start where nobody registered it:
+    ///
+    /// ```
+    /// let services = Services::new().value(relay).single(server.relay_from::<ShopRelay>());
+    /// ```
+    ///
+    /// A command of the application is such a process too: what it broadcasts reaches the pages by a relay between
     /// processes alone.
-    #[unconfined]
-    pub fn relay(self, relay: impl Relay) -> SocketServer {
-        SocketServer { relay: Arc::new(relay), ..self }
+    pub fn relay_from<R: Relay + Any + Clone>(self) -> RelayedServer<R> {
+        RelayedServer { server: self, relay: PhantomData }
     }
-}
 
-/// What the factory takes, each a service that `rattlevel_app` gives.
-type Needs = (Handle, Background, Stopping, Log);
-
-impl AsyncFunction<Needs> for SocketServer {
-    type Output = HttpResult<Sockets>;
-
-    /// Opens the server and leaves what hears the relay in the background, until the application stops.
+    /// Opens the server over the relay and leaves what hears it in the background, until the application stops.
     #[unconfined]
-    fn run_with(&self, (handle, background, stopping, log): Needs) -> Boxed<HttpResult<Sockets>> {
+    fn open(&self, relay: Arc<dyn Relay>, needs: Needs) -> Boxed<HttpResult<Sockets>> {
+        let (handle, background, stopping, log) = needs;
         let policy = Policy {
             origins: Origins::Only(self.pages.as_slice().iter().map(ToString::to_string).collect()),
             subprotocols: Vec::new(),
@@ -108,7 +105,7 @@ impl AsyncFunction<Needs> for SocketServer {
             channels: self.channels.clone(),
             limits: self.limits,
             rooms: Rooms::new(self.limits),
-            relay: self.relay.clone(),
+            relay,
             stopping,
             log: log.named("broadcast"),
         };
@@ -117,6 +114,37 @@ impl AsyncFunction<Needs> for SocketServer {
             background.run("the relay of the broadcasts", relaying).await;
             Ok(Sockets { handle, policy: Arc::new(policy), site })
         })
+    }
+}
+
+/// What both factories take, each a service that `rattlevel_app` gives.
+type Needs = (Handle, Background, Stopping, Log);
+
+impl AsyncFunction<Needs> for SocketServer {
+    type Output = HttpResult<Sockets>;
+
+    /// Opens the server over a relay of its own, which reaches this process alone.
+    #[unconfined]
+    fn run_with(&self, needs: Needs) -> Boxed<HttpResult<Sockets>> {
+        self.open(Arc::new(MemoryRelay::new()), needs)
+    }
+}
+
+/// The factory of `Sockets` for one of several processes, over the relay `R` of the services.
+/// `SocketServer::relay_from` makes it, and the application lists it in place of the `SocketServer`.
+pub struct RelayedServer<R> {
+    server: SocketServer,
+    relay: PhantomData<fn() -> R>,
+}
+
+impl<R: Relay + Any + Clone> AsyncFunction<(Handle, Background, Stopping, Log, R)> for RelayedServer<R> {
+    type Output = HttpResult<Sockets>;
+
+    /// Opens the server over the relay among the services.
+    #[unconfined]
+    fn run_with(&self, needs: (Handle, Background, Stopping, Log, R)) -> Boxed<HttpResult<Sockets>> {
+        let (handle, background, stopping, log, relay) = needs;
+        self.server.open(Arc::new(relay), (handle, background, stopping, log))
     }
 }
 
