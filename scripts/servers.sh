@@ -83,18 +83,3 @@ make_database() {
       ;;
   esac
 }
-
-# Waits until the server of the image $1 answers, which the other arguments ask as one command.
-wait_for_server() {
-  asked_image=$1
-  shift
-  attempts=0
-  until "$@" >/dev/null 2>&1; do
-    attempts=$((attempts + 1))
-    [ "$attempts" -lt 90 ] || {
-      echo "$asked_image: the server does not answer" >&2
-      return 1
-    }
-    sleep 1
-  done
-}
