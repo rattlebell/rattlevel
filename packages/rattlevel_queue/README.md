@@ -376,7 +376,10 @@ application
   package `tzdata`.
 - **`when(condition)`** asks an async function with services each time. Of several each has to hold.
 - **`without_overlap()`** leaves a time out while the run before still goes on. The scheduler does not see the end of a
-  job, so on a dispatch it is a fault of the start, and `NoOverlap` around the handler of that job says the same.
+  job, so on a dispatch it is a fault of the start. `NoOverlap` around the handler of that job keeps two of them from
+  running at once, but leaves none out: each waits for its turn, and where they take longer than the times are apart,
+  ever more of them wait. A job that is to be left out runs its work under `Locks::run` in its handler, and is done
+  where another one has the lock.
 - **With several servers** each of them runs a call, unless it is `on_one_server()`. A dispatch gives one job for each
   time by itself. `without_overlap` and `on_one_server` rest on the service `Locks` of `rattlevel_app`, whose store the
   servers have to share.
