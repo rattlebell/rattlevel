@@ -286,12 +286,11 @@ says whether it does now. A service is found by its type, so each job wraps its 
 
 ## The cache
 
-`Cache` keeps values as JSON in a store, each for a time. An application makes it by a factory:
+`Cache` keeps values as JSON in a store, each for a time. `Cache::in_memory` is the factory of one in a `MemoryStore`,
+and `Cache::new(store, background)` makes one over any other store:
 
 ```rust
-async fn open_cache(background: Background) -> Result<Cache> {
-    Ok(Cache::new(MemoryStore::new(), background))
-}
+let services = Services::new().single(Cache::in_memory);
 
 async fn list_guests(Service(cache): Service<Cache>, Service(guests): Service<Guests>) -> Result<Json<Vec<Guest>>> {
     let life = Life::fresh(Duration::from_secs(60)).stale(Duration::from_secs(600));
@@ -337,9 +336,7 @@ has to see each value made.
 each request of a route or a group, and asks a function of the application for the limits:
 
 ```rust
-async fn open_limiter(background: Background) -> Result<RateLimiter> {
-    Ok(RateLimiter::new(Cache::new(MemoryStore::new(), background)))
-}
+let services = Services::new().single(RateLimiter::in_memory);
 
 async fn limit_visitor(parts: RequestParts) -> Result<Vec<Limit>> {
     let minute = Duration::from_secs(60);
@@ -373,8 +370,10 @@ async fn sign_in(Service(limiter): Service<RateLimiter>, parts: RequestParts, Js
   limit for all stands. That one has its price too: enough clients together lock out everyone.
 - **A success forgets only the limit whose key names what it has proven**, such as the account and its client above. A
   client with an account of its own would empty one by the client alone between two guesses at that of somebody else.
-- **A limiter gets a store of its own**, so that no kept value pushes out its counters. A client with enough addresses
-  still can, in a store that is bounded, and a counter that is lost opens a new window.
+- **A limiter in memory has a store of its own**, so that no kept value pushes out its counters. A client with enough
+  addresses still can, since that store is bounded, and a counter that is lost opens a new window. Over a store that
+  throws out nothing, such as one in Redis under `noeviction`, `RateLimiter::over` is the factory of a limiter that
+  counts beside the values of the `Cache` among the services.
 - **Where the store cannot be asked, nobody passes**, and the answer is a 500. A handler that wants it otherwise decides
   on the `Err` of `take`.
 
@@ -383,9 +382,7 @@ async fn sign_in(Service(limiter): Service<RateLimiter>, parts: RequestParts, Js
 With `Locks`, one of many does something while the others see that it does. A lock has a name, an owner, and an end:
 
 ```rust
-async fn open_locks(handle: Handle) -> Result<Locks> {
-    Ok(Locks::new(MemoryLocks::new(), handle))
-}
+let services = Services::new().single(Locks::in_memory);
 
 async fn send_report(Service(locks): Service<Locks>, Service(reports): Service<Reports>) -> Result<&'static str> {
     match locks.run("report", Duration::from_secs(60), reports.send()).await? {
@@ -405,7 +402,8 @@ async fn send_report(Service(locks): Service<Locks>, Service(reports): Service<R
   a drop cannot wait for a store.
 - `lock.owner()` is a random text by which `locks.release` frees the lock in another process. Whoever knows it can do
   so, and it goes to no client.
-- `MemoryLocks` holds at most 10,000 locks, and gives an `Err` for one more, since it gives up none before its end.
+- `Locks::in_memory` keeps them in a `MemoryLocks`, and `Locks::new(store, handle)` in any other store. A `MemoryLocks`
+  holds at most 10,000 locks, and gives an `Err` for one more, since it gives up none before its end.
 
 ## Events
 
@@ -615,7 +613,7 @@ Two things of it are not exact, in one process either. `take` over several limit
 attempt that a later limit refuses stays counted in those before it, and these let fewer pass than they say. And `look`
 guards nothing: all who look before one of them counts see the same attempt left, and act on it together.
 
-With `MemoryStore` and `MemoryLocks`, each process has its own, so each one lets as many attempts pass as a limit says,
+With the factories `in_memory`, each process has its own, so each one lets as many attempts pass as a limit says,
 and a restart empties them.
 
 ## A store of its own
