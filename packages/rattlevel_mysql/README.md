@@ -9,12 +9,15 @@ version may break the API.
 
 ## Example
 
-`bell add @rattlebell/rattlevel_mysql` adds it. A program names `beasync` among its own dependencies too, since
-`mysql_connector!` writes the sockets of `beasync` into it, over the `Stream` that `sockets!` declared:
+`bell add @rattlebell/rattlevel_mysql` adds it. A program lists it beside the other packages of rattlevel that it
+names, but not `beasync`, since `sockets!` of `rattlevel_app` and `mysql_connector!` reach that by themselves:
 
 ```rust
-use beasync::Handle;
-use rattlebell__rattlevel_app::{config, sockets, Application, Env, FromEnv, Log, ServerAddress, Service, Services};
+#![dialect(Rust)]
+
+use rattlebell__rattlevel_app::{
+    config, sockets, Application, Env, FromEnv, Handle, Log, ServerAddress, Service, Services,
+};
 use rattlebell__rattlevel_database::{Database, DatabaseSettings, Databases};
 use rattlebell__rattlevel_http::{Path, Result, Router, Routes};
 use rattlebell__rattlevel_mysql::{mysql_connector, MySqlConfig};
@@ -62,11 +65,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
-`mysql_connector!` stands in the place that `beasync_connector!` has with other drivers. It writes the same connector,
-and beside it the calls of the client that the driver makes, since the verified build refuses a library that awaits
-them. The connector serves every other client too. A program without `sockets!` declares the `Stream` by
-`beasync_sockets!(Stream)` of this package. One with sockets of another kind implements `MySqlConnector` for their
-connector and gives `Connecting::calls()` there, since the calls are the same over each socket.
+`mysql_connector!` declares the connector that `connector!` of `rattlevel_app` does, and writes beside it the calls of
+the client that the driver makes, since the verified build refuses a library that awaits them. The connector serves
+every other client too, that of PostgreSQL among them. A program that has one already adds the calls to it by its name
+alone:
+
+```rust
+connector!(Connecting, Stream);
+mysql_connector!(Connecting);
+```
+
+A program that serves nothing declares the socket alone, by `sockets!(Stream)`. One with sockets of another kind
+implements `MySqlConnector` for their connector and gives `Connecting::calls()` there, since the calls are the same over
+each socket.
 
 ## Configuration
 
