@@ -275,6 +275,8 @@ async fn store(Valid(booking): Valid<StoreBooking>) -> Result<Redirect> {
 | `Parsed<T>`                                  | what the `Deserialize` of a type of another package reads              |
 | `Secret<T>` of `rattlevel_app`               | the same for a password, which no debug print, log, or old input shows |
 
+- A `String` holds no zero byte, and neither does the key of a map: PostgreSQL has no place for one in a text, so the
+  first query that names it would be an error of the server. `Parsed<String>` takes any text.
 - `Patch` is what a partial update needs: a field that is not sent stays as it is, and a null clears it.
 - `Upload::kind` reads the kind of a file from its first bytes. Its name and its content type are claims of the client,
   so `image` and `file_kind` go by the content, and only `extension` by the name.
