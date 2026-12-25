@@ -211,7 +211,9 @@ leaves a crate undecided, and so fails, at forms that `bell build` takes. `rattl
 - **A bound that sets an associated type with a bound of its own**, such as `F: Factory<Args, Service = ()>` where
   `Service: Any`: "proofs support an `Any` bound only on a type parameter with no `DynDrop` bound, or an associated
   type". Leave the associated type without a bound, and put the bound on a type parameter that it is set to, such as
-  `S: Any, F: AsyncFunction<Args, Output = Result<S>>` in `rattlevel_app`.
+  `S: Any, F: AsyncFunction<Args, Output = Result<S>>` in `rattlevel_app`. Where the bound is a trait of ours, as in
+  `P: OneTimePurpose<Users = Customers>`, the log says "the compiler can't yet check this item's statement against its
+  source". A helper of the tests then takes what the type parameter would have made.
 - **A value that an `async fn` lends over an `await` and moves afterwards**, such as the names of the keys of a request
   that the reader of its answer then takes: "no proof can be generated yet for sending this future", at the place that
   boxes it. Let the value end where it stands, and read what you need from the answer.
