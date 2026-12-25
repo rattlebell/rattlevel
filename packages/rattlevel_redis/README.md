@@ -17,9 +17,8 @@ It speaks to Redis from 6.2 up to 8, and to Valkey from 7.2 up to 9. CI runs the
 ```rust
 use std::time::Duration;
 
-use beasync::Handle;
 use rattlebell__rattlevel_app::{
-    config, sockets, Application, Background, Cache, Env, FromEnv, Service, Services, Tracer,
+    config, sockets, Application, Background, Cache, Env, FromEnv, Handle, ServerAddress, Service, Services, Tracer,
 };
 use rattlebell__rattlevel_http::{Result, Router, Routes};
 use rattlebell__rattlevel_redis::{redis_connector, Redis, RedisConfig, RedisStore};
@@ -30,7 +29,7 @@ redis_connector!(Connecting, Stream);
 config! {
     #[derive(Clone)]
     pub struct AppConfig {
-        pub address: String = "APP_ADDRESS" or "127.0.0.1:8000".to_string(),
+        pub address: ServerAddress,
         pub redis: RedisConfig,
     }
 }
@@ -58,7 +57,7 @@ fn define_routes(routes: &mut Routes) {
 
 fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
     let config = AppConfig::from_env(&Env::load()?)?;
-    let address = config.address.parse()?;
+    let address = config.address.socket();
     Application::new(Router::new().routes(define_routes))
         .services(Services::new().value(config).single(open_redis).single(open_cache))
         .on_stop(Redis::close)
@@ -67,10 +66,10 @@ fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
-- A program names `beasync` among its own dependencies, since the two macros write its sockets into the program. One
-  that serves nobody, such as a worker, declares the socket by `beasync_sockets!(Stream)` in place of `sockets!`.
-  `redis_connector!` writes two calls of the client there too, that for a request and that for a subscription, see "For
-  packages that build on this one".
+- `redis_connector!` writes what opens the connections into the program, as `connector!` of `rattlevel_app` does, and
+  beside it two calls of the client, that for a request and that for a subscription, see "For packages that build on
+  this one". A program that has a connector already, by `connector!` or for its database, adds the two calls to it by
+  `redis_connector!(Connecting)`. One that serves nobody, such as a worker, declares the socket by `sockets!(Stream)`.
 - `Redis::open` asks each server for an answer. **An application does not start without its servers**, and every
   connection that does not open is told at once, by its name and without its password.
 - **`.on_stop(Redis::close)` stands first among the hooks.** The hooks of the stop run in reverse, so the others can
