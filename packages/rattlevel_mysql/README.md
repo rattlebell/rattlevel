@@ -9,8 +9,7 @@ version may break the API.
 
 ## Example
 
-`bell add @rattlebell/rattlevel_mysql` adds it. A program lists it beside the other packages of rattlevel that it
-names, but not `beasync`, since `sockets!` of `rattlevel_app` and `mysql_connector!` reach that by themselves:
+`bell add @rattlebell/rattlevel_mysql` adds it. What opens its connections is declared by `mysql_connector!`:
 
 ```rust
 #![dialect(Rust)]
@@ -65,19 +64,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
-`mysql_connector!` declares the connector that `connector!` of `rattlevel_app` does, and writes beside it the calls of
-the client that the driver makes, since the verified build refuses a library that awaits them. The connector serves
-every other client too, that of PostgreSQL among them. A program that has one already adds the calls to it by its name
-alone:
+`mysql_connector!` declares the connector that `connector!` of [`rattlevel_app`][rattlevel_app] does, whose README says
+more of it. It writes beside it the calls of the client that the driver makes, since the verified build refuses a
+library that awaits them. A program that has a connector already adds the calls to it by its name alone:
 
 ```rust
 connector!(Connecting, Stream);
 mysql_connector!(Connecting);
 ```
 
-A program that serves nothing declares the socket alone, by `sockets!(Stream)`. One with sockets of another kind
-implements `MySqlConnector` for their connector and gives `Connecting::calls()` there, since the calls are the same over
-each socket.
+One with sockets of another kind implements `MySqlConnector` for their connector and gives `Connecting::calls()` there,
+since the calls are the same over each socket.
 
 ## Configuration
 
@@ -306,6 +303,7 @@ MySQL from version 8.4 on, and MariaDB from 10.11 on. The tests of the repositor
 
 Apache License 2.0, see [LICENSE](LICENSE).
 
+[rattlevel_app]: https://rattlebell.com/packages/rattlebell__rattlevel_app
 [rattlevel_database]: https://rattlebell.com/packages/rattlebell__rattlevel_database
 [rattlevel_query]: https://rattlebell.com/packages/rattlebell__rattlevel_query
 [mysql_async]: https://rattlebell.com/packages/rattlebell__mysql_async
