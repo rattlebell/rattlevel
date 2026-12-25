@@ -60,7 +60,8 @@ assert_eq!(reply.text()?, "{\"id\":0,\"name\":\"Ada\"}");
 ```
 
 A `Client` keeps nothing between two requests. A `Browser` over it is a visitor: it sends the cookies back that the
-application set, and says of each request that a page of the own site sent it, so a test signs in as people do.
+application set, asks for pages, and says of each request that a page of the own site sent it. So a test signs in as
+people do, and sees the page or the redirect that they get where a program gets JSON.
 `form_with_files` writes a form as a browser sends one with files:
 
 ```rust
@@ -76,8 +77,9 @@ assert_eq!(ada.send(form).await?.status(), Status::SEE_OTHER);
 - It is one visitor of one site over HTTPS: it sends every cookie with every request, whatever its `Path`, `Domain`, and
   `Secure` say. A cookie goes by a `Max-Age` of 0 or an `Expires` that is over, and by `drop_cookie`.
 - `copy` gives another visitor with the same cookies, such as a thief of one, and `set_cookie` sets one by hand.
-- `send_as_it_stands` sends the cookies alone, as an old browser does that names no `sec-fetch-site`.
-- It follows no redirect and names no `accept`. A test of what people see sets that header on the request.
+- It names `accept: text/html,*/*;q=0.8` and `sec-fetch-site: same-origin`, each only where the request does not, such
+  as that of a script that asks for JSON. `send_as_it_stands` sends the cookies alone.
+- It follows no redirect.
 
 ## Routes
 
