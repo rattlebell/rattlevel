@@ -25,3 +25,4 @@ What changed for a user of `rattlebell__rattlevel_app` in each release, the newe
 - tell how much waits in a relay in memory at most, by `MemoryRelay::MAX_BYTES` and `MemoryRelay::MAX_TEXTS` (#68)
 - let the verified build accept a program that serves in a task, or starts an application in a command (#81)
 - refuse an empty word for an `Option` of a command, which counted as left out (#82)
+- let a section written by hand tell whether one of its variables is set, by `FieldReader::is_any_set` (#82)
