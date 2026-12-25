@@ -73,8 +73,7 @@ connector!(Connecting, Stream);
 mysql_connector!(Connecting);
 ```
 
-One with sockets of another kind implements `MySqlConnector` for their connector and gives `Connecting::calls()` there,
-since the calls are the same over each socket.
+That can also be a type of the program which is a `Connector` over sockets of another kind.
 
 ## Configuration
 
