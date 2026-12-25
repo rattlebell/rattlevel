@@ -299,10 +299,11 @@ let services = Services::new().single(open_relay).single(server.relay_from::<Sho
 ## A server beside the application
 
 `PusherApi` sends over the HTTP API of Pusher Channels, to Pusher itself or to a server of the same protocol. The pages
-connect there, and the endpoint of the application signs for it, since both hold the secret:
+connect there, and the endpoint of the application signs for it, since both hold the secret. `connector!` of
+`rattlevel_app` declares what opens the connection, over the `Stream` of its `sockets!`:
 
 ```rust
-rattlebell__http_client_async::beasync_connector!(Connecting, Stream);
+connector!(Connecting, Stream);
 
 async fn open_broadcaster(config: BroadcastApp, handle: Handle) -> Result<Broadcaster> {
     let client = Client::new(&handle, Connecting, Settings::default())?;
