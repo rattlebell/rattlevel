@@ -221,8 +221,8 @@ what supervises it can start it again.
 - `every(name, period, tick)` runs a function again and again inside the process, a period after its last end, so it
   never runs beside itself. One that fails is logged, and the next run comes. Two processes of one application each
   have their own ticks.
-- `serve` is the same for a program with a runtime of its own, until a future of its choice is ready. Await it, or
-  `join` it with what goes on beside it: the verified build refuses a program that spawns it.
+- `serve` is the same for a program with a runtime of its own, until a future of its choice is ready. Await it, `join`
+  it with what goes on beside it, or spawn it as a task.
 
 ### What has no end of its own
 
