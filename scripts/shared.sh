@@ -8,3 +8,10 @@ fail() {
   echo "$(basename "$0"): $1" >&2
   exit 1
 }
+
+# Prints the modules of tests/src/main.rt that hold the tests of the packages it is given by their names: for each the
+# one of that name, and every <part>_of_<name>.
+test_modules_of() {
+  local IFS='|'
+  sed -nE "s/^mod (([a-z0-9_]+_of_)?($*));.*/\1/p" "$root/tests/src/main.rt"
+}

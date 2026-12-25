@@ -37,6 +37,7 @@ for dir in "$root"/packages/*/; do
 done
 
 step="wire every package into the test program"
+test_modules=$(test_modules_of $(ls "$root/packages"))
 for dir in "$root"/packages/*/; do
   name=$(basename "$dir")
   node -e '
@@ -45,18 +46,27 @@ for dir in "$root"/packages/*/; do
     process.exit(dependency?.path === "../packages/" + name ? 0 : 1);
   ' "$root/tests/rattlebell.json" "$name" ||
     fail "packages/$name: tests/rattlebell.json has no dependency rattlebell__$name with the path ../packages/$name"
-  # The whole line as main writes it, so a call in a comment or of a longer name does not count. The build
-  # refuses the call without its mod line.
-  grep -Fqx "    $name::run();" "$root/tests/src/main.rt" ||
-    fail "packages/$name: tests/src/main.rt does not call $name::run(); on a line of its own"
-  # The verified build of the tests of one package leaves out each line that names another, so it would prove a line
-  # that names two for neither.
-  ! grep -Fw "$name" "$root/tests/src/main.rt" |
-    grep -Fw -f <(ls "$root/packages" | grep -Fvx "$name") ||
-    fail "packages/$name: the line above of tests/src/main.rt names another package too, so give each a line of its own"
-  # It leaves out the tests of the package too where it checks those of another.
-  ! grep -rnw "crate::$name" "$root/tests/src" --include="*.rt" --exclude-dir="$name" --exclude="$name.rt" ||
-    fail "packages/$name: the lines above use a module of its tests, so move what they share to tests/src/support.rt"
+  grep -Fqx "$name" <<<"$test_modules" ||
+    fail "packages/$name: tests/src/main.rt has no line mod $name;"
+done
+
+step="wire every module of tests into the test program"
+# The verified build knows such a module for the tests of a package by its name alone.
+stray_modules=$(sed -nE 's/^mod (.+_of_.+);.*/\1/p' "$root/tests/src/main.rt" | grep -Fvx "$test_modules" || true)
+[ -z "$stray_modules" ] ||
+  fail "tests/src/main.rt: ${stray_modules//$'\n'/, } names no package after _of_, as <part>_of_<package> does"
+for module in $test_modules; do
+  # The whole line as main writes it, so a call in a comment or of a longer name does not count.
+  grep -Fqx "    $module::run();" "$root/tests/src/main.rt" ||
+    fail "tests/src/main.rt does not call $module::run(); on a line of its own"
+  # The verified build of one module leaves out each line that names another, so it would prove a line that names two
+  # for neither.
+  ! grep -Fw "$module" "$root/tests/src/main.rt" |
+    grep -Fw -f <(grep -Fvx "$module" <<<"$test_modules") ||
+    fail "the line above of tests/src/main.rt names $module and another module of tests, so give each a line of its own"
+  # It leaves out the module too where it checks another.
+  ! grep -rnw "crate::$module" "$root/tests/src" --include="*.rt" --exclude-dir="$module" --exclude="$module.rt" ||
+    fail "the lines above use tests/src/$module.rt, so move what they share to a module beside it, such as support"
 done
 
 step="hold each package to the dependencies CONTRIBUTING.md allows"
