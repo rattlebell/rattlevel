@@ -13,4 +13,4 @@ What changed for a user of `rattlebell__rattlevel_query` in each release, the ne
 - compare a text of a column by its bytes (#58)
 - read the bytes of a text, and lock rows for a change that leaves their keys alone (#62)
 - make uuids and ulids from random bytes, and search for any text by its words (#64)
-- read and write a date, a time, and a decimal as JSON (#?)
+- read and write a date, a time, and a decimal as JSON (#77)
