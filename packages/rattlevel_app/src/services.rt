@@ -44,7 +44,7 @@ use crate::services::order::{find_stand_in_faults, order_services, Lifetime, Nod
 #[derive(Default)]
 pub struct Services {
     entries: Vec<Entry>,
-    /// Puts each service that has a form of its own in a request, and each stand-in, into the scope of one.
+    /// Puts each service that has a form of its own in a request into the scope of one.
     for_requests: Vec<ForRequest>,
 }
 
@@ -59,33 +59,6 @@ struct Entry {
 
 /// Puts the service that was made into a map, which its type alone can.
 type Put = Box<dyn FnOnce(&mut TypeMap) + Send>;
-
-/// Puts a clone of a value into a map, as often as it is called.
-type PutClone = Arc<dyn Fn(&mut TypeMap) + Send + Sync>;
-
-#[unconfined]
-fn put_clone_of<T: Any + Clone + Send + Sync>(value: T) -> PutClone {
-    Arc::new(move |services: &mut TypeMap| services.insert(value.clone()))
-}
-
-/// A value that stands in for the service of its type.
-pub(crate) struct StandIn {
-    key: ServiceKey,
-    put: PutClone,
-}
-
-impl StandIn {
-    #[unconfined]
-    pub(crate) fn of<T: Any + Clone + Send + Sync>(value: T) -> StandIn {
-        StandIn { key: ServiceKey::of::<T>(), put: put_clone_of(value) }
-    }
-
-    /// Puts it among the services that are there before any is built.
-    #[unconfined]
-    pub(crate) fn put_into(&self, services: &mut TypeMap) {
-        (self.put)(services);
-    }
-}
 
 impl Services {
     /// No services.
@@ -167,26 +140,32 @@ impl Services {
     }
 
     /// The services with those the package gives, for the state of the router, before any is built, and every fault of
-    /// them, of what `users` need, each of which has a name for a fault, and of the stand-ins. A service that one of
-    /// these replaces keeps its place in the order, so its needs and its lifetime are checked as without it.
+    /// them, of what `users` need, each of which has a name for a fault, and of the `stand_ins`, all of them values.
+    /// The service that one of these replaces keeps its needs, its lifetime, and its place in the order: only what
+    /// makes it changes.
     #[unconfined]
     pub(crate) fn plan(
         self,
         given: Services,
         users: &[(&str, &[ServiceKey])],
-        stand_ins: &[StandIn],
+        stand_ins: Services,
     ) -> (Container, Vec<ServiceFault>) {
         let given = given.single(refuse::<Urls>).scoped(refuse::<Context>).scoped(refuse::<RequestParts>);
         let given_count = given.entries.len();
-        let Services { entries, mut for_requests } = given.join(self);
-        for stand_in in stand_ins {
-            let put = stand_in.put.clone();
-            for_requests.push(Box::new(move |_, scope| put(scope)));
-        }
+        let Services { mut entries, for_requests } = given.join(self);
         let nodes: Vec<&Node> = entries.iter().map(|entry| &entry.node).collect();
         let ServiceOrder { places, steps, mut faults } = order_services(&nodes, users);
-        let replaced: Vec<ServiceKey> = stand_ins.iter().map(|stand_in| stand_in.key).collect();
-        faults.extend(find_stand_in_faults(&nodes, given_count, &replaced));
+        let replaced: Vec<ServiceKey> = stand_ins.entries.iter().map(|stand_in| stand_in.node.key).collect();
+        faults.extend(find_stand_in_faults(&places, given_count, &replaced));
+        for stand_in in stand_ins.entries {
+            // One without a place is among the faults.
+            let Some(place) = places.get(&stand_in.node.key.id).copied() else {
+                continue;
+            };
+            if let Some(entry) = entries.get_mut(place) {
+                entry.make = stand_in.make;
+            }
+        }
         let shelf = Shelf { entries, for_requests, places, steps, singles: OnceLock::new() };
         (Container { shelf: Arc::new(shelf) }, faults)
     }
@@ -196,8 +175,8 @@ fn is_in<T: Any + Send + Sync>(services: &TypeMap) -> bool {
     services.get::<T>().is_some()
 }
 
-/// The factory of a service that is there before any factory runs, since the application or a request brings it. It
-/// stands for the service in the order alone.
+/// The factory of a service that is there before any factory runs, as `build_singles` or a request brings it. It stands
+/// for the service in the order alone.
 #[unconfined]
 async fn refuse<T: Any>() -> Result<T> {
     Err(Error::internal(&format!("the application itself brings the service {}", type_name::<T>())))
@@ -227,12 +206,13 @@ struct Scope {
 }
 
 impl Container {
-    /// Builds the single services beside those that are there already, whose factories do not run, or gives the type of
-    /// the first that fails with its error.
+    /// Builds the single services beside the `Urls`, which the router has made, or gives the type of the first that
+    /// fails with its error.
     #[unconfined]
-    pub(crate) async fn build_singles(&self, present: TypeMap) -> Result<(), (String, Error)> {
+    pub(crate) async fn build_singles(&self, urls: Urls) -> Result<(), (String, Error)> {
         let entries = self.entries_at(self.shelf.steps.iter().flatten(), Lifetime::Single);
-        let mut singles = present;
+        let mut singles = TypeMap::new();
+        singles.insert(urls);
         build(entries, &mut singles, &TypeMap::new()).await.map_err(|(name, error)| (name.to_string(), error))?;
         // Nobody else sets it.
         let _ = self.shelf.singles.set(singles);
@@ -283,8 +263,7 @@ impl Container {
         services
     }
 
-    /// The services that a request starts with: its context, what the package gives in the form for its log, and the
-    /// stand-ins.
+    /// The services that a request starts with: its context, and what the package gives in the form for its log.
     #[unconfined]
     fn first_services(&self, request: &Request) -> TypeMap {
         let mut services = TypeMap::new();
@@ -297,7 +276,7 @@ impl Container {
         services
     }
 
-    /// Puts what the package gives into the scope, in the form for the log, and the stand-ins.
+    /// Puts what the package gives into the scope, in the form for the log.
     #[unconfined]
     pub(crate) fn put_for_log(&self, log: &Log, scope: &mut TypeMap) {
         for put in &self.shelf.for_requests {
