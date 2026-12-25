@@ -1,0 +1,203 @@
+//! `Application::replace`: what stands in the place of a service, for whom, and which faults it leaves.
+
+use std::any::type_name;
+
+use rattlebell__rattlevel_app::{Application, Caller, Commands, Context, Log, Service, Services};
+use rattlebell__rattlevel_http::{Result, Router, Urls};
+
+use super::services::{faults_of, missing, outside, twice};
+use crate::support::{application, bare_application, get, replies_of, run_command, Output, Steps};
+
+pub fn run() {
+    in_place_of_a_single();
+    in_place_of_a_scoped();
+    scoped_in_a_call();
+    what_it_needs();
+    scoped_outside_of_a_request();
+    faults();
+}
+
+/// Where the application sends its mails.
+#[derive(Clone)]
+struct Mailer(&'static str);
+
+#[derive(Clone)]
+struct Server;
+
+/// It needs the mailer, so it shows which one the factories get.
+#[derive(Clone)]
+struct Newsletter {
+    text: String,
+}
+
+#[derive(Clone)]
+struct Visitor(&'static str);
+
+#[derive(Clone)]
+struct Greeting {
+    text: String,
+}
+
+async fn find_server(steps: Steps) -> Result<Server> {
+    steps.add("server");
+    Ok(Server)
+}
+
+async fn open_mailer(_server: Server, steps: Steps) -> Result<Mailer> {
+    steps.add("mailer");
+    Ok(Mailer("real"))
+}
+
+async fn write_newsletter(mailer: Mailer) -> Result<Newsletter> {
+    Ok(Newsletter { text: format!("newsletter by the {} one", mailer.0) })
+}
+
+async fn find_visitor(_context: Context, steps: Steps) -> Result<Visitor> {
+    steps.add("visitor");
+    Ok(Visitor("nobody"))
+}
+
+async fn greet(visitor: Visitor) -> Result<Greeting> {
+    Ok(Greeting { text: format!("hello {}", visitor.0) })
+}
+
+async fn show_mails(mailer: Service<Mailer>, newsletter: Service<Newsletter>) -> String {
+    format!("{}, {}", mailer.0.0, newsletter.0.text)
+}
+
+async fn show_greeting(greeting: Service<Greeting>, visitor: Service<Visitor>) -> String {
+    format!("{}, {}", greeting.0.text, visitor.0.0)
+}
+
+/// Whom a function finds that takes the visitor and is called by the caller, or why it is not called.
+fn visitor_by_call(caller: &Caller) -> String {
+    match caller.take::<(Visitor,)>() {
+        Ok((visitor,)) => visitor.0.to_string(),
+        Err(error) => error.log_text().to_string(),
+    }
+}
+
+async fn show_call(caller: Service<Caller>) -> String {
+    visitor_by_call(&caller.0)
+}
+
+/// The application as it is at work.
+fn shop(output: &Output, steps: &Steps) -> Application {
+    let services = Services::new()
+        .value(steps.clone())
+        .single(find_server)
+        .single(open_mailer)
+        .single(write_newsletter)
+        .scoped(find_visitor)
+        .scoped(greet);
+    application(output, |routes| {
+        routes.get("/mails", show_mails);
+        routes.get("/greeting", show_greeting);
+        routes.get("/call", show_call);
+    })
+    .services(services)
+}
+
+/// The text of the page, asked twice, since a request may find what one before it left.
+fn shown(application: Application, page: &str) -> [String; 2] {
+    let replies = replies_of(application, vec![get(page), get(page)]);
+    [0, 1].map(|index| replies[index].text().unwrap().to_string())
+}
+
+fn in_place_of_a_single() {
+    let (output, steps) = (Output::new(), Steps::new());
+    let real = "real, newsletter by the real one";
+    assert_eq!(shown(shop(&output, &steps), "/mails"), [real, real]);
+    assert_eq!(steps.take(), ["server", "mailer"]);
+
+    // Its factory does not run, that of what it needs does, and a hook and a call get it as a factory does.
+    let ask = |_: (), mailer: Mailer, steps: Steps| async move {
+        steps.add(mailer.0);
+        Ok(())
+    };
+    let replaced = shop(&output, &steps).replace(Mailer("fake")).on_start(move |caller: Caller, mailer: Mailer| {
+        let called = caller.call(&ask, ());
+        async move {
+            let outcome: Result<()> = called?.await;
+            assert_eq!(mailer.0, "fake");
+            outcome
+        }
+    });
+    let fake = "fake, newsletter by the fake one";
+    assert_eq!(shown(replaced, "/mails"), [fake, fake]);
+    assert_eq!(steps.take(), ["server", "fake"]);
+
+    // The order of the calls does not count.
+    let services = Services::new().value(steps.clone()).single(open_mailer).single(find_server);
+    let commands = Commands::new().add("ask", "", |mailer: Mailer, steps: Steps| async move {
+        steps.add(mailer.0);
+        Ok(())
+    });
+    let replaced = bare_application(&output).replace(Mailer("fake")).services(services).commands(commands);
+    assert_eq!(run_command(replaced, &["ask"], &[]).code(), 0);
+    assert_eq!(steps.take(), ["server", "fake"]);
+}
+
+fn in_place_of_a_scoped() {
+    let (output, steps) = (Output::new(), Steps::new());
+    assert_eq!(shown(shop(&output, &steps), "/greeting"), ["hello nobody, nobody", "hello nobody, nobody"]);
+    assert_eq!(steps.take(), ["server", "mailer", "visitor", "visitor"]);
+
+    let replaced = shop(&output, &steps).replace(Visitor("Ada"));
+    assert_eq!(shown(replaced, "/greeting"), ["hello Ada, Ada", "hello Ada, Ada"]);
+    assert_eq!(steps.take(), ["server", "mailer"]);
+}
+
+/// A call has no request of its own, also where a handler makes it. So it lacks a scoped service in a test as it does
+/// at work.
+fn scoped_in_a_call() {
+    let (output, steps) = (Output::new(), Steps::new());
+    let lacking = format!("the service {} is not built", type_name::<Visitor>());
+    let at_work = (shop(&output, &steps), "hello nobody, nobody");
+    let replaced = (shop(&output, &steps).replace(Visitor("Ada")), "hello Ada, Ada");
+    for (application, greeting) in [at_work, replaced] {
+        let hooked = application.on_start(|caller: Caller, steps: Steps| async move {
+            steps.add(&visitor_by_call(&caller));
+            Ok(())
+        });
+        let replies = replies_of(hooked, vec![get("/greeting"), get("/call")]);
+        let texts = [0, 1].map(|index| replies[index].text().unwrap().to_string());
+        assert_eq!(texts, [greeting, lacking.as_str()]);
+        assert_eq!(steps.take()[2], lacking);
+    }
+}
+
+/// What the factory needs has to be there though it does not run, so the application is refused as it would be at work.
+fn what_it_needs() {
+    let services = Services::new().value(Steps::new()).single(open_mailer);
+    let lacking = bare_application(&Output::new()).services(services).replace(Mailer("fake"));
+    assert_eq!(faults_of(lacking).0, vec![missing::<Server>(type_name::<Mailer>())]);
+}
+
+/// The value is there without a request, and what asks for the service there is refused as it would be at work.
+fn scoped_outside_of_a_request() {
+    let hooked = shop(&Output::new(), &Steps::new())
+        .services(Services::new().single(|_: Visitor| async { Ok(Lonely) }))
+        .replace(Visitor("Ada"))
+        .on_start(|_: Visitor| async { Ok(()) });
+    let expected = vec![outside::<Visitor>(type_name::<Lonely>()), outside::<Visitor>("on_start hook 1")];
+    assert_eq!(faults_of(hooked).0, expected);
+}
+
+#[derive(Clone)]
+struct Lonely;
+
+fn faults() {
+    let (output, steps) = (Output::new(), Steps::new());
+    // The log and the URLs are services of the package.
+    let faulty = shop(&output, &steps)
+        .replace(Lonely)
+        .replace(Mailer("first"))
+        .replace(output.logger().log())
+        .replace(Mailer("second"))
+        .replace(Router::new().build().unwrap().urls().clone());
+    let expected = vec![missing::<Lonely>("`replace`"), twice::<Log>(), twice::<Mailer>(), twice::<Urls>()];
+    let (services, routes) = faults_of(faulty);
+    assert_eq!((services, routes.len()), (expected, 0));
+    assert_eq!(steps.count(), 0);
+}

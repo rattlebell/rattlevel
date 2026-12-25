@@ -16,12 +16,12 @@ use std::lang::rust::native::{Eq, Hash, Ord, PartialEq, PartialOrd};
 use std::sync::{Arc, OnceLock};
 
 use rattlebell__rattlevel_http::{
-    AsyncFunction, Boxed, Error, Extract, Request, RequestParts, Result, RouteFacts, TypeMap,
+    AsyncFunction, Boxed, Error, Extract, Request, RequestParts, Result, RouteFacts, TypeMap, Urls,
 };
 
 use crate::context::Context;
 use crate::log::Log;
-use crate::services::order::{order_services, Lifetime, Node, ServiceOrder};
+use crate::services::order::{find_stand_in_faults, order_services, Lifetime, Node, ServiceOrder};
 
 /// The services of an application, each with the function that makes it.
 ///
@@ -35,9 +35,9 @@ use crate::services::order::{order_services, Lifetime, Node, ServiceOrder};
 /// ```
 ///
 /// A service is found by its type, so there is one of each, and the order of the calls does not count: a factory names
-/// what it needs by its arguments, see `ServiceArguments`. The package gives nine itself: the `Handle` of `beasync`,
-/// `Log`, `Background`, `Events`, `Caller`, `Stopping`, `Tracer`, and, in a request alone, `Context` and
-/// `RequestParts`, the head of the request with what the middleware put into its extensions so far.
+/// what it needs by its arguments, see `ServiceArguments`. The package gives ten itself: the `Handle` of `beasync`,
+/// `Log`, `Background`, `Events`, `Caller`, `Stopping`, `Tracer`, the `Urls` of the router, and, in a request alone,
+/// `Context` and `RequestParts`, the head of the request with what the middleware put into its extensions so far.
 ///
 /// A service is a plain struct without type parameters, since the verified build refuses `Any` for a type that has
 /// them, and each use clones it. So it holds what is shared behind an `Arc`, such as a pool of connections.
@@ -99,6 +99,15 @@ impl Services {
         self.add(Lifetime::Scoped, factory)
     }
 
+    /// Adds the services of another list, such as those that a part of the application or a package gives. A type that
+    /// stands in both is a fault of the start, as one that stands twice in one list.
+    #[unconfined]
+    pub fn join(mut self, services: Services) -> Services {
+        self.entries.extend(services.entries);
+        self.for_requests.extend(services.for_requests);
+        self
+    }
+
     /// A service of the package itself that has a form of its own in a request. `within` makes that form from the log
     /// of the request, since the log carries its context.
     #[unconfined]
@@ -131,13 +140,32 @@ impl Services {
     }
 
     /// The services with those the package gives, for the state of the router, before any is built, and every fault of
-    /// them and of what `users` need, each of which has a name for a fault.
+    /// them, of what `users` need, each of which has a name for a fault, and of the `stand_ins`, all of them values.
+    /// The service that one of these replaces keeps its needs, its lifetime, and its place in the order: only what
+    /// makes it changes.
     #[unconfined]
-    pub(crate) fn plan(self, given: Services, users: &[(&str, &[ServiceKey])]) -> (Container, Vec<ServiceFault>) {
-        let Services { mut entries, for_requests } = given.scoped(refuse::<Context>).scoped(refuse::<RequestParts>);
-        entries.extend(self.entries);
+    pub(crate) fn plan(
+        self,
+        given: Services,
+        users: &[(&str, &[ServiceKey])],
+        stand_ins: Services,
+    ) -> (Container, Vec<ServiceFault>) {
+        let given = given.single(refuse::<Urls>).scoped(refuse::<Context>).scoped(refuse::<RequestParts>);
+        let given_count = given.entries.len();
+        let Services { mut entries, for_requests } = given.join(self);
         let nodes: Vec<&Node> = entries.iter().map(|entry| &entry.node).collect();
-        let ServiceOrder { places, steps, faults } = order_services(&nodes, users);
+        let ServiceOrder { places, steps, mut faults } = order_services(&nodes, users);
+        let replaced: Vec<ServiceKey> = stand_ins.entries.iter().map(|stand_in| stand_in.node.key).collect();
+        faults.extend(find_stand_in_faults(&places, given_count, &replaced));
+        for stand_in in stand_ins.entries {
+            // One without a place is among the faults.
+            let Some(place) = places.get(&stand_in.node.key.id).copied() else {
+                continue;
+            };
+            if let Some(entry) = entries.get_mut(place) {
+                entry.make = stand_in.make;
+            }
+        }
         let shelf = Shelf { entries, for_requests, places, steps, singles: OnceLock::new() };
         (Container { shelf: Arc::new(shelf) }, faults)
     }
@@ -147,10 +175,11 @@ fn is_in<T: Any + Send + Sync>(services: &TypeMap) -> bool {
     services.get::<T>().is_some()
 }
 
-/// The factory of a service that each request brings itself, which stands for it in the order alone.
+/// The factory of a service that is there before any factory runs, as `build_singles` or a request brings it. It stands
+/// for the service in the order alone.
 #[unconfined]
 async fn refuse<T: Any>() -> Result<T> {
-    Err(Error::internal(&format!("a request alone brings the service {}", type_name::<T>())))
+    Err(Error::internal(&format!("the application itself brings the service {}", type_name::<T>())))
 }
 
 /// The services of an application at work. It stands in the state of the router before the single ones are built, so
@@ -177,11 +206,13 @@ struct Scope {
 }
 
 impl Container {
-    /// Builds the single services, or gives the type of the first that fails with its error.
+    /// Builds the single services beside the `Urls`, which the router has made, or gives the type of the first that
+    /// fails with its error.
     #[unconfined]
-    pub(crate) async fn build_singles(&self) -> Result<(), (String, Error)> {
+    pub(crate) async fn build_singles(&self, urls: Urls) -> Result<(), (String, Error)> {
         let entries = self.entries_at(self.shelf.steps.iter().flatten(), Lifetime::Single);
         let mut singles = TypeMap::new();
+        singles.insert(urls);
         build(entries, &mut singles, &TypeMap::new()).await.map_err(|(name, error)| (name.to_string(), error))?;
         // Nobody else sets it.
         let _ = self.shelf.singles.set(singles);
@@ -232,7 +263,7 @@ impl Container {
         services
     }
 
-    /// The services that a request brings itself: its context, and what the package gives in the form for its log.
+    /// The services that a request starts with: its context, and what the package gives in the form for its log.
     #[unconfined]
     fn first_services(&self, request: &Request) -> TypeMap {
         let mut services = TypeMap::new();

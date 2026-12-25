@@ -4,6 +4,7 @@
 
 mod process;
 
+use std::any::Any;
 use std::fmt;
 use std::future::Future;
 use std::io;
@@ -56,6 +57,8 @@ const APPLICATION: &str = "application";
 pub struct Application {
     router: Router,
     services: Services,
+    /// The values of `replace`.
+    stand_ins: Services,
     commands: Commands,
     logger: Logger,
     steps: Vec<Step>,
@@ -87,6 +90,7 @@ impl Application {
         Application {
             router,
             services: Services::new(),
+            stand_ins: Services::new(),
             commands: Commands::new(),
             logger: Logger::new(),
             steps: Vec::new(),
@@ -98,17 +102,37 @@ impl Application {
         }
     }
 
-    /// What the functions of the application need, in place of what an earlier call gave.
+    /// What the functions of the application need, beside what earlier calls gave. A type that two calls give is a
+    /// fault of the start; `replace` is for a test that puts another one in its place.
     #[unconfined]
     pub fn services(mut self, services: Services) -> Application {
-        self.services = services;
+        self.services = self.services.join(services);
         self
     }
 
-    /// What the binary runs beside the server, in place of what an earlier call gave. `main` reads which.
+    /// Puts the value in the place of the service of its type, for a test that takes the application as it is but for
+    /// its database or its mailer. The order of the calls does not count:
+    ///
+    /// ```
+    /// let started = build_application(&config).replace(test_mailer).start(&handle).await?;
+    /// ```
+    ///
+    /// The factory of the service does not run. What it needs is still built and still has to be there, so an
+    /// application that lacks something fails in the test as it does at work. A scoped service is replaced in each
+    /// request, and what asks for it outside of one stays a fault.
+    ///
+    /// It is a fault of the start where nobody registered the service, where two values replace it, and where the
+    /// package gives it itself: a test reads the log by a `Logger` of its own, and the events by `record_events`.
+    #[unconfined]
+    pub fn replace<T: Any + Clone + Send + Sync>(mut self, value: T) -> Application {
+        self.stand_ins = self.stand_ins.value(value);
+        self
+    }
+
+    /// What the binary runs beside the server, behind what earlier calls gave. `main` reads which.
     #[unconfined]
     pub fn commands(mut self, commands: Commands) -> Application {
-        self.commands = commands;
+        self.commands = self.commands.join(commands);
         self
     }
 
@@ -165,10 +189,10 @@ impl Application {
         self
     }
 
-    /// Who hears the events that the service `Events` fires, in place of what an earlier call gave.
+    /// Who hears the events that the service `Events` fires, behind those of earlier calls.
     #[unconfined]
     pub fn listeners(mut self, listeners: Listeners) -> Application {
-        self.listeners = listeners;
+        self.listeners = self.listeners.join(listeners);
         self
     }
 
@@ -226,7 +250,7 @@ impl Application {
             .given(caller.clone(), Caller::within)
             .given(events, Events::within)
             .given(Tracer::new(self.on_span.clone()), Tracer::within);
-        let (container, services) = self.services.plan(given, &users);
+        let (container, services) = self.services.plan(given, &users, self.stand_ins);
         caller.belong_to(&container);
         let commands = self.commands.find_faults();
         let dispatcher = match self.router.state(container.clone()).build() {
@@ -236,7 +260,7 @@ impl Application {
                 return Err(StartFault::Refused { services, routes: errors.faults().to_vec(), commands });
             }
         };
-        if let Err((step, error)) = container.build_singles().await {
+        if let Err((step, error)) = container.build_singles(dispatcher.urls().clone()).await {
             // A factory may have left some.
             background.close(&stopper).await;
             return Err(StartFault::Failed { step, error });

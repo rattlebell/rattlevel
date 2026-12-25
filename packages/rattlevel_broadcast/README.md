@@ -10,7 +10,9 @@ version may break the API.
 ## Example
 
 ```rust
-use rattlebell__rattlevel_app::{config, sockets, Application, Env, Events, FromEnv, Listeners, Service, Services};
+use rattlebell__rattlevel_app::{
+    config, sockets, Application, Env, Events, FromEnv, Listeners, ServerAddress, Service, Services,
+};
 use rattlebell__rattlevel_auth::{session_keys, Csrf, Records, Session, Sessions};
 use rattlebell__rattlevel_broadcast::{
     broadcast, serve_sockets, sign_subscriptions, Broadcast, BroadcastApp, Broadcaster, CausingSocket, Channel,
@@ -26,7 +28,7 @@ session_keys! {
 
 config! {
     pub struct AppConfig {
-        pub address: String = "APP_ADDRESS" or "127.0.0.1:8000".to_string(),
+        pub address: ServerAddress,
         pub broadcast: BroadcastApp,
         pub pages: PageOrigins = "BROADCAST_ORIGINS",
     }
@@ -97,7 +99,7 @@ fn build_application(config: &AppConfig) -> std::result::Result<Application, Box
 
 fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
     let config = AppConfig::from_env(&Env::load()?)?;
-    build_application(&config)?.run::<Listening>(config.address.parse()?)?;
+    build_application(&config)?.run::<Listening>(config.address.socket())?;
     Ok(())
 }
 ```
@@ -299,10 +301,11 @@ let services = Services::new().single(open_relay).single(server.relay_from::<Sho
 ## A server beside the application
 
 `PusherApi` sends over the HTTP API of Pusher Channels, to Pusher itself or to a server of the same protocol. The pages
-connect there, and the endpoint of the application signs for it, since both hold the secret:
+connect there, and the endpoint of the application signs for it, since both hold the secret. `connector!` of
+`rattlevel_app` declares what opens the connection, over the `Stream` of its `sockets!`:
 
 ```rust
-rattlebell__http_client_async::beasync_connector!(Connecting, Stream);
+connector!(Connecting, Stream);
 
 async fn open_broadcaster(config: BroadcastApp, handle: Handle) -> Result<Broadcaster> {
     let client = Client::new(&handle, Connecting, Settings::default())?;

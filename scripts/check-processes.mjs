@@ -423,6 +423,42 @@ const buildCases = (hello, tests) => [
     programArguments: ['ask', '--loud'],
     judge: endByItself(2, /^--loud: no such option\n/u),
   },
+  {
+    // It has the services of the package, and no route has a name for its links.
+    name: 'a command that runs alone',
+    path: tests,
+    programArguments: ['lone'],
+    judge: endByItself(4, /^the lone command runs, true\n/mu, /INFO {2}app: a line of the log\n/u),
+  },
+  {
+    name: 'a command that runs alone at a signal',
+    path: tests,
+    programArguments: ['lone-wait'],
+    judge: endAfter('the command runs', sendSignal, SIGNALLED_EXIT_CODE, /^the command runs\n$/u),
+  },
+  {
+    name: 'words that do not fit a command that runs alone',
+    path: tests,
+    programArguments: ['lone', '--loud'],
+    judge: endByItself(2, /^--loud: no such option\n/u),
+  },
+  {
+    // Every fault of the list comes at once, and the command that was called does not run.
+    name: 'a faulty list of commands that run alone',
+    path: tests,
+    programArguments: ['lone-faulty'],
+    judge: endByItself(
+      1,
+      /^error: the application has faults:\n- the command lacking needs the service \S*Database, which nobody registered\n(?:- the command \w+ is registered twice\n){2}$/u,
+    ),
+  },
+  {
+    // The word is one of the package, so the same list is not checked.
+    name: 'a word that no command that runs alone has',
+    path: tests,
+    programArguments: ['help'],
+    judge: endByItself(0, /^no command ran alone\n$/u),
+  },
   { name: 'the clients of the broadcasts', path: tests, programArguments: ['broadcast'], judge: visitWithPusher },
 ];
 
