@@ -174,12 +174,14 @@ CI on your pull request gives the verdict.
    place of that one.
 2. Merge the branch to `main` through a pull request titled `release(<name>): <version>`. A first release that changed
    nothing needs none.
-3. Tag the merge on `main`, not the tip of the branch, with `<name>-v<version>`, such as `rattlevel_http-v0.1.0`, and
-   push the tag.
-4. `.github/workflows/publish.yml` runs the check of CI, then, in the environment `release`, checks the tag with
-   `scripts/check-tag.sh`, which refuses a version without its section in the changelog and one whose changelog leaves
-   out a pull request of the package that the tag holds, and runs `bell publish` in the package folder. No token is
-   stored: bell publishes through the trusted publisher of the package.
+3. Wait for the run of CI on `main` for that merge to pass. Then tag the merge, not the tip of the branch, with
+   `<name>-v<version>`, such as `rattlevel_http-v0.1.0`, and push the tag.
+4. `.github/workflows/publish.yml` takes the verdict of that run. For a tag on a commit whose run on `main` has not
+   passed, or is still at work, it runs the whole check of CI itself, most of an hour. Then, in the environment
+   `release`, it checks the tag with `scripts/check-tag.sh`, which refuses a version without its section in the
+   changelog and one whose changelog leaves out a pull request of the package that the tag holds, and runs
+   `bell publish` in the package folder. No token is stored: bell publishes through the trusted publisher of the
+   package.
 
 A package publishes after the packages it depends on, since a publish refuses a dependency with no published version in
 its range. Push one release tag at a time and wait for its run to end: of the runs that wait behind a running publish,
