@@ -13,12 +13,16 @@ It speaks to Redis from 6.2 up to 8, and to Valkey from 7.2 up to 9. CI runs the
 
 ## Example
 
+`bell add @rattlebell/rattlevel_redis` adds it. A program lists it beside the other packages of rattlevel that it
+names, but not `beasync`, since `sockets!` of `rattlevel_app` and `redis_connector!` reach that by themselves:
+
 ```rust
+#![dialect(Rust)]
+
 use std::time::Duration;
 
-use beasync::Handle;
 use rattlebell__rattlevel_app::{
-    config, sockets, Application, Background, Cache, Env, FromEnv, Service, Services, Tracer,
+    config, sockets, Application, Background, Cache, Env, FromEnv, Handle, ServerAddress, Service, Services, Tracer,
 };
 use rattlebell__rattlevel_http::{Result, Router, Routes};
 use rattlebell__rattlevel_redis::{redis_connector, Redis, RedisConfig, RedisStore};
@@ -27,15 +31,14 @@ sockets!(Listening, Stream);
 redis_connector!(Connecting, Stream);
 
 config! {
-    #[derive(Clone)]
     pub struct AppConfig {
-        pub address: String = "APP_ADDRESS" or "127.0.0.1:8000".to_string(),
+        pub address: ServerAddress,
         pub redis: RedisConfig,
     }
 }
 
-async fn open_redis(handle: Handle, config: AppConfig, tracer: Tracer) -> Result<Redis> {
-    Ok(Redis::open(&handle, Connecting, &config.redis, tracer).await?)
+async fn open_redis(config: RedisConfig, handle: Handle, tracer: Tracer) -> Result<Redis> {
+    Ok(Redis::open(&handle, Connecting, &config, tracer).await?)
 }
 
 async fn open_cache(redis: Redis, background: Background) -> Result<Cache> {
@@ -57,18 +60,18 @@ fn define_routes(routes: &mut Routes) {
 
 fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
     let config = AppConfig::from_env(&Env::load()?)?;
-    let address = config.address.parse()?;
     Application::new(Router::new().routes(define_routes))
-        .services(Services::new().value(config).single(open_redis).single(open_cache))
+        .services(Services::new().value(config.redis).single(open_redis).single(open_cache))
         .on_stop(Redis::close)
-        .run::<Listening>(address)?;
+        .run::<Listening>(config.address.socket())?;
     Ok(())
 }
 ```
 
-- A program names `beasync` among its own dependencies, since the two macros write its sockets into the program. One
-  that serves nobody, such as a worker, declares the socket by `beasync_sockets!(Stream)` in place of `sockets!`.
-  `redis_connector!` writes the call of the client there too, see "For packages that build on this one".
+- `redis_connector!` declares the connector that `connector!` of `rattlevel_app` does, and writes beside it the call of
+  the client, see "For packages that build on this one". The connector serves every other client too. A program that
+  has one already adds the call to it by its name alone, `redis_connector!(Connecting)`. One that serves nobody, such
+  as a worker, declares the socket alone, by `sockets!(Stream)`.
 - `Redis::open` asks each server for an answer. **An application does not start without its servers**, and every
   connection that does not open is told at once, by its name and without its password.
 - **`.on_stop(Redis::close)` stands first among the hooks.** The hooks of the stop run in reverse, so the others can
@@ -97,6 +100,8 @@ fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
   it would count for nothing. `REDIS_DB` can stand beside it, and counts before the database of the URL.
 - A limit of 0 is a fault, since no call would get an answer then.
 - Every fault comes at once, by its key and never with its value.
+- **An application that also works without Redis** has the section as `Option<RedisConfig>`. It is `None` where none of
+  these variables is set, so one that runs with the defaults of the table sets `REDIS_HOST` at least.
 - A section read from an `Env::prefixed("SHOP")` has all of them behind that prefix, such as `SHOP_REDIS_URL`, and its
   faults name them so.
 - What has no variable is set in the program: `config.redis.with_settings(|name, settings| …)` changes the settings of
