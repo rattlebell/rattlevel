@@ -23,3 +23,4 @@ What changed for a user of `rattlebell__rattlevel_app` in each release, the newe
 - add pauses that grow between tries, run work under a lock, and let a call bring a value and a log of its own (#55)
 - declare the sockets without beasync, read the address, run a command alone, and replace a service in a test (#78)
 - tell how much waits in a relay in memory at most, by `MemoryRelay::MAX_BYTES` and `MemoryRelay::MAX_TEXTS` (#68)
+- let the verified build accept a program that serves in a task, or starts an application in a command (#?)
