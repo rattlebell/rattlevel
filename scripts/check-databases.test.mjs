@@ -13,7 +13,7 @@ grep -v ';$'
 // A test program that writes one case for sqlite3, with the due row DUE_ROW, and logs on which server its drivers, its
 // migrators, and its workers run, and whether it was built before. A driver waits for a silent server, for no longer
 // than the test needs to end the check. The migrator and the worker that die end with DYING_STATUS, and the task that
-// FAILING_TASK names fails.
+// FAILING_TASK names fails. The example logs its database, once it was built without one.
 const runProgram = `#!/usr/bin/env bash
 set -eu
 case "$1 $2" in
@@ -32,6 +32,13 @@ case "$1 $2" in
     echo "\${2#*-} $2 $4 at $3 of $SERVER_CONTAINER, built: $IS_BUILT" >>"$COMMAND_LOG"
     [ "$4" != dying ] || exit "\${DYING_STATUS:-3}"
     [ "$2" != "\${FAILING_TASK:-}" ] || exit 132
+    ;;
+  "examples/toolshed test")
+    [ -n "\${TEST_DATABASE_URL:-}" ] || { touch "$0.toolshed-is-built"; exit 0; }
+    [ -e "$0.toolshed-is-built" ]
+    url="\${TEST_DATABASE_URL%%:*} \${TEST_DATABASE_URL#*@}"
+    echo "example $url of $SERVER_CONTAINER, built: $IS_BUILT" >>"$COMMAND_LOG"
+    [ "$SERVER_CONTAINER" != "\${FAILING_EXAMPLE:-}" ] || exit 1
     ;;
   *) exit 1 ;;
 esac
@@ -81,8 +88,15 @@ describe('check-databases.sh', () =>
         }
       }
 
-
-      assert.deepEqual(readCommands('run'), ['run postgis/postgis:18-3.6', 'run mysql:9']);
+      assert.deepEqual(readCommands('statement').sort(), [
+        'statement mysql-9 mysql create database toolshed',
+        'statement postgis.postgis-18-3.6 psql create database toolshed',
+      ]);
+      assert.deepEqual(readCommands('example').sort(), [
+        'example mysql 127.0.0.1/toolshed of mysql-9, built: true',
+        'example postgresql 172.17.0.2/toolshed?sslmode=disable of postgis.postgis-18-3.6, built: true',
+      ]);
+      assert.deepEqual(readCommands('run'),['run postgis/postgis:18-3.6', 'run mysql:9']);
       assert.deepEqual(readCommands('rm').sort(), ['rm mysql-9', 'rm postgis.postgis-18-3.6']);
     });
   });
@@ -127,6 +141,11 @@ describe('check-databases.sh', () =>
         name: 'where the process that has to die in a migration ends well',
         environment: { CONTAINERS: 'postgis.postgis-15-3.5', DYING_STATUS: '0' },
         text: /postgis:15-3\.5: postgres-migrator dying and heir ended with 0 and 0, not with 3 and 0/u,
+      },
+      {
+        name: 'where the example does not pass',
+        environment: { CONTAINERS: 'mariadb-11.8', FAILING_EXAMPLE: 'mariadb-11.8' },
+        text: /a database did not pass/u,
       },
     ],
     commandsBeforeEnd: ['inspect postgis.postgis-18-3.6', 'inspect mysql-9'],
