@@ -11,3 +11,4 @@ What changed for a user of `rattlebell__rattlevel_auth` in each release, the new
 - add authentication and authorization (#41)
 - carry flash data and the errors of a form across a redirect (#46)
 - let a route ask at the start for the csrf protection before it (#57)
+- reset a password from a job, put a refused sign in beside a field, and make a key by a command (#?)

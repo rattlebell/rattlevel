@@ -75,13 +75,26 @@ config! {
 let services = Services::new().value(config.keys.clone());
 ```
 
-A key is 32 random bytes as 43 characters. Give the application a command that makes one:
+A key is 32 random bytes as 43 characters. The command `make-key` makes one. The configuration cannot be read without a
+key, so `run_alone` of `rattlevel_app` runs the command before that:
 
 ```rust
-if std::env::args().nth(1).as_deref() == Some("make-key") {
-    println!("APP_KEY={}", AppKey::generate()?.to_text());
+fn build_application(config: &AppConfig) -> Application {
+    Application::new(router).services(services).commands(rattlevel_auth::commands())
+}
+
+fn main() -> Result<ExitCode, Box<dyn Error>> {
+    if let Some(code) = rattlevel_auth::commands().run_alone() {
+        return Ok(code);
+    }
+    let config = AppConfig::from_env(&Env::load()?)?;
+    Ok(build_application(&config).main::<Listening>(config.address.socket()))
 }
 ```
+
+It writes the line `APP_KEY=…` to the standard output and nothing else. Put it into the `.env` as a line of its own:
+`make-key >> .env` does so where the file ends with a line break, and else joins the key to its last line. A program
+that makes a key itself calls `AppKey::generate`, whose `KeyDrawFault` goes up by `?`.
 
 To change it, put the new one into `APP_KEY` and the old one into `APP_PREVIOUS_KEYS`, a list with commas. What the old
 one wrote is still read, and nobody is signed out. `Decrypted::is_by_current_key` says which stored texts to encrypt
@@ -312,8 +325,8 @@ form comes from.
 
 - **`attempt` tells nobody who has an account.** A name that nobody has takes the time of a wrong password and fails
   alike. `?` makes the failure a 422 or a 429, and leads a browser back to the form, whose `FieldErrors` have the text
-  under an empty path. A handler that puts it beside a field or keeps the name in the form matches on `SignInFailure`,
-  as below.
+  under an empty path. `beside` puts it beside a field, and a handler that keeps the name in the form matches on
+  `SignInFailure`, both as below.
 - **Tries are bounded** by the `RateLimiter` of `rattlevel_app`: 5 a minute for a name from one address, 60 a minute
   from an address, and 100 an hour for a name from everywhere. Every try counts, a right one and one that the server
   fails to judge among them, and the right password ends the first of the three alone. Whoever spends the 100 of
@@ -331,16 +344,23 @@ form comes from.
   the token only where the answer is no 101.
 - What an action does shows in `SignedIn` and `Identity` from the next request on.
 
-The form of a sign in that says what was wrong beside the field of the name, and still has the name:
+`beside` puts the text of the failure beside a field of the form, in the `FieldErrors` of the page and in the JSON of
+any other client. The status stays, and so does `retry-after`:
+
+```rust
+auth.attempt(&form.mail, &form.password).await.map_err(|failure| failure.beside("mail"))?;
+```
+
+A form that has a text of its own there, and still has the name:
 
 ```rust
 let tried = auth.attempt(&form.mail, &form.password).await;
 if let Err(SignInFailure::Refused) = &tried {
     let kind = FaultKind::new("sign_in", "The mail or the password is wrong.");
-    let errors = InputErrors::new(vec![InputFault::new(kind).in_key("mail")]);
+    let errors = InputErrors::of_field("mail", kind);
     return Err(errors.with_old_input(vec![("mail".to_string(), form.mail)]).into_error());
 }
-tried?;
+tried.map_err(|failure| failure.beside("mail"))?;
 ```
 
 Two kinds of users, such as customers and staff, are two types with `Account`, each with its `Users`, a `Guard`, and
@@ -389,6 +409,38 @@ a token carries stands in the store as it is, and of the state a hash alone.
 
 The mail itself is the part of the application. Answer a request for a new password alike whether somebody has the
 address or not, and bound how often it is asked.
+
+A job has no request to take the two out of, so it makes them by `new` from the services. What it issues, a handler
+takes:
+
+```rust
+async fn ask_reset(Service(queue): Service<Queue>, Form(form): Form<AskReset>) -> Result<Redirect> {
+    queue.dispatch(SendReset { mail: form.mail }).await?;
+    Ok(Redirect::to("/reset/sent")?)
+}
+
+async fn send_reset(
+    job: SendReset,
+    customers: Customers,
+    records: Records,
+    passwords: Passwords,
+    mailer: Mailer,
+) -> Result<()> {
+    let Some(customer) = customers.find_by_name(&job.mail).await? else {
+        return Ok(());
+    };
+    let token = PasswordResets::new(customers, records, passwords)?.issue(&customer).await?;
+    mailer.send(&ResetMail { customer, token }).await?;
+    Ok(())
+}
+```
+
+- **The token stands in no queue**, since the job draws it when it runs. The answer comes before anybody looks for the
+  address, so its time does not say either who has an account.
+- Another attempt at the job draws another token, and the one before stays good until the first of them is used.
+- `new` holds the names of a purpose and of its users to what the start asks of a route, and gives an `Err` for one that
+  is malformed or that of the resets. No start sees a purpose that a job alone uses, so let a test make its tokens.
+- A worker in a process of its own needs `Records` in a store that both processes share.
 
 ## Rights
 
