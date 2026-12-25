@@ -141,6 +141,9 @@ transaction.commit().await?;
 - `retry_transaction` calls the closure anew after a deadlock and a serialization failure, up to so many attempts, with
   a pause that doubles from 10 ms. Any other error ends it. What the closure does beside the database happens again. On
   a held connection that ended with an attempt there is no other, and the error is that of the attempt.
+- **At repeatable read, the default of MariaDB, a row that another one changed since the first read of the transaction
+  can be refused** where a statement locks or writes it: PostgreSQL does so, and MariaDB from 11.6 on. That is such a
+  serialization failure, also out of a call of a model or of a search, and the next attempt sees the change.
 - **`after_commit(future)`** runs the future once the outermost transaction is committed, and drops it where that one,
   or the savepoint it was given in, rolls back. For a job, an event, or a mail that must not tell of what is taken back.
   It runs once the connection is on its way to the pool, and at once outside of a transaction. Of several each runs
@@ -647,7 +650,9 @@ Post::tags().attach_with(&database, &post, [(news, PostTag::position().set(1))])
   that is gone for one that is there, the others miss a new one, and none says so: leave the transaction at
   `IsolationLevel::ReadCommitted`, the default there.
 - On MySQL and MariaDB a foreign key locks the rows it names too, so two calls from both sides can end in a deadlock,
-  as can two that lock their links. `retry_transaction` calls anew after one.
+  as can two that lock their links. `retry_transaction` calls anew after one. It does so after that error of MariaDB
+  too, which `attach_with` and `sync_with` can meet outside of a transaction as well, where a call from the other side
+  changes a link between their read and their write.
 - **A key from a request is not looked up.** A foreign key refuses one that is no row, but knows no scope. So read the
   keys by `Tag::find_many` first where a client may not see every tag.
 - A relationship that `filter` or `limit` narrowed writes no links, and says so by an error: whether a link that it does
