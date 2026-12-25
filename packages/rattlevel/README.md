@@ -194,8 +194,9 @@ pub fn define_routes(routes: &mut Routes) {
 The router takes any number of such functions, so `build_application` names this one too:
 `Router::new().routes(define_routes).routes(pages::define_routes)`.
 
-**`Html` escapes nothing.** Put a name that somebody typed into it, and they can put a script into your page. So this
-way is for a page or two whose texts are your own.
+**`Html` escapes nothing.** Put a name that somebody typed into it, and they can put a script into your page. So each
+such text goes through `escape_html(&name)` first, from `rattlebell__rattlevel::http`. One forgotten call is enough for
+the script, so this way is for a page or two.
 
 For more pages add `@rattlebell/rattlevel_view`. Its templates are files, and they escape each value:
 
@@ -264,7 +265,7 @@ const WALK_FORM: &str = r#"<form method="post" action="/walks">
 
 /// What was wrong with the last form. The texts are those of the rules, so none holds what somebody typed.
 pub fn list_errors(errors: &FieldErrors) -> String {
-    errors.iter().flat_map(|(_, texts)| texts).map(|text| format!("<p>{}</p>\n", text)).collect()
+    errors.texts().map(|text| format!("<p>{}</p>\n", text)).collect()
 }
 
 pub async fn show_walk_form(errors: FieldErrors) -> Html<String> {
