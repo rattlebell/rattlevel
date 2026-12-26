@@ -1,0 +1,89 @@
+#![dialect(Rust)]
+
+//! What opens the connections to a database.
+
+use std::time::Duration;
+
+use beasync::time::timeout;
+use beasync::Handle;
+use rattlebell__rattlevel_database::driver::{Connection, Driver, DriverError, DriverFuture, NoConnection};
+use rattlebell__rattlevel_database::{ConnectionSettings, Limits};
+use rattlebell__rattlevel_query::Dialect;
+use rattlebell__sqlite::{DatabasePlace, Flag, JournalMode, Settings};
+
+use crate::config::{Journal, SqliteConfig};
+use crate::connection::SqliteConnection;
+use crate::memory::in_new_memory;
+
+/// How long the system may take to open a file, beside the wait for its lock.
+const OPEN_SECS: u64 = 5;
+
+/// The driver of one database.
+struct Sqlite {
+    handle: Handle,
+    settings: Settings,
+}
+
+impl Sqlite {
+    #[unconfined]
+    async fn open(&self) -> Result<Box<dyn Connection>, DriverError> {
+        let connection: Box<dyn Connection> =
+            Box::new(SqliteConnection::open(&self.handle, self.settings.clone()).await?);
+        Ok(connection)
+    }
+}
+
+impl Driver for Sqlite {
+    fn dialect(&self) -> Dialect {
+        Dialect::Sqlite
+    }
+
+    #[unconfined]
+    fn connect(&self) -> DriverFuture<'_, Box<dyn Connection>> {
+        Box::pin(async move {
+            let deadline = self.settings.busy_timeout.saturating_add(Duration::from_secs(OPEN_SECS));
+            let opened = timeout(&self.handle, deadline, self.open()).await;
+            opened.unwrap_or_else(|_| Err(DriverError::unreachable(NoConnection::TimedOut.detail())))
+        })
+    }
+}
+
+impl SqliteConfig {
+    /// The connection of `rattlevel_database` to the database of this configuration. Nothing opens its file before its
+    /// first use, or the `check` of `Databases`. One in memory is a new one with each call.
+    #[unconfined]
+    pub fn connection(&self, handle: &Handle) -> ConnectionSettings {
+        let connections_max = self.file.journal.connections_max().unwrap_or(usize::MAX);
+        let limits = Limits { connections: self.limits.connections.min(connections_max), ..self.limits };
+        ConnectionSettings::new(Sqlite { handle: handle.clone(), settings: self.settings() }).limits(limits)
+    }
+
+    /// How the client opens each connection: by its defaults, but for what the configuration says and what an
+    /// application rests on.
+    #[unconfined]
+    fn settings(&self) -> Settings {
+        let mut settings = Settings::default();
+        // SQLite leaves them off, for programs from before it had them.
+        settings.flags.set(Flag::ForeignKeys, true);
+        settings.limits.result_bytes = self.answer_limit;
+        settings.busy_timeout = self.lock_wait.unwrap_or(settings.busy_timeout);
+        settings.cached_statements = self.prepared_statements.unwrap_or(settings.cached_statements);
+        // By its name, and never what the file says: a file in WAL would let the second connection of a pool in only
+        // to refuse its first statement.
+        settings.journal_mode = Some(mode_of(self.file.journal));
+        settings.place = self.file.place.clone();
+        match &self.file.place {
+            DatabasePlace::Memory => in_new_memory(settings),
+            DatabasePlace::File { .. } | DatabasePlace::Temporary => settings,
+        }
+    }
+}
+
+fn mode_of(journal: Journal) -> JournalMode {
+    match journal {
+        Journal::Delete => JournalMode::Delete,
+        Journal::Truncate => JournalMode::Truncate,
+        Journal::Persist => JournalMode::Persist,
+        Journal::Wal => JournalMode::Wal,
+    }
+}

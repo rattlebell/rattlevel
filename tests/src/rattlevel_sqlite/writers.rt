@@ -1,0 +1,55 @@
+//! Many requests that write at once: SQLite takes one writer at a time, so each has to wait for its turn, and none may
+//! fail.
+
+use beasync::Handle;
+use rattlebell__rattlevel_database::{Database, DatabaseError, Databases, TransactionOptions};
+use rattlebell__rattlevel_sqlite::{Journal, SqliteConfig};
+
+use crate::database_tests::raw as statement;
+use crate::folder::Folder;
+use crate::rattlevel_sqlite::{ask, file_in, on_databases, run_text};
+
+/// More than the pool has connections, so some wait for one and the rest for the lock.
+const REQUESTS: i64 = 40;
+
+pub fn run() {
+    for journal in [Journal::Delete, Journal::Truncate, Journal::Persist] {
+        let folder = Folder::new("sqlite_writers");
+        let config = SqliteConfig::file(file_in(&folder).journal(journal));
+        on_databases(&config, |handle, databases| write_at_once(handle, databases));
+    }
+    on_databases(&SqliteConfig::in_memory(), |handle, databases| write_at_once(handle, databases));
+}
+
+async fn write_at_once(handle: Handle, databases: Databases) {
+    let database = databases.database();
+    run_text(&database, "create table counters (id integer primary key, count integer not null)").await;
+    run_text(&database, "insert into counters values (1, 0)").await;
+    run_text(&database, "create table visits (id integer primary key, seen integer not null unique)").await;
+    let requests: Vec<_> = (0..REQUESTS).map(|_| handle.spawn(visit(databases.database()))).collect();
+    let singles: Vec<_> = (0..REQUESTS).map(|_| handle.spawn(count_up(databases.database()))).collect();
+    for written in requests.into_iter().chain(singles) {
+        if let Err(error) = written.await.unwrap() {
+            panic!("a request failed in place of waiting: {}", error.log_text());
+        }
+    }
+    // No request read what another one was about to change, and no row is missing.
+    assert_eq!(ask::<i64>(&database, "select count from counters").await, 2 * REQUESTS);
+    assert_eq!(ask::<i64>(&database, "select count(*) from visits").await, REQUESTS);
+    databases.close().await.unwrap();
+}
+
+/// Reads first and writes then, for which the lock has to be there from the begin.
+async fn visit(database: Database) -> Result<(), DatabaseError> {
+    let transaction = database.begin_with(TransactionOptions::default()).await?;
+    let count: i64 = transaction.value(&statement("select count from counters")).await?.unwrap();
+    transaction.run(&statement(&format!("insert into visits (seen) values ({})", count))).await?;
+    transaction.run(&statement(&format!("update counters set count = {}", count + 1))).await?;
+    transaction.commit().await
+}
+
+/// Writes by one statement alone.
+async fn count_up(database: Database) -> Result<(), DatabaseError> {
+    database.run(&statement("update counters set count = count + 1")).await?;
+    Ok(())
+}
