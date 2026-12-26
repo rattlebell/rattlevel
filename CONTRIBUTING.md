@@ -164,10 +164,10 @@ These have no counterpart in `rattlebell/io`, whose packages stand alone. Here o
    what was read.
 6. **`rattlevel` gives on every public name of the core packages.** An application lists that package alone, so a name
    it lacks is out of reach. A new one goes into the module of its task there. A macro is called in `examples/tour` too,
-   which lists `rattlevel` alone, so what the macro writes reaches everything through its own crate. And a Rust block of
-   the README of `rattlevel` stands word for word in `examples/tour/src` or, where it needs a package beside the core,
-   in `tests/src/rattlevel`, so change both. `scripts/check-given-on.mjs` and `scripts/check-readme-code.mjs`, which
-   `scripts/check.sh` runs, hold this.
+   which lists `rattlevel` and one driver, and never another core package, so what a macro of the core writes still
+   reaches everything through its own crate. And a Rust block of the README of `rattlevel` stands word for word in
+   `examples/tour/src` or, where it needs a package that the tour does not list, in `tests/src/rattlevel`, so change
+   both. `scripts/check-given-on.mjs` and `scripts/check-readme-code.mjs`, which `scripts/check.sh` runs, hold this.
 
 ## The verified build
 
