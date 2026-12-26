@@ -93,7 +93,10 @@ tags on one commit, and the whole CI, which each tag runs there, takes about an 
    processes, sends them signals, answers them on a terminal, and judges their end, since `std` can do none of the
    first three. It starts the example `hello`, and the test program with an argument, which is then one application of
    the `processes.rt` in the tests of a package. `scripts/drive-pusher.mjs` visits that of `rattlevel_broadcast` with
-   the published clients of its protocol, which `package.json` pins.
+   the published clients of its protocol, which `package.json` pins. With other arguments the test program is one of two
+   processes that migrate the same file of SQLite, or work on the jobs in it, at once. And it is one test that waits
+   for the client of SQLite, by its name in `tests/src/rattlevel_sqlite/waiting.rt`: the check fails once that test
+   passes, so take its name out there then.
 8. **`proofs/Lib.antt` and nothing else of proofs.** Safe code that calls the kernel or awaits a future leaves goals, so
    each package carries this one file, a copy of `proofs/Lib.antt` at the root, which has the default tactic of Rattle
    try them. No function states a contract yet, as "State" in the README says, so no manifest has a `proof` key.
