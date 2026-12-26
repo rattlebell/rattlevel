@@ -1,0 +1,133 @@
+//! The tests of `rattlebell__rattlevel_sqlite`. None needs a server, so `run` holds all of them.
+//!
+//! The parts of the driver that touch no file show only through a connection and through the variables, so `place` and
+//! `violation` hold the texts as data.
+
+mod config;
+mod failures;
+mod memory;
+mod place;
+mod raw;
+mod threads;
+mod violation;
+mod writers;
+
+use std::future::Future;
+use std::time::Duration;
+
+use beasync::{block_on, Handle, Runtime};
+use rattlebell__rattlevel_database::driver::DriverError;
+use rattlebell__rattlevel_database::{Database, DatabaseError, DatabaseSettings, Databases, FailureKind, TakeError};
+use rattlebell__rattlevel_query::FromValue;
+use rattlebell__rattlevel_sqlite::{DatabaseFile, Journal, SqliteConfig};
+
+use crate::database_tests::{one_connection, open, raw as statement};
+use crate::folder::Folder;
+use crate::lawful::holds_laws;
+use crate::support::Output;
+
+/// A value that no error may show.
+const SECRET: &str = "secret-4711";
+
+pub fn run() {
+    place::run();
+    config::run();
+    violation::run();
+    raw::run();
+    memory::run();
+    writers::run();
+    failures::run();
+    threads::run();
+    assert!(holds_laws(&Journal::Delete, &Journal::Delete, &Journal::Wal));
+    let file = DatabaseFile::at("a.db");
+    assert!(holds_laws(&file, &DatabaseFile::at("a.db"), &DatabaseFile::at("b.db")));
+    let config = SqliteConfig::file(file);
+    assert!(holds_laws(&config, &config.clone(), &SqliteConfig::file(DatabaseFile::at("b.db"))));
+}
+
+/// Runs the test over the databases of the configuration, on a runtime of its own.
+fn on_databases<F: Future, T: FnOnce(Handle, Databases) -> F>(config: &SqliteConfig, test: T) -> F::Output {
+    let runtime = Runtime::new().unwrap();
+    let handle = runtime.handle().clone();
+    let databases = open_config(&handle, config);
+    block_on(test(handle, databases))
+}
+
+/// The same with a pool of one over a new database in memory, for a test of what one connection does.
+fn on_one_connection<F: Future, T: FnOnce(Handle, Databases) -> F>(test: T) -> F::Output {
+    on_databases(&SqliteConfig::in_memory().limits(one_connection()), test)
+}
+
+fn open_config(handle: &Handle, config: &SqliteConfig) -> Databases {
+    open(handle, &Output::new(), DatabaseSettings::new(config.connection(handle)))
+}
+
+/// A file of the folder, which the first connection makes.
+fn file_in(folder: &Folder) -> DatabaseFile {
+    DatabaseFile::at(folder.path.join("shop.db").to_str().unwrap())
+}
+
+/// The configuration of a connection from beside that waits for no lock.
+fn impatient(file: DatabaseFile) -> SqliteConfig {
+    SqliteConfig::file(file).lock_wait(Duration::ZERO)
+}
+
+/// Runs a statement that has to go well, and gives how many rows it changed.
+async fn run_text(database: &Database, text: &str) -> u64 {
+    match database.run(&statement(text)).await {
+        Ok(changed) => changed,
+        Err(error) => panic!("{}", error.log_text()),
+    }
+}
+
+/// The one value of the answer, which has to be there.
+async fn ask<V: FromValue>(database: &Database, text: &str) -> V {
+    match database.value::<V>(&statement(text)).await {
+        Ok(value) => value.unwrap(),
+        Err(error) => panic!("{}: {}", text, error.log_text()),
+    }
+}
+
+/// What the driver says of the statement, which has to fail.
+async fn refuse(database: &Database, text: &str) -> DriverError {
+    error_of(database.run(&statement(text)).await)
+}
+
+/// The error of the driver, whose text holds no secret.
+fn error_of<T>(outcome: Result<T, DatabaseError>) -> DriverError {
+    let error = outcome.err().unwrap();
+    let driver_error = match &error {
+        DatabaseError::Statement { error, .. } => error.clone(),
+        DatabaseError::NoConnection(fault) => match fault.cause() {
+            TakeError::Open(error) => error.clone(),
+            other => panic!("no connection was opened: {:?}", other),
+        },
+        _ => panic!("{}", error.log_text()),
+    };
+    assert!(!format!("{} {:?}", driver_error, driver_error).contains(SECRET), "{}", driver_error);
+    driver_error
+}
+
+/// What the error says as one line.
+fn describe(error: &DriverError) -> (FailureKind, Option<&str>, Option<&str>) {
+    (error.kind(), error.code(), error.constraint())
+}
+
+/// Fills `numbers` with those from 1 to a thousand, whose pairs keep a statement at work for as long as a test needs.
+async fn fill_numbers(database: &Database) {
+    run_text(database, "create table digits (n integer)").await;
+    run_text(database, "insert into digits values (0), (1), (2), (3), (4), (5), (6), (7), (8), (9)").await;
+    run_text(database, "create table numbers (n integer)").await;
+    let thousand = "insert into numbers select a.n * 100 + b.n * 10 + c.n + 1 \
+        from digits a cross join digits b cross join digits c";
+    assert_eq!(run_text(database, thousand).await, 1000);
+}
+
+/// Turns the file, which nobody has open, into one in WAL, as another SQLite would leave it: the format of the file
+/// stands in these two bytes, and a log without a page may be missing.
+fn put_into_wal(folder: &Folder) {
+    let path = folder.path.join("shop.db");
+    let mut bytes = std::fs::read(&path).unwrap();
+    bytes[18..20].copy_from_slice(&[2, 2]);
+    std::fs::write(&path, bytes).unwrap();
+}
