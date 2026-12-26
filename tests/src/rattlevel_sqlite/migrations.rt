@@ -1,0 +1,115 @@
+//! Migrations on SQLite: its answers to what every database is asked.
+//!
+//! The lock of a migrator is one on a file beside that of the database. SQLite tells nobody who has it, and whoever
+//! tries to take it would look to the other process like the migrator that this one waits for. So Linux is asked, which
+//! lists the locks of files, and the files that each process has open.
+
+use std::fs;
+use std::os::unix::fs::MetadataExt;
+use std::path::{Path, PathBuf};
+use std::process;
+use std::thread::sleep;
+use std::time::Duration;
+
+use rattlebell__rattlevel_database::migrations::{Migration, Steps};
+use rattlebell__rattlevel_database::Database;
+use rattlebell__rattlevel_http::{Boxed, Error, Result};
+
+use crate::database_tests::raw;
+use crate::driver_tests::bench::{ask, Bench};
+use crate::driver_tests::database::OnDatabase;
+use crate::driver_tests::migrations::commands::create_logs;
+use crate::driver_tests::migrations::support::create_orders;
+use crate::driver_tests::migrations::{DatabaseMigrations, Remainder, Waits, WaitingSteps};
+
+/// How often a migration looks for the other process, 10 ms apart.
+const LOOKS: u32 = 2_000;
+
+/// One of each kind that `objects` tells, each with something that rests on another one.
+const HOLDINGS: &[&str] = &[
+    "create table users (id integer primary key autoincrement, name text, last_order integer references orders (id))",
+    "create table orders (id integer primary key, user_id integer not null references users (id) on delete restrict)",
+    "create table `Odd ``\"name` (id integer primary key) without rowid",
+    "create table logs (day text) strict",
+    "create virtual table pages using fts5(title)",
+    "create unique index users_by_name on users (lower(name)) where name is not null",
+    "create view adas as select * from users where name = 'Ada'",
+    "create view orders_of_adas as select orders.id from orders join adas on adas.id = user_id",
+    "create trigger noted after insert on users begin insert into logs values (new.name); end",
+    "create trigger renamed instead of update on adas begin update users set name = new.name where id = old.id; end",
+    "insert into users (name) values ('Ada')",
+    "insert into orders (user_id) select id from users",
+    "update users set last_order = 1",
+];
+
+pub fn migrations() -> DatabaseMigrations {
+    // A migration is whole or nothing, so the table of the one before it stands alone.
+    DatabaseMigrations {
+        index: || Migration::new("index", index_orders, drop_index),
+        has_index: "exists (select 1 from sqlite_schema where type = 'index' and name = 'orders_by_user')",
+        is_locked,
+        failed_logs: Remainder { tables: "users", mended: create_logs },
+        ended_orders: Remainder { tables: "users", mended: create_orders },
+        holdings: HOLDINGS,
+        waiting: WaitingSteps::of::<Sqlite>(),
+    }
+}
+
+fn index_orders(steps: &mut Steps) {
+    steps.run(raw("create index orders_by_user on orders (user_id)"));
+}
+
+fn drop_index(steps: &mut Steps) {
+    steps.run(raw("drop index orders_by_user"));
+}
+
+fn is_locked(bench: &Bench) -> OnDatabase<'_, bool> {
+    Box::pin(async move { has_lock(&lock_file(&bench.watcher).await) })
+}
+
+/// The file whose lock lets one process at a time migrate the database.
+async fn lock_file(database: &Database) -> PathBuf {
+    let file = ask(database, "select file from pragma_database_list where name = 'main'").await;
+    PathBuf::from([&file, "-migration-lock"].concat())
+}
+
+/// Whether somebody has the lock to write on the file, which need not be there.
+fn has_lock(file: &Path) -> bool {
+    let Ok(found) = fs::metadata(file) else {
+        return false;
+    };
+    let number = format!(":{} ", found.ino());
+    let locks = fs::read_to_string("/proc/locks").unwrap();
+    locks.lines().any(|lock| lock.contains(" WRITE ") && lock.contains(&number))
+}
+
+/// Whether another process has the file open.
+fn is_open_elsewhere(file: &Path) -> bool {
+    let own = process::id().to_string();
+    let processes = fs::read_dir("/proc").unwrap().filter_map(|entry| Some(entry.ok()?.path()));
+    // The files of a process that ends meanwhile, or that is somebody else's, cannot be read.
+    processes
+        .filter(|process| process.file_name().is_some_and(|name| name.to_str() != Some(&own)))
+        .filter_map(|process| fs::read_dir(process.join("fd")).ok())
+        .flat_map(|opened| opened.filter_map(|one| fs::read_link(one.ok()?.path()).ok()))
+        .any(|opened| opened == *file)
+}
+
+struct Sqlite;
+
+impl Waits for Sqlite {
+    /// The other process has the file of the lock open only while it asks for the lock, and gets none as long as this
+    /// one has it. The look keeps the thread, on which nothing else of this process runs.
+    fn meet(database: Database) -> Boxed<Result<()>> {
+        Box::pin(async move {
+            let file = lock_file(&database).await;
+            for _ in 0..LOOKS {
+                if is_open_elsewhere(&file) {
+                    return Ok(());
+                }
+                sleep(Duration::from_millis(10));
+            }
+            Err(Error::internal("the other process never asked for the lock"))
+        })
+    }
+}
