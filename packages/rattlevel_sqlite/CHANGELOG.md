@@ -6,4 +6,4 @@ What changed for a user of `rattlebell__rattlevel_sqlite` in each release, the n
 
 ### Features
 
-- add the package rattlebell__rattlevel_sqlite (#NUMBER)
+- add the package rattlebell__rattlevel_sqlite (#92)
