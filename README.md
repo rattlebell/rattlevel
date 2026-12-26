@@ -160,7 +160,7 @@ The verified build is the last check. This proves every package, and the tests o
 scripts/check-verified-build.sh tests rattlevel_http
 ```
 
-In the place of the name it takes several, or a share of all tests, such as `1/5`.
+In the place of the name it takes several, or a share of all tests, such as `1/7`.
 `scripts/check-verified-build.sh examples hello` proves an example. The header of the script says more. It needs what a
 build needs, and the proof kit of the compiler, which bell fetches with the first proof: the two take 3.3 GB of disk,
 once for all programs. A proof of the test program with the tests of one package takes 30 to 45 minutes on four cores,
