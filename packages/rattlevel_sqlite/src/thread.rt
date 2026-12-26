@@ -6,9 +6,10 @@
 //! would keep one for as long as its reader likes.
 
 use std::sync::mpsc::{channel, Receiver, Sender};
+use std::sync::Arc;
 use std::thread::{Builder, JoinHandle};
 
-use beasync::sync::oneshot;
+use beasync::sync::{oneshot, Semaphore};
 use beasync::Handle;
 use rattlebell__rattlevel_database::driver::{DriverError, DriverFuture};
 use rattlebell__sqlite::Settings;
@@ -22,25 +23,73 @@ const NAME: &str = "rattlevel_sqlite";
 
 type Job = Box<dyn FnOnce(&mut Session) + Send>;
 
+/// The places for the threads of one database, as many as may live at one time.
+///
+/// The pool counts a connection only until its patience with the close of it is over, and then lets the next one open.
+/// A thread that still computes would go on beside that, uncounted and with its locks.
+pub(crate) struct ThreadPlaces {
+    free: Arc<Semaphore>,
+}
+
+impl ThreadPlaces {
+    #[unconfined]
+    pub(crate) fn new(count: usize) -> ThreadPlaces {
+        ThreadPlaces { free: Arc::new(Semaphore::new(count)) }
+    }
+
+    /// Waits for a free place, in the order of the callers. Dropped before it is ready, it takes none.
+    #[unconfined]
+    pub(crate) async fn take(&self) -> Result<ThreadPlace, DriverError> {
+        // A permit borrows the semaphore, which a thread cannot, so the place gives it back. Nothing closes the
+        // semaphore, so the error never comes.
+        self.free.acquire().await.map_err(|_| lost())?.forget();
+        Ok(ThreadPlace { free: self.free.clone() })
+    }
+}
+
+/// The place of one thread, which is free again with the drop.
+pub(crate) struct ThreadPlace {
+    free: Arc<Semaphore>,
+}
+
+impl Drop for ThreadPlace {
+    #[unconfined]
+    fn drop(&mut self) {
+        self.free.add_permits(1);
+    }
+}
+
 /// A thread that owns a session and runs the jobs for it in their order. Once this is dropped, it ends behind the job
 /// that it is at, and the connection with it.
 pub(crate) struct SessionThread {
     handle: Handle,
     jobs: Sender<Job>,
+    /// Closed once the connection is.
+    ended: oneshot::Receiver<()>,
     thread: JoinHandle<()>,
 }
 
 impl SessionThread {
-    /// Starts the thread, and waits until its connection is open. Dropped before that, it leaves no thread behind: it
-    /// ends once the client has opened the file or given it up.
+    /// Starts the thread in its place, and waits until its connection is open. Dropped before that, it leaves no thread
+    /// behind: it ends once the client has opened the file or given it up.
     #[unconfined]
-    pub(crate) async fn start(handle: &Handle, settings: Settings) -> Result<SessionThread, DriverError> {
+    pub(crate) async fn start(
+        handle: &Handle,
+        settings: Settings,
+        place: ThreadPlace,
+    ) -> Result<SessionThread, DriverError> {
         let (jobs, queue) = channel();
         let (opened, opening) = oneshot::channel();
-        let started = Builder::new().name(NAME.to_string()).spawn(move || run(settings, opened, queue));
+        let (ending, ended) = oneshot::channel::<()>();
+        let started = Builder::new().name(NAME.to_string()).spawn(move || {
+            run(settings, opened, queue);
+            // The connection is closed by now, so the next one finds none of its locks.
+            drop(ending);
+            drop(place);
+        });
         let thread = started.map_err(|_| DriverError::unreachable("the system gave no thread for the connection"))?;
         opening.await.unwrap_or_else(|_| Err(lost()))?;
-        Ok(SessionThread { handle: handle.clone(), jobs, thread })
+        Ok(SessionThread { handle: handle.clone(), jobs, ended, thread })
     }
 
     /// Hands the thread a job, which runs once those before it are over.
@@ -69,11 +118,14 @@ impl SessionThread {
         })
     }
 
-    /// Ends the thread behind the job that it is at, and waits until it is gone.
+    /// Ends the thread behind the job that it is at, and waits until it is gone. Dropped before that, it leaves the
+    /// thread to end by itself, which keeps its place until then.
     #[unconfined]
     pub(crate) async fn close(self) {
-        let SessionThread { handle, jobs, thread } = self;
+        let SessionThread { handle, jobs, ended, thread } = self;
         drop(jobs);
+        // It is closed and never sent. The join blocks a thread of the runtime, so it waits for no job.
+        let _ = ended.await;
         // Without a runtime it ends by itself, and nobody is left to wait for it.
         let _ = handle.spawn_blocking(move || thread.join()).await;
     }

@@ -1,54 +1,41 @@
 #![dialect(Rust)]
 
-//! What an error of the client means to a program over any database. Its text stays out, since it can hold a value, but
-//! for what `violation` reads from it.
+//! What an error of the client means to a program over any database. Its text stays out, since it can hold a value.
 
 use rattlebell__rattlevel_database::driver::{DriverError, FailureKind};
-use rattlebell__sqlite::{ConstraintKind, Error, ErrorKind, JournalMode};
-
-use crate::violation::{self, Told};
+use rattlebell__sqlite::{ConstraintKind, DatabasePlace, Error, ErrorKind, JournalMode, OpenMode, Settings};
 
 /// What the client says of a foreign key, also where a row is kept by `restrict`, whose kind is that of a trigger.
 const BROKEN_FOREIGN_KEY: &str = "FOREIGN KEY constraint failed";
 
-/// The error of a statement with this text.
+/// The error of a statement with this text. The name of a broken constraint is not in it.
 pub(crate) fn read_error(text: &str, error: &Error) -> DriverError {
-    let found = match describe(error) {
-        Meaning::Kind(kind) => with_code(kind, error),
-        Meaning::Detail(detail) => with_code(FailureKind::Other, error).with_detail(detail),
-        Meaning::Unknown => with_code(FailureKind::Other, error),
-    };
-    let found = match error.offset().and_then(|offset| count_position(text, offset)) {
+    let found = with_code(describe(error), error);
+    match error.offset().and_then(|offset| count_position(text, offset)) {
         Some(position) => found.with_position(position),
         None => found,
-    };
-    match violation::read(error) {
-        Some(Told::Name(name)) => found.with_constraint(&name),
-        Some(Told::Columns(_)) | None => found,
     }
 }
 
-/// Why there is no connection to the database, whose journal the configuration asks for by this mode.
-pub(crate) fn read_open_error(journal: Option<JournalMode>, error: &Error) -> DriverError {
+/// Why there is no connection to the database that the settings name.
+pub(crate) fn read_open_error(settings: &Settings, error: &Error) -> DriverError {
+    let is_for_wal = settings.journal_mode == Some(JournalMode::Wal);
+    let is_read_only = matches!(settings.place, DatabasePlace::File { access: OpenMode::ReadOnly, .. });
     let detail = match error.kind() {
-        ErrorKind::CannotOpen => {
-            "the file cannot be opened: its folder has to be there, and the file too where it is only read"
+        // The client has one code for a file that is missing and for one in WAL that it may not write.
+        ErrorKind::CannotOpen if is_read_only => {
+            "the file cannot be opened: one that is only read has to be there, and cannot be in WAL so far"
         }
-        ErrorKind::NotADatabase => "the file is no database of SQLite",
-        ErrorKind::Busy if journal == Some(JournalMode::Wal) => {
-            "another connection has the file, which serves one at a time in WAL"
-        }
+        ErrorKind::CannotOpen => "the file cannot be opened: its folder has to be there",
+        ErrorKind::Busy if is_for_wal => "another connection has the file, which serves one at a time in WAL",
         ErrorKind::Busy => "another connection held the lock of the file for longer than the wait for it",
-        ErrorKind::Unsupported if journal == Some(JournalMode::Wal) => {
+        ErrorKind::Unsupported if is_for_wal => {
             "the file is not in WAL, and the client does not put it there yet: leave DATABASE_JOURNAL_MODE out"
         }
         ErrorKind::Unsupported => "the file is in WAL, for which DATABASE_JOURNAL_MODE=wal has to be set",
-        _ => match describe(error) {
-            Meaning::Detail(detail) => detail,
-            Meaning::Kind(_) | Meaning::Unknown => "the first question to the file failed",
-        },
+        _ => describe(error).detail().unwrap_or("the first question to the file failed"),
     };
-    with_code(FailureKind::Unreachable, error).with_detail(detail)
+    with_code(DriverError::unreachable(detail), error)
 }
 
 /// The error of a connection whose thread is gone, or which could not be opened anew.
@@ -56,55 +43,51 @@ pub(crate) fn lost() -> DriverError {
     DriverError::new(FailureKind::ConnectionLost)
 }
 
-/// What an error is to a program.
-enum Meaning {
-    /// A kind of its own.
-    Kind(FailureKind),
-    /// `FailureKind::Other`, with the words for it.
-    Detail(&'static str),
-    /// Nothing more than its code.
-    Unknown,
-}
-
-fn describe(error: &Error) -> Meaning {
+/// What an error is to a program: a kind of its own, or `FailureKind::Other` with the words for it, where there are
+/// any.
+fn describe(error: &Error) -> DriverError {
     match error.kind() {
         ErrorKind::Constraint(kind) => describe_constraint(kind, error.message()),
-        ErrorKind::Busy | ErrorKind::Locked => Meaning::Kind(FailureKind::LockUnavailable),
-        ErrorKind::Interrupted => Meaning::Kind(FailureKind::Cancelled),
-        ErrorKind::ReadOnly => Meaning::Detail("the database is only read"),
-        ErrorKind::Full => Meaning::Detail("the disk or the table is full"),
-        ErrorKind::Corrupt => Meaning::Detail("the file of the database is damaged"),
-        ErrorKind::NotADatabase => Meaning::Detail("the file is no database of SQLite"),
-        ErrorKind::Io => Meaning::Detail("the file system failed"),
-        ErrorKind::CannotOpen => Meaning::Detail("a file beside the database cannot be opened, such as its journal"),
-        ErrorKind::OutOfMemory => Meaning::Detail("there is no memory left"),
-        ErrorKind::TooLarge => Meaning::Detail("a value or the statement is larger than SQLite takes"),
-        ErrorKind::Unsupported => Meaning::Detail("the client does not take this form of a statement yet"),
-        ErrorKind::Statement => Meaning::Detail("a word of the statement or a name in it is wrong"),
-        ErrorKind::Mismatch => Meaning::Detail("a value is no integer where one has to be"),
-        ErrorKind::Parameters => Meaning::Detail("the statement takes another number of values"),
-        _ => Meaning::Unknown,
+        ErrorKind::Busy | ErrorKind::Locked => DriverError::new(FailureKind::LockUnavailable),
+        ErrorKind::Interrupted => DriverError::new(FailureKind::Cancelled),
+        ErrorKind::ReadOnly => other("the database is only read"),
+        ErrorKind::Full => other("the disk or the table is full"),
+        ErrorKind::Corrupt => other("the file of the database is damaged"),
+        ErrorKind::NotADatabase => other("the file is no database of SQLite"),
+        ErrorKind::Io => other("the file system failed"),
+        ErrorKind::CannotOpen => other("a file beside the database cannot be opened, such as its journal"),
+        ErrorKind::OutOfMemory => other("there is no memory left"),
+        ErrorKind::TooLarge => other("a value or the statement is larger than SQLite takes"),
+        ErrorKind::Unsupported => other("the client does not take this form of a statement yet"),
+        ErrorKind::Statement => other("a word of the statement or a name in it is wrong"),
+        ErrorKind::Mismatch => other("a value is no integer where one has to be"),
+        ErrorKind::Parameters => other("the statement takes another number of values"),
+        _ => DriverError::new(FailureKind::Other),
     }
 }
 
-fn describe_constraint(kind: ConstraintKind, message: &str) -> Meaning {
+fn describe_constraint(kind: ConstraintKind, message: &str) -> DriverError {
     match kind {
         ConstraintKind::Unique | ConstraintKind::PrimaryKey | ConstraintKind::Rowid => {
-            Meaning::Kind(FailureKind::UniqueViolation)
+            DriverError::new(FailureKind::UniqueViolation)
         }
-        ConstraintKind::ForeignKey => Meaning::Kind(FailureKind::ForeignKeyViolation),
-        ConstraintKind::Trigger if message == BROKEN_FOREIGN_KEY => Meaning::Kind(FailureKind::ForeignKeyViolation),
-        ConstraintKind::Check => Meaning::Kind(FailureKind::CheckViolation),
-        ConstraintKind::NotNull => Meaning::Kind(FailureKind::NotNullViolation),
-        ConstraintKind::Trigger => Meaning::Detail("a trigger refused the change"),
-        ConstraintKind::DataType => Meaning::Detail("a value is of another type than its column of a strict table"),
-        ConstraintKind::VirtualTable | ConstraintKind::Unspecified => Meaning::Detail("a constraint does not hold"),
+        ConstraintKind::ForeignKey => DriverError::new(FailureKind::ForeignKeyViolation),
+        ConstraintKind::Trigger if message == BROKEN_FOREIGN_KEY => DriverError::new(FailureKind::ForeignKeyViolation),
+        ConstraintKind::Check => DriverError::new(FailureKind::CheckViolation),
+        ConstraintKind::NotNull => DriverError::new(FailureKind::NotNullViolation),
+        ConstraintKind::Trigger => other("a trigger refused the change"),
+        ConstraintKind::DataType => other("a value is of another type than its column of a strict table"),
+        ConstraintKind::VirtualTable | ConstraintKind::Unspecified => other("a constraint does not hold"),
     }
 }
 
-/// The error with the extended result code, such as `2067`.
-fn with_code(kind: FailureKind, error: &Error) -> DriverError {
-    DriverError::new(kind).with_code(&error.code().number().to_string())
+fn other(detail: &'static str) -> DriverError {
+    DriverError::new(FailureKind::Other).with_detail(detail)
+}
+
+/// The error with the extended result code of the client, such as `2067`.
+fn with_code(found: DriverError, error: &Error) -> DriverError {
+    found.with_code(&error.code().number().to_string())
 }
 
 /// The number of the character that begins at the byte, from 1.
