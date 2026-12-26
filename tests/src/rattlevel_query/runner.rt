@@ -8,6 +8,7 @@ use rattlebell__rattlevel_query::{Dialect, Row, Statement};
 
 use crate::database_tests::{raw, show_passed, write_cell, DatabaseTests, TestRun, Waiting};
 use crate::rattlevel_query::case::{list_statements, ChangeRun, Run};
+use crate::rattlevel_query::sqlite_script::write_text;
 use crate::rattlevel_query::{cases, fixture};
 
 /// The database that the tables of the fixture stand in.
@@ -23,13 +24,23 @@ pub fn database_tests() -> DatabaseTests {
 }
 
 async fn fill(database: Database) {
-    for statement in fixture::script(database.dialect()).split(";\n").filter(|text| !text.trim().is_empty()) {
-        database.run(&raw(statement)).await.unwrap();
+    let dialect = database.dialect();
+    for statement in fixture::script(dialect).split(";\n").map(str::trim).filter(|text| !text.is_empty()) {
+        let is_of_texts = dialect == Dialect::Sqlite && statement.starts_with("insert ");
+        let written = if is_of_texts { hide_texts(statement) } else { statement.to_string() };
+        database.run(&raw(&written)).await.unwrap();
     }
 }
 
-/// Runs each case that does not wait so that nothing of it is left, and tells their number. Every case with another
-/// answer than the due one is told at once.
+/// The statement with the bytes of each text as digits: a time or an address of a mail has a mark that a program must
+/// not write into a statement for SQLite, which could take it for a parameter.
+fn hide_texts(statement: &str) -> String {
+    let parts = statement.split('\'').enumerate();
+    parts.map(|(place, part)| if place % 2 == 0 { part.to_string() } else { write_text(part) }).collect()
+}
+
+/// Runs each case so that nothing of it is left, and tells how many passed. Every one with another answer than the due
+/// one is told at once, and so is one that passes although it waits.
 async fn run_cases(database: Database, waiting: Waiting) -> String {
     let dialect = database.dialect();
     let (mut count, mut left_out) = (0, 0);
@@ -38,13 +49,17 @@ async fn run_cases(database: Database, waiting: Waiting) -> String {
         let Some(run) = case.run(dialect) else {
             continue;
         };
+        let due = [write_present(&run), case.rows_due(dialect)].concat();
+        let answered = answer_case(&database, &run).await;
         if waiting.has(case.name) {
             left_out += 1;
+            if answered.is_ok_and(|found| found == due) {
+                misses.push(format!("{} passes, and has to wait no more", case.name));
+            }
             continue;
         }
         count += 1;
-        let due = case.rows_due(dialect);
-        match answer_case(&database, &run).await {
+        match answered {
             Ok(found) if found == due => {}
             Ok(found) => misses.push(format!("{} answers\n{}in place of\n{}", case.name, found, due)),
             Err(error) => misses.push(format!("{} fails: {}", case.name, error.log_text())),
@@ -52,6 +67,14 @@ async fn run_cases(database: Database, waiting: Waiting) -> String {
     }
     assert!(misses.is_empty(), "{}", misses.join("\n"));
     show_passed(count, "cases", left_out)
+}
+
+/// The rows of the present table from which the plan of a change was built, which the database has to answer too.
+fn write_present(run: &Run) -> String {
+    let Run::Change(ChangeRun { present: Some((_, rows)), .. }) = run else {
+        return String::new();
+    };
+    write_rows(rows)
 }
 
 async fn answer_case(database: &Database, run: &Run) -> Result<String, DatabaseError> {
@@ -62,6 +85,7 @@ async fn answer_case(database: &Database, run: &Run) -> Result<String, DatabaseE
             None => answer_in_transaction(database, statements).await,
         },
         (Run::Change(run), Dialect::MySql | Dialect::MariaDb) => answer_in_databases(database, run).await,
+        (Run::Change(run), Dialect::Sqlite) => answer_in_emptied_database(database, run).await,
         (Run::Statements(statements), _) => answer_in_transaction(database, statements).await,
         (Run::Change(run), dialect) => {
             // Both schemas go with the transaction.
@@ -121,6 +145,62 @@ async fn answer_in_databases(database: &Database, run: &ChangeRun) -> Result<Str
     found
 }
 
+/// The answer of a change in the database of the fixture, which has nothing else meanwhile, since SQLite has no way
+/// from one database to another on a connection. The tables of the fixture stand there again behind it.
+async fn answer_in_emptied_database(database: &Database, run: &ChangeRun) -> Result<String, DatabaseError> {
+    empty(database).await?;
+    let found = answer_beside_another(database, run).await;
+    empty(database).await?;
+    let work = database.begin().await?;
+    fill((*work).clone()).await;
+    work.commit().await?;
+    found
+}
+
+/// Drops every table and view, without a word of the foreign keys between them. The virtual tables go first, with the
+/// tables that each has for itself.
+async fn empty(database: &Database) -> Result<(), DatabaseError> {
+    run_texts(database, &["pragma legacy_alter_table = off", "pragma foreign_keys = off"]).await?;
+    let drops = raw(
+        "select 'drop ' || type || ' if exists `' || replace(name, '`', '``') || '`' from sqlite_schema \
+            where type in ('table', 'view') and name not like 'sqlite!_%' escape '!' order by rootpage",
+    );
+    let drops: Vec<String> = database.column(&drops).await?;
+    let work = database.begin().await?;
+    for text in &drops {
+        work.run(&raw(text)).await?;
+    }
+    work.commit().await?;
+    run_texts(database, &["pragma foreign_keys = on"]).await
+}
+
+/// The answer of the change with a second database beside its own, `other`, where a statement names that.
+async fn answer_beside_another(database: &Database, run: &ChangeRun) -> Result<String, DatabaseError> {
+    if !statements_around(run).iter().any(|statement| statement.text().contains("`other`.")) {
+        return answer_as_planned(database, run).await;
+    }
+    // Without a name it is a temporary one.
+    run_texts(database, &["attach '' as other"]).await?;
+    let found = answer_as_planned(database, run).await;
+    run_texts(database, &["detach other"]).await?;
+    found
+}
+
+/// Runs the plan of a change as `Plan` tells it.
+async fn answer_as_planned(database: &Database, run: &ChangeRun) -> Result<String, DatabaseError> {
+    let read: Vec<Statement> = run.present.iter().map(|(read, _)| read.clone()).collect();
+    let before = answer(database, &[run.given.as_slice(), &read, run.plan.before()].concat()).await?;
+    let work = database.begin().await?;
+    let changed = answer(&work, &[run.plan.statements(), run.plan.checks()].concat()).await;
+    if changed.is_err() {
+        work.roll_back().await?;
+        return changed;
+    }
+    work.commit().await?;
+    let after = answer(database, &[run.plan.after(), &run.then].concat()).await?;
+    Ok([before, changed?, after].concat())
+}
+
 async fn run_texts(database: &Database, texts: &[&str]) -> Result<(), DatabaseError> {
     for text in texts {
         database.run(&raw(text)).await?;
@@ -132,8 +212,7 @@ async fn run_texts(database: &Database, texts: &[&str]) -> Result<(), DatabaseEr
 async fn answer(database: &Database, statements: &[Statement]) -> Result<String, DatabaseError> {
     let mut lines = String::new();
     for statement in statements {
-        let rows: Vec<Row> = database.all(statement).await?;
-        lines.extend(rows.iter().map(|row| format!("{}\n", write_row(row))));
+        lines.push_str(&write_rows(&database.all::<Row>(statement).await?));
     }
     Ok(lines)
 }
@@ -143,6 +222,8 @@ fn statements_around(run: &ChangeRun) -> Vec<Statement> {
     [run.given.as_slice(), &list_statements(&run.plan), &run.then].concat()
 }
 
-fn write_row(row: &Row) -> String {
-    row.values().iter().map(write_cell).collect::<Vec<String>>().join("|")
+/// A line for each row.
+fn write_rows(rows: &[Row]) -> String {
+    let write_row = |row: &Row| row.values().iter().map(write_cell).collect::<Vec<String>>().join("|") + "\n";
+    rows.iter().map(write_row).collect()
 }
