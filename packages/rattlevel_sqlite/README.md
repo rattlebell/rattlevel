@@ -307,6 +307,10 @@ each since SQLite has nothing that it could show:
 | a transaction that a program leaves open at the client | The statements of the shared test are those of a server. A test of this driver alone has its own. |
 | each mode in which a server reads the text of a statement | SQLite reads it in one way. |
 
+Sessions and the tokens of programs have no test here, and none on the servers either: no driver keeps them. They stand
+in a `RecordStore` of [`rattlevel_auth`][rattlevel_auth], which has one in memory, and
+[`rattlevel_redis`][rattlevel_redis] another one.
+
 ## Not here
 
 What the client answers as a form that it does not take yet:
@@ -328,8 +332,10 @@ And what the driver does not have:
 
 Apache License 2.0, see [LICENSE](LICENSE).
 
+[rattlevel_auth]: https://rattlebell.com/packages/rattlebell__rattlevel_auth
 [rattlevel_database]: https://rattlebell.com/packages/rattlebell__rattlevel_database
 [rattlevel_mysql]: https://rattlebell.com/packages/rattlebell__rattlevel_mysql
 [rattlevel_postgres]: https://rattlebell.com/packages/rattlebell__rattlevel_postgres
 [rattlevel_query]: https://rattlebell.com/packages/rattlebell__rattlevel_query
+[rattlevel_redis]: https://rattlebell.com/packages/rattlebell__rattlevel_redis
 [sqlite]: https://rattlebell.com/packages/rattlebell__sqlite
