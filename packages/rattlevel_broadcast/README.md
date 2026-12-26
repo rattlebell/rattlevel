@@ -4,6 +4,8 @@ The broadcasting of the web framework rattlevel: what happens on the server reac
 browser, over WebSockets. It speaks the protocol of Pusher Channels in version 7, so the published clients `pusher-js`
 and `laravel-echo` work with it as they are. The server is a route of the application, or one that stands beside it.
 
+Not affiliated with or endorsed by Pusher or Laravel.
+
 Built without proofs so far: its functions are partial, so a `#[total]` caller cannot call them yet. Under 0.x a minor
 version may break the API.
 
