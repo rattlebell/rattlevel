@@ -281,7 +281,8 @@ language, only the word `language-feature`.
 - **A function with many large proofs**: "no proof can be generated yet for a function whose proof exceeds antt's step
   or memory limit". Split it. What takes most is a type in the arguments of a handler that is generic over a trait with
   several `async` functions, since each route proves those bounds anew. So let such a type name what it gives, as
-  `SignedIn<Customer>` of `rattlevel_auth` does, and not the service that finds it.
+  `SignedIn<Customer>` of `rattlevel_auth` does, and not the service that finds it. A small case passes: twenty routes
+  whose handlers take an `Auth<Customers>` and a `PasswordResets<Customers>` each.
 - **`include_str!` of a file that is no `.rt`**, such as a template beside the module: it "needs a UTF-8 file inside the
   folder of the crate's root", also where it stands there. Write the text into the module, or read the file at the start.
 - **A method without IO that carries a bound whose trait has an impl with IO**, such as a `filter` of a query beside a
