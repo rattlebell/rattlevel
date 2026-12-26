@@ -72,6 +72,7 @@ are by the clock of UTC.
 again: it makes a container for that server beside the first, which it stops where it still runs, since both take the
 port 8000. Each keeps its rows for a swap back. Nothing else of the application knows which one it is. There is no such
 choice of SQLite: the application locks rows with `for update`, and SQLite has no lock on a row.
+[`examples/tour`](../tour/src/main.rt) is the example that keeps its rows there.
 
 ## Commands
 

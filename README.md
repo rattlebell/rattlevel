@@ -47,8 +47,10 @@ added.
   that their row names: the README of each says what it holds today.
   [`examples/toolshed`](examples/toolshed/README.md) is an application that uses all of them but the driver of SQLite,
   and one command starts it. [`examples/tour`](examples/tour/src/main.rt) is the application of the README of
-  `rattlevel`, which lists that package alone. [`examples/hello`](examples/hello/src/main.rt) is the smallest one over
-  the core packages themselves, and [`examples/notes`](examples/notes/src/main.rt) one with a frontend in React.
+  `rattlevel`, which lists that package and the driver of SQLite, and keeps its rows in a file. It waits for a version
+  of the client `sqlite` that takes what a migration asks: until then its server does not start.
+  [`examples/hello`](examples/hello/src/main.rt) is the smallest one over the core packages themselves, and
+  [`examples/notes`](examples/notes/src/main.rt) one with a frontend in React.
 - **No contracts and no proofs so far.** No function states a contract, so no theorem covers what it returns, also
   where `bell check`, the verified build of bell, accepts the package. Contracts and proofs come as later versions of
   each package, and the README of each package says what that means for a caller today.
