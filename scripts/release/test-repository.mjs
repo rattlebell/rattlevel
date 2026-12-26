@@ -72,12 +72,14 @@ const writeTestFiles = async (repositoryFolder, files) =>
 
 // Starts a script, or another program, in the folder of the repository, whose bin/ stands before the PATH and which is
 // the home too, whatever the environment of the caller holds. A program in bin/ adds what it is asked to do to the file
-// COMMAND_LOG, a line each.
+// COMMAND_LOG, a line each. The script has a process group of its own, so a program that a test puts in the place of
+// another one can send that group Ctrl-C.
 const startTestScript = (repositoryFolder, [program, ...programArguments], environment = {}) =>
 {
   const logPath = join(repositoryFolder, 'command.log');
   const run = spawn(program, programArguments, {
     cwd: repositoryFolder,
+    detached: true,
     env: {
       ...gitSettings,
       ...environment,

@@ -43,20 +43,18 @@ const installProject = () =>
     copyFileSync(join(root, 'tests', file), join(projectFolder, file));
   }
 
-  for (const bellArguments of [['toolchain', 'install'], ['install']])
-  {
-    const install = runBell(...bellArguments, '--frozen-lockfile');
+  const install = runBell('install', '--frozen-lockfile');
 
-    if (!install.hasPassed)
-    {
-      throw new Error(`the install failed in ${projectFolder}:\n${install.output}`);
-    }
+  if (!install.hasPassed)
+  {
+    throw new Error(`the install failed in ${projectFolder}:\n${install.output}`);
   }
 };
 
+// The compiler gives some errors a code, as in `error[missing-arm]: this match has no arm for some values`.
 const parseErrors = (output) =>
 {
-  const matches = output.matchAll(/^error: (.*)\n +--> .*\/src\/main\.rt:(\d+):\d+$/gmu);
+  const matches = output.matchAll(/^error(?:\[[^\]]+\])?: (.*)\n +--> .*\/src\/main\.rt:(\d+):\d+$/gmu);
 
   return [...matches].map(([, message, line]) => ({ line: Number(line), message: message }));
 };

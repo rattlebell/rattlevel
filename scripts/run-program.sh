@@ -20,7 +20,6 @@ program="$root/$1"
 shift
 cd "$program"
 if [ -z "${IS_BUILT:-}" ]; then
-  "$bell" toolchain install
   "$bell" install
   "$bell" build
 fi
@@ -33,8 +32,8 @@ name=$(node -p 'require(process.argv[1]).name' "$program/rattlebell.json")
 if [ -z "${SERVER_CONTAINER:-}" ] && [ "$(uname -s)" = Linux ] && [ "$(uname -m)" = x86_64 ]; then
   "$build/$name" "$@"
 else
-  # The distroless image in which bell itself builds a program on such a machine.
-  runner_image=$(read_image_of_bell COMPILER_CONTAINER_IMAGE)
+  # The compiler links the program statically, so it needs nothing of the image, which holds no shell and no library.
+  runner_image=gcr.io/distroless/static-debian13@sha256:7f8dc7b7524fd10b4b855490a1837aacb4fb0be153f80e181c56902210f6a94f
   network=${SERVER_CONTAINER:+container:$SERVER_CONTAINER}
   docker run --rm --platform linux/amd64 --network "${network:-none}" \
     --volume "$program:/program:ro" --workdir /program --env TEST_DATABASE_URL --env TEST_REDIS_URL \

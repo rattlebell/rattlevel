@@ -15,9 +15,10 @@ if (process.argv[2] === 'build')
 
   for (const line of lines)
   {
-    const [number, message] = line.slice(4).split(': ');
+    const [place, message] = line.slice(4).split(': ');
+    const [number, code = ''] = place.split(/(?=\\[)/u);
 
-    console.error(\`error: \${message}\\n   --> /project/src/main.rt:\${number}:5\\n\`);
+    console.error(\`error\${code}: \${message}\\n   --> /project/src/main.rt:\${number}:5\\n\`);
   }
 
   process.exit(lines.length > 0 ? 1 : 0);
@@ -60,6 +61,13 @@ describe('check-refused.mjs', () =>
     const run = await checkProgram(
       'one(); //~ no `one`\ntwo(); //~ no `two`\n//! 1: no `one` here\n//! 2: no `two` here\n',
     );
+
+    assert.deepEqual(run, { status: 0, stderr: '' });
+  });
+
+  it('takes an error that has a code', async () =>
+  {
+    const run = await checkProgram('one(); //~ no `one`\n//! 1[missing-one]: no `one` here\n');
 
     assert.deepEqual(run, { status: 0, stderr: '' });
   });
