@@ -1,0 +1,157 @@
+#![dialect(Rust)]
+
+//! A connection of the client as one of `rattlevel_database`: each call is a job for its thread.
+
+use std::any::Any;
+use std::sync::Arc;
+
+use beasync::sync::channel::{channel, Receiver};
+use beasync::sync::oneshot;
+use beasync::Handle;
+use rattlebell__rattlevel_database::driver::{
+    Answer, Canceller, Connection, DriverError, DriverFuture, Portions,
+};
+use rattlebell__rattlevel_database::RawConnection;
+use rattlebell__rattlevel_query::{Row, Statement};
+use rattlebell__sqlite as client;
+
+use crate::failure::lost;
+use crate::session::Portion;
+use crate::thread::SessionThread;
+use crate::value::BoundStatement;
+
+/// The connection beneath a `RawConnection`, for a script and all else that only SQLite can. `None` where it is that of
+/// another driver.
+///
+/// ```
+/// let mut raw = database.raw().await?;
+/// if let Some(connection) = connection_of(&mut raw) {
+///     connection.work(|connection| connection.run_script(SEED)).await??;
+/// }
+/// raw.finish().await?;
+/// ```
+#[unconfined]
+pub fn connection_of(raw: &mut RawConnection) -> Option<&mut SqliteConnection> {
+    raw.as_any_mut()?.downcast_mut::<SqliteConnection>()
+}
+
+/// A connection of the client on a thread of its own. `connection_of` gives it.
+pub struct SqliteConnection {
+    thread: SessionThread,
+}
+
+impl SqliteConnection {
+    #[unconfined]
+    pub(crate) async fn open(handle: &Handle, settings: client::Settings) -> Result<SqliteConnection, DriverError> {
+        Ok(SqliteConnection { thread: SessionThread::start(handle, settings).await? })
+    }
+
+    /// Runs the job with the connection of the client, on the thread of that, and gives what it answers. Within a
+    /// transaction it is in it. An `Err` says that the connection was lost.
+    ///
+    /// Each call of the client blocks, so none of them can run beside this one. No deadline holds for the job, and
+    /// nothing cuts it: once it has begun, it runs to its end, also where this call is dropped. One that is dropped
+    /// before does not run.
+    ///
+    /// Whatever the job leaves on the connection goes with this use of it, such as a switch or a temporary table.
+    #[unconfined]
+    pub fn work<T: Send + 'static>(
+        &mut self,
+        job: impl FnOnce(&mut client::Connection) -> T + Send + 'static,
+    ) -> DriverFuture<'_, T> {
+        self.thread.ask(move |session, _| session.work(job))
+    }
+}
+
+impl Connection for SqliteConnection {
+    #[unconfined]
+    fn run<'a>(&'a mut self, statements: &'a [Statement]) -> DriverFuture<'a, Vec<Answer>> {
+        Box::pin(async move {
+            // All of them first, so that one for another database stops the call before anything ran.
+            let statements = statements.iter().map(BoundStatement::read).collect::<Result<Vec<_>, DriverError>>()?;
+            self.thread.ask(move |session, is_left| session.run(statements, is_left)).await
+        })
+    }
+
+    /// The rows borrow the connection of the client, so they stay on its thread and come over a channel. It has one
+    /// place, so the thread reads one portion ahead. An error of the statement comes with the first of them.
+    #[unconfined]
+    fn stream<'a>(
+        &'a mut self,
+        statement: &'a Statement,
+        portion: usize,
+    ) -> DriverFuture<'a, Box<dyn Portions + 'a>> {
+        Box::pin(async move {
+            let statement = BoundStatement::read(statement)?;
+            let (sender, portions) = channel(1);
+            let (reading, reader) = oneshot::channel::<()>();
+            self.thread.give(move |session| {
+                if !reading.is_closed() {
+                    session.stream(statement, portion, &sender, &|| reading.is_closed());
+                }
+            })?;
+            let portions: Box<dyn Portions + 'a> =
+                Box::new(SqlitePortions { portions, _reader: reader, is_at_end: false });
+            Ok(portions)
+        })
+    }
+
+    /// The client knows whether a transaction is open. It is asked where one has to be, so where none is, it is gone.
+    #[unconfined]
+    fn is_transaction_gone(&mut self) -> DriverFuture<'_, bool> {
+        self.thread.ask(|session, _| Ok(!session.has_transaction()?))
+    }
+
+    /// The client has no way to end a statement from beside it. One that reads ends at its next row once its caller is
+    /// gone, and one that computes without a row runs to its end.
+    #[unconfined]
+    fn canceller(&self) -> Option<Arc<dyn Canceller>> {
+        None
+    }
+
+    /// A job behind that of the call or the stream that was dropped, which has ended by the time this one runs.
+    #[unconfined]
+    fn check(&mut self) -> DriverFuture<'_, ()> {
+        self.thread.ask(|session, _| session.check())
+    }
+
+    #[unconfined]
+    fn reset(&mut self) -> DriverFuture<'_, ()> {
+        self.thread.ask(|session, _| session.reset())
+    }
+
+    #[unconfined]
+    fn close(self: Box<Self>) -> DriverFuture<'static, ()> {
+        Box::pin(async move {
+            self.thread.close().await;
+            Ok(())
+        })
+    }
+
+    #[unconfined]
+    fn as_any_mut(&mut self) -> &mut dyn Any {
+        self
+    }
+}
+
+/// The rows of a statement that runs on the thread. The drop ends it at its next row or its next portion.
+struct SqlitePortions {
+    portions: Receiver<Portion>,
+    /// Its drop tells the thread that nobody reads any more, also before the first portion.
+    _reader: oneshot::Receiver<()>,
+    is_at_end: bool,
+}
+
+impl Portions for SqlitePortions {
+    #[unconfined]
+    fn next(&mut self) -> DriverFuture<'_, Vec<Row>> {
+        Box::pin(async move {
+            if self.is_at_end {
+                return Ok(Vec::new());
+            }
+            let rows = self.portions.recv().await.unwrap_or_else(|| Err(lost()))?;
+            self.is_at_end = rows.is_empty();
+            Ok(rows)
+        })
+    }
+}

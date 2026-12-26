@@ -1,0 +1,238 @@
+//! The threads of the connections: the runtime goes on beside a statement, a request that is dropped leaves no
+//! transaction and no thread, and the end of the databases ends them all.
+//!
+//! Linux lists the threads of the process, and behind each test no other one is left than before it. They are told by
+//! their numbers and not by a name, which a thread takes from the one that starts it: the client compiles on a thread
+//! that a connection starts, and the runtime starts a worker on the one that wakes a task.
+
+use std::ffi::OsString;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use beasync::time::sleep;
+use beasync::{block_on, race, Either, Handle, Runtime};
+use rattlebell__rattlevel_database::{Database, Databases, FailureKind, Limits};
+use rattlebell__rattlevel_sqlite::{connection_of, SqliteConfig};
+
+use crate::database_tests::{one_connection, raw as statement};
+use crate::folder::Folder;
+use crate::rattlevel_sqlite::{ask, file_in, fill_numbers, impatient, on_databases, open_config, run_text};
+use crate::support::{cut, soon, until, until_async};
+
+/// A question that takes the thread some tenths of a second and gives no row before its end.
+const LONG: &str = "select count(*) from numbers a cross join numbers b cross join digits c where a.n < b.n";
+
+/// One with a billion rows, whose end no test lives to see.
+const ENDLESS: &str = "select a.n from numbers a cross join numbers b cross join numbers c";
+
+pub fn run() {
+    let tests: [fn(); 7] = [
+        runtime_goes_on,
+        thread_for_each_connection,
+        databases_without_a_close,
+        dropped_in_a_transaction,
+        dropped_while_it_reads,
+        stream_that_is_left,
+        dropped_while_it_opens,
+    ];
+    for test in tests {
+        // What waits starts its threads first, so they are among those from before.
+        let watching = Runtime::new().unwrap();
+        let before = list_threads();
+        test();
+        let is_as_before = || list_threads().iter().all(|thread| before.contains(thread));
+        block_on(until(watching.handle(), "the end of every thread of the test", is_as_before));
+    }
+}
+
+/// The number of each thread of the program.
+fn list_threads() -> Vec<OsString> {
+    let tasks = fs::read_dir("/proc/self/task").unwrap();
+    tasks.filter_map(|task| Some(task.ok()?.file_name())).collect()
+}
+
+/// The place in `/proc` of the thread that the connection is on, which is there as long as that lives.
+async fn thread_of(database: &Database) -> PathBuf {
+    let mut raw = database.raw().await.unwrap();
+    let link = connection_of(&mut raw).unwrap().work(|_| fs::read_link("/proc/thread-self").unwrap()).await.unwrap();
+    raw.finish().await.unwrap();
+    Path::new("/proc").join(link)
+}
+
+/// How often the program has the database of the folder open.
+fn count_opened(folder: &Folder) -> usize {
+    let file = fs::canonicalize(folder.path.join("shop.db")).unwrap();
+    let descriptors = fs::read_dir("/proc/self/fd").unwrap();
+    // One that is closed meanwhile leads nowhere any more.
+    descriptors.filter_map(|one| fs::read_link(one.ok()?.path()).ok()).filter(|opened| *opened == file).count()
+}
+
+/// Beside a statement that computes, the only worker of the runtime runs a timer.
+fn runtime_goes_on() {
+    let runtime = Runtime::with_workers(1).unwrap();
+    let handle = runtime.handle().clone();
+    let databases = open_config(&handle, &SqliteConfig::in_memory());
+    let ticks = block_on(handle.spawn(count_ticks(handle.clone(), databases))).unwrap();
+    assert!(ticks > 10, "the runtime stood still: {} ticks", ticks);
+}
+
+async fn count_ticks(handle: Handle, databases: Databases) -> usize {
+    let database = databases.database();
+    fill_numbers(&database).await;
+    let mut ticks = 0;
+    let ticking = async {
+        loop {
+            sleep(&handle, Duration::from_millis(1)).await;
+            ticks += 1;
+        }
+    };
+    match race(ask::<i64>(&database, LONG), ticking).await {
+        Either::First(count) => assert_eq!(count, 4_995_000),
+        Either::Second(()) => {}
+    }
+    ticks
+}
+
+fn thread_for_each_connection() {
+    on_databases(&SqliteConfig::in_memory(), |handle, databases| async move {
+        let mut held = Vec::new();
+        let mut threads: Vec<PathBuf> = Vec::new();
+        for _ in 0..3 {
+            let one = databases.database().hold().await.unwrap();
+            let thread = thread_of(&one).await;
+            assert_eq!(thread_of(&one).await, thread);
+            assert!(!threads.contains(&thread), "two connections share a thread");
+            threads.push(thread);
+            held.push(one);
+        }
+        assert!(threads.iter().all(|thread| thread.exists()));
+        drop(held);
+        databases.close().await.unwrap();
+        // They are joined by now, and Linux may still be about to take them off its list.
+        until(&handle, "the end of the threads", || !threads.iter().any(|thread| thread.exists())).await;
+    });
+}
+
+fn databases_without_a_close() {
+    on_databases(&SqliteConfig::in_memory(), |handle, databases| async move {
+        let thread = thread_of(&databases.database()).await;
+        drop(databases);
+        until(&handle, "the end of the thread", || !thread.exists()).await;
+    });
+}
+
+/// The file with `numbers`, an empty table `notes`, and the row of `tries`, which nobody has open.
+fn filled(folder: &Folder) -> SqliteConfig {
+    let config = SqliteConfig::file(file_in(folder));
+    on_databases(&config, |_, databases| async move {
+        fill_numbers(&databases.database()).await;
+        run_text(&databases.database(), "create table notes (id integer)").await;
+        run_text(&databases.database(), "create table tries (count integer)").await;
+        run_text(&databases.database(), "insert into tries values (0)").await;
+        databases.close().await.unwrap();
+    });
+    config
+}
+
+/// Whether another connection has a lock that keeps this one from writing.
+async fn is_locked_out(beside: &Database) -> bool {
+    match beside.run(&statement("update tries set count = count + 1")).await {
+        Ok(_) => false,
+        Err(error) => {
+            assert_eq!(error.kind(), Some(FailureKind::LockUnavailable), "{}", error.log_text());
+            true
+        }
+    }
+}
+
+/// The request is dropped in the middle of its transaction, while a statement of it computes. Its row is gone, and its
+/// lock is free for whoever writes next.
+fn dropped_in_a_transaction() {
+    let folder = Folder::new("sqlite_dropped");
+    let config = filled(&folder).limits(one_connection());
+    on_databases(&config, |handle, databases| async move {
+        let watcher = open_config(&handle, &impatient(file_in(&folder)));
+        let beside = watcher.database();
+        let request = async {
+            let transaction = databases.database().begin().await.unwrap();
+            run_text(&transaction, "insert into notes values (1)").await;
+            ask::<i64>(&transaction, LONG).await
+        };
+        let is_open = until_async(&handle, "the transaction", || is_locked_out(&beside));
+        cut(request, is_open).await;
+        until_async(&handle, "the end of the transaction", || async { !is_locked_out(&beside).await }).await;
+        assert_eq!(ask::<i64>(&beside, "select count(*) from notes").await, 0);
+        // The same pool of one goes on.
+        assert_eq!(run_text(&databases.database(), "insert into notes values (2)").await, 1);
+        watcher.close().await.unwrap();
+        databases.close().await.unwrap();
+        assert_eq!(count_opened(&folder), 0);
+    });
+}
+
+/// A query that gives rows ends at the next one once nobody waits for it, though the client has no way to end it.
+fn dropped_while_it_reads() {
+    let folder = Folder::new("sqlite_reads");
+    let config = filled(&folder).limits(one_connection()).answer_limit(usize::MAX);
+    on_databases(&config, |handle, databases| async move {
+        let watcher = open_config(&handle, &impatient(file_in(&folder)));
+        let beside = watcher.database();
+        let database = databases.database();
+        let query = statement(ENDLESS);
+        // While it reads, nobody can commit.
+        let is_reading = until_async(&handle, "the query", || is_locked_out(&beside));
+        cut(database.all::<(i64,)>(&query), is_reading).await;
+        assert_eq!(soon(&handle, "the next answer", ask::<i64>(&database, "select 1")).await, 1);
+        assert_eq!(run_text(&beside, "insert into notes values (1)").await, 1);
+        watcher.close().await.unwrap();
+        databases.close().await.unwrap();
+    });
+}
+
+/// The thread waits for the reader of a stream, and goes on once that is gone.
+fn stream_that_is_left() {
+    on_databases(&SqliteConfig::in_memory().limits(one_connection()), |handle, databases| async move {
+        let database = databases.database();
+        fill_numbers(&database).await;
+        let mut rows = database.rows::<(i64,)>(&statement(ENDLESS)).await.unwrap();
+        for _ in 0..3 {
+            assert!(rows.next().await.unwrap().is_some());
+        }
+        drop(rows);
+        assert_eq!(soon(&handle, "the next answer", ask::<i64>(&database, "select 1")).await, 1);
+        let mut all = database.rows::<(i64,)>(&statement("select n from numbers order by n")).await.unwrap();
+        let mut sum = 0;
+        while let Some((n,)) = all.next().await.unwrap() {
+            sum += n;
+        }
+        assert_eq!(sum, 500_500);
+        drop(all);
+        databases.close().await.unwrap();
+    });
+}
+
+/// The runtime ends while a connection waits for the lock of the file, by which its connect is dropped. The thread
+/// gives the file up with its next step, and nobody waits for it.
+fn dropped_while_it_opens() {
+    let folder = Folder::new("sqlite_opens");
+    let config = filled(&folder).limits(Limits { idle: 0, ..one_connection() });
+    let config_beside = config.clone();
+    on_databases(&config, |handle, databases| async move {
+        let held = databases.database().hold().await.unwrap();
+        run_text(&held, "begin exclusive").await;
+        let runtime = Runtime::new().unwrap();
+        let waiting = open_config(runtime.handle(), &config_beside);
+        let database = waiting.database();
+        let opening = async { database.value::<i64>(&statement("select 1")).await };
+        cut(opening, until(&handle, "the second connection", || count_opened(&folder) == 2)).await;
+        // On a thread of its own, since the drop of a runtime blocks.
+        drop(database);
+        drop(waiting);
+        handle.spawn_blocking(move || drop(runtime)).await.unwrap();
+        run_text(&held, "commit").await;
+        drop(held);
+        databases.close().await.unwrap();
+        until(&handle, "the end of the connection that opened", || count_opened(&folder) == 0).await;
+    });
+}
