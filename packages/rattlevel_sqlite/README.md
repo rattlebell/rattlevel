@@ -316,7 +316,7 @@ What the client answers as a form that it does not take yet:
 - `attach`, `detach`, and `vacuum`;
 - most of the pragmas, and none of them as a table, such as `pragma_table_info('users')`.
 
-The migrator, the reader of a schema, and the relations of models need some of these.
+The migrator, the reader of a schema, the relations of models, and the store of jobs need some of these.
 
 And what the driver does not have:
 
