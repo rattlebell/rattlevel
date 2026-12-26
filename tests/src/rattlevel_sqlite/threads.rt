@@ -8,6 +8,7 @@
 use std::ffi::OsString;
 use std::fs;
 use std::future::Future;
+use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc};
@@ -355,17 +356,33 @@ fn stream_that_is_left() {
     });
 }
 
-/// A stream that still writes as it is left ends its transaction, since SQLite takes back all of that. No statement
-/// behind it runs outside of one.
+/// A stream whose statement writes, left while that is at work, ends its transaction, since SQLite takes back all of
+/// it. No statement behind it runs outside of one.
 fn writing_stream_that_is_left() {
-    on_databases(&SqliteConfig::in_memory().limits(one_connection()), |_, databases| async move {
+    on_databases(&SqliteConfig::in_memory().limits(one_connection()), |handle, databases| async move {
         let database = databases.database();
         fill_numbers(&database).await;
         run_text(&database, "create table notes (id integer)").await;
         let transaction = database.begin().await.unwrap();
         run_text(&transaction, "insert into notes values (1)").await;
+        let is_at_work = Arc::new(AtomicBool::new(false));
+        let works = is_at_work.clone();
+        let mut raw = transaction.raw().await.unwrap();
+        let tells = connection_of(&mut raw).unwrap().work(move |connection| {
+            // No other statement of the test is as long.
+            let after = NonZeroU32::new(100_000).unwrap();
+            let handler = move || {
+                works.store(true, Ordering::SeqCst);
+                false
+            };
+            connection.set_progress_handler(Some((after, Box::new(handler)))).unwrap();
+        });
+        tells.await.unwrap();
+        raw.finish().await.unwrap();
         let endless = statement(&["insert into notes ", ENDLESS, " returning id"].concat());
-        drop(transaction.rows::<(i64,)>(&endless).await.unwrap());
+        let rows = transaction.rows::<(i64,)>(&endless).await.unwrap();
+        until(&handle, "the statement", || is_at_work.load(Ordering::SeqCst)).await;
+        drop(rows);
         let behind = transaction.run(&statement("insert into notes values (2)")).await;
         assert_eq!(behind, Err(DatabaseError::Ended));
         drop(transaction);

@@ -23,6 +23,9 @@ const NAME: &str = "rattlevel_sqlite";
 
 type Job = Box<dyn FnOnce(&mut Session) + Send>;
 
+/// Held by whoever waits for a job. Its drop says that nobody does any more.
+pub(crate) type Waiter = oneshot::Receiver<()>;
+
 /// A thread that owns a session and runs the jobs for it in their order. Once this is dropped, it ends behind the job
 /// that it is at, whose statement is interrupted, and the connection with it.
 pub(crate) struct SessionThread {
@@ -77,14 +80,24 @@ impl SessionThread {
         Ok(())
     }
 
-    /// Hands the thread a job, which runs once those before it are over.
+    /// Hands the thread a job, which runs once those before it are over. It does not begin where the waiter was dropped
+    /// before its turn, since an interrupt that came by then ends nothing. It can ask whether that was dropped since.
     #[unconfined]
-    pub(crate) fn give(&self, job: impl FnOnce(&mut Session) + Send + 'static) -> Result<(), DriverError> {
-        self.jobs.send(Box::new(job)).map_err(|_| lost())
+    pub(crate) fn give(
+        &self,
+        job: impl FnOnce(&mut Session, IsLeft<'_>) + Send + 'static,
+    ) -> Result<Waiter, DriverError> {
+        let (waited_for, waiter) = oneshot::channel::<()>();
+        let guarded = move |session: &mut Session| {
+            if !waited_for.is_closed() {
+                job(session, &|| waited_for.is_closed());
+            }
+        };
+        self.jobs.send(Box::new(guarded)).map_err(|_| lost())?;
+        Ok(waiter)
     }
 
-    /// What the work gives with the session. The work does not begin where the call was dropped before its turn, and
-    /// can ask whether it was dropped since.
+    /// What the work gives with the session.
     #[unconfined]
     pub(crate) fn ask<T: Send + 'static>(
         &self,
@@ -92,12 +105,9 @@ impl SessionThread {
     ) -> DriverFuture<'_, T> {
         Box::pin(async move {
             let (sender, answer) = oneshot::channel();
-            self.give(move |session| {
-                if !sender.is_closed() {
-                    let outcome = work(session, &|| sender.is_closed());
-                    // Nobody takes it where the call was dropped meanwhile.
-                    let _ = sender.send(outcome);
-                }
+            let _waiter = self.give(move |session, is_left| {
+                // Nobody takes it where the call was dropped meanwhile.
+                let _ = sender.send(work(session, is_left));
             })?;
             answer.await.unwrap_or_else(|_| Err(lost()))
         })
