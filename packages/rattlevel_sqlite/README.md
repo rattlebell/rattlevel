@@ -269,6 +269,31 @@ What an application notices that moves here from [`rattlevel_postgres`][rattleve
 - No lock on a row, no copy that is only read, and no login. The rights of the file say who reads and writes it.
 - One text has one statement, but for `run_script`.
 
+## What only a server shows
+
+The tests that the drivers for servers pass run over this one too, in the ordinary check. These stay with the servers,
+each since SQLite has nothing that it could show:
+
+| Test | Why not here |
+| --- | --- |
+| the level that a transaction asks for | There is one level, `serializable`. |
+| a deadlock of two transactions, and the second attempt of the one that lost | Each writer takes the one lock at its begin, so neither has what the other one wants. |
+| a row that another transaction holds, where nobody waits for it | There is no lock on a row. |
+| a model created, changed, or put into the search while another open transaction writes it: `created_at_once_within_a_transaction`, `created_at_once_behind_a_snapshot`, `snapshot::writes_settled_by_a_retry`, `snapshot::search_settled_by_a_retry` | No two open transactions can write. |
+| a job, a key, or a run that another open transaction changes: `key_taken_behind_a_look`, `races::waits_for_no_other`, `races::behind_a_look`, `run_behind_a_look` | The same. |
+| a call that is cut within a statement, alone and in a transaction, and a stream that is left, whose statement is over at the server | No statement sleeps, and no second connection sees or ends one. "Threads" says what a cut does here. |
+| the deadline of a call, which ends its statement at the server | The same. |
+| a statement that somebody ends at the server | Nobody ends a statement from beside. |
+| a connection that the server ends, in use or idle | No server is there to end it. |
+| a migration that its server or its caller ends in the middle | The same as for a statement and a connection. A process that dies in one is tested. |
+| the end of a transaction of a test, and the locks of one that a program began itself, both as the server lists them | SQLite lists neither. That another connection can write behind them is tested. |
+| a query that goes to the server that is only read | There is no such copy. |
+| a server that is not there, a wrong password, and a missing database | There is no server and no login, and a missing file is created. Why a file does not open is tested. |
+| a certificate of the server | There is no network, so no TLS. |
+| a lock by name, and a deadline that a program sets at the client | The client has neither. |
+| a transaction that a program leaves open at the client | The statements of the shared test are those of a server. A test of this driver alone has its own. |
+| each mode in which a server reads the text of a statement | SQLite reads it in one way. |
+
 ## Not here
 
 What the client answers as a form that it does not take yet:
