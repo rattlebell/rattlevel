@@ -11,10 +11,10 @@ repository. Mend a fault of one there too.
 
 **Differs:** `scripts/run-program.sh`, `scripts/check-refused.mjs`, `scripts/check-databases.sh`,
 `scripts/check-redis.sh`, `scripts/servers.sh`, `scripts/check-modules.mjs`, `scripts/check-given-on.mjs`,
-`scripts/check-readme-code.mjs`, `scripts/root-check.mjs`, and the tests beside them have no counterpart there: only
-here does a package promise what does not compile, write text that a database reads, hold the stores on a server to the
-promises of those in memory, have so many modules that their order needs a check, and give on what others hold, with a
-README that builds a whole application.
+`scripts/check-readme-code.mjs`, `scripts/check-growing-enums.mjs`, `scripts/root-check.mjs`, and the tests beside them
+have no counterpart there: only here does a package promise what does not compile, write text that a database reads,
+hold the stores on a server to the promises of those in memory, have so many modules that their order needs a check, let
+its enums get cases, and give on what others hold, with a README that builds a whole application.
 
 **Differs:** a release tag takes the verdict of the run of CI on `main` for its commit, which
 `scripts/has-passed-on-main.mjs` finds for `.github/workflows/publish.yml`. A release here gives many packages their
@@ -139,11 +139,18 @@ These have no counterpart in `rattlebell/io`, whose packages stand alone. Here o
    The records between a package and the stores that others write for it are the exception, such as `NewJob` and
    `ClaimedJob` of `rattlevel_queue`: they have public fields and no function. A store has to keep every field, and one
    that passed over a new one would lose it without a word. So there a new field has to break the build.
+
+   An enum that a caller reads and that can get a case, such as every fault and `FileKind` of `rattlevel_http`, carries
+   `#[non_exhaustive]`, so that a new case breaks no caller. One that a store, a driver, or a transport has to handle
+   whole carries none, such as `StepState` of `rattlevel_queue`: there a new case has to break the build, as a new field
+   of a record does. Nor does one that a caller only writes, one that is complete by its nature, or one that no caller
+   reaches. `scripts/check-growing-enums.mjs`, which `scripts/check.sh` runs, holds this, and its list `closedEnums`
+   names each enum without the attribute under the reason it is closed for.
 4. **Every fault the start can see is told at the start, and all at once**, so that nobody mends one to find the next.
    The type for all of them is `Faults` of `rattlevel_http`, over the fault type of the package. A fault type that a
    public function gives as its `Err` goes through the macro `impl_fault!` beside it, which makes it a
    `std::error::Error` whose `Debug` shows its `Display`, so that a `main` takes it by `?` and prints it readably.
-   `impl_display!` writes that `Display` from one text for each variant.
+   `impl_display!` writes that `Display` from one text for each variant of an enum, or one for a struct.
 
    A fault that has to stay readable behind the `Error` of `rattlevel_http` is the exception, such as `DatabaseError` of
    `rattlevel_database`: it has no `Display`, but a function `log_text` and a `From` of its own, which puts the fault
@@ -326,7 +333,7 @@ merged by squash or by rebase gives no entry.
 
 ## Adding a package
 
-A package is the parts below. `scripts/check.sh` holds those its header names; the review of its pull request holds the
+A package is the parts below. `scripts/check.sh` holds those its steps name; the review of its pull request holds the
 rest. Beside them, the verified build has to accept the package: see "The verified build" above.
 
 - `packages/<name>/`, where `rattlebell__<name>` is a package name bell takes, which `scripts/check.sh` checks, with

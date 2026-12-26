@@ -7,3 +7,4 @@ What changed for a user of `rattlebell__rattlevel` in each release, the newest f
 ### Features
 
 - add the package rattlebell__rattlevel (#80)
+- give on `HeaderFault`, `UrlSignerFault`, and `claim_limit`, and no name that a macro alone calls (#90)

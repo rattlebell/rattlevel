@@ -15,3 +15,4 @@ What changed for a user of `rattlebell__rattlevel_query` in each release, the ne
 - make uuids and ulids from random bytes, and search for any text by its words (#64)
 - read and write a date, a time, and a decimal as JSON (#77)
 - take the day of a time, by `Date::of` (#87)
+- ask a match over an error, a `Value`, or a `Feature` for an arm for the rest, so that a new one breaks no caller (#90)

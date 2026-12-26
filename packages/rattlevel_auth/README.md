@@ -522,7 +522,8 @@ browsers, the tokens of programs, and those in a mail. So an application needs o
 that is full, guests lose their session for a new one, and nobody who is signed in does.
 
 Any other place is a `RecordStore`, a trait with the five functions `find`, `save`, `remove`, `list`, and
-`remove_ended`. Each gives a `StoreFuture` of `rattlevel_app`, as those of a `CacheStore` do. It keeps a `Record`:
+`remove_ended`. Each gives a `StoreFuture` of `rattlevel_app`, as those of a `CacheStore` do. It keeps a `Record`,
+whose fields are public, so it reads each one and makes the record from them again:
 
 | Field     | What it is                                                                   |
 | --------- | ---------------------------------------------------------------------------- |

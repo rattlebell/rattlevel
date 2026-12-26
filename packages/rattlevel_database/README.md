@@ -90,6 +90,10 @@ That text, `log_text()`, shows the statement with its placeholders, and never a 
 
 - **The fault stays behind the `Error` that `?` makes**, out of a model and a transaction too.
   `DatabaseError::of(&error)` gives it to a handler or a middleware that acts on its `kind()`.
+- **It says whether another try makes sense**, by `retry()` and by the `Retry` of `rattlevel_app` behind that `Error`,
+  which the worker of a queue reads. It is `Never` where the call itself is wrong, such as a statement that cannot be
+  built or a row read as another type, so a job that ends in one fails at once. Everything else is `Later`, among it all
+  that the server refused, and a `ConnectionLost` or a `TimedOut` too, after which nobody knows what the server kept.
 - **It goes into no `Box<dyn Error>`**, since it has no `Display`: with one, `?` would keep its text alone. Where a
   `main` or a script gives a boxed error, take the text by `map_err(|error| error.log_text())?`.
 
@@ -314,7 +318,8 @@ impl TableRow for Price {
         Vec::new()
     }
 
-    // The columns `created`, `updated`, and `deleted`. The last one alone has a deleted row stay in its table.
+    // `.created(..)`, `.updated(..)`, and `.deleted(..)` name the columns of the times. The last one alone has a deleted
+    // row stay in its table.
     fn stamps() -> Stamps {
         Stamps::default()
     }
@@ -1214,7 +1219,7 @@ async fn index_posts(PostEvent(event): PostEvent, databases: Databases, search: 
             }
             after
         }
-        ModelEvent::Creating(_) | ModelEvent::Updating { .. } | ModelEvent::Deleting(_) => return Ok(()),
+        _ => return Ok(()),
     };
     search.put(&database, &post).await
 }

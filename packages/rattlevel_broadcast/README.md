@@ -356,9 +356,9 @@ if let Some(message) = Broadcaster::compose(&OrderPaid { order, buyer, page: Non
 }
 ```
 
-**By a queue**: a `Message` serializes, and reading it back checks it again. So a job of `rattlevel_queue` carries it,
-once that package is there. `deliver` gives the bare `BroadcastError`, so a job puts the `Retry` into the extensions of
-its own error:
+**By a queue**: a `Message` serializes, and reading it back checks it again. So a job of `rattlevel_queue` can carry it
+in a field, and its handler takes the `Broadcaster` as a service. `deliver` gives the bare `BroadcastError`, so the
+handler puts the `Retry` into the extensions of its own error, where the worker reads it:
 
 ```rust
 broadcaster.deliver(&message).await.map_err(|error| error.retry().into_error(&error.to_string(), error))?;
@@ -423,7 +423,7 @@ protocol as a page does: it connects, subscribes with the proof of the endpoint,
 
 - No presence across processes, see above.
 - No encrypted and no cache channels, no sign-in of a user, no webhooks, and no transport over HTTP.
-- No queue, which comes with `rattlevel_queue` over the seam above.
+- No queue and no job of its own: an application writes the job for `rattlevel_queue` over the seam above.
 - No client for browsers: `pusher-js` and `laravel-echo` are published and maintained.
 - No way to close the connection of a user from the server, and no end of a signature.
 
