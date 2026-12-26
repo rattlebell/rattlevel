@@ -99,9 +99,11 @@ docker run --rm --platform linux/amd64 --publish 127.0.0.1:8000:8000 --env APP_A
   gcr.io/distroless/static-debian13 .rattlebell/build/club
 ```
 
-Without `APP_ADDRESS` nothing outside of the container reaches the program. Another image does too, as long as it holds
-the certificates of the usual authorities: the program needs them once it sends mails. Later commands of the program,
-such as `migrate`, go to the end of this line. While the server runs, leave `--publish` and its value out of theirs.
+Without `APP_ADDRESS` nothing outside of the container reaches the program. Later commands of the program, such as
+`migrate`, go to the end of this line. While the server runs, leave `--publish` and its value out of theirs.
+
+You can take another image in the place of `gcr.io/distroless/static-debian13`, as long as it holds the certificates of
+the usual authorities. The program needs them once it sends mails.
 
 ## The first route
 
