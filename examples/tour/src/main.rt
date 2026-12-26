@@ -1,12 +1,25 @@
 #![dialect(Rust)]
 
 //! The way through the README of rattlevel as a program, a module for each of its sections: a walking club that lists
-//! its walks, lets a member add one, and tells the others by a job. It lists that package alone.
+//! its walks, lets a member add one, and tells the others by a job. It keeps its rows in a file of SQLite, so it needs
+//! no server of a database, and one command starts it:
 //!
-//! `tour serve` answers at http://localhost:8000/. It needs a key in the variable `APP_KEY`, which `tour make-key`
-//! makes. A driver of a database is a package of its own, so a `FakeDriver` stands here in the place of one: the pages
-//! come, and what asks a table is a 500. With the argument `test` the tour checks itself, without a socket and without
-//! a server.
+//! ```sh
+//! examples/tour/dev.sh
+//! ```
+//!
+//! That builds the program and answers at http://localhost:8000/. The rows lie in the file `tour.db` in the folder
+//! `examples/tour`. Whoever deletes the file while nothing runs begins anew. `dev.sh queue:work`, beside the server,
+//! runs the jobs, and `dev.sh test` checks the tour, without a socket and without a file.
+//!
+//! No variable has to be set. These can be, in a file `.env` in that folder:
+//!
+//! - `APP_ADDRESS`: where it listens, as `ServerAddress` reads it. In a container `dev.sh` sets it.
+//! - `DATABASE_URL`: another database, such as `sqlite:club.db`. The other variables of `SqliteConfig`, such as
+//!   `DATABASE_LOCK_WAIT`, count with it and without it.
+//! - `APP_KEY`: the key of the application, which `dev.sh make-key` makes, and `APP_PREVIOUS_KEYS` for those before it.
+//!   Without one each run draws its own, and the log of the server says so. Nothing is lost by it: the sessions lie in
+//!   memory and end with the process anyway.
 
 mod checks;
 mod first_route;
@@ -21,16 +34,17 @@ use std::error::Error;
 use std::process::ExitCode;
 use std::time::Duration;
 
-use rattlebell__rattlevel::app::{config, Application, Env, FromEnv, Handle, ServerAddress, Services};
+use rattlebell__rattlevel::app::{
+    Application, ConfigErrors, Env, FieldReader, FromEnv, Handle, ServerAddress, Services,
+};
 use rattlebell__rattlevel::auth::{self, remove_ended_records, AppKeys, Authorize, Csrf, Guard, Sessions};
 use rattlebell__rattlevel::console::Commands;
-use rattlebell__rattlevel::database::migrations::{self, Migration};
-use rattlebell__rattlevel::database::{ConnectionSettings, DatabaseSettings, Databases};
+use rattlebell__rattlevel::database::migrations::{self, Migration, MigrationCommand, Migrator};
+use rattlebell__rattlevel::database::{DatabaseSettings, Databases};
 use rattlebell__rattlevel::prelude::*;
-use rattlebell__rattlevel::query::Dialect;
 use rattlebell__rattlevel::queue;
 use rattlebell__rattlevel::routing::Router;
-use rattlebell__rattlevel::testing::FakeDriver;
+use rattlebell__rattlevel_sqlite::{DatabaseFile, SqliteConfig};
 
 use crate::first_route::Listening;
 use crate::form::show_walk_form;
@@ -38,16 +52,40 @@ use crate::members::Members;
 use crate::news::add_walk;
 use crate::walks::list_walks;
 
-config! {
-    pub struct ClubConfig {
-        pub address: ServerAddress,
-        pub keys: AppKeys,
+/// The database without a `DATABASE_URL`, in the folder the program runs in.
+const DATABASE_FILE: &str = "tour.db";
+
+struct ClubConfig {
+    address: ServerAddress,
+    database: SqliteConfig,
+    keys: AppKeys,
+    /// Whether nobody gave a key, so that `keys` is one for this run alone.
+    is_key_drawn: bool,
+}
+
+/// Written by hand, since `config!` has no default for a whole section, and the club starts without any variable.
+impl FromEnv for ClubConfig {
+    fn from_env(env: &Env) -> Result<ClubConfig, ConfigErrors> {
+        let is_key_drawn = !["APP_KEY", "APP_PREVIOUS_KEYS"].iter().any(|key| env.is_set(key));
+        let mut reader = FieldReader::new(env);
+        let address = reader.keep(ServerAddress::from_env(env));
+        let database = reader.keep(SqliteConfig::from_env_with_default(env, DatabaseFile::at(DATABASE_FILE)));
+        let keys = if is_key_drawn {
+            reader.accept("APP_KEY", auth::AppKey::generate()).map(AppKeys::new)
+        } else {
+            reader.keep(AppKeys::from_env(env))
+        };
+        reader.finish(address.zip(database).zip(keys).map(|((address, database), keys)| ClubConfig {
+            address,
+            database,
+            keys,
+            is_key_drawn,
+        }))
     }
 }
 
-async fn open_databases(handle: Handle, log: Log) -> Result<Databases> {
-    let connection = ConnectionSettings::new(FakeDriver::new(Dialect::Postgres));
-    Ok(Databases::open(&handle, &log, DatabaseSettings::new(connection))?)
+async fn open_databases(config: SqliteConfig, handle: Handle, log: Log) -> Result<Databases> {
+    Ok(Databases::open(&handle, &log, DatabaseSettings::new(config.connection(&handle)))?)
 }
 
 /// Every change of the schema, in the order in which they run.
@@ -56,6 +94,22 @@ fn migrations() -> Vec<Migration> {
     migrations.extend(members::migrations());
     migrations.extend(queue::migrations());
     migrations
+}
+
+/// Brings the tables up to date before the server takes a request.
+///
+/// A tour may do so: it is one process with one file, so there is nobody to ask and no other server that still needs
+/// the tables as they were. An application with several servers runs the command `migrate` once, before they start.
+async fn migrate_at_start(databases: Databases, log: Log) -> Result<()> {
+    for moved in Migrator::new(databases.database(), migrations())?.run(MigrationCommand::Run).await? {
+        log.with("migration", moved.name()).info("a migration ran");
+    }
+    Ok(())
+}
+
+async fn tell_drawn_key(log: Log) -> Result<()> {
+    log.warn("APP_KEY is not set, so a key was drawn for this run alone");
+    Ok(())
 }
 
 fn define_club(routes: &mut Routes) {
@@ -70,8 +124,14 @@ fn define_club(routes: &mut Routes) {
 }
 
 fn build_application(config: &ClubConfig) -> Application {
+    let application = build_club(config).on_start(migrate_at_start);
+    if config.is_key_drawn { application.on_start(tell_drawn_key) } else { application }
+}
+
+/// The club without the hooks of its start.
+fn build_club(config: &ClubConfig) -> Application {
     Application::new(Router::new().routes(pages::define_routes).routes(define_club))
-        .services(Services::new().single(open_databases).scoped(Database::for_request))
+        .services(Services::new().value(config.database.clone()).single(open_databases).scoped(Database::for_request))
         .commands(migrations::commands(migrations, Vec::new))
         .on_stop(Databases::close)
         .services(members::services(&config.keys))

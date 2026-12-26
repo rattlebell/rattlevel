@@ -18,11 +18,8 @@ password=toolshed
 postgres_login=postgres:$password
 mysql_login=root:$password
 
-for tool in docker node pnpm; do
-  command -v "$tool" >/dev/null || fail "no $tool on the PATH"
-done
-[ "$#" -eq 0 ] || [ -x "$here/.rattlebell/build/toolshed" ] ||
-  fail "the program is not built yet: start dev.sh without an argument first"
+require_tools docker node pnpm
+[ "$#" -eq 0 ] || require_build "$here/.rattlebell/build/toolshed"
 
 # 32 random bytes, as the command make-key of the program draws them.
 draw_secret() {
