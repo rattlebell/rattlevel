@@ -286,7 +286,9 @@ what failed in the package it came from, so a small case of the same form can pa
   the `check` of the middleware `#[unconfined]`, or ask the extractor itself, as `<Service<Store>>::check(facts)`.
 - **A generic function that hands another one a closure around its own**, such as a helper of tests over
   `with_runtime`: "compiler bug: the proof generated for" it "doesn't check". Write out what the other one does. The
-  same holds for a closure with an `async` block that uses no type parameter: put it into a function without any.
+  same holds for a closure with an `async` block that uses no type parameter: put it into a function without any. A
+  closure that neither waits nor blocks, and only makes a value and calls its own with it, passes, as that of
+  `on_bench_over` in `tests/src/driver_tests/bench.rt` does.
 - **A `{:?}` of references inside of references in an `async` block**, such as a `&[(&str, &str)]`: "no proof can be
   generated yet for a call that needs a bound between lifetimes". Print a text.
 - **An `async fn` in an impl over a type parameter whose bound is a trait with a parameter of its own**, such as
