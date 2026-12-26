@@ -3,16 +3,24 @@ import { describe, it } from 'node:test';
 
 import { withTestScript } from './release/test-repository.mjs';
 
-// A docker that knows the image checker alone and runs the script of a container on the machine, with a home of its own
-// and with the checkout, and the bell in it, at the place it comes from. It takes the folder of the cache only by an
-// absolute path, since a relative one names a volume of the real docker, and keeps it below the folder of COMMAND_LOG.
-// INTERRUPTED_PROGRAM names a program at which Ctrl-C reaches the script that asked for the container.
+// A docker of a machine with 20,000 MB of memory that knows the image checker alone and runs the script of a container
+// on the machine, with a home of its own and with the checkout, and the bell in it, at the place it comes from. The
+// folder cgroup of the checkout stands for the one in which the kernel shows the container what it holds. It takes the
+// folder of the cache only by an absolute path, since a relative one names a volume of the real docker, and keeps it
+// below the folder of COMMAND_LOG. INTERRUPTED_PROGRAM names a program at which Ctrl-C reaches the script that asked
+// for the container.
 const docker = `#!/usr/bin/env bash
 set -eu
+if [ "$*" = 'info --format {{.MemTotal}}' ]; then
+  echo 20971520000
+  exit
+fi
+[ "$1" = run ]
 shift
 while [[ $1 == --* ]]; do
   case $1 in
     --rm | --init) shift; continue ;;
+    --memory | --memory-swap) echo "$1 $2" >>"$COMMAND_LOG" ;;
     --env) export "$2" ;;
     --entrypoint) entrypoint=$2 ;;
     --volume)
@@ -36,6 +44,7 @@ if [ "\${INTERRUPTED_PROGRAM:-}" = "$PROGRAM" ]; then
 fi
 BELL=\${BELL/#\\/checkout/$checkout}
 script=\${2//\\/checkout/$checkout}
+script=\${script//\\/sys\\/fs\\/cgroup/$checkout/cgroup}
 script=\${script//\\/bazel-disk-cache/\${cache:-/no-cache}}
 shift 2
 HOME=$(mktemp -d "$(dirname "$COMMAND_LOG")/container.XXXXXX")
@@ -44,7 +53,8 @@ sh -euc "$script" "$@"
 `;
 
 // A bell whose install fails in a program without a lock, and whose check logs its arguments, the modules of the
-// program, and the settings of Bazel, and ends with the status that a comment of the program names.
+// program, and the settings of Bazel, holds the memory that a comment of the program names for two seconds and none for
+// two more, and ends with the status that such a comment names.
 const bell = `#!/usr/bin/env bash
 set -eu
 case $1 in
@@ -52,7 +62,16 @@ case $1 in
   check)
     program=$(cat src/main.rt)
     modules=$(printf '%s\\n' "$program" | sed -n 's/^mod \\(.*\\);.*/\\1/p')
-    echo "$*:" \${modules:-no module} $(cat "$HOME/.bazelrc" 2>/dev/null) >>"$COMMAND_LOG"
+    echo "$*:" \${modules:-no module} >>"$COMMAND_LOG"
+    sed 's/^/setting /' "$HOME/.bazelrc" >>"$COMMAND_LOG"
+    held=$(printf '%s\\n' "$program" | sed -n 's/.*holds \\([0-9]*\\) bytes.*/\\1/p')
+    if [ -n "$held" ]; then
+      memory=$(dirname "$COMMAND_LOG")/cgroup/memory.stat
+      echo "anon $held" >"$memory"
+      sleep 2
+      echo "anon 0" >"$memory"
+      sleep 2
+    fi
     exit "$(printf '%s\\n' "$program" | sed -n 's/.*exits with //p' | grep . || echo 0)"
     ;;
 esac
@@ -79,8 +98,10 @@ const checkoutFiles = {
   'examples/second/src/main.rt': 'mod second;\n',
 };
 
+const memorySetting = 'setting build --local_resources=memory=6400';
+
 // Runs the script in a repository with these files, and returns what it answers, with each check of bell and each
-// change of an owner that it asked for.
+// change of an owner that it asked for, the settings of Bazel at each check, and the limits of each container.
 const checkVerifiedBuild = (scriptArguments, files, environment = {}) =>
   withTestScript(
     { 'bin/docker': docker, ...files },
@@ -89,6 +110,8 @@ const checkVerifiedBuild = (scriptArguments, files, environment = {}) =>
     async ({ waitForExit, readCommands }) => ({
       ...(await waitForExit()),
       commands: readCommands('check', 'check:', 'chown'),
+      settings: readCommands('setting'),
+      limits: readCommands('--memory', '--memory-swap'),
     }),
   );
 
@@ -184,17 +207,56 @@ describe('check-verified-build.sh', () =>
   {
     it(`gives the folder of the cache to the user of the image, and names it to Bazel, for ${name}`, async () =>
     {
-      const { status, stderr, commands } = await checkVerifiedBuild(['packages/hex'], checkoutFiles, {
+      const { status, stderr, commands, settings } = await checkVerifiedBuild(['packages/hex'], checkoutFiles, {
         BAZEL_DISK_CACHE: cacheFolder,
       });
 
       assert.deepEqual({ status, stderr }, { status: 0, stderr: '' });
-      assert.equal(commands.length, 3);
-      assert.equal(commands[0], 'chown -R checker /bazel-disk-cache');
-      assert.match(commands[1], /^check: support common --disk_cache=\/.*\/cache$/u);
-      assert.match(commands[2], /^check: hex support common --disk_cache=\/.*\/cache$/u);
+      assert.deepEqual(commands, ['chown -R checker /bazel-disk-cache', 'check: support', 'check: hex support']);
+      assert.equal(settings.length, 4);
+      assert.equal(settings[0], memorySetting);
+      assert.match(settings[1], /^setting common --disk_cache=\/.*\/cache$/u);
+      assert.deepEqual(settings.slice(2), settings.slice(0, 2));
     });
   }
+
+  it('gives each container four fifths of the memory and a fifth in swap, and Bazel one large step', async () =>
+  {
+    const { status, stderr, settings, limits } = await checkVerifiedBuild(
+      ['packages/hex', 'examples/first'],
+      checkoutFiles,
+    );
+    const containerLimits = ['--memory 16777216000', '--memory-swap 20971520000'];
+
+    assert.deepEqual({ status, stderr }, { status: 0, stderr: '' });
+    assert.deepEqual(limits, [...containerLimits, ...containerLimits]);
+    assert.deepEqual(settings, Array(4).fill(memorySetting));
+  });
+
+  it('names the most memory and swap each check held at any time, also for one that fails', async () =>
+  {
+    const { status, stdout, stderr } = await checkVerifiedBuild(['packages/hex'], {
+      ...checkoutFiles,
+      'cgroup/memory.stat': 'anon 1048576000\nfile 1048576000\nanon_thp 1048576000\n',
+      'cgroup/memory.swap.current': '524288000\n',
+      'tests/src/main.rt': 'mod hex; // holds 16777216000 bytes and exits with 3\n',
+    });
+
+    assert.deepEqual({ status, stderr }, { status: 3, stderr: 'hex: the verified build failed\n' });
+    assert.match(stdout, /^packages: held up to 1500 of 16000 MB of memory$/mu);
+    assert.match(stdout, /^hex: held up to 16500 of 16000 MB of memory$/mu);
+  });
+
+  it('names the memory and swap each check held on a machine with version 1 of the cgroups', async () =>
+  {
+    const { status, stdout, stderr } = await checkVerifiedBuild(['examples/first'], {
+      ...checkoutFiles,
+      'cgroup/memory/memory.stat': 'rss 1048576000\ntotal_cache 9\ntotal_rss 1048576000\ntotal_swap 524288000\n',
+    });
+
+    assert.deepEqual({ status, stderr }, { status: 0, stderr: '' });
+    assert.match(stdout, /^examples\/first: held up to 1500 of 16000 MB of memory$/mu);
+  });
 
   it('goes on after each check that fails, names it, and exits with the status of the first', async () =>
   {
