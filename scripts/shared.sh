@@ -11,6 +11,24 @@ fail() {
   exit 1
 }
 
+# Fails unless each tool of the arguments is on the PATH.
+require_tools() {
+  local tool
+  for tool in "$@"; do
+    command -v "$tool" >/dev/null || fail "no $tool on the PATH"
+  done
+}
+
+# Whether this machine runs a program that bell built, which is one for x86-64 Linux.
+runs_programs() {
+  [ "$(uname -s)" = Linux ] && [ "$(uname -m)" = x86_64 ]
+}
+
+# Fails unless the built program $1 is there, for a command of dev.sh, which builds nothing.
+require_build() {
+  [ -x "$1" ] || fail "the program is not built yet: start dev.sh without an argument first"
+}
+
 # Waits until a server answers, which the other arguments ask as one command. $1 names it in the complaint.
 wait_for_server() {
   asked_server=$1
