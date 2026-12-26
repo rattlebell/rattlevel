@@ -3,6 +3,8 @@
 A web framework for the language Rattle, in one package: routes, forms, a database, logins, and work in the background.
 It has no code of its own. It gives on what six core packages hold, sorted by task, so an application lists this one.
 
+An independent framework inspired by Laravel, not affiliated with or endorsed by Laravel.
+
 Built without proofs so far: its functions are partial, so a `#[total]` caller cannot call them yet. Under 0.x a minor
 version may break the API.
 
