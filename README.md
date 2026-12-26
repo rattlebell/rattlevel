@@ -129,9 +129,12 @@ pnpm run check
 `pnpm-lock.yaml` holds the integrity of what `package.json` pins.
 
 `pnpm run check` is `scripts/check.sh`, whose steps say what it holds. bell runs no `#[test]` functions, so the tests
-are a program: the first failed assertion ends it. It opens sockets on the loopback interface alone. SQLite needs no
-server, so the tests of its driver run here, and with them the statements, models, and migrations over it. On another
-machine than x86-64 Linux, `scripts/check-processes.mjs` is left out, and CI runs it.
+are a program: the first failed assertion ends it. It opens sockets on the loopback interface alone. On another machine
+than x86-64 Linux, `scripts/check-processes.mjs` is left out, and CI runs it.
+
+SQLite needs no server, so its driver passes the tests of every driver here, and with them the statements, models, and
+jobs of the other packages. Those that need a form which its client does not take yet, such as every migration, wait by
+their names in `tests/src/rattlevel_sqlite/waiting.rt`. The check fails once one of them passes.
 
 A change of `rattlevel_query`, `rattlevel_database`, `rattlevel_postgres`, or `rattlevel_mysql` takes a second check,
 since SQL that looks right can still be refused by a database, and the driver of a server shows there alone what it
