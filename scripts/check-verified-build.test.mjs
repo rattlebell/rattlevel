@@ -220,41 +220,42 @@ describe('check-verified-build.sh', () =>
     });
   }
 
-  it('gives each container four fifths of the memory and no swap, and Bazel room for one large step', async () =>
+  it('gives each container four fifths of the memory and a fifth in swap, and Bazel one large step', async () =>
   {
     const { status, stderr, settings, limits } = await checkVerifiedBuild(
       ['packages/hex', 'examples/first'],
       checkoutFiles,
     );
-    const containerLimits = ['--memory 16777216000', '--memory-swap 16777216000'];
+    const containerLimits = ['--memory 16777216000', '--memory-swap 20971520000'];
 
     assert.deepEqual({ status, stderr }, { status: 0, stderr: '' });
     assert.deepEqual(limits, [...containerLimits, ...containerLimits]);
     assert.deepEqual(settings, Array(4).fill(memorySetting));
   });
 
-  it('names the most memory each check held at any time, also for one that fails', async () =>
+  it('names the most memory and swap each check held at any time, also for one that fails', async () =>
   {
     const { status, stdout, stderr } = await checkVerifiedBuild(['packages/hex'], {
       ...checkoutFiles,
-      'cgroup/memory.stat': 'anon 1048576000\nfile 9\nanon_thp 9\n',
-      'tests/src/main.rt': 'mod hex; // holds 3145728000 bytes and exits with 3\n',
+      'cgroup/memory.stat': 'anon 1048576000\nfile 1048576000\nanon_thp 1048576000\n',
+      'cgroup/memory.swap.current': '524288000\n',
+      'tests/src/main.rt': 'mod hex; // holds 16777216000 bytes and exits with 3\n',
     });
 
     assert.deepEqual({ status, stderr }, { status: 3, stderr: 'hex: the verified build failed\n' });
-    assert.match(stdout, /^packages: held up to 1000 of 16000 MB of memory$/mu);
-    assert.match(stdout, /^hex: held up to 3000 of 16000 MB of memory$/mu);
+    assert.match(stdout, /^packages: held up to 1500 of 16000 MB of memory$/mu);
+    assert.match(stdout, /^hex: held up to 16500 of 16000 MB of memory$/mu);
   });
 
-  it('names the memory each check held on a machine with version 1 of the cgroups', async () =>
+  it('names the memory and swap each check held on a machine with version 1 of the cgroups', async () =>
   {
     const { status, stdout, stderr } = await checkVerifiedBuild(['examples/first'], {
       ...checkoutFiles,
-      'cgroup/memory/memory.stat': 'rss 1048576\ntotal_cache 9\ntotal_rss 1048576000\n',
+      'cgroup/memory/memory.stat': 'rss 1048576000\ntotal_cache 9\ntotal_rss 1048576000\ntotal_swap 524288000\n',
     });
 
     assert.deepEqual({ status, stderr }, { status: 0, stderr: '' });
-    assert.match(stdout, /^examples\/first: held up to 1000 of 16000 MB of memory$/mu);
+    assert.match(stdout, /^examples\/first: held up to 1500 of 16000 MB of memory$/mu);
   });
 
   it('goes on after each check that fails, names it, and exits with the status of the first', async () =>

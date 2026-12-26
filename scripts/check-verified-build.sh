@@ -71,7 +71,9 @@ if [ -n "$cache_folder" ]; then
 fi
 
 # What a container may take, in bytes. The rest is for the system, since a runner of CI without free memory is lost, and
-# its log with it. "The verified build" in CONTRIBUTING.md says how to read what a check held.
+# its log with it. In place of that rest a container may take as much swap, where the machine has some: a step starts no
+# more work near the limit, but what it has begun can grow past it, and without swap the kernel ends the step. "The
+# verified build" in CONTRIBUTING.md says how to read what a check held.
 machine_memory=$(docker info --format '{{.MemTotal}}')
 memory_limit=$((machine_memory * 4 / 5))
 status=0
@@ -83,9 +85,9 @@ check_program() {
   checks=$2
   shift 2
   # TINI_KILL_PROCESS_GROUP makes the init of --init pass Ctrl-C on to bell below the shell, so it still reports what it
-  # decided. --memory-swap is the sum of both, so the same number leaves no swap.
+  # decided. --memory-swap is the sum of memory and swap.
   docker run --rm --init --platform linux/amd64 --user checker --env HOME=/home/checker \
-    --memory "$memory_limit" --memory-swap "$memory_limit" --env MEMORY_LIMIT="$memory_limit" \
+    --memory "$memory_limit" --memory-swap "$machine_memory" --env MEMORY_LIMIT="$memory_limit" \
     --env TINI_KILL_PROCESS_GROUP=1 --env BELL="/checkout/${bell#"$root/"}" \
     --env PROGRAM="$program" --env CHECKS="$checks" --env MODULES="${modules:-}" \
     --volume "$root:/checkout:ro" ${cache_mount[@]+"${cache_mount[@]}"} --workdir /home/checker \
@@ -102,11 +104,13 @@ check_program() {
         echo "build --local_resources=memory=6400"
         [ ! -d /bazel-disk-cache ] || echo "common --disk_cache=/bazel-disk-cache"
       } >"$HOME/.bazelrc"
-      # Prints the bytes that the processes of the container hold, without the page cache, which the kernel takes back.
-      # The number is anon in version 2 of the cgroups of Linux, and total_rss in version 1, which has another folder.
+      # Prints the bytes that the processes of the container hold in memory and in swap, without the page cache, which
+      # the kernel takes back. Version 2 of the cgroups of Linux names them anon and, in a file of its own, a number
+      # alone. Version 1, in another folder, names them total_rss and total_swap.
       read_held_memory() {
-        cat /sys/fs/cgroup/memory.stat /sys/fs/cgroup/memory/memory.stat 2>/dev/null |
-          sed -nE "s/^(anon|total_rss) //p"
+        cat /sys/fs/cgroup/memory.stat /sys/fs/cgroup/memory.swap.current \
+          /sys/fs/cgroup/memory/memory.stat 2>/dev/null |
+          awk "/^(anon |total_rss |total_swap |[0-9]+\$)/ { held += \$NF } END { print held }"
       }
       cd "project/$PROGRAM"
       "$BELL" toolchain install --proof-kit --frozen-lockfile

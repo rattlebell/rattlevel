@@ -172,11 +172,12 @@ CI holds every package, the tests of each package, and each example to `bell che
 "Checking it on your machine" in the README says how to run it, and the doc of `tests/src/main.rt` what the check of one
 module of tests at a time asks of the test program.
 
-**Differs:** a check may take four fifths of the memory of the machine and no swap, and proves one large part of the
-program at a time, so a runner of CI with its 16 GB stays alive. `rattlebell/io` gives its runner swap for the one step
-that proves all its tests. The log of a job names the most each check held, as in `rattlevel_auth: held up to 12137 of
-12869 MB of memory`. A number near the limit is no fault, since most proofs make do with the memory they find. A step
-that the log of Bazel shows as `(Killed)` needs more than a check may take, so its module gives a part away.
+**Differs:** a check may take four fifths of the memory of the machine, and proves one large part of the program at a
+time, so a runner of CI with its 16 GB stays alive. `rattlebell/io` gives its runner swap and sets no limit. The log of
+a job names the most each check held, as in `rattlevel_auth: held up to 12247 of 12786 MB of memory`. A number near the
+limit is no fault, since most proofs make do with the memory they find, and one above it means that swap took the rest,
+which can be a fifth of the memory of the machine. A step that the log of Bazel shows as `(Killed)` needs more than
+both, so its module gives a part away.
 
 **Differs:** CI runs the parts of `scripts/check-verified-build.sh`, a package or an example each, in jobs side by side,
 since a framework has more of them than one job can prove in the time between two merges. A new folder under `packages/`
