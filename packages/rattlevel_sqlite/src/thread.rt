@@ -12,7 +12,7 @@ use beasync::sync::oneshot;
 use beasync::Handle;
 use rattlebell__rattlevel_app::Seat;
 use rattlebell__rattlevel_database::driver::{DriverError, DriverFuture};
-use rattlebell__sqlite::Settings;
+use rattlebell__sqlite::{InterruptHandle, Settings};
 
 use crate::failure::lost;
 use crate::session::{IsLeft, Session};
@@ -24,13 +24,26 @@ const NAME: &str = "rattlevel_sqlite";
 type Job = Box<dyn FnOnce(&mut Session) + Send>;
 
 /// A thread that owns a session and runs the jobs for it in their order. Once this is dropped, it ends behind the job
-/// that it is at, and the connection with it.
+/// that it is at, whose statement is interrupted, and the connection with it.
 pub(crate) struct SessionThread {
     handle: Handle,
     jobs: Sender<Job>,
+    interrupter: Interrupter,
     /// Closed once the connection is.
     ended: oneshot::Receiver<()>,
     thread: JoinHandle<()>,
+}
+
+/// Ends the statement that runs on the thread. It does so with its drop too, since nobody waits for one any more then.
+struct Interrupter {
+    /// That of the connection which the session has now.
+    current: InterruptHandle,
+}
+
+impl Drop for Interrupter {
+    fn drop(&mut self) {
+        self.current.interrupt();
+    }
 }
 
 impl SessionThread {
@@ -48,8 +61,20 @@ impl SessionThread {
             drop(place);
         });
         let thread = started.map_err(|_| DriverError::unreachable("the system gave no thread for the connection"))?;
-        opening.await.unwrap_or_else(|_| Err(lost()))?;
-        Ok(SessionThread { handle: handle.clone(), jobs, ended, thread })
+        let current = opening.await.unwrap_or_else(|_| Err(lost()))?;
+        Ok(SessionThread { handle: handle.clone(), jobs, interrupter: Interrupter { current }, ended, thread })
+    }
+
+    /// What ends the statement that runs now, from any thread. It is for the time up to the next reset.
+    pub(crate) fn interrupt_handle(&self) -> InterruptHandle {
+        self.interrupter.current.clone()
+    }
+
+    /// Makes the connection as new, which can be another one then.
+    #[unconfined]
+    pub(crate) async fn reset(&mut self) -> Result<(), DriverError> {
+        self.interrupter.current = self.ask(|session, _| session.reset()).await?;
+        Ok(())
     }
 
     /// Hands the thread a job, which runs once those before it are over.
@@ -78,12 +103,13 @@ impl SessionThread {
         })
     }
 
-    /// Ends the thread behind the job that it is at, and waits until it is gone. Dropped before that, it leaves the
-    /// thread to end by itself, which keeps its place until then.
+    /// Ends the thread behind the job that it is at, whose statement is interrupted, and waits until it is gone.
+    /// Dropped before that, it leaves the thread to end by itself, which keeps its place until then.
     #[unconfined]
     pub(crate) async fn close(self) {
-        let SessionThread { handle, jobs, ended, thread } = self;
+        let SessionThread { handle, jobs, interrupter, ended, thread } = self;
         drop(jobs);
+        drop(interrupter);
         // It is closed and never sent. The join blocks a thread of the runtime, so it waits for no job.
         let _ = ended.await;
         // Without a runtime it ends by itself, and nobody is left to wait for it.
@@ -92,15 +118,15 @@ impl SessionThread {
 }
 
 #[unconfined]
-fn run(settings: Settings, opened: oneshot::Sender<Result<(), DriverError>>, jobs: Receiver<Job>) {
-    let mut session = match Session::open(settings) {
-        Ok(session) => session,
+fn run(settings: Settings, opened: oneshot::Sender<Result<InterruptHandle, DriverError>>, jobs: Receiver<Job>) {
+    let (mut session, interrupt) = match Session::open(settings) {
+        Ok(open) => open,
         Err(error) => {
             let _ = opened.send(Err(error));
             return;
         }
     };
-    if opened.send(Ok(())).is_ok() {
+    if opened.send(Ok(interrupt)).is_ok() {
         for job in jobs {
             job(&mut session);
         }
