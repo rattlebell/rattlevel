@@ -1,0 +1,96 @@
+#![dialect(Rust)]
+
+//! The thread of one connection. Every call of the client blocks, so none runs on a worker of the runtime.
+//!
+//! It is none of `Handle::spawn_blocking`: those are shared by the whole application, and a stream or a transaction
+//! would keep one for as long as its reader likes.
+
+use std::sync::mpsc::{channel, Receiver, Sender};
+use std::thread::{Builder, JoinHandle};
+
+use beasync::sync::oneshot;
+use beasync::Handle;
+use rattlebell__rattlevel_database::driver::{DriverError, DriverFuture};
+use rattlebell__sqlite::Settings;
+
+use crate::failure::lost;
+use crate::session::{IsLeft, Session};
+
+/// The name of each thread, within the program alone. Linux is not told of it, since a thread there takes the name of
+/// the one that starts it: `beasync` starts a worker on whatever thread wakes a task, which would have this name too.
+const NAME: &str = "rattlevel_sqlite";
+
+type Job = Box<dyn FnOnce(&mut Session) + Send>;
+
+/// A thread that owns a session and runs the jobs for it in their order. Once this is dropped, it ends behind the job
+/// that it is at, and the connection with it.
+pub(crate) struct SessionThread {
+    handle: Handle,
+    jobs: Sender<Job>,
+    thread: JoinHandle<()>,
+}
+
+impl SessionThread {
+    /// Starts the thread, and waits until its connection is open. Dropped before that, it leaves no thread behind: it
+    /// ends once the client has opened the file or given it up.
+    #[unconfined]
+    pub(crate) async fn start(handle: &Handle, settings: Settings) -> Result<SessionThread, DriverError> {
+        let (jobs, queue) = channel();
+        let (opened, opening) = oneshot::channel();
+        let started = Builder::new().name(NAME.to_string()).spawn(move || run(settings, opened, queue));
+        let thread = started.map_err(|_| DriverError::unreachable("the system gave no thread for the connection"))?;
+        opening.await.unwrap_or_else(|_| Err(lost()))?;
+        Ok(SessionThread { handle: handle.clone(), jobs, thread })
+    }
+
+    /// Hands the thread a job, which runs once those before it are over.
+    #[unconfined]
+    pub(crate) fn give(&self, job: impl FnOnce(&mut Session) + Send + 'static) -> Result<(), DriverError> {
+        self.jobs.send(Box::new(job)).map_err(|_| lost())
+    }
+
+    /// What the work gives with the session. The work does not begin where the call was dropped before its turn, and
+    /// can ask whether it was dropped since.
+    #[unconfined]
+    pub(crate) fn ask<T: Send + 'static>(
+        &self,
+        work: impl FnOnce(&mut Session, IsLeft<'_>) -> Result<T, DriverError> + Send + 'static,
+    ) -> DriverFuture<'_, T> {
+        Box::pin(async move {
+            let (sender, answer) = oneshot::channel();
+            self.give(move |session| {
+                if !sender.is_closed() {
+                    let outcome = work(session, &|| sender.is_closed());
+                    // Nobody takes it where the call was dropped meanwhile.
+                    let _ = sender.send(outcome);
+                }
+            })?;
+            answer.await.unwrap_or_else(|_| Err(lost()))
+        })
+    }
+
+    /// Ends the thread behind the job that it is at, and waits until it is gone.
+    #[unconfined]
+    pub(crate) async fn close(self) {
+        let SessionThread { handle, jobs, thread } = self;
+        drop(jobs);
+        // Without a runtime it ends by itself, and nobody is left to wait for it.
+        let _ = handle.spawn_blocking(move || thread.join()).await;
+    }
+}
+
+#[unconfined]
+fn run(settings: Settings, opened: oneshot::Sender<Result<(), DriverError>>, jobs: Receiver<Job>) {
+    let mut session = match Session::open(settings) {
+        Ok(session) => session,
+        Err(error) => {
+            let _ = opened.send(Err(error));
+            return;
+        }
+    };
+    if opened.send(Ok(())).is_ok() {
+        for job in jobs {
+            job(&mut session);
+        }
+    }
+}
