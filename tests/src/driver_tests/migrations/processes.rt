@@ -1,10 +1,10 @@
 //! Two processes that migrate one database at once. scripts/check-databases.sh starts them, twice: as two `twin`, and
-//! as a `dying` one beside its `heir`. Each waits for what the server shows of the other one, and never for a time.
+//! as a `dying` one beside its `heir`. Each waits for what the database shows of the other one, and never for a time.
 
 use std::process::exit;
 
 use rattlebell__rattlevel_database::migrations::MigrationCommand::Run;
-use rattlebell__rattlevel_database::migrations::{Migration, Steps};
+use rattlebell__rattlevel_database::migrations::Migration;
 use rattlebell__rattlevel_database::Database;
 use rattlebell__rattlevel_http::{Error, Result};
 use rattlebell__rattlevel_query::schema::{big_integer, create, id};
@@ -12,9 +12,10 @@ use rattlebell__rattlevel_query::{col, set, table};
 
 use crate::database_tests::{create_users, raw, show, DEATH};
 use crate::driver_tests::bench::{on_bench_with, Bench};
+use crate::driver_tests::database::{ConnectionNeeds, TestDatabase};
 use crate::driver_tests::migrations::support::{create_orders, migrator, tables, until_unlocked};
-use crate::driver_tests::migrations::{ServerMigrations, WaitingSteps};
-use crate::driver_tests::server::{ConnectionNeeds, TestServer};
+use crate::driver_tests::migrations::{DatabaseMigrations, WaitingSteps};
+use crate::support::until_async;
 
 const TWINS: &str = "rattlevel_twins";
 const HEIRS: &str = "rattlevel_heirs";
@@ -23,25 +24,22 @@ const HEIRS: &str = "rattlevel_heirs";
 const LOOKS: u32 = 2_000;
 
 /// Makes the databases of the processes anew.
-pub fn prepare(server: &TestServer) {
-    server.make_anew(HEIRS);
-    server.make_anew(TWINS);
-    on_bench_with(server, ConnectionNeeds::of(TWINS), |bench| async move {
+pub fn prepare(place: &TestDatabase) {
+    place.make_anew(HEIRS);
+    place.make_anew(TWINS);
+    on_bench_with(place, ConnectionNeeds::of(TWINS), |bench| async move {
         bench.change(&create("arrivals").add(id("process")).add(big_integer("moved").nullable())).await;
     });
 }
 
 /// Runs one of the processes.
-pub fn run_process(server: &TestServer, migrations: &ServerMigrations, part: &str) {
+pub fn run_process(place: &TestDatabase, migrations: &DatabaseMigrations, part: &str) {
     let waiting = &migrations.waiting;
     let of = ConnectionNeeds::of;
     match part {
-        "twin" => on_bench_with(server, of(TWINS), |bench| async move { twin(&bench, waiting).await }),
-        "dying" => on_bench_with(server, of(HEIRS), |bench| async move { run_to_death(&bench, waiting).await }),
-        "heir" => {
-            let mended = migrations.ended_orders.mended;
-            on_bench_with(server, of(HEIRS), |bench| async move { inherit(&bench, mended).await })
-        }
+        "twin" => on_bench_with(place, of(TWINS), |bench| async move { twin(&bench, waiting).await }),
+        "dying" => on_bench_with(place, of(HEIRS), |bench| async move { run_to_death(&bench, waiting).await }),
+        "heir" => on_bench_with(place, of(HEIRS), |bench| async move { inherit(&bench, migrations).await }),
         other => panic!("no process has the part {}", other),
     }
 }
@@ -102,12 +100,14 @@ async fn run_to_death(bench: &Bench, waiting: &WaitingSteps) {
 
 /// Goes on where the other process died: its lock is free, what it had done stays, and the migration it was in runs, as
 /// it is `mended` for what a dead process leaves.
-async fn inherit(bench: &Bench, mended: fn(&mut Steps)) {
-    bench.until("the lock of the other process", bench.server.is_locked).await;
-    let list = vec![Migration::one_way("users", create_users), Migration::one_way("orders", mended)];
+async fn inherit(bench: &Bench, migrations: &DatabaseMigrations) {
+    let is_locked = migrations.is_locked;
+    until_async(&bench.handle, "the lock of the other process", || is_locked(bench)).await;
+    let orders = Migration::one_way("orders", migrations.ended_orders.mended);
+    let list = vec![Migration::one_way("users", create_users), orders];
     let moved = migrator(bench, list).run(Run).await.unwrap_or_else(|error| panic!("{}", error));
     assert_eq!(show(&moved), "up orders 2");
     assert_eq!(tables(bench).await, "orders users");
-    until_unlocked(bench).await;
+    until_unlocked(bench, is_locked).await;
     println!("a process went on where another one died");
 }
