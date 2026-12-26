@@ -163,9 +163,9 @@ scripts/check-verified-build.sh tests rattlevel_http
 In the place of the name it takes several, or a share of all tests, such as `1/10`, as each job of CI does.
 `scripts/check-verified-build.sh examples hello` proves an example. The header of the script says more. It needs what a
 build needs, and the proof kit of the compiler, which bell fetches with the first proof: the two take 3.3 GB of disk,
-once for all programs. A machine with 16 GB of memory has enough for a share of CI. Where GNU time is installed, the
-script prints the seconds and the memory each program took, as in the log of CI. The run of CI on your pull request
-gives the verdict on every share.
+once for all programs. While a proof of the test program runs, it takes more than 15 GB beside them. A machine with
+16 GB of memory has enough for a share of CI. Where GNU time is installed, the script prints the seconds and the memory
+each program took, as in the log of CI. The run of CI on your pull request gives the verdict on every share.
 
 ## Releasing a package
 

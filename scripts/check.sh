@@ -40,8 +40,7 @@ for dir in "$root"/packages/*/; do
   ' "$root/tests/rattlebell.json" "$name" ||
     fail "packages/$name: tests/rattlebell.json has no dependency rattlebell__$name with the path ../packages/$name"
 done
-for file in "$root"/packages/*/ $(grep -l "^pub fn run() {" "$root"/tests/src/*.rt); do
-  name=$(basename "$file" .rt)
+for name in $(ls "$root/packages") $(cd "$root/tests/src" && grep -l "^pub fn run() {" -- *.rt | sed 's/\.rt$//'); do
   grep -Fqx "$name" <<<"$test_modules" ||
     fail "tests/src/main.rt does not call $name::run(); on a line of its own"
 done
@@ -54,8 +53,7 @@ for module in $test_modules; do
   [ -z "$users" ] ||
     fail "$module holds the tests of a package, so nothing beside them uses it, as here: ${users//"$root/"/}"
 done
-doubled_lines=$(sed 's@//.*@@' "$root/tests/src/main.rt" | grep -nowFf <(echo "$test_modules") |
-  sort -u | cut -d: -f1 | uniq -d | paste -sd " " -)
+doubled_lines=$(list_lines_of_test_modules | cut -d: -f1 | uniq -d | paste -sd " " -)
 [ -z "$doubled_lines" ] ||
   fail "tests/src/main.rt names two modules of tests in one line, so give each a line of its own: $doubled_lines"
 

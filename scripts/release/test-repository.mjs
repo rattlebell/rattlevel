@@ -117,10 +117,10 @@ const startTestScript = (repositoryFolder, [program, ...programArguments], envir
 export const runTestScript = (...startArguments) => startTestScript(...startArguments).waitForExit();
 
 // Hands the folder of a new repository with the branch main to the test, returns what the test does, and deletes the
-// folder after it.
+// folder after it. A script has to work in a checkout of any path, so the folder has a blank and a pattern in its name.
 export const withTestRepository = async (testRepository) =>
 {
-  const repositoryFolder = await mkdtemp(join(tmpdir(), 'rattlevel-test-'));
+  const repositoryFolder = await mkdtemp(join(tmpdir(), 'rattlevel [test] '));
 
   try
   {
@@ -134,9 +134,15 @@ export const withTestRepository = async (testRepository) =>
   }
 };
 
-// Starts the command in a repository of its own that holds the scripts and these files, and hands the run to the test.
-// The repository goes once the test returns, so the test waits for the exit and reads the commands before.
-export const withTestScript = (files, command, environment, testRun) => withTestRepository(async (repositoryFolder) =>
+// Starts the command in a repository of its own that holds the scripts and these files, and hands the run to the test,
+// or waits for the exit without one. The repository goes once the test returns, so the test waits for the exit and
+// reads the commands before.
+export const withTestScript = (
+  files,
+  command,
+  environment = {},
+  testRun = ({ waitForExit }) => waitForExit(),
+) => withTestRepository(async (repositoryFolder) =>
 {
   await writeTestFiles(repositoryFolder, files);
 

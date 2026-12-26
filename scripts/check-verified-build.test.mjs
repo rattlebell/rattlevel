@@ -24,7 +24,7 @@ const mainLines = [
   'mod big;',
   'mod middle;',
   'mod small;',
-  'mod support;',
+  'mod support; // for big and small',
   'mod tiny;',
   'fn main() {',
   '    big::run();',
@@ -52,7 +52,7 @@ const checkoutFiles = {
 };
 
 const checkVerifiedBuild = (scriptArguments, files) =>
-  withTestScript(files, ['scripts/check-verified-build.sh', ...scriptArguments], {}, ({ waitForExit }) => waitForExit());
+  withTestScript(files, ['scripts/check-verified-build.sh', ...scriptArguments]);
 
 // What the script prints for a program with this main.rt whose check gets these arguments.
 const describeCheck = (program, programLines, checkArguments = '') => [
@@ -68,7 +68,12 @@ const describeExample = (name, checkArguments) =>
 const describeTests = (names, checkArguments) =>
 {
   const otherModules = testModules.filter((module) => !names.includes(module));
-  const keptLines = mainLines.filter((line) => !otherModules.some((module) => line.includes(module)));
+  const keptLines = mainLines.filter((line) =>
+  {
+    const [code] = line.split('//');
+
+    return !otherModules.some((module) => code.includes(module));
+  });
 
   return [
     `check-verified-build.sh: the tests of ${names.join(' ')}`,
@@ -80,38 +85,26 @@ const readLines = (stdout) => stdout.trimEnd().split('\n');
 
 describe('check-verified-build.sh', () =>
 {
-  const testCases = [
-    { asked: ['1/2'], names: ['big', 'tiny'] },
-    { asked: ['2/2'], names: ['middle', 'small'] },
-    { asked: ['1/1'], names: ['big', 'middle', 'small', 'tiny'] },
-    { asked: ['tiny', 'middle'], names: ['tiny', 'middle'] },
+  const timeout = ' --timeout 1800';
+  const describeExamples = (...names) => names.flatMap((name) => describeExample(name, timeout));
+  const checkedCases = [
+    { asked: ['tests', '1/2'], due: describeTests(['big', 'tiny'], timeout) },
+    { asked: ['tests', '2/2'], due: describeTests(['middle', 'small'], timeout) },
+    { asked: ['tests', '1/1'], due: describeTests(['big', 'middle', 'small', 'tiny'], timeout) },
+    { asked: ['tests', 'tiny', 'middle'], due: describeTests(['tiny', 'middle'], timeout) },
+    { asked: ['examples', '1/2'], due: describeExamples('first') },
+    { asked: ['examples', '2/2'], due: describeExamples('second', 'third') },
+    { asked: ['examples', 'third', 'first'], due: describeExamples('third', 'first') },
   ];
 
-  for (const { asked, names } of testCases)
+  for (const { asked, due } of checkedCases)
   {
-    it(`checks the test program with ${names.join(', ')} alone for ${asked.join(' ')}`, async () =>
+    it(`checks what "${asked.join(' ')}" asks for, and nothing else`, async () =>
     {
-      const { status, stdout } = await checkVerifiedBuild(['tests', ...asked, '--timeout', '1800'], checkoutFiles);
+      const { status, stdout } = await checkVerifiedBuild([...asked, '--timeout', '1800'], checkoutFiles);
 
       assert.equal(status, 0);
-      assert.deepEqual(readLines(stdout), describeTests(names, ' --timeout 1800'));
-    });
-  }
-
-  const exampleCases = [
-    { asked: ['1/2'], names: ['first'] },
-    { asked: ['2/2'], names: ['second', 'third'] },
-    { asked: ['third', 'first'], names: ['third', 'first'] },
-  ];
-
-  for (const { asked, names } of exampleCases)
-  {
-    it(`checks the examples ${names.join(', ')} for ${asked.join(' ')}`, async () =>
-    {
-      const { status, stdout } = await checkVerifiedBuild(['examples', ...asked, '--timeout', '1800'], checkoutFiles);
-
-      assert.equal(status, 0);
-      assert.deepEqual(readLines(stdout), names.flatMap((name) => describeExample(name, ' --timeout 1800')));
+      assert.deepEqual(readLines(stdout), due);
     });
   }
 

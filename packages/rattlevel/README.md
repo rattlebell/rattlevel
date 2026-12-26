@@ -1117,9 +1117,9 @@ prelude is no hindrance in a file that uses both.
   reachable over TLS, and so is PostgreSQL from version 18 on.
 - **`bell check`, the verified build, can accept less than `bell build`.** A program that passes its tests can be
   refused or stay undecided there, and the message names a place that is not always the cause.
-  ["The verified build"][verified build] lists the forms that we know, each with its way out, as the compiler that the
-  repository pins has them. A newer one can accept more. The proof of a whole application takes memory, with that
-  compiler some 10 GB for [`examples/toolshed`][toolshed].
+  ["The verified build"][verified build] lists the forms that we know, each with its way out, and says which compiler
+  they were found with. A newer one can accept more. The proof of a whole application, such as
+  [`examples/toolshed`][toolshed], takes several gigabytes of memory.
 
 [`examples/tour`][tour] is this club as a program, a file for each section, with its test. `examples/toolshed` is a
 whole application, with a frontend in React, mails, uploads, and changes that reach open pages.

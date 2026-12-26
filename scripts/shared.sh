@@ -31,6 +31,11 @@ list_test_modules() {
   sed -nE 's/^    ([a-z0-9_]+)::run\(\);$/\1/p' "$root/tests/src/main.rt"
 }
 
+# Prints <number of the line>:<module> for each module of tests that the code of a line of tests/src/main.rt names.
+list_lines_of_test_modules() {
+  sed 's@//.*@@' "$root/tests/src/main.rt" | grep -nowFf <(list_test_modules) | sort -u
+}
+
 # Sets bell to the bell that package.json pins, and fails unless node_modules holds exactly that version.
 find_bell() {
   bell="$root/node_modules/.bin/bell"

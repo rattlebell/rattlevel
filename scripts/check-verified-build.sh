@@ -33,9 +33,9 @@ list_names() {
 # Prints the bytes of the source of the name $2 in the folder $1.
 count_source_bytes() {
   case $1 in
-    tests) find "$root/tests/src" -path "$root/tests/src/$2.rt" -o -path "$root/tests/src/$2/*.rt" ;;
-    examples) find "$root/examples/$2/src" -name '*.rt' ;;
-  esac | tr '\n' '\0' | xargs -0 cat | wc -c
+    tests) (cd "$root/tests/src" && find . \( -path "./$2.rt" -o -path "./$2/*.rt" \) -exec cat {} +) ;;
+    examples) (cd "$root/examples/$2/src" && find . -name '*.rt' -exec cat {} +) ;;
+  esac | wc -c
 }
 
 # Prints the names of the folder $1 that go to the share $2 of $3.
@@ -81,13 +81,14 @@ find_bell
 # Makes the folder .share-of-tests, the test program with these modules of tests alone. It lies beside tests/, so that
 # the paths of the manifest and the lock lead to the packages from there too.
 make_share_of_tests() {
-  local share=$root/.share-of-tests others
+  local share=$root/.share-of-tests names_of_share deletions
+  names_of_share=$(IFS='|' && echo "$*")
+  # A command of sed for each line, such as 12d.
+  deletions=$(list_lines_of_test_modules | grep -vE ":($names_of_share)\$" | sed 's/:.*/d/')
   rm -rf "$share"
   mkdir "$share"
   cp -R "$root/tests/rattlebell.json" "$root/tests/rattlebell.lock" "$root/tests/src" "$share"
-  others=$(list_test_modules | grep -vxFf <(printf '%s\n' "$@") || true)
-  # printf '%s' gives no line where there is no other module: an empty one would fit every line.
-  grep -vwFf <(printf '%s' "$others") "$root/tests/src/main.rt" >"$share/src/main.rt"
+  sed "$deletions" "$root/tests/src/main.rt" >"$share/src/main.rt"
 }
 
 if [ "$folder" = tests ]; then

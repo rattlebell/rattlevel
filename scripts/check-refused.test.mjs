@@ -44,12 +44,8 @@ const checkProgram = async (program) =>
     'tests/refused/hex/program.rt': program,
   };
 
-  const { status, stderr } = await withTestScript(
-    files,
-    [process.execPath, 'scripts/check-refused.mjs', 'bin/bell'],
-    {},
-    ({ waitForExit }) => waitForExit(),
-  );
+  const command = [process.execPath, 'scripts/check-refused.mjs', 'bin/bell'];
+  const { status, stderr } = await withTestScript(files, command);
 
   return { status, stderr };
 };
