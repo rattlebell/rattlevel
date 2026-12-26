@@ -1,7 +1,7 @@
 #![dialect(Rust)]
 
-//! The test of the club: a client asks the application of each section of the README, without a socket and without a
-//! database.
+//! The test of the club: a client asks the application of each section of the README, without a socket. A `FakeDriver`
+//! answers in the place of the database, but for the last check, which has one in memory.
 
 use rattlebell__rattlevel::app::{Application, Env, FromEnv, Handle, Services, Started};
 use rattlebell__rattlevel::auth::Passwords;
@@ -14,9 +14,10 @@ use rattlebell__rattlevel::query::{Dialect, Parameters, PostgresParameter, State
 use rattlebell__rattlevel::queue::{MemoryQueue, Queue, QueueSettings};
 use rattlebell__rattlevel::routing::Router;
 use rattlebell__rattlevel::testing::{Browser, Client, FakeCall, FakeDriver, Reply};
+use rattlebell__rattlevel_sqlite::{DatabaseFile, SqliteConfig};
 
 use crate::news::TellMember;
-use crate::{build_application, first_route, form, macros, pages, walks, ClubConfig};
+use crate::{build_application, first_route, form, macros, open_databases, pages, walks, ClubConfig};
 
 /// The key of the tests, which protects nothing.
 const TEST_KEY: &str = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
@@ -26,6 +27,7 @@ const PASSWORD: &str = "over the hills and back";
 /// The command `test`. The first check that does not hold ends the process.
 pub async fn check(handle: Handle) -> Result<()> {
     macros::check();
+    check_settings();
     check_first_route(&handle).await?;
     check_pages(&handle).await?;
     check_form(&handle).await?;
@@ -35,12 +37,35 @@ pub async fn check(handle: Handle) -> Result<()> {
     check_members(&handle).await?;
     check_job(&handle).await?;
     check_commands(&handle).await?;
+    check_database(&handle).await?;
     println!("tour: every check passed");
     Ok(())
 }
 
+/// The settings of a club whose database is empty and lies in memory.
+fn read_memory_config() -> Result<ClubConfig> {
+    Ok(ClubConfig::from_env(&Env::of([("APP_KEY", TEST_KEY), ("DATABASE_URL", "sqlite::memory:")]))?)
+}
+
+/// The settings of a club over a `FakeDriver`, which has no answers for the migrator.
 fn read_config() -> Result<ClubConfig> {
-    Ok(ClubConfig::from_env(&Env::of([("APP_KEY", TEST_KEY)]))?)
+    Ok(ClubConfig { migrates_at_start: false, ..read_memory_config()? })
+}
+
+/// The club needs no variable, and one that is wrong is still a fault that names it alone.
+fn check_settings() {
+    let config = ClubConfig::from_env(&Env::of([("APP_KEY", ""), ("DATABASE_URL", "")])).unwrap();
+    assert!(config.is_key_drawn && config.migrates_at_start);
+    assert!(config.database == SqliteConfig::file(DatabaseFile::at("tour.db")));
+
+    let find_keys = |variables: &[(&str, &str)]| -> Vec<String> {
+        let errors = ClubConfig::from_env(&Env::of(variables.iter().copied())).err().unwrap();
+        errors.faults().iter().map(|fault| fault.key().to_string()).collect()
+    };
+    let wrong = [("APP_KEY", "short"), ("DATABASE_URL", "postgres://localhost/club")];
+    assert_eq!(find_keys(&wrong), ["DATABASE_URL", "APP_KEY"]);
+    assert_eq!(find_keys(&[("APP_PREVIOUS_KEYS", TEST_KEY)]), ["APP_KEY"]);
+    assert_eq!(find_keys(&[("DATABASE_LOCK_WAIT", "0")]), ["DATABASE_LOCK_WAIT"]);
 }
 
 /// Databases that ask the driver, which answers what the test told it.
@@ -270,4 +295,30 @@ async fn check_commands(handle: &Handle) -> Result<()> {
     assert!(asked.iter().any(|text| text.starts_with("create table \"walks\" (\"id\" bigint")));
     assert!(asked.iter().any(|text| text.starts_with("create table \"jobs\"")));
     Ok(())
+}
+
+/// The way of a member through the whole club, over the database that the start migrated. The worker runs beside the
+/// server, on the same database.
+async fn check_database(handle: &Handle) -> Result<()> {
+    let config = read_memory_config()?;
+    let log = Logger::to(std::io::sink()).log();
+    let databases = open_databases(config.database.clone(), handle.clone(), log).await?;
+    let (started, client) = start(handle, build_application(&config).replace(databases.clone())).await?;
+    let ada = Browser::new(&client);
+    let joining = [("email", "Ada@example.com"), ("password", PASSWORD)];
+    assert_leads_to(&submit(&ada, "/join", "/join", &joining).await?, "/walks/new");
+    assert_eq!(ada.get("/me").await?.text()?, "You are signed in as ada@example.com.");
+
+    let walk = [("title", "Round the lake"), ("kilometres", "12")];
+    assert_leads_to(&submit(&ada, "/walks/new", "/walks", &walk).await?, "/walks");
+    assert_eq!(client.get("/walks").await?.text()?, r#"[{"title":"Round the lake","kilometres":12}]"#);
+    let worker = build_application(&config).replace(databases);
+    let ran = worker.command(handle, &["queue:work", "--until-empty"], &[]).await;
+    assert_eq!((ran.code(), ran.output()), (0, "1 done, 0 to come again, 0 failed\n"), "{}", ran.errors());
+    assert!(ran.errors().contains("a member hears of a walk"));
+
+    let second = Browser::new(&client);
+    assert_leads_to(&submit(&second, "/join", "/join", &joining).await?, "/join");
+    assert!(second.get("/join").await?.text()?.contains("<p>This is already taken.</p>"));
+    Ok(started.stop().await?)
 }
