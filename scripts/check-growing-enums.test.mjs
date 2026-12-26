@@ -5,11 +5,16 @@ import { itJudgesFiles } from './test-root-check.mjs';
 
 const listFile = 'scripts/check-growing-enums.mjs';
 
-const closedFileOf = (listedName) => `packages/${listedName.replace('::', '/src/closed/')}.rt`;
+const fileOf = (enumKey) => `packages/${enumKey.split('::')[0].replace('/', '/src/')}.rt`;
+const nameOf = (enumKey) => enumKey.split('::')[1];
+const declarationOf = (enumKey) => `pub enum ${nameOf(enumKey)} {}\n`;
 
 // A checkout that declares each enum of the list, without the attribute. Every test changes a part.
 const completeFiles = Object.fromEntries(
-  closedEnums.map((listedName) => [closedFileOf(listedName), `pub enum ${listedName.split('::')[1]} {}\n`]),
+  Object.entries(Object.groupBy(closedEnums, fileOf)).map(([file, enumKeys]) => [
+    file,
+    enumKeys.map(declarationOf).join(''),
+  ]),
 );
 
 // One test: the check of the complete checkout with these files in place of its own prints these fault lines and no
@@ -17,18 +22,15 @@ const completeFiles = Object.fromEntries(
 const itJudges = (name, files, faultLines) =>
   itJudgesFiles('check-growing-enums.mjs', name, { ...completeFiles, ...files }, faultLines);
 
+const faultModule = 'rattlevel_new/deep/fault';
 const faultFile = 'packages/rattlevel_new/src/deep/fault.rt';
 
-const unlistedFault = (name) =>
-  `${faultFile}: the public enum ${name} lacks #[non_exhaustive]: give it the attribute, ` +
-  `or name rattlevel_new::${name} in closedEnums of ${listFile} under the reason it is closed for`;
+const unlistedFault = (enumKey) =>
+  `${fileOf(enumKey)}: the public enum ${nameOf(enumKey)} lacks #[non_exhaustive]: give it the attribute, ` +
+  `or name ${enumKey} in closedEnums of ${listFile} under the reason it is closed for`;
 
-const sharedFault = (file, listedName) =>
-  `${file}: the public enum ${listedName.split('::')[1]} is not the only one that ${listedName} in closedEnums of ` +
-  `${listFile} stands for: give it the attribute #[non_exhaustive] or another name`;
-
-const unneededFault = (listedName) =>
-  `${listFile}: closedEnums names ${listedName}, but no public enum of that name lacks #[non_exhaustive]: ` +
+const unneededFault = (enumKey) =>
+  `${listFile}: closedEnums names ${enumKey}, but no public enum of that name lacks #[non_exhaustive]: ` +
   'take the entry out';
 
 describe('check-growing-enums.mjs', () =>
@@ -54,7 +56,7 @@ describe('check-growing-enums.mjs', () =>
         '#[non_exhaustive]\npub enum First {}\n\n#[derive(Clone)]\npub enum Second {}\n\n' +
         'macro_rules! faults {\n    () => {\n        pub enum Third {}\n    };\n}\n',
     },
-    [unlistedFault('Second'), unlistedFault('Third')],
+    [unlistedFault(`${faultModule}::Second`), unlistedFault(`${faultModule}::Third`)],
   );
 
   itJudges(
@@ -64,7 +66,7 @@ describe('check-growing-enums.mjs', () =>
         '// #[non_exhaustive]\npub enum First {}\n\n#[doc = "#[non_exhaustive]"]\npub enum Second {}\n\n' +
         'pub enum Third {\n    #[non_exhaustive]\n    Refused {},\n}\n',
     },
-    ['First', 'Second', 'Third'].map(unlistedFault),
+    ['First', 'Second', 'Third'].map((name) => unlistedFault(`${faultModule}::${name}`)),
   );
 
   itJudges(
@@ -77,35 +79,35 @@ describe('check-growing-enums.mjs', () =>
   );
 
   const [closedEnum] = closedEnums;
-  const [closedPackage, closedName] = closedEnum.split('::');
+  const closedFile = fileOf(closedEnum);
+  const closedDeclaration = declarationOf(closedEnum);
+  const [closedPackage] = closedEnum.split('/');
 
-  itJudges(
-    'refuses an enum of another package that has a name of the list',
-    { [faultFile]: `pub enum ${closedName} {}\n` },
-    [unlistedFault(closedName)],
-  );
-
-  const unneededCases = [
-    { name: 'whose enum is gone', text: '' },
-    { name: 'whose enum has the attribute', text: `#[non_exhaustive]\npub enum ${closedName} {}\n` },
+  const namesakeCases = [
+    { place: 'another package', enumKey: `${faultModule}::${nameOf(closedEnum)}` },
+    { place: 'another module of the same package', enumKey: `${closedPackage}/deep/namesake::${nameOf(closedEnum)}` },
   ];
 
-  for (const { name, text } of unneededCases)
+  for (const { place, enumKey } of namesakeCases)
   {
-    itJudges(`refuses an entry ${name}`, { [closedFileOf(closedEnum)]: text }, [unneededFault(closedEnum)]);
+    itJudges(
+      `refuses an enum of the name of an entry in ${place}`,
+      { [fileOf(enumKey)]: declarationOf(enumKey) },
+      [unlistedFault(enumKey)],
+    );
   }
 
-  const namesakeFile = `packages/${closedPackage}/src/namesake.rt`;
+  const unneededCases = [
+    { name: 'whose enum is gone', declaration: '' },
+    { name: 'whose enum has the attribute', declaration: `#[non_exhaustive]\n${closedDeclaration}` },
+  ];
 
-  itJudges(
-    'refuses two enums that one entry would stand for',
-    { [namesakeFile]: `pub enum ${closedName} {}\n` },
-    [closedFileOf(closedEnum), namesakeFile].map((file) => sharedFault(file, closedEnum)),
-  );
-
-  itJudges(
-    'accepts one of the name of an entry in its package that has the attribute',
-    { [namesakeFile]: `#[non_exhaustive]\npub enum ${closedName} {}\n` },
-    [],
-  );
+  for (const { name, declaration } of unneededCases)
+  {
+    itJudges(
+      `refuses an entry ${name}`,
+      { [closedFile]: completeFiles[closedFile].replace(closedDeclaration, declaration) },
+      [unneededFault(closedEnum)],
+    );
+  }
 });
