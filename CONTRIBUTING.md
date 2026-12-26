@@ -179,10 +179,11 @@ proof of every package below it. Nothing of a proof is kept for the next one.
 **Differs:** the tests here are one program, and too much for the 13 GB that CI gives a proof. So
 `scripts/check-verified-build.sh` deals the modules of tests out to shares, and CI proves each share in a job of its
 own, where `rattlebell/io` has several test programs, each proved whole. A new module of tests or a new example joins by
-itself. The log of a job names what each check took, as in `at most 9437184 KB in one process`. Once one comes near
-13 GB, or its proof ends with "stopped at the step limit" or "crashed (signal: 9, SIGKILL)", add a share in
-`.github/workflows/ci.yml`. Where the tests of one package are too much alone, split them as rule 7 says. The check to
-wait for is `verified-build`, which passes once every job did.
+itself. Add a share in `.github/workflows/ci.yml` once a proof ends with "stopped at the step limit" or "crashed
+(signal: 9, SIGKILL)", and where the tests of one package are too much alone, split them as rule 7 says. The log of a job
+names what each check took, as in `at most 9437184 KB in one process`. A number near 13 GB is no fault, since the
+compiler sees that bound and starts less at a time below it. The check to wait for is `verified-build`, which passes
+once every job did.
 
 A library that is accepted can still fail each program that uses it, since the build follows a program into every
 function it can reach. So a new form counts as accepted only once a program that calls it is.
