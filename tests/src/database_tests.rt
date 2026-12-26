@@ -5,12 +5,13 @@
 //! It stands beside the tests of the packages, none of which uses a module of another one. What the tests of the drivers
 //! alone share is in `driver_tests`.
 
+use std::cell::RefCell;
 use std::future::Future;
 use std::pin::Pin;
-use std::time::Duration;
+use std::rc::Rc;
+use std::time::{Duration, Instant};
 
-use beasync::time::sleep;
-use beasync::{Handle, Runtime};
+use beasync::Handle;
 use rattlebell__hex as hex;
 use rattlebell__rattlevel_database::driver::{Answer, Driver, DriverError};
 use rattlebell__rattlevel_database::migrations::{MigrationError, MigrationMove, Steps};
@@ -24,8 +25,8 @@ use crate::support::{until_async, Output};
 
 pub const DIALECTS: [Dialect; 4] = [Dialect::Postgres, Dialect::MySql, Dialect::MariaDb, Dialect::Sqlite];
 
-/// How a process that dies in the middle of its work ends, by which scripts/check-databases.sh tells it from a failed
-/// test.
+/// How a process that dies in the middle of its work ends, by which scripts/check-databases.sh and
+/// scripts/check-processes.mjs tell it from a failed test.
 pub const DEATH: i32 = 3;
 
 /// How often a server is asked whether a statement waits for a lock.
@@ -64,6 +65,9 @@ pub enum TestRun {
 /// A test over a pool, which a driver can leave out by its name.
 pub struct PoolTest {
     pub name: &'static str,
+    /// Whether it writes in one transaction while another one is open that may write too. It is none for a database
+    /// that lets one transaction write at a time.
+    pub needs_two_writers: bool,
     pub run: fn(Databases) -> Work<()>,
 }
 
@@ -73,23 +77,51 @@ macro_rules! pool_tests {
     ($databases:ident => $arguments:tt: $($test:path),* $(,)?) => {
         vec![$($crate::database_tests::PoolTest {
             name: stringify!($test),
+            needs_two_writers: false,
             run: |$databases| Box::pin(async move { $test $arguments.await }),
         }),*]
     };
 }
 pub(crate) use pool_tests;
 
-/// What a driver leaves out while its client lacks a form that it needs: the tests over a pool and the cases, by their
-/// names. By default that is nothing.
+/// The same tests as those that need two writers.
+pub fn of_two_writers(tests: Vec<PoolTest>) -> Vec<PoolTest> {
+    tests.into_iter().map(|test| PoolTest { needs_two_writers: true, ..test }).collect()
+}
+
+/// What a driver leaves out while its client lacks a form that it needs: the tests over a pool, the cases, and the
+/// parts of the tests that every driver passes, by their names. By default that is nothing.
 #[derive(Clone, Default)]
 pub struct Waiting {
-    pub names: Vec<&'static str>,
+    names: Vec<&'static str>,
+    /// The names for which somebody asked, of all the clones.
+    met: Rc<RefCell<Vec<&'static str>>>,
 }
 
 impl Waiting {
-    /// Whether the test or the case of the name is left out.
+    pub fn of(names: Vec<&'static str>) -> Waiting {
+        Waiting { names, met: Rc::default() }
+    }
+
+    /// Whether what has the name is left out.
     pub fn has(&self, name: &str) -> bool {
-        self.names.contains(&name)
+        let found = self.names.iter().copied().find(|own| *own == name);
+        self.met.borrow_mut().extend(found);
+        found.is_some()
+    }
+
+    /// The same for a part of the tests that every driver passes, of which it is told that it waits.
+    pub fn has_part(&self, name: &str) -> bool {
+        let is_waiting = self.has(name);
+        if is_waiting {
+            println!("{} waits", name);
+        }
+        is_waiting
+    }
+
+    /// The names that nothing has for which somebody asked, such as one of a test that has another name since.
+    pub fn unknown(&self) -> Vec<&'static str> {
+        self.names.iter().copied().filter(|name| !self.met.borrow().contains(name)).collect()
     }
 }
 
@@ -221,8 +253,12 @@ pub async fn until_lock_wait(database: &Database) {
                 where exists (select 1 from information_schema.innodb_trx where trx_state = 'LOCK WAIT' and slept = 0))"
         }
         Dialect::Sqlite => {
-            let runtime = Runtime::with_workers(1).unwrap();
-            return sleep(runtime.handle(), Duration::from_millis(LOCK_PAUSE_MILLIS)).await;
+            // Questions that need no lock fill the time, since a call has no handle for a timer.
+            let begun = Instant::now();
+            while begun.elapsed() < Duration::from_millis(LOCK_PAUSE_MILLIS) {
+                assert!(holds(database, "true").await);
+            }
+            return;
         }
     };
     let mut attempts = 0;
