@@ -9,7 +9,7 @@ use rattlebell__rattlevel_sqlite::{DatabaseFile, Journal, SqliteConfig};
 
 use crate::database_tests::one_connection;
 use crate::folder::Folder;
-use crate::rattlevel_sqlite::{ask, file_in, on_databases, on_one_connection, put_into_wal, run_text};
+use crate::rattlevel_sqlite::{ask, file_in, on_databases, on_one_connection, run_text};
 
 const URL: (&str, &str) = ("DATABASE_URL", "sqlite:secret/shop.db");
 
@@ -25,6 +25,7 @@ pub fn run() {
     wal_only_read();
     default_file();
     paths_stay_out();
+    journal_of_the_file();
     pool_in_wal();
 }
 
@@ -209,25 +210,51 @@ fn paths_stay_out() {
     assert!(!text.contains("secret"), "{}", text);
 }
 
+/// The file has the journal of the configuration that opened it last, and keeps its rows.
+fn journal_of_the_file() {
+    let folder = Folder::new("sqlite_journal");
+    for (count, (journal, due)) in [
+        (Journal::Delete, "delete"),
+        (Journal::Wal, "wal"),
+        (Journal::Wal, "wal"),
+        (Journal::Delete, "delete"),
+        (Journal::Truncate, "truncate"),
+        (Journal::Persist, "persist"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        on_databases(&SqliteConfig::file(file_in(&folder).journal(journal)), |_, databases| async move {
+            let database = databases.database();
+            assert_eq!(ask::<String>(&database, "pragma journal_mode").await, due);
+            run_text(&database, "create table if not exists notes (id integer primary key)").await;
+            assert_eq!(ask::<i64>(&database, "select count(*) from notes").await, count as i64);
+            run_text(&database, "insert into notes default values").await;
+            databases.close().await.unwrap();
+        });
+    }
+}
+
 /// A file in WAL serves one connection, so a pool that nobody asked for has one, in which each request waits for its
-/// turn.
+/// turn. The connections of a larger one, which takes the file out of WAL, wait for the first of them.
 fn pool_in_wal() {
     let folder = Folder::new("sqlite_wal");
-    on_databases(&SqliteConfig::file(file_in(&folder)), |_, databases| async move {
+    let in_wal = SqliteConfig::file(file_in(&folder).journal(Journal::Wal)).lock_wait(Duration::ZERO);
+    on_databases(&in_wal, |_, databases| async move {
         run_text(&databases.database(), "create table notes (id integer primary key)").await;
         databases.close().await.unwrap();
     });
-    put_into_wal(&folder);
-    let config = SqliteConfig::file(file_in(&folder).journal(Journal::Wal)).lock_wait(Duration::ZERO);
-    on_databases(&config, |handle, databases| async move {
-        let inserts = (0..5).map(|_| {
-            let database = databases.database();
-            handle.spawn(async move { run_text(&database, "insert into notes default values").await })
+    for (config, count) in [(in_wal, 5), (SqliteConfig::file(file_in(&folder)), 10)] {
+        on_databases(&config, |handle, databases| async move {
+            let inserts = (0..5).map(|_| {
+                let database = databases.database();
+                handle.spawn(async move { run_text(&database, "insert into notes default values").await })
+            });
+            for insert in inserts.collect::<Vec<_>>() {
+                assert_eq!(insert.await.unwrap(), 1);
+            }
+            assert_eq!(ask::<i64>(&databases.database(), "select count(*) from notes").await, count);
+            databases.close().await.unwrap();
         });
-        for insert in inserts.collect::<Vec<_>>() {
-            assert_eq!(insert.await.unwrap(), 1);
-        }
-        assert_eq!(ask::<i64>(&databases.database(), "select count(*) from notes").await, 5);
-        databases.close().await.unwrap();
-    });
+    }
 }
