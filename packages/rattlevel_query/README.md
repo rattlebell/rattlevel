@@ -129,8 +129,7 @@ before what a database lacks.
 raw SQL, or a query with one value. Anything else is an error of the compiler. The two mix, and `as_type::<U>()`
 changes the type of an expression with nobody to check it.
 
-- A typed column is a function, `Users::votes()`, and no constant, since the verified build takes no constant of a
-  type of another crate.
+- A typed column is a function, `Users::votes()`, and no constant.
 - A text that names a table or a column is split at its dots, `users.email`. An array gives the parts as they are,
   for a name that holds a dot: `col(["users", "e.mail"])`. No text is a wildcard, an alias, or a function: those are
   `star()`, `alias`, and the functions above.
