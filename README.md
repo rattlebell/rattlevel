@@ -65,9 +65,10 @@ run `bell install` in.
 "minimumReleaseAgeExclude": ["rattlebell__*"]
 ```
 
-**Until the platform accepted it.** rattlebell.com builds each published version itself with `bell check`. bell installs
-a version only after the platform accepted it, and none of a package that the registry does not check yet. To take a
-version the platform has not answered for, add the package with `--unsafe`, which lists it in `unsafeDependencies`:
+**Until the platform accepted it.** rattlebell.com proves each published version itself, with the compiler releases of
+the Rattle Foundation. bell installs a version only once the platform accepted it with the release your project pins
+under `rattle`, or with the newest one where it pins none. To take a version the platform has not answered for, add the
+package with `--unsafe`, which lists it in `unsafeDependencies`:
 
 ```sh
 bell add @rattlebell/<name> --unsafe
@@ -88,7 +89,7 @@ hold applies to it here. What a package takes from the registry is held, which r
 | `packages/<name>`                 | a package: manifest, `LICENSE`, `README.md`, `CHANGELOG.md`, `src/`, `proofs/Lib.antt` |
 | `tests`                           | `rattlevel_tests`, the one private test program of every package                       |
 | `tests/src/<name>.rt`             | the checks of one package, with a submodule per part of it in `tests/src/<name>/`      |
-| `tests/src/<part>_of_<name>.rt`   | a part of these checks that the verified build proves apart from the others            |
+| `tests/src/<part>_of_<name>.rt`   | a part of these checks that the verified build can prove apart from the others         |
 | `tests/refused/<name>`            | programs the compiler has to refuse, for what the types of a package keep out          |
 | `examples/<name>`                 | a private program that shows the packages at work, and checks itself                   |
 | `proofs/Lib.antt`                 | the default tactic of the verified build, which each package carries a copy of         |
@@ -98,7 +99,7 @@ hold applies to it here. What a package takes from the registry is held, which r
 | `scripts/check-databases.sh`      | the statements, the drivers, and migrations on real databases, also in CI              |
 | `scripts/check-redis.sh`          | the tests of `rattlevel_redis` and `toolshed` that need a server, also in CI           |
 | `scripts/servers.sh`              | how these two get their servers: those of CI, or containers they start themselves      |
-| `scripts/check-verified-build.sh` | the verified build of each package, its tests, and each example, on a machine as in CI |
+| `scripts/check-verified-build.sh` | the verified build of the packages, the tests, and each example, on a machine as in CI |
 | `scripts/check-modules.mjs`       | the check of the dialect, of `unsafe`, and of circles in the modules, with its test    |
 | `scripts/check-given-on.mjs`      | the check that `rattlevel` gives on what the core packages show, with its test         |
 | `scripts/check-readme-code.mjs`   | the check that a source holds the Rust code in the README of `rattlevel`, with its test |
@@ -111,13 +112,16 @@ hold applies to it here. What a package takes from the registry is held, which r
 | `package.json`                    | pins the bell that builds, proves, and publishes, and the clients of the broadcasts    |
 | `.tool-versions`                  | pins Node.js and pnpm                                                                  |
 
-`tests/rattlebell.json` pins the Rattle toolchain of the whole repository, and `tests/rattlebell.lock` its integrity.
-`bell toolchain install <commit>` in `tests/`, and the same in each example, renews the pin.
+`tests/rattlebell.json` pins the compiler of the whole repository under `rattle`, a release of the Rattle Foundation
+such as `rattle-foundation@0.1.0-preview.3`, and `tests/rattlebell.lock` its integrity. To renew the pin, run
+`bell toolchain install <release>` and then `bell install` in `tests/`, and the same in each example. The install moves
+each package of the registry to a version that is proved with the new release.
 
 ## Checking it on your machine
 
-You need Node.js and pnpm in the versions of `.tool-versions`, and Docker on any machine that is not x86-64 Linux,
-since the compiler and the test program run in a container there.
+You need Node.js and pnpm in the versions of `.tool-versions`. On x86-64 Linux, whose processor needs AVX2, the compiler
+and the programs run on the machine itself, the compiler in Docker where `python3` is missing or older than 3.11. On
+another machine, such as a Mac, both run in Docker. bell fetches the compiler that the lock names with the first build.
 
 ```sh
 pnpm install --frozen-lockfile
@@ -150,17 +154,18 @@ scripts/check-redis.sh
 
 It needs Docker on every machine too.
 
-The verified build is the last check:
+The verified build is the last check. This proves every package, and the tests of `rattlevel_http` with them:
 
 ```sh
-scripts/check-verified-build.sh
+scripts/check-verified-build.sh tests rattlevel_http
 ```
 
-Followed by the folder of a package or an example, such as `packages/rattlevel_http`, it checks that one alone. The
-header of the script says what it runs. It needs Docker on an x86-64 machine with AVX2 and about 15 GB of free disk, and
-fetches the toolchain and its proof kit, about 450 MB, for each program;
-[Checking](https://rattlebell.com/docs/checking) says what the build costs the machine. On another machine, the run of
-CI on your pull request gives the verdict.
+In the place of the name it takes several, or a share of all tests, such as `1/10`, as each job of CI does.
+`scripts/check-verified-build.sh examples hello` proves an example. The header of the script says more. It needs what a
+build needs, and the proof kit of the compiler, which bell fetches with the first proof: the two take 3.3 GB of disk,
+once for all programs. While a proof of the test program runs, it takes more than 15 GB beside them. A machine with
+16 GB of memory has enough for a share of CI. Where GNU time is installed, the script prints the seconds and the memory
+each program took, as in the log of CI. The run of CI on your pull request gives the verdict on every share.
 
 ## Releasing a package
 

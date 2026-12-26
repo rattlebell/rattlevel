@@ -9,9 +9,7 @@ export const itJudgesFiles = (script, name, files, faultLines) =>
 {
   it(name, async () =>
   {
-    const run = await withTestScript(files, [process.execPath, `scripts/${script}`], {}, ({ waitForExit }) =>
-      waitForExit(),
-    );
+    const run = await withTestScript(files, [process.execPath, `scripts/${script}`]);
 
     assert.deepEqual(run, {
       status: faultLines.length > 0 ? 1 : 0,

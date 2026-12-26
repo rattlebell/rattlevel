@@ -30,7 +30,7 @@ for dir in "$root"/packages/*/; do
 done
 
 step="wire every package into the test program"
-test_modules=$(test_modules_of $(ls "$root/packages"))
+test_modules=$(list_test_modules)
 for dir in "$root"/packages/*/; do
   name=$(basename "$dir")
   node -e '
@@ -39,44 +39,23 @@ for dir in "$root"/packages/*/; do
     process.exit(dependency?.path === "../packages/" + name ? 0 : 1);
   ' "$root/tests/rattlebell.json" "$name" ||
     fail "packages/$name: tests/rattlebell.json has no dependency rattlebell__$name with the path ../packages/$name"
+done
+for name in $(ls "$root/packages") $(cd "$root/tests/src" && grep -l "^pub fn run() {" -- *.rt | sed 's/\.rt$//'); do
   grep -Fqx "$name" <<<"$test_modules" ||
-    fail "packages/$name: tests/src/main.rt has no line mod $name;"
+    fail "tests/src/main.rt does not call $name::run(); on a line of its own"
 done
 
-step="wire every module of tests into the test program"
-# The verified build knows such a module for the tests of a package by its name alone.
-stray_modules=$(sed -nE 's/^mod (.+_of_.+);.*/\1/p' "$root/tests/src/main.rt" | grep -Fvx "$test_modules" || true)
-[ -z "$stray_modules" ] ||
-  fail "tests/src/main.rt: ${stray_modules//$'\n'/, } names no package after _of_, as <part>_of_<package> does"
+step="keep the modules of tests apart from each other"
+# A share of the verified build holds some of them, and each line of main.rt but those that name another one.
 for module in $test_modules; do
-  # The whole line as main writes it, so a call in a comment or of a longer name does not count.
-  grep -Fqx "    $module::run();" "$root/tests/src/main.rt" ||
-    fail "tests/src/main.rt does not call $module::run(); on a line of its own"
-  # The verified build of one module leaves out every other one, so a line whose code names two builds for neither. A
-  # comment may name several, each of which keeps the line.
-  ! sed 's@//.*@@' "$root/tests/src/main.rt" | grep -Fw "$module" |
-    grep -Fw -f <(grep -Fvx "$module" <<<"$test_modules") ||
-    fail "the line above of tests/src/main.rt names $module and another module of tests, so give each a line of its own"
+  users=$(grep -rlwF "crate::$module" "$root/tests/src" --include="*.rt" |
+    grep -vE "/tests/src/$module(/|\.rt$)" | paste -sd " " -)
+  [ -z "$users" ] ||
+    fail "$module holds the tests of a package, so nothing beside them uses it, as here: ${users//"$root/"/}"
 done
-
-step="keep what a module of tests uses in its verified build"
-# The modules of tests whose verified build keeps the line of tests/src/main.rt: those it names, or all of them.
-keeping() {
-  { grep -owF "$test_modules" <<<"$1" || echo "$test_modules"; } | sort -u
-}
-while read -r line; do
-  module=$(sed -E "s/^mod ([a-z0-9_]+);.*/\1/" <<<"$line")
-  # The lines of the modules that use this one, and the other lines of main.rt that do.
-  while read -r user; do
-    lacking=$(comm -13 <(keeping "$line") <(keeping "$user") | paste -sd " " -)
-    [ -z "$lacking" ] ||
-      fail "tests/src/main.rt: \"$user\" uses \"$line\", which the verified build leaves out for: $lacking"
-  done < <(
-    grep -rlw "crate::$module" "$root/tests/src" --include="*.rt" |
-      sed -E "s@^$root/tests/src/([a-z0-9_]+).*@^mod \1;@" | sort -u | grep -f - "$root/tests/src/main.rt" || true
-    grep -vE "^(mod|//)" "$root/tests/src/main.rt" | grep -E "(^|[^a-z0-9_])$module::" || true
-  )
-done < <(grep "^mod " "$root/tests/src/main.rt")
+doubled_lines=$(list_lines_of_test_modules | cut -d: -f1 | uniq -d | paste -sd " " -)
+[ -z "$doubled_lines" ] ||
+  fail "tests/src/main.rt names two modules of tests in one line, so give each a line of its own: $doubled_lines"
 
 step="hold each package to the dependencies CONTRIBUTING.md allows"
 for dir in "$root"/packages/*/; do

@@ -83,8 +83,9 @@ tags on one commit, and the whole CI, which each tag runs there, takes about an 
    need none.
 
    **Differs:** a package here has more parts than one of `rattlebell/io`, so its `run` calls one submodule per part,
-   `tests/src/<name>/<part>.rt`. A part that needs a verified build of its own, as the doc of `tests/src/main.rt` says,
-   stands beside them as `tests/src/<part>_of_<name>.rt`. And what a package promises not to compile, such as a
+   `tests/src/<name>/<part>.rt`. Where the tests of a package are too much for one proof, as the doc of
+   `tests/src/main.rt` says, a part of them is a module of its own that `main` runs too,
+   `tests/src/<part>_of_<name>.rt`. And what a package promises not to compile, such as a
    comparison of a column with a value of a wrong type, stands in a program in `tests/refused/<name>/`, where the
    comment `//~ <text>` on a line says which error the compiler gives there. `scripts/check-refused.mjs` holds each
    program to exactly these errors.
@@ -102,7 +103,7 @@ tags on one commit, and the whole CI, which each tag runs there, takes about an 
 
    The packages here depend on published versions, so the private programs of this repository, `tests` and those under
    `examples`, name `rattlebell__*` there, and `beasync` alone beside it while the pinned version is younger than 72
-   hours. Version 0.1.0 of `beasync` is older than that from 2026-12-26 on: take its name out then.
+   hours.
 10. **The modules of a package have an order.** Each uses only modules that do not use it, by themselves or through
     others, so that one can be read, tested, and changed without what is built on it. A module may use the one that
     lists it, such as `extract::path` the trait of `extract`. The compiler takes a circle of modules without a word, so
@@ -169,28 +170,29 @@ These have no counterpart in `rattlebell/io`, whose packages stand alone. Here o
 ## The verified build
 
 CI holds every package, the tests of each package, and each example to `bell check`, the verified build of bell.
-"Checking it on your machine" in the README says how to run it, and the doc of `tests/src/main.rt` what the check of one
-module of tests at a time asks of the test program.
+"Checking it on your machine" in the README says how to run it, and the doc of `tests/src/main.rt` what it asks of the
+test program.
 
-**Differs:** a check may take four fifths of the memory of the machine, and proves one large part of the program at a
-time, so a runner of CI with its 16 GB stays alive. `rattlebell/io` gives its runner swap and sets no limit. The log of
-a job names the most each check held, as in `rattlevel_auth: held up to 12247 of 12786 MB of memory`. A number near the
-limit is no fault, since most proofs make do with the memory they find, and one above it means that swap took the rest,
-which can be a fifth of the memory of the machine. A step that the log of Bazel shows as `(Killed)` needs more than
-both, so its module gives a part away.
+It proves a program as one, in a number of steps that nothing raises and in memory that grows with the program, behind a
+proof of every package below it. Nothing of a proof is kept for the next one.
 
-**Differs:** CI runs the parts of `scripts/check-verified-build.sh`, a package or an example each, in jobs side by side,
-since a framework has more of them than one job can prove in the time between two merges. A new folder under `packages/`
-or `examples/` joins by itself. The check to wait for is `verified-build`, which passes once every part did. The
-comments of `.github/workflows/ci.yml` say how the parts share the jobs, and what a run takes from the cache.
+**Differs:** the tests here are one program, and too much for the 13 GB that CI gives a proof. So
+`scripts/check-verified-build.sh` deals the modules of tests out to shares, and CI proves each share in a job of its
+own, where `rattlebell/io` has several test programs, each proved whole. A new module of tests or a new example joins by
+itself. The log of a job names what each check took, as in `at most 9437184 KB in one process`. Once one comes near
+13 GB, or its proof ends with "stopped at the step limit" or "crashed (signal: 9, SIGKILL)", add a share in
+`.github/workflows/ci.yml`. Where the tests of one package are too much alone, split them as rule 7 says. The check to
+wait for is `verified-build`, which passes once every job did.
 
 A library that is accepted can still fail each program that uses it, since the build follows a program into every
 function it can reach. So a new form counts as accepted only once a program that calls it is.
 
-With the bell and the toolchain this repository pins, the verified build fails at forms that `bell build` takes. It
-calls the crate refused where Rattle names a place in it, or what nothing proves, and undecided where Rattle names
-neither or calls the fault a compiler bug. Whoever raises one of the two pins probes the forms again. An entry tells
-what failed in the package it came from, so a small case of the same form can pass. `rattlebell/io` found the first two:
+The verified build fails at forms that `bell build` takes. It calls the crate refused where Rattle names a place in it,
+or what nothing proves, undecided where Rattle names neither or calls the fault a compiler bug, and uncheckable where
+the proofs do not support a part of the language yet. The packages below that crate stay undecided then, which says
+nothing about them. Whoever raises the pin of bell or of the compiler probes the forms again. Those below were found
+with the compiler before `rattle-foundation@0.1.0-preview.3` and are not probed with that one yet, so it may take some
+of them. An entry tells what failed in the package it came from, so a small case of the same form can pass.
 
 - **A constant in four forms**: a `const` whose value calls a `const fn`, a `const` reference to a table whose rows hold
   a reference and name another `const`, such as `&[ROW]` with a `&str` in `ROW`, a `const` whose value is that of a
@@ -354,9 +356,10 @@ rest. Beside them, the verified build has to accept the package: see "The verifi
 - In `README.md`, a link to the README of the package in its row under "The packages", which says that it stands.
 - The section of that version in `CHANGELOG.md`, which comes with the pull request that adds the package, once its number
   is known, so that the package stands on `main` ready for its release tag.
-- An example is a private program in `examples/<name>/`, with its own manifest and lock and the toolchain of
-  `tests/rattlebell.json`. `scripts/check.sh` builds it, and the verified build checks it. A frontend in it is built in
-  no check: its built files stay out of the repository, and the module comment of `main.rt` says how to build it.
+- An example is a private program in `examples/<name>/`, with its own manifest and lock and the compiler that
+  `tests/rattlebell.json` pins. `scripts/check.sh` builds it, and the verified build checks it. A frontend in it is
+  built in no check: its built files stay out of the repository, and the module comment of `main.rt` says how to build
+  it.
 
   **Differs:** with the argument `test` it checks itself, and `scripts/check.sh` runs it so. An example here is a whole
   application, and how to test one is a part of what it shows.

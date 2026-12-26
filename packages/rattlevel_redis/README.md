@@ -495,8 +495,6 @@ queue have one slot in any case, by the hash tag `{queue}` in their names, unles
 
   `Later` does not say that nothing happened: after `Error::FateUnknown` the command may have run, and after
   `Error::Separated` those of the transaction did.
-- While `beasync` or a package of `rattlebell` is younger than 72 hours, bell installs it only for a project that says
-  so in its own `rattlebell.json`: `"minimumReleaseAgeExclude": ["rattlebell__*", "beasync"]`.
 
 ## Not here
 

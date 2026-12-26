@@ -26,11 +26,14 @@ wait_for_server() {
   done
 }
 
-# Prints the modules of tests/src/main.rt that hold the tests of the packages it is given by their names: for each the
-# one of that name, and every <part>_of_<name>.
-test_modules_of() {
-  local IFS='|'
-  sed -nE "s/^mod (([a-z0-9_]+_of_)?($*));.*/\1/p" "$root/tests/src/main.rt"
+# Prints each module of tests that main of tests/src/main.rt runs, by a call on a line of its own.
+list_test_modules() {
+  sed -nE 's/^    ([a-z0-9_]+)::run\(\);$/\1/p' "$root/tests/src/main.rt"
+}
+
+# Prints <number of the line>:<module> for each module of tests that the code of a line of tests/src/main.rt names.
+list_lines_of_test_modules() {
+  sed 's@//.*@@' "$root/tests/src/main.rt" | grep -nowFf <(list_test_modules) | sort -u
 }
 
 # Sets bell to the bell that package.json pins, and fails unless node_modules holds exactly that version.
@@ -42,12 +45,4 @@ find_bell() {
   installed=$(node -p 'require(process.argv[1]).version' "$root/node_modules/rattlebell/package.json")
   [ "$installed" = "$pinned" ] ||
     fail "bell $installed is installed, but package.json pins $pinned: run pnpm install --frozen-lockfile"
-}
-
-# Prints the image that the constant $1 in the code of the installed bell names. No command of bell prints it.
-read_image_of_bell() {
-  local image
-  image=$(sed -nE "s/^[[:space:]]*$1 = \"(.*)\";\$/\1/p" "$root/node_modules/rattlebell/dist/bell.mjs")
-  [ -n "$image" ] || fail "the installed bell names no $1"
-  echo "$image"
 }

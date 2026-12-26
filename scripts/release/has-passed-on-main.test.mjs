@@ -40,7 +40,7 @@ const askApi = async ({ status = 200, body }) =>
       GITHUB_TOKEN: 'token-of-the-job',
     };
     const command = [process.execPath, 'scripts/has-passed-on-main.mjs'];
-    const run = await withTestScript({}, command, environment, ({ waitForExit }) => waitForExit());
+    const run = await withTestScript({}, command, environment);
 
     return { ...run, requests };
   }
