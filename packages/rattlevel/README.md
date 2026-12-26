@@ -25,12 +25,13 @@ member add one, and tells the others by mail. You need to know the web and a lit
 
 ## Install
 
-bell is the package manager of Rattle: it fetches packages and the compiler, and builds the program. It needs Node.js in
-a version that [Install the CLI](https://rattlebell.com/docs/install-the-cli) names. What the compiler needs depends on
+bell is the package manager of Rattle: it fetches packages and the compiler, and builds and runs the program. This guide
+needs bell 0.10.0 or later, the first version with `bell run`, and `bell --version` shows yours. bell needs Node.js in a
+version that [Install the CLI](https://rattlebell.com/docs/install-the-cli) names. What the compiler needs depends on
 the machine:
 
 - **Linux on x86-64** runs it directly, with Python, or in Docker where Python is missing or too old.
-- **macOS, and Linux on another processor,** run it in Docker.
+- **macOS, and Linux on another processor,** run it in Docker, and your program too.
 
 [Where the compiler runs](https://rattlebell.com/docs/building#where-the-compiler-runs) names the versions, and the
 machines that cannot build.
@@ -63,9 +64,9 @@ Then add the framework:
 bell add @rattlebell/rattlevel
 ```
 
-It adds `"dependencies": { "rattlebell__rattlevel": "^0.1.0" }` to the manifest and writes `rattlebell.lock`, which
-belongs into git as the manifest does. If it says that a check at the platform still runs, the version is so new that
-rattlebell.com has not proven it yet: [Using a version early][early] says what you can do.
+It adds `rattlebell__rattlevel` to the `dependencies` of the manifest and writes `rattlebell.lock`, which belongs into
+git as the manifest does. If it says that a check at the platform still runs, the version is so new that rattlebell.com
+has not proven it yet: [Using a version early][early] says what you can do.
 
 At the end of this page the folder holds these files:
 
@@ -89,23 +90,18 @@ club/
 With the `main.rt` of the next section in place, build and run it. The first build fetches the compiler:
 
 ```sh
-bell build
-.rattlebell/build/club
+bell run
 ```
 
-The program is one for Linux on x86-64. On another machine run it in a container of that kind:
+The program starts in the folder of `rattlebell.json`, so it finds what stands there, such as `.env`. What you write
+behind `--` goes to the program, as in `bell run -- migrate` later on. Ctrl+C ends it.
 
-```sh
-docker run --rm --platform linux/amd64 --publish 127.0.0.1:8000:8000 --env APP_ADDRESS=0.0.0.0:8000 \
-  --add-host host.docker.internal:host-gateway --volume "$PWD:/club" --workdir /club \
-  gcr.io/distroless/static-debian13 .rattlebell/build/club
-```
+Where the program runs in Docker, bell opens its port at `127.0.0.1` of your machine and writes a line with the address,
+so the addresses of this guide are the same there. [Running](https://rattlebell.com/docs/running) says more.
 
-Without `APP_ADDRESS` nothing outside of the container reaches the program. Later commands of the program, such as
-`migrate`, go to the end of this line. While the server runs, leave `--publish` and its value out of theirs.
-
-You can take another image in the place of `gcr.io/distroless/static-debian13`, as long as it holds the certificates of
-the usual authorities. The program needs them once it sends mails.
+For a server, take the file `.rattlebell/build/club`, which `bell run` leaves. It is a program for Linux on x86-64. If
+you put it into an image, that one has to hold the certificates of the usual authorities, which the program needs once
+it sends mails, and nothing outside of the container reaches the program without `APP_ADDRESS=0.0.0.0:8000`.
 
 ## The first route
 
@@ -487,21 +483,22 @@ DATABASE_URL=postgresql://club:…@localhost/club
 ```
 
 ```sh
-.rattlebell/build/club migrate
-.rattlebell/build/club
+bell run -- migrate
+bell run
 ```
 
 `migrate` shows each migration that ran. `migrate:status` shows where each one stands, and `migrate:rollback` takes back
 the last ones.
 
-In a container `localhost` is the container itself. For a database on your machine write `host.docker.internal` in its
-place there, and `DATABASE_TLS=disable` on a line of its own, since the driver asks each host but `localhost` for TLS.
+Where the program runs in Docker, `localhost` is the container itself. For a database on your machine write
+`host.docker.internal` in its place there, and `DATABASE_TLS=disable` on a line of its own, since the driver asks each
+host but `localhost` for TLS.
 
 What goes wrong the first time:
 
 | You see                                                                                  | Because                                                                              |
 | ---------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------ |
-| `DATABASE_URL: not set`                                                                  | the program runs in another folder than that of `.env`                               |
+| `DATABASE_URL: not set`                                                                  | no line of `.env` names it, or that file does not stand beside `rattlebell.json`     |
 | `the application has faults:`, and below it a line with `nobody registered`              | a service is asked for, and no line of `.services` makes it                          |
 | the server starts, and `/walks` is a 500 whose line in the log says `gave no connection` | the database is down: the first query connects, not the start                        |
 | a 500 whose line in the log names `42P01`, the code of a missing table                   | `migrate` did not run on this database: `migrate:status` shows what is still pending |
@@ -621,14 +618,14 @@ fn main() -> Result<ExitCode, Box<dyn Error>> {
 
 Leave the `.add(…)` of `test` out until [A test](#a-test). `Error` is `std::error::Error` here, in the place of the one
 of the prelude, by the line `use std::error::Error;`, and `Commands` comes from `rattlebell__rattlevel::console`. Once
-the routes below stand too, build the program and make the key:
+the routes below stand too, make the key:
 
 ```sh
-.rattlebell/build/club make-key
+bell run -- make-key
 ```
 
-Put the line it prints into `.env`, on a line of its own. Without it every other command ends with `APP_KEY: not set`.
-Make it once: another key signs everybody out, unless the old one goes into `APP_PREVIOUS_KEYS`.
+Put the line that begins with `APP_KEY=` into `.env`, on a line of its own. Without it every other command ends with
+`APP_KEY: not set`. Make it once: another key signs everybody out, unless the old one goes into `APP_PREVIOUS_KEYS`.
 
 ### The forms and the routes
 
@@ -770,7 +767,7 @@ let mut migrations = walks::migrations();
 migrations.extend(members::migrations());
 ```
 
-Then build the program, make the key as above, and run `migrate` again.
+Then make the key as above, and run `migrate` again.
 
 What goes wrong the first time:
 
@@ -925,10 +922,10 @@ APP_ENV=local
 MAIL_FROM=Walking club <club@example.com>
 ```
 
-The worker is a command of the same program, in a second terminal:
+The worker is a command of the same program, in a second terminal beside the server:
 
 ```sh
-.rattlebell/build/club queue:work
+bell run -- queue:work
 ```
 
 - **No mail comes, and nothing fails?** Then no worker runs. The jobs wait until one does.
@@ -1021,10 +1018,10 @@ async fn check_mail(handle: &Handle) -> Result<()> {
 }
 ```
 
-`main.rt` gets `mod checks;`, and `lone_commands` its `.add(…)` of `test`. Build the program, and run it:
+`main.rt` gets `mod checks;`, and `lone_commands` its `.add(…)` of `test`. Then run the test:
 
 ```sh
-.rattlebell/build/club test
+bell run -- test
 ```
 
 - **`Client`** hands a request to the application and gets the response. No port is opened.
@@ -1109,10 +1106,11 @@ prelude is no hindrance in a file that uses both.
   JSON. Both come through this package. `sockets!`, `connector!`, `input!`, and the derives write code into your program
   that names these packages, and they reach them through their own crate, by `$crate`. If you need `beasync` itself, to
   sleep or to wait, it is `app::beasync`.
-- **The core packages have one version.** This package and the six behind it are released together, so there is nothing
-  to match. Do not list one of the six beside this one: in another version its types are other types, and the compiler
-  says that a `Database` is no `Database`.
-- **A package beside this one names the core packages too.** Raise them together with this one.
+- **The core packages come with this one.** It names the versions of the six that fit it, so there is nothing to match.
+  Do not list one of the six beside it: in another version its types are other types, and the compiler says that a
+  `Database` is no `Database`.
+- **A package beside this one names the core packages too.** When you raise this one, raise each of them that has a
+  newer version.
 - **MySQL is not reachable over TLS yet**, and a driver asks each host but `localhost` for TLS. For a MySQL on another
   machine take a network that encrypts by itself. There, and from a container to your machine, set
   `DATABASE_TLS=disable` and `DATABASE_SERVER_KEY`, as "TLS" in [`rattlevel_mysql`][rattlevel_mysql] says. MariaDB is
