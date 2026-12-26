@@ -170,8 +170,13 @@ These have no counterpart in `rattlebell/io`, whose packages stand alone. Here o
 
 CI holds every package, the tests of each package, and each example to `bell check`, the verified build of bell.
 "Checking it on your machine" in the README says how to run it, and the doc of `tests/src/main.rt` what the check of one
-module of tests at a time asks of the test program. The proof of a module of some 13,000 lines fills the memory of a
-runner of CI, so one that nears that gives a part away.
+module of tests at a time asks of the test program.
+
+A check may take four fifths of the memory of the machine, and proves one large part of the program at a time, so a
+runner of CI with its 16 GB keeps enough to stay alive. `scripts/check-verified-build.sh` sets both. The log of a job
+names the most each check held, as in `rattlevel_auth: held up to 12137 of 12869 MB of memory`. A number near the limit
+is no fault, since most proofs make do with the memory they find. A step that the log of Bazel shows as `(Killed)` needs
+more than a check may take, so its module gives a part away.
 
 **Differs:** CI runs the parts of `scripts/check-verified-build.sh`, a package or an example each, in jobs side by side,
 since a framework has more of them than one job can prove in the time between two merges. A new folder under `packages/`

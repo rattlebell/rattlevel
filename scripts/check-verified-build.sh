@@ -21,13 +21,15 @@
 # BAZEL_DISK_CACHE names a folder in which Bazel keeps the result of each step that passed, under the hash of all the
 # step read, and looks for it before it runs one. The folder is given to the user of the image.
 #
-# The test program is checked a module of tests at a time, since the proofs of all its tests at once outgrow the 16 GB of
-# memory a runner of CI has: each time without the lines of its main.rt that name other ones and not that one. A line
-# that names several is kept for each of them. Most packages have one module, and the doc of main.rt says when a package
-# has more. Before the first one it is checked without the lines of any, which proves the packages themselves: a proof
-# takes the memory it finds free, so the one of the tests of a large package would run out of it beside the one of that
-# package. An example is checked with an empty main before its own for the same reason: the proof of a whole application
-# takes up to 10 GB.
+# A check may take four fifths of the memory of the machine, and no swap. The rest is for the system, since a runner of
+# CI without free memory is lost, and its log with it. Most proofs make do with the memory they find. A step that needs
+# more is ended, and the log of Bazel shows (Killed) for it. Each check names the most memory it held.
+#
+# The test program is checked a module of tests at a time, since the proofs of all its tests at once outgrow that
+# memory: each time without the lines of its main.rt that name other ones and not that one. A line that names several is
+# kept for each of them. Most packages have one module, and the doc of main.rt says when a package has more. Before the
+# first one it is checked without the lines of any, and an example with an empty main before its own. That proves the
+# packages themselves, which can take a runner most of the hour CI gives a check, so the rest has checks of its own.
 set -eu
 . "$(dirname "$0")/shared.sh"
 
@@ -71,6 +73,8 @@ if [ -n "$cache_folder" ]; then
     -R checker /bazel-disk-cache
 fi
 
+machine_memory=$(docker info --format '{{.MemTotal}}')
+memory_limit=$((machine_memory * 4 / 5))
 status=0
 
 # Runs the checks of one program, whose names are the second argument, in a container of its own, which takes its build
@@ -80,8 +84,9 @@ check_program() {
   checks=$2
   shift 2
   # TINI_KILL_PROCESS_GROUP makes the init of --init pass Ctrl-C on to bell below the shell, so it still reports what it
-  # decided.
+  # decided. --memory-swap is the sum of both, so the same number leaves no swap.
   docker run --rm --init --platform linux/amd64 --user checker --env HOME=/home/checker \
+    --memory "$memory_limit" --memory-swap "$memory_limit" --env MEMORY_LIMIT="$memory_limit" \
     --env TINI_KILL_PROCESS_GROUP=1 --env BELL="/checkout/${bell#"$root/"}" \
     --env PROGRAM="$program" --env CHECKS="$checks" --env MODULES="${modules:-}" \
     --volume "$root:/checkout:ro" ${cache_mount[@]+"${cache_mount[@]}"} --workdir /home/checker \
@@ -91,8 +96,20 @@ check_program() {
       cp -R /checkout/tests /checkout/packages /checkout/examples project/
       # Without what an earlier build on the machine left behind, the copy starts as a fresh checkout does.
       find project -name .rattlebell -prune -exec rm -rf {} +
-      # bell hands Bazel no cache, and Bazel reads this file beside what bell hands it.
-      [ ! -d /bazel-disk-cache ] || echo "common --disk_cache=/bazel-disk-cache" >"$HOME/.bazelrc"
+      # bell hands Bazel neither of these, and Bazel reads this file beside what bell hands it.
+      {
+        # The proof kit of Rattle reserves 3,520 to 4,000 MB for a large step, which can take 12 GB. HOST_RAM is the
+        # limit of the container, and half of the one on a runner of CI has room for one such step, with small ones
+        # beside it, and not for two.
+        echo "build --local_resources=memory=HOST_RAM*.5"
+        [ ! -d /bazel-disk-cache ] || echo "common --disk_cache=/bazel-disk-cache"
+      } >"$HOME/.bazelrc"
+      # Prints the bytes that the processes of the container hold, without the page cache, which the kernel takes back.
+      # The number is anon in version 2 of the cgroups of Linux, and total_rss in version 1, which has another folder.
+      read_held_memory() {
+        cat /sys/fs/cgroup/memory.stat /sys/fs/cgroup/memory/memory.stat 2>/dev/null |
+          sed -nE "s/^(anon|total_rss) //p"
+      }
       cd "project/$PROGRAM"
       "$BELL" toolchain install --proof-kit --frozen-lockfile
       "$BELL" install --frozen-lockfile
@@ -114,10 +131,17 @@ check_program() {
         else
           cp "$HOME/main.rt" src/main.rt
         fi
+        read_held_memory >"$HOME/held"
+        while sleep 1; do read_held_memory; done >>"$HOME/held" 2>/dev/null &
+        sampler=$!
         "$BELL" check "$@" || {
           status=$((status ? status : $?))
           echo "$check: the verified build failed" >&2
         }
+        # wait answers with the status of the signal, and a sampler that ended before, on a full disk, with another one.
+        { kill "$sampler" && wait "$sampler"; } 2>/dev/null || true
+        held=$(sort -n "$HOME/held" | tail -n 1)
+        echo "$check: held up to $((${held:-0} >> 20)) of $((MEMORY_LIMIT >> 20)) MB of memory"
       done
       exit "$status"
     ' sh "$@" || status=$((status ? status : $?))
