@@ -21,15 +21,12 @@
 # BAZEL_DISK_CACHE names a folder in which Bazel keeps the result of each step that passed, under the hash of all the
 # step read, and looks for it before it runs one. The folder is given to the user of the image.
 #
-# A check may take four fifths of the memory of the machine, and no swap. The rest is for the system, since a runner of
-# CI without free memory is lost, and its log with it. Most proofs make do with the memory they find. A step that needs
-# more is ended, and the log of Bazel shows (Killed) for it. Each check names the most memory it held.
-#
-# The test program is checked a module of tests at a time, since the proofs of all its tests at once outgrow that
-# memory: each time without the lines of its main.rt that name other ones and not that one. A line that names several is
-# kept for each of them. Most packages have one module, and the doc of main.rt says when a package has more. Before the
-# first one it is checked without the lines of any, and an example with an empty main before its own. That proves the
-# packages themselves, which can take a runner most of the hour CI gives a check, so the rest has checks of its own.
+# The test program is checked a module of tests at a time, since the proofs of all its tests at once outgrow the memory
+# of one check: each time without the lines of its main.rt that name other ones and not that one. A line that names
+# several is kept for each of them. Most packages have one module, and the doc of main.rt says when a package has more.
+# Before the first one it is checked without the lines of any, and an example with an empty main before its own. That
+# proves the packages themselves, which can take a runner most of the hour CI gives a check, so the rest has checks of
+# its own.
 set -eu
 . "$(dirname "$0")/shared.sh"
 
@@ -73,12 +70,14 @@ if [ -n "$cache_folder" ]; then
     -R checker /bazel-disk-cache
 fi
 
+# What a container may take, in bytes. The rest is for the system, since a runner of CI without free memory is lost, and
+# its log with it. "The verified build" in CONTRIBUTING.md says how to read what a check held.
 machine_memory=$(docker info --format '{{.MemTotal}}')
 memory_limit=$((machine_memory * 4 / 5))
 status=0
 
 # Runs the checks of one program, whose names are the second argument, in a container of its own, which takes its build
-# with it. One fills about 15 GB with the proof kit, and in one container each example would add 7 GB.
+# with it. One fills about 15 GB of the disk with the proof kit, and in one container each example would add 7 GB.
 check_program() {
   program=$1
   checks=$2
@@ -98,10 +97,9 @@ check_program() {
       find project -name .rattlebell -prune -exec rm -rf {} +
       # bell hands Bazel neither of these, and Bazel reads this file beside what bell hands it.
       {
-        # The proof kit of Rattle reserves 3,520 to 4,000 MB for a large step, which can take 12 GB. HOST_RAM is the
-        # limit of the container, and half of the one on a runner of CI has room for one such step, with small ones
-        # beside it, and not for two.
-        echo "build --local_resources=memory=HOST_RAM*.5"
+        # The proof kit of Rattle reserves 3,520 to 4,000 MB for a large step, which can take 12 GB. So many MB let one
+        # of them run at a time, with small ones beside it.
+        echo "build --local_resources=memory=6400"
         [ ! -d /bazel-disk-cache ] || echo "common --disk_cache=/bazel-disk-cache"
       } >"$HOME/.bazelrc"
       # Prints the bytes that the processes of the container hold, without the page cache, which the kernel takes back.
