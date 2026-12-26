@@ -176,13 +176,14 @@ test program.
 It proves a program as one, in a number of steps that nothing raises and in memory that grows with the program, behind a
 proof of every package below it. Nothing of a proof is kept for the next one.
 
-**Differs:** the tests here are one program, and too much for the 13 GB that CI gives a proof. So
+**Differs:** the tests here are one program, and too much for the step limit and for the 13 GB that CI gives a proof. So
 `scripts/check-verified-build.sh` deals the modules of tests out to shares, and CI proves each share in a job of its
 own, where `rattlebell/io` has several test programs, each proved whole. A new module of tests or a new example joins by
-itself. The log of a job names what each check took, as in `at most 9437184 KB in one process`. Once one comes near
-13 GB, or its proof ends with "stopped at the step limit" or "crashed (signal: 9, SIGKILL)", add a share in
-`.github/workflows/ci.yml`. Where the tests of one package are too much alone, split them as rule 7 says. The check to
-wait for is `verified-build`, which passes once every job did.
+itself. Add a share in `.github/workflows/ci.yml` once a proof ends with "stopped at the step limit" or "crashed
+(signal: 9, SIGKILL)", and where the tests of one package are too much alone, split them as rule 7 says. The log of a job
+names what each check took, as in `at most 9437184 KB in one process`. A number near 13 GB is no fault, since the
+compiler sees that bound and starts less at a time below it. The check to wait for is `verified-build`, which passes
+once every job did.
 
 A library that is accepted can still fail each program that uses it, since the build follows a program into every
 function it can reach. So a new form counts as accepted only once a program that calls it is.
@@ -190,19 +191,11 @@ function it can reach. So a new form counts as accepted only once a program that
 The verified build fails at forms that `bell build` takes. It calls the crate refused where Rattle names a place in it,
 or what nothing proves, undecided where Rattle names neither or calls the fault a compiler bug, and uncheckable where
 the proofs do not support a part of the language yet. The packages below that crate stay undecided then, which says
-nothing about them. Whoever raises the pin of bell or of the compiler probes the forms again. Those below were found
-with the compiler before `rattle-foundation@0.1.0-preview.3` and are not probed with that one yet, so it may take some
-of them. An entry tells what failed in the package it came from, so a small case of the same form can pass.
+nothing about them. Whoever raises the pin of bell or of the compiler probes the forms again. Each one below fails with
+`rattle-foundation@0.1.0-preview.3`, and in a small program, unless its entry says that a small case passes. An entry
+quotes the compiler. bell gives of it the first fault of a package, and where the proofs do not support a part of the
+language, only the word `language-feature`.
 
-- **A constant in four forms**: a `const` whose value calls a `const fn`, a `const` reference to a table whose rows hold
-  a reference and name another `const`, such as `&[ROW]` with a `&str` in `ROW`, a `const` whose value is that of a
-  trait, as `<Member as Named>::NAME`, and a `const` of the type `RangeInclusive`. The log shows the fault as "the
-  codegen interfaces don't describe" a generated name, or the type. Write such a value out and hold it by a test, and a
-  range as its two ends. A `const` array whose items name another `const` is accepted, and so is a `const` whose value
-  is that of a module or of a type, as `Member::NAME`.
-- **A variable that keeps a reference to a `const` table**, as `let call = send(&FIELDS);` does for the call to await
-  later. The compiler makes a constant of the reference, and the log shows the fault above at the function around it.
-  Await the call where it is written, or hand it on there, as to `join(send(&FIELDS), send(&OTHERS))`.
 - **A library that names a socket future of `beasync`**, the one of `TcpStream::read`, `write`, and what calls them, and
   of `TcpListener::accept`. The log says "the MIR of" the crate "fails its type check". A program that names the same
   future is accepted. So a package that needs sockets is generic over the traits `Listener`, `Connector`, and `Socket`
@@ -218,18 +211,14 @@ of them. An entry tells what failed in the package it came from, so a small case
 - **An `async fn` in an impl whose parameter has an `Fn` bound**, such as a trait of handlers implemented for every
   function: "proofs don't support this bound on a function that is `async` yet". Write a plain `fn` that gives a
   `Pin<Box<dyn Future<Output = _> + Send>>` and boxes an `async` block.
-- **An `async` block in a closure that awaits the boxed future of a captured `FnOnce`**: "compiler bug: the proof
-  generated for" the block "doesn't check". Let the closure give that future itself.
-- **`downcast` of an `Arc` or a `Box` of a `dyn Any`**: the program "needs" a function of `std` "which is foreign or
-  which its crate's theorem leaves out". `downcast_ref` is accepted, so read such a value by reference and clone what
-  has to outlive it.
-- **A method that takes `self: Arc<Self>`, called on an `Arc` of a `dyn` trait**: the program "needs" functions of
-  `std`, `into_box` among them, "which is foreign or which its crate's theorem leaves out". Let the method take `&self`
-  and give a future that borrows it, as the `StoreFuture` of `rattlevel_app`.
+- **`downcast` of an `Arc` or a `Box` of a `dyn Any`**: the program "calls functions of another language", of which the
+  log names one of `std` that ends in `downcast`. `downcast_ref` is accepted, so read such a value by reference and
+  clone what has to outlive it.
+- **A method that takes `self: Arc<Self>`, called on an `Arc` of a `dyn` trait**: the same, and the log names `into_box`
+  and `from_opened` of `std`. Let the method take `&self` and give a future that borrows it, as the `StoreFuture` of
+  `rattlevel_app`.
 - **`Any` of a type with type parameters**, such as `Vec<String>` or `Arc<Pool>`: "no proof can be generated yet for
   `Any` for a type that its `TypeId` doesn't determine in the logic". Wrap it in a struct of its own without parameters.
-- **A function with a bound of its own on an associated type**, such as `where L::Socket: Named` beside `L: Listener`:
-  a name that ends in `by_lifetimes` "isn't bound". Put the function you need into the trait of `L`.
 - **A bound that sets an associated type with a bound of its own**, such as `F: Factory<Args, Service = ()>` where
   `Service: Any`: "proofs support an `Any` bound only on a type parameter with no `DynDrop` bound, or an associated
   type". Leave the associated type without a bound, and put the bound on a type parameter that it is set to, such as
@@ -248,17 +237,17 @@ of them. An entry tells what failed in the package it came from, so a small case
   next request asks for. `bell build` takes it, and the fault is the one above, at the place that sends the future and
   far from the one that holds the borrow. So a type that a caller may borrow from at an `await` is `Sync`, as `Exclusive`
   of `rattlevel_http` makes a `Response`, and a test asks for it, as `responses_at_an_await` does.
-- **A function without `#[unconfined]` that drops a value whose `Drop` does IO**, also one it takes by value and passes
-  on: `bell build` does not notice it. Mark each function such a value ends in, or hold the value behind a `Box<dyn Fn>`
-  that a function with the mark makes, as `rattlevel_view` holds its `Client` of `http_client_async`.
+- **A function without `#[unconfined]` that drops a value whose `Drop` does IO**: `bell build` does not notice it. Mark
+  each function such a value ends in, or hold the value behind a `Box<dyn Fn>` that a function with the mark makes, as
+  `rattlevel_view` holds its `Client` of `http_client_async`. A function that passes the value on needs no mark.
 - **A function without `#[unconfined]` that names such a value as the type of a call**, such as `check::<RateLimiter>()`:
   it counts as a drop too, though nothing is dropped. `TypeId::of` and `type_name` do not, so let the called function
   take what these two give, as `check_service` of `rattlevel_app` does.
-- **A pointer to a generic function**, such as `read::<T>` kept in a struct, and a closure over the bounds of `T` in an
-  `Arc`: "no proof can be generated yet for a pointer to a function that needs `T` or its bounds to last", or "for
-  passing on a bound that may be kept for longer than its type is known to live". Bound the type by `T: 'static`. The
-  bound does not reach the future of an `async fn` of a trait, as in a pointer to a function that hands `T::wait` on:
-  let the trait give a `Boxed` of `rattlevel_http` there.
+- **A pointer to a generic function**, such as `read::<T>` kept in a struct: "no proof can be generated yet for a pointer
+  to a function that needs `T` or its bounds to last". Bound the type by `T: 'static`. The bound does not reach the
+  future of an `async fn` of a trait, as in a pointer to a function that hands `T::wait` on: "no proof can be generated
+  yet for passing on a bound that may be kept for longer than its type is known to live". Let the trait give a `Boxed`
+  of `rattlevel_http` there.
 - **A function that makes a trait object of what does IO** and has no mark itself, be it a type with an
   `#[unconfined]` method or a closure that calls one, such as a `Box<dyn FnOnce(&mut Request)>` that asks a database:
   "the function around this uses" it, "which may do any IO". Making the object counts as its IO, though nothing is
@@ -270,24 +259,19 @@ of them. An entry tells what failed in the package it came from, so a small case
 - **A macro of a package that writes a function with IO, called in a library**: outside its own crate it can neither
   write the mark `#[unconfined]` nor take it from its caller. So `input!` works in a program, which needs no mark, and
   in no library. Say so in the doc of such a macro.
-- **A closure for `'static` in a function that takes a reference or has type parameters**, such as a factory of services
-  in a helper of the tests: "no proof can be generated yet for a closure or a future that outlives a borrow in its
-  type", or "for a call that needs a bound between lifetimes which the function's trait doesn't have". Make the closure
-  in a function of its own that has neither, or write a free function in its place where it captures nothing.
-- **An `async` block or a closure that captures a slice of borrowed texts**, a `&[&str]` that the function around it
-  takes: "no proof can be generated yet for a call that needs a bound between lifetimes which the function's trait
-  doesn't have". Let it own a `Vec<String>`, and borrow the texts inside.
-- **An `async` block that holds the futures of a whole application beside type parameters**, as a helper of the tests
-  does that starts one and awaits what a test gave it: "compiler bug: the proof generated for" the block "doesn't check,
-  unless it needs a larger `--max-type-depth`". Await the parts in one `block_on` each.
+- **A closure for `'static` in a function that has type parameters**, such as a factory of services in a helper of the
+  tests: "no proof can be generated yet for a closure or a future that outlives a borrow in its type", or "for a call
+  that needs a bound between lifetimes which the function's trait doesn't have". Make the closure in a function of its
+  own that has none, or write a free function in its place where it captures nothing.
+- **An `async` block that captures a slice of borrowed texts**, a `&[&str]` that the function around it takes: "no proof
+  can be generated yet for a call that needs a bound between lifetimes which the function's trait doesn't have". Let it
+  own a `Vec<String>`, and borrow the texts inside.
 - **`Arguments::check` in a `Middleware::check` where one of the extractors does IO**, such as
   `<(Service<Store>, Log)>::check(facts)`: "the function around this uses" its `extract`, "which may do any IO". Mark
   the `check` of the middleware `#[unconfined]`, or ask the extractor itself, as `<Service<Store>>::check(facts)`.
 - **A generic function that hands another one a closure around its own**, such as a helper of tests over
   `with_runtime`: "compiler bug: the proof generated for" it "doesn't check". Write out what the other one does. The
   same holds for a closure with an `async` block that uses no type parameter: put it into a function without any.
-- **A `{:?}` of references inside of references in an `async` block**, such as a `&[(&str, &str)]`: "no proof can be
-  generated yet for a call that needs a bound between lifetimes". Print a text.
 - **An `async fn` in an impl over a type parameter whose bound is a trait with a parameter of its own**, such as
   `impl<U: Users, P: OneTimePurpose<U>> Extract for OneTimeTokens<U, P>`: "expected type" `ByLifetimes`, "but this has
   type" a `List`. Make the parameter of the trait an associated type, as `OneTimePurpose` of `rattlevel_auth` does with
@@ -304,19 +288,20 @@ of them. An entry tells what failed in the package it came from, so a small case
   bound on what the query loads: "the function around this uses" the method of that impl, "which may do any IO", though
   `filter` calls none. Put such methods into an `impl` block without the bound, as the methods of `ModelQuery` in
   `rattlevel_database` that only build stand apart from those that ask.
-- **A closure handed to `transaction` inside a provided generic method of a trait**: "compiler bug: the proof generated
-  for" the method "doesn't check, unless it needs a larger `--max-type-depth`". Let the method call a free `async fn`
-  that takes `begin`, and then `commit` or `roll_back`, as `models/model/write.rt` of `rattlevel_database` does with
-  `end_by`, which chooses between the two.
+- **A closure handed to `transaction` inside a provided generic method of a trait**, seen in `Model` of
+  `rattlevel_database`, while a small case passes: "compiler bug: the proof generated for" the closure "doesn't check,
+  unless it needs a larger `--max-type-depth`". Let the method call a free `async fn` that takes `begin`, and then
+  `commit` or `roll_back`, as `models/model/write.rt` there does with `end_by`, which chooses between the two.
 - **An `async fn extract` in an impl over two type parameters that each name a model by an associated type**, such as
   `P: PathModel` and `C: PathModel`: the log begins "compared part by part, the two types first differ where one has
   `RattleDescriptions.Function.lasts_the_call`". Bound the parameters by the models themselves, as `P: Model` and
   `C: Model`.
 - **A bound on the parameter of a trait that leads back to that trait**, such as `trait LoadKinds<K: KindName>` beside a
-  `KindName` whose associated type is a `LoadKinds<Self>`, also over a third trait between the two: "proofs can't yet use
-  a bound on a trait's parameter that leads back to that trait", or "the bounds here lead back to themselves" where a
-  program declares one. Leave the parameter without a bound in the traits, and hand on as a parameter of its own what
-  the bound gave, as `models/kinds.rt` of `rattlevel_database` does.
+  `KindName` whose associated type is a `LoadKinds<Self>`: "the bounds here lead back to themselves", at each impl of the
+  program, while a library that declares the two alone is accepted. Over a third trait between the two it is "a trait's
+  associated types have bounds that lead back to it", at the traits themselves. Leave the parameter without a bound in
+  the traits, and hand on as a parameter of its own what the bound gave, as `models/kinds.rt` of `rattlevel_database`
+  does.
 
 Where the verified build takes a part in no form, leave the part out and say so in the README of the package. No rule is
 loosened for it.
