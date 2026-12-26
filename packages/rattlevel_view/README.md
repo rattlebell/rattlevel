@@ -5,6 +5,8 @@ through [Inertia][inertia], and the assets that Vite builds for both. It stands 
 and [`rattlevel_app`][rattlevel_app], and its templates are those of [`template`][template], which escapes each value by
 its place.
 
+An independent implementation of the Inertia protocol, not affiliated with or endorsed by Inertia or Laravel.
+
 Built without proofs so far: its functions are partial, so a `#[total]` caller cannot call them yet. Under 0.x a minor
 version may break the API.
 
