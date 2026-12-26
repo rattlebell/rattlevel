@@ -10,7 +10,7 @@ use rattlebell__rattlevel_query::{Dialect, FromRow, Row};
 use rattlebell__sqlite::{Connection, Error, Rows, Settings};
 
 use crate::failure::{lost, read_error, read_open_error};
-use crate::traces;
+use crate::traces::can_leave_traces;
 use crate::value::{count_bytes, BoundStatement, RowReader};
 use crate::violation::{self, Told};
 
@@ -54,7 +54,7 @@ impl Session {
             if is_left() {
                 break;
             }
-            self.has_traces |= traces::leaves(&statement.text);
+            self.has_traces |= can_leave_traces(&statement.text);
             let bytes_max = self.settings.limits.result_bytes;
             answers.push(run_statement(self.connection()?, statement, bytes_max, is_left)?);
         }
@@ -71,7 +71,7 @@ impl Session {
         portions: &Sender<Portion>,
         is_left: IsLeft<'_>,
     ) {
-        self.has_traces |= traces::leaves(&statement.text);
+        self.has_traces |= can_leave_traces(&statement.text);
         let connection = self.connection();
         if let Err(error) = connection.and_then(|open| send_rows(open, statement, portion, portions, is_left)) {
             // Nobody is there to hear of it where the reader is gone.
@@ -119,7 +119,7 @@ impl Session {
 /// Opens the database and asks it one question, since the client looks at a part of the file only then.
 #[unconfined]
 fn connect(settings: &Settings) -> Result<Connection, DriverError> {
-    let refuse = |error: Error| read_open_error(settings.journal_mode, &error);
+    let refuse = |error: Error| read_open_error(settings, &error);
     let connection = Connection::open_with(settings.clone()).map_err(refuse)?;
     connection.query_first("select 1 from sqlite_schema", ()).map_err(refuse)?;
     Ok(connection)
@@ -136,13 +136,7 @@ fn run_statement(
     let count_all = || connection.total_changes().map_err(|error| read_error("", &error));
     let changed_before = count_all()?;
     let mut run = Run::begin(connection, statement)?;
-    let rows = match run.collect(bytes_max, is_left) {
-        Ok(rows) => rows,
-        Err(error) => {
-            run.leave()?;
-            return Err(error);
-        }
-    };
+    let rows = run.read(usize::MAX, bytes_max, is_left)?;
     // The client keeps the count of the last statement that changed a row, also behind one that changes none.
     let changed = if count_all()? == changed_before {
         0
@@ -162,13 +156,7 @@ fn send_rows(
 ) -> Result<(), DriverError> {
     let mut run = Run::begin(connection, statement)?;
     loop {
-        let rows = match run.read_portion(portion, is_left) {
-            Ok(rows) => rows,
-            Err(error) => {
-                run.leave()?;
-                return Err(error);
-            }
-        };
+        let rows = run.read(portion, usize::MAX, is_left)?;
         let is_end = rows.is_empty();
         if block_on(portions.send(Ok(rows))).is_err() {
             return run.leave();
@@ -210,30 +198,31 @@ impl<'c> Run<'c> {
         self.rows.next().transpose().map_err(|error| explain(self.connection, &self.text, &error))
     }
 
-    /// Every row, where they have at most so many bytes.
+    /// The next rows, at most `rows_max` of them and none at the end. More than `bytes_max` bytes of them are an error.
+    /// Before an error comes, the statement is left, so one that changes rows has changed them all.
     #[unconfined]
-    fn collect(&mut self, bytes_max: usize, is_left: IsLeft<'_>) -> Result<Vec<Row>, DriverError> {
+    fn read(&mut self, rows_max: usize, bytes_max: usize, is_left: IsLeft<'_>) -> Result<Vec<Row>, DriverError> {
         let mut rows = Vec::new();
         let mut bytes = 0_usize;
-        while let Some(row) = self.next(is_left)? {
-            bytes = bytes.saturating_add(count_bytes(&row));
-            if bytes > bytes_max {
-                return Err(DriverError::new(FailureKind::AnswerTooLarge));
+        while rows.len() < rows_max {
+            let next = self.next(is_left).and_then(|row| {
+                let Some(row) = row else {
+                    return Ok(None);
+                };
+                bytes = bytes.saturating_add(count_bytes(&row));
+                if bytes > bytes_max {
+                    return Err(DriverError::new(FailureKind::AnswerTooLarge));
+                }
+                self.reader.read(row).map(Some)
+            });
+            match next {
+                Ok(Some(row)) => rows.push(row),
+                Ok(None) => break,
+                Err(error) => {
+                    self.leave()?;
+                    return Err(error);
+                }
             }
-            rows.push(self.reader.read(row)?);
-        }
-        Ok(rows)
-    }
-
-    /// At most `portion` rows, none at the end.
-    #[unconfined]
-    fn read_portion(&mut self, portion: usize, is_left: IsLeft<'_>) -> Result<Vec<Row>, DriverError> {
-        let mut rows = Vec::new();
-        while rows.len() < portion {
-            let Some(row) = self.next(is_left)? else {
-                break;
-            };
-            rows.push(self.reader.read(row)?);
         }
         Ok(rows)
     }
@@ -247,15 +236,16 @@ impl<'c> Run<'c> {
     }
 }
 
-/// The error of a statement on the connection, with the name of the unique index that it is about.
+/// The error of a statement on the connection, with the name of the constraint that does not hold, where it has one.
 #[unconfined]
 fn explain(connection: &Connection, text: &str, error: &Error) -> DriverError {
     let found = read_error(text, error);
-    let index = match violation::read(error) {
+    let constraint = match violation::read(error) {
+        Some(Told::Name(name)) => Some(name),
         Some(Told::Columns(columns)) => find_index(connection, &columns),
-        Some(Told::Name(_)) | None => None,
+        None => None,
     };
-    match index {
+    match constraint {
         Some(name) => found.with_constraint(&name),
         None => found,
     }

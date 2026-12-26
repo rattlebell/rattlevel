@@ -69,7 +69,7 @@ on:
 
 | Variable | What it says |
 | --- | --- |
-| `DATABASE_URL` | the database, see below; the only one that has to be set |
+| `DATABASE_URL` | the database, see below; the only one that has to be set, unless the program names a file for itself |
 | `DATABASE_LOCK_WAIT` | how many seconds a statement waits for the lock of another connection, 5 unless it is set, and one at least |
 | `DATABASE_JOURNAL_MODE` | how a change stays whole in a crash: `delete`, which is the default, `truncate`, `persist`, or `wal` |
 | `DATABASE_PREPARED_STATEMENTS` | how many statements each connection keeps, 100 unless it is set |
@@ -102,6 +102,10 @@ on:
   let config = SqliteConfig::file(file).lock_wait(Duration::from_secs(10));
   ```
 
+- **A program that is to run without any variable** names a file for where `DATABASE_URL` is not set, by
+  `SqliteConfig::from_env_with_default(&env, DatabaseFile::at("shop.db"))`. Every other variable counts all the same,
+  with its faults.
+
 - No `Debug` of the configuration shows the path, which can hold a name.
 
 ## The defaults, and why
@@ -120,7 +124,9 @@ requests at once, so some of its defaults are others here:
 | 64 MiB for the rows of one call | One query without a limit would fill the memory of all requests. `Database::rows` has no such limit. `SqliteConfig::answer_limit` says another one. |
 
 **A file in WAL needs `DATABASE_JOURNAL_MODE=wal`**, such as one that another program put into it. Without the word the
-first connection fails and says so, and so it does with the word for a file that is not in WAL.
+first connection fails and says so, and so it does with the word for a file that is not in WAL. Such a file takes no
+reader without the right to write so far, since a read of it writes beside it: `?mode=ro` beside the word is a fault,
+and without the word the first connection fails.
 
 ## One writer at a time
 
@@ -158,17 +164,23 @@ let databases = Databases::open(&handle, &log, DatabaseSettings::new(SqliteConfi
 ## Threads
 
 Each call of the client blocks its thread, for a read of the disk as for a lock. So **each connection has a thread of
-its own**, and none runs on a worker of the runtime: a slow query holds up no other request. There are as many of them
-as the pool has connections.
+its own**, and none runs on a worker of the runtime: a slow query holds up no other request. There are never more of
+them than `DATABASE_POOL_CONNECTIONS` or `SqliteConfig::limits` says, also where one still works for a call that is
+over.
 
 - **A transaction stays on its connection**, and so on its thread, from its begin to its end.
 - **A request that is dropped leaves nothing behind.** What it had in the queue does not begin, a query ends at its next
   row, its transaction is rolled back, and the connection is free for the next one.
-- **`Databases::close` ends every thread and waits for it.** Without it a thread ends by itself once its connection is
-  dropped.
-- **A statement that computes long without a row runs to its end**, since the client has no way to end it from outside.
-  Its call is over at the deadline all the same. Its thread is busy until the statement is done, holds the locks of that
-  meanwhile, and keeps its place in the pool. So give a query that sorts or counts much an index.
+- **`Databases::close` ends every thread and waits for it**, for 5 seconds at most once its connection is back, which
+  takes up to 5 more behind a call that was cut. A thread that still computes then ends by itself behind that. Without
+  `close` each one ends by itself once its connection is dropped.
+- **A statement that computes long without a row runs to its end**, since the client has no way to end it from outside,
+  and so does a closure of `work`. Its call is over at the deadline all the same. Its thread is busy until the statement
+  is done, holds the locks of that meanwhile, and counts as one of the pool. So give a query that sorts or counts much
+  an index.
+- **A pool whose threads all still compute gives no connection.** A call waits until one of them is done, and is a
+  `DatabaseError::NoConnection` where none is in time: a thread is waited for as long as `DATABASE_LOCK_WAIT` says and 5
+  seconds more, and all of the wait takes no longer than `DATABASE_POOL_WAIT`.
 
 ## Values
 
@@ -243,13 +255,14 @@ A failure is a `DatabaseError` of `rattlevel_database`, with the extended result
 | `LockUnavailable` | `5` and `6`, where a lock was not free in time |
 | `Cancelled` | `9`, where something ended the statement |
 | `AnswerTooLarge` | none: the rows of a call have more bytes than its limit |
-| `Unreachable` | why no connection opens, such as `14` for a missing folder and `26` for a file of another kind |
+| `Unreachable` | why no connection opens, such as `14` for a missing folder and `26` for a file of another kind; none where every thread of the pool still computes |
 | `ConnectionLost` | none: the connection could not be opened anew |
 | `Other` | any other one, such as `8` for a database that is only read, `13` for a full disk, and `11` for a damaged file |
 
-- **The name of a constraint** is there for a check that has one of letters, digits, and `_`, and for a unique index
-  over an expression. A check without a name that is a column alone, such as `check (active)`, has the name of the
-  column. A foreign key, a primary key, and a `unique` in the declaration of a table have none.
+- **The name of a constraint** is there for a check whose name needs no quotes, which is one of letters, digits, `_`,
+  and `$` with no digit at its beginning, and for a unique index over an expression. A check without a name that is a
+  column alone, such as `check (active)`, has the name of the column. A foreign key, a primary key, and a `unique` in
+  the declaration of a table have none.
 - **A unique index over columns has no name yet.** SQLite tells the columns, and the driver asks the schema for the
   index over them, in a form that the client does not take so far. Once it does, the name comes, unless two of them fit.
 - **A statement in a transaction that fails is taken back alone**, and the transaction goes on, other than on
@@ -282,7 +295,7 @@ The migrator, the reader of a schema, and the relations of models need some of t
 
 And what the driver does not have:
 
-- a new file in WAL, and a file in WAL for more than one connection;
+- a new file in WAL, and a file in WAL for more than one connection or for one that only reads;
 - a statement that ends once its call is cut;
 - an encrypted file.
 
