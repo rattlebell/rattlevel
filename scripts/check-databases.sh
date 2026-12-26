@@ -85,7 +85,7 @@ check_server() {
   TEST_DATABASE_URL="$url" run_program examples/toolshed test
 }
 
-command -v sqlite3 >/dev/null || fail "no sqlite3 on the PATH"
+require_tools sqlite3
 sqlite_version=$(sqlite3 -version | cut -d ' ' -f 1)
 [ "$(printf '3.45\n%s\n' "$sqlite_version" | sort -V | head -n 1)" = 3.45 ] ||
   fail "sqlite3 is $sqlite_version, and the package starts at 3.45"

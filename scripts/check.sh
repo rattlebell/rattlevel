@@ -141,7 +141,7 @@ step="build and run the test program"
 "$root/scripts/run-program.sh" tests
 
 step="start and end the programs as processes"
-if [ "$(uname -s)" = Linux ] && [ "$(uname -m)" = x86_64 ]; then
+if runs_programs; then
   node "$root/scripts/check-processes.mjs" "$root/examples/hello/.rattlebell/build/hello" \
     "$root/tests/.rattlebell/build/rattlevel_tests"
 else
