@@ -7,18 +7,22 @@
 
 use std::ffi::OsString;
 use std::fs;
+use std::future::Future;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, Arc};
+use std::thread;
 use std::time::Duration;
 
 use beasync::time::sleep;
 use beasync::{block_on, race, Either, Handle, Runtime};
 use rattlebell__rattlevel_database::{Database, Databases, FailureKind, Limits};
-use rattlebell__rattlevel_sqlite::{connection_of, SqliteConfig};
+use rattlebell__rattlevel_sqlite::{connection_of, DatabaseFile, SqliteConfig};
 
 use crate::database_tests::{one_connection, raw as statement};
 use crate::folder::Folder;
-use crate::rattlevel_sqlite::{ask, file_in, fill_numbers, impatient, on_databases, open_config, run_text};
-use crate::support::{cut, soon, until, until_async};
+use crate::rattlevel_sqlite::{ask, error_of, file_in, fill_numbers, impatient, on_databases, open_config, run_text};
+use crate::support::{cut, hour, soon, until, until_async};
 
 /// A question that takes the thread some tenths of a second and gives no row before its end.
 const LONG: &str = "select count(*) from numbers a cross join numbers b cross join digits c where a.n < b.n";
@@ -27,7 +31,7 @@ const LONG: &str = "select count(*) from numbers a cross join numbers b cross jo
 const ENDLESS: &str = "select a.n from numbers a cross join numbers b cross join numbers c";
 
 pub fn run() {
-    let tests: [fn(); 7] = [
+    let tests: [fn(); 8] = [
         runtime_goes_on,
         thread_for_each_connection,
         databases_without_a_close,
@@ -35,15 +39,26 @@ pub fn run() {
         dropped_while_it_reads,
         stream_that_is_left,
         dropped_while_it_opens,
+        failed_open_frees_its_place,
     ];
-    for test in tests {
-        // What waits starts its threads first, so they are among those from before.
-        let watching = Runtime::new().unwrap();
-        let before = list_threads();
-        test();
-        let is_as_before = || list_threads().iter().all(|thread| before.contains(thread));
-        block_on(until(watching.handle(), "the end of every thread of the test", is_as_before));
-    }
+    // The slow one runs beside the others. It starts a thread meanwhile, so the check behind another one may wait for
+    // its end.
+    leaves_no_thread(|| {
+        let slow = thread::spawn(busy_thread_keeps_its_place);
+        for test in tests {
+            leaves_no_thread(test);
+        }
+        slow.join().unwrap();
+    });
+}
+
+fn leaves_no_thread(test: impl FnOnce()) {
+    // What waits starts its threads first, so they are among those from before.
+    let watching = Runtime::new().unwrap();
+    let before = list_threads();
+    test();
+    let is_as_before = || list_threads().iter().all(|thread| before.contains(thread));
+    block_on(until(watching.handle(), "the end of every thread of the test", is_as_before));
 }
 
 /// The number of each thread of the program.
@@ -119,6 +134,63 @@ fn databases_without_a_close() {
         let thread = thread_of(&databases.database()).await;
         drop(databases);
         until(&handle, "the end of the thread", || !thread.exists()).await;
+    });
+}
+
+/// How long the pool waits at most for a connection whose call was cut: 5 seconds until it is ready again, and 5 more
+/// until it is closed. Behind that it lets the next one open.
+const PATIENCE_OF_THE_POOL: u64 = 10;
+
+/// The thread of a call that was cut and still works counts among those of the pool, for as long as it does. So the
+/// next caller gets no second one beside it, and gets its connection once the work is over.
+fn busy_thread_keeps_its_place() {
+    // Nothing but the gate ends the wait of the next caller.
+    let limits = Limits { wait: hour(), ..one_connection() };
+    let config = SqliteConfig::in_memory().limits(limits).lock_wait(hour());
+    on_databases(&config, |handle, databases| async move {
+        let (gate, work_ends) = mpsc::channel::<()>();
+        let has_begun = Arc::new(AtomicBool::new(false));
+        let mut raw = databases.database().raw().await.unwrap();
+        let begins = has_begun.clone();
+        let work = connection_of(&mut raw).unwrap().work(move |_| {
+            begins.store(true, Ordering::SeqCst);
+            let _ = work_ends.recv();
+        });
+        cut(work, until(&handle, "the begin of the work", || has_begun.load(Ordering::SeqCst))).await;
+        drop(raw);
+        let database = databases.database();
+        // This caller waits in the pool and then for the thread, and leaves without a place of its own.
+        waits_for(&handle, Duration::from_secs(PATIENCE_OF_THE_POOL + 1), ask::<i64>(&database, "select 1")).await;
+        let mut next = Box::pin(ask::<i64>(&database, "select 1"));
+        waits_for(&handle, Duration::from_millis(100), &mut next).await;
+        drop(gate);
+        assert_eq!(soon(&handle, "the connection behind the work", next).await, 1);
+        databases.close().await.unwrap();
+    });
+}
+
+/// Holds that the call gets no connection in this time.
+async fn waits_for(handle: &Handle, time: Duration, call: impl Future) {
+    match race(call, sleep(handle, time)).await {
+        Either::First(_) => panic!("a second connection opened beside the thread that is at work"),
+        Either::Second(()) => {}
+    }
+}
+
+/// A connection that does not open leaves its place to the next one, in a pool of one too.
+fn failed_open_frees_its_place() {
+    let folder = Folder::new("sqlite_failed_open");
+    let path = folder.path.join("later");
+    let file = DatabaseFile::at(path.join("shop.db").to_str().unwrap());
+    on_databases(&SqliteConfig::file(file).limits(one_connection()), |_, databases| async move {
+        let database = databases.database();
+        for _ in 0..2 {
+            let refused = error_of(database.value::<i64>(&statement("select 1")).await);
+            assert_eq!(refused.code(), Some("14"), "{}", refused);
+        }
+        fs::create_dir(&path).unwrap();
+        assert_eq!(ask::<i64>(&database, "select 1").await, 1);
+        databases.close().await.unwrap();
     });
 }
 

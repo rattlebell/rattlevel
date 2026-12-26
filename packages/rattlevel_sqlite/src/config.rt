@@ -1,43 +1,15 @@
 #![dialect(Rust)]
 
-//! Which database an application has and how its connections use it, read from its variables.
+//! Which database an application has and how its connections use it.
 
 use std::lang::rust::native::{Eq, Hash, Ord, PartialEq, PartialOrd};
 use std::time::Duration;
 
-use rattlebell__rattlevel_app::{ConfigErrors, Env, FieldReader, FromEnv};
-use rattlebell__rattlevel_database::{read_limits, Limits};
-use rattlebell__serialize::{Deserialize, Error, Source};
-use rattlebell__sqlite::{DatabasePlace, OpenMode};
-
-use crate::place;
-
-/// The prefix of the variables.
-const PREFIX: &str = "DATABASE";
+use rattlebell__rattlevel_database::Limits;
+use rattlebell__rattlevel_http::impl_debug;
 
 /// The bytes of the rows of one call unless the configuration says more, 64 MiB, as the clients of the servers have it.
 const ANSWER_LIMIT: usize = 67_108_864;
-
-const NO_SERVER: &str = "SQLite has no server: DATABASE_URL names its file";
-const NO_LOGIN: &str = "SQLite has no login: the rights of its file say who reads and writes it";
-const NO_NETWORK: &str = "SQLite is reached over no network, so there is nothing to encrypt";
-
-/// The variables of the drivers of servers that say nothing here, each with the reason.
-const VARIABLES_OF_SERVERS: [(&str, &str); 13] = [
-    ("HOST", NO_SERVER),
-    ("PORT", NO_SERVER),
-    ("NAME", NO_SERVER),
-    ("DIALECT", NO_SERVER),
-    ("READ_HOSTS", NO_SERVER),
-    ("USER", NO_LOGIN),
-    ("PASSWORD", NO_LOGIN),
-    ("TLS", NO_NETWORK),
-    ("TLS_ROOTS", NO_NETWORK),
-    ("SERVER_KEY", NO_NETWORK),
-    ("APPLICATION_NAME", "SQLite keeps no list of its connections that could show it"),
-    ("SEARCH_PATH", "a database of SQLite has no schemas to search"),
-    ("TIME_ZONE", "SQLite reads and writes each time in UTC"),
-];
 
 /// A database, how its connections use it, and the pool that they are in.
 ///
@@ -53,8 +25,7 @@ const VARIABLES_OF_SERVERS: [(&str, &str); 13] = [
 /// Its `Debug` leaves the path out.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct SqliteConfig {
-    /// Its place can be the memory too, whose journal counts for nothing.
-    pub(crate) file: DatabaseFile,
+    pub(crate) place: Place,
     /// `None` leaves it to the client, as with the statements.
     pub(crate) lock_wait: Option<Duration>,
     pub(crate) prepared_statements: Option<usize>,
@@ -62,22 +33,35 @@ pub struct SqliteConfig {
     pub(crate) limits: Limits,
 }
 
+/// Where a database is.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub(crate) enum Place {
+    File(DatabaseFile),
+    /// A new one, which goes with its connections.
+    Memory,
+}
+
 impl SqliteConfig {
     /// The database in a file.
     pub fn file(file: DatabaseFile) -> SqliteConfig {
-        SqliteConfig {
-            file,
-            lock_wait: None,
-            prepared_statements: None,
-            answer_limit: ANSWER_LIMIT,
-            limits: Limits::default(),
-        }
+        SqliteConfig::at_place(Place::File(file))
     }
 
     /// A database in memory, such as for a test. Each call of `connection` makes an empty one, which all connections of
     /// its pool share and which goes with the last of them and their driver.
     pub fn in_memory() -> SqliteConfig {
-        SqliteConfig::file(DatabaseFile { place: DatabasePlace::Memory, journal: Journal::Delete })
+        SqliteConfig::at_place(Place::Memory)
+    }
+
+    /// The database at the place, with the default of everything else.
+    pub(crate) fn at_place(place: Place) -> SqliteConfig {
+        SqliteConfig {
+            place,
+            lock_wait: None,
+            prepared_statements: None,
+            answer_limit: ANSWER_LIMIT,
+            limits: Limits::default(),
+        }
     }
 
     /// How long a statement waits for the lock of another connection, 5 seconds unless it is said. With 0 none waits.
@@ -109,24 +93,25 @@ impl SqliteConfig {
 /// A file that holds a database. It is written, and created where it is missing, unless it is `read_only`.
 ///
 /// Its `Debug` leaves the path out.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct DatabaseFile {
-    pub(crate) place: DatabasePlace,
+    pub(crate) path: String,
+    pub(crate) is_read_only: bool,
     pub(crate) journal: Journal,
 }
+
+impl_debug!(DatabaseFile { is_read_only, journal });
 
 impl DatabaseFile {
     /// The file at the path, as it is. A relative one begins at the working directory.
     pub fn at(path: impl Into<String>) -> DatabaseFile {
-        let place = DatabasePlace::File { path: path.into(), access: OpenMode::ReadWriteCreate };
-        DatabaseFile { place, journal: Journal::Delete }
+        DatabaseFile { path: path.into(), is_read_only: false, journal: Journal::Delete }
     }
 
-    /// The same file, which has to be there and is only read.
+    /// The same file, which has to be there and is only read. One in WAL cannot be only read so far, since the client
+    /// writes beside it also for a read.
     pub fn read_only(mut self) -> DatabaseFile {
-        if let DatabasePlace::File { access, .. } = &mut self.place {
-            *access = OpenMode::ReadOnly;
-        }
+        self.is_read_only = true;
         self
     }
 
@@ -160,70 +145,4 @@ impl Journal {
             Journal::Delete | Journal::Truncate | Journal::Persist => None,
         }
     }
-}
-
-impl Deserialize for Journal {
-    fn deserialize<S: Source>(source: S) -> Result<Journal, Error> {
-        match String::deserialize(source)?.as_str() {
-            "delete" => Ok(Journal::Delete),
-            "truncate" => Ok(Journal::Truncate),
-            "persist" => Ok(Journal::Persist),
-            "wal" => Ok(Journal::Wal),
-            _ => Err(Error::custom("none of delete, truncate, persist, and wal")),
-        }
-    }
-}
-
-/// How long a statement waits for a lock, at least a second.
-struct LockSeconds(u64);
-
-impl Deserialize for LockSeconds {
-    fn deserialize<S: Source>(source: S) -> Result<LockSeconds, Error> {
-        match u64::deserialize(source)? {
-            0 => Err(Error::custom("without a wait, one of two requests that write at once fails")),
-            seconds => Ok(LockSeconds(seconds)),
-        }
-    }
-}
-
-impl FromEnv for SqliteConfig {
-    fn from_env(env: &Env) -> Result<SqliteConfig, ConfigErrors> {
-        let env = env.prefixed(PREFIX);
-        let mut reader = FieldReader::new(&env);
-        let file = read_file(&mut reader);
-        let lock_wait: Option<LockSeconds> = reader.read_optional("LOCK_WAIT");
-        let prepared_statements = reader.read_optional("PREPARED_STATEMENTS");
-        let limits = reader.keep(read_limits(&env));
-        // The pool that nobody asked for is lowered without a word.
-        if let (Some(file), Some(limits), true) = (&file, &limits, env.is_set("POOL_CONNECTIONS")) {
-            if file.journal.connections_max().is_some_and(|most| limits.connections > most) {
-                reader.refuse("POOL_CONNECTIONS", "a file in WAL serves one connection at a time so far");
-            }
-        }
-        for (key, reason) in VARIABLES_OF_SERVERS {
-            if env.is_set(key) {
-                reader.refuse(key, reason);
-            }
-        }
-        reader.finish(file.zip(limits).map(|(file, limits)| SqliteConfig {
-            lock_wait: lock_wait.map(|LockSeconds(seconds)| Duration::from_secs(seconds)),
-            prepared_statements,
-            limits,
-            ..SqliteConfig::file(file)
-        }))
-    }
-}
-
-/// The database of `URL`, with the journal of `JOURNAL_MODE`, or `None` where the first has a fault.
-fn read_file(reader: &mut FieldReader<'_>) -> Option<DatabaseFile> {
-    let url: Option<String> = reader.read_optional("URL");
-    if url.is_none() {
-        reader.miss("URL");
-    }
-    let place = url.and_then(|url| reader.accept("URL", place::read(&url)));
-    let journal: Option<Journal> = reader.read_optional("JOURNAL_MODE");
-    if journal.is_some() && place == Some(DatabasePlace::Memory) {
-        reader.refuse("JOURNAL_MODE", "a database in memory has no file to keep a journal for");
-    }
-    Some(DatabaseFile { place: place?, journal: journal.unwrap_or(Journal::Delete) })
 }
