@@ -172,16 +172,17 @@ them than `DATABASE_POOL_CONNECTIONS` or `SqliteConfig::limits` says, also where
 over.
 
 - **A transaction stays on its connection**, and so on its thread, from its begin to its end.
-- **A request that is dropped leaves nothing behind.** What it had in the queue does not begin, a query ends at its next
-  row, its transaction is rolled back, and the connection is free for the next one.
-- **`Databases::close` ends every thread and waits for it**, for 5 seconds at most once its connection is back, which
-  takes up to 5 more behind a call that was cut. A thread that still computes then ends by itself behind that. Without
-  `close` each one ends by itself once its connection is dropped.
-- **A statement that computes long without a row runs to its end**, since the client has no way to end it from outside,
-  and so does a closure of `work`. Its call is over at the deadline all the same. Its thread is busy until the statement
-  is done, holds the locks of that meanwhile, and counts as one of the pool. So give a query that sorts or counts much
-  an index.
-- **A pool whose threads all still compute gives no connection.** A call waits until one of them is done, and is a
+- **A request that is dropped leaves nothing behind**, and neither does a call past its deadline. What it had in the
+  queue does not begin, and the statement that runs is ended a tenth of a second later, also one that waits for a lock.
+  Its transaction is rolled back, and the connection is free for the next one.
+- **A stream that is left before its end** is ended in the same way. Within a transaction, one that only reads leaves
+  that open. One that still writes takes the whole transaction back, and each further call in it is
+  `DatabaseError::Ended`.
+- **`Databases::close` ends every thread and waits for it**, for 5 seconds at most once its connection is back. Without
+  `close` each one ends by itself once its connection is dropped, and with it the statement that it is at.
+- **A closure of `work` runs to its end**, and only the statement that it is at is ended. One that computes by itself
+  keeps its thread and its locks until it is done, also behind a `close`, and counts as one of the pool.
+- **A pool whose threads all still work gives no connection.** A call waits until one of them is done, and is a
   `DatabaseError::NoConnection` where none is in time: a thread is waited for as long as `DATABASE_LOCK_WAIT` says and 5
   seconds more, and all of the wait takes no longer than `DATABASE_POOL_WAIT`.
 
@@ -238,7 +239,10 @@ async fn load_samples(database: &Database) -> Result<()> {
 - The first `?` is for a connection that was lost, and the second one for the `Error` of the client. **The message of
   that can hold a value**, so mind where it goes. Its `Display` shows the kind and the code alone.
 - **The closure is whole**: nothing else of the application runs on the connection meanwhile. No deadline holds for it,
-  and it runs to its end once it has begun, also where the request is dropped.
+  and it runs to its end once it has begun.
+- **Let it end with the first error**, as `run_script` does by itself. Where the request is dropped, the statement that
+  the closure is at fails as `ErrorKind::Interrupted`, and one that writes takes the whole transaction back. A
+  statement behind that would run again, and stand by itself.
 - It can take what it needs with it and give anything back that is `Send + 'static`, such as rows, but no statement and
   no transaction of the client.
 - Within a transaction of `rattlevel_database` it is a part of that. Leave its end to `rattlevel_database`: behind a
@@ -280,7 +284,6 @@ What an application notices that moves here from [`rattlevel_postgres`][rattleve
 [`rattlevel_mysql`][rattlevel_mysql], beside the one writer:
 
 - `connection_of` gives no connection of the client itself, but `work` over it, since each of its calls blocks.
-- A call that is cut goes on where it computes, and no second connection ends it.
 - There is one isolation level, and it is the strictest: `serializable`.
 - No lock on a row, no copy that is only read, and no login. The rights of the file say who reads and writes it.
 - One text has one statement, but for `run_script`.
@@ -297,9 +300,9 @@ each since SQLite has nothing that it could show:
 | a row that another transaction holds, where nobody waits for it | There is no lock on a row. |
 | a model created, changed, or put into the search while another open transaction writes it: `created_at_once_within_a_transaction`, `created_at_once_behind_a_snapshot`, `snapshot::writes_settled_by_a_retry`, `snapshot::search_settled_by_a_retry` | No two open transactions can write. |
 | a job, a key, or a run that another open transaction changes: `key_taken_behind_a_look`, `races::waits_for_no_other`, `races::behind_a_look`, `run_behind_a_look` | The same. |
-| a call that is cut within a statement, alone and in a transaction, and a stream that is left, whose statement is over at the server | No statement sleeps, and no second connection sees or ends one. "Threads" says what a cut does here. |
+| a call that is cut within a statement, alone and in a transaction, and a stream that is left, whose statement is over at the server | No statement sleeps, and no second connection sees one. That the statement ends and the connection stays is tested by itself. |
 | the deadline of a call, which ends its statement at the server | The same. |
-| a statement that somebody ends at the server | Nobody ends a statement from beside. |
+| a statement that somebody ends at the server | Nobody but the pool ends a statement from beside. |
 | a connection that the server ends, in use or idle | No server is there to end it. |
 | a migration that its server or its caller ends in the middle | The same as for a statement and a connection. A process that dies in one is tested. |
 | the end of a transaction of a test, and the locks of one that a program began itself, both as the server lists them | SQLite lists neither. That another connection can write behind them is tested. |
@@ -328,7 +331,6 @@ The migrator, the reader of a schema, the relations of models, and the store of 
 And what the driver does not have:
 
 - a file in WAL for more than one connection, or for one that only reads;
-- a statement that ends once its call is cut;
 - an encrypted file.
 
 ## License

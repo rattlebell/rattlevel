@@ -6,7 +6,6 @@ use std::any::Any;
 use std::sync::Arc;
 
 use beasync::sync::channel::{channel, Receiver};
-use beasync::sync::oneshot;
 use beasync::Handle;
 use rattlebell__rattlevel_app::Seat;
 use rattlebell__rattlevel_database::driver::{
@@ -54,9 +53,12 @@ impl SqliteConnection {
     /// Runs the job with the connection of the client, on the thread of that, and gives what it answers. Within a
     /// transaction it is in it. An `Err` says that the connection was lost.
     ///
-    /// Each call of the client blocks, so none of them can run beside this one. No deadline holds for the job, and
-    /// nothing cuts it: once it has begun, it runs to its end, also where this call is dropped. One that is dropped
-    /// before does not run.
+    /// Each call of the client blocks, so none of them can run beside this one. No deadline holds for the job, and once
+    /// it has begun, it runs to its end. One that is dropped before does not run.
+    ///
+    /// Where this call is dropped while the job runs, the statement that the job is at is ended as
+    /// `ErrorKind::Interrupted`, and one that writes takes its whole transaction back. The next statement of the job
+    /// would run again, outside of that, so let the job end with the first error.
     ///
     /// Whatever the job leaves on the connection goes with this use of it, such as a switch or a temporary table.
     #[unconfined]
@@ -89,14 +91,8 @@ impl Connection for SqliteConnection {
         Box::pin(async move {
             let statement = BoundStatement::read(statement)?;
             let (sender, portions) = channel(1);
-            let (reading, reader) = oneshot::channel::<()>();
-            self.thread.give(move |session| {
-                if !reading.is_closed() {
-                    session.stream(statement, portion, &sender, &|| reading.is_closed());
-                }
-            })?;
-            let portions: Box<dyn Portions + 'a> =
-                Box::new(SqlitePortions { portions, _reader: reader, is_at_end: false });
+            self.thread.give(move |session| session.stream(statement, portion, &sender))?;
+            let portions: Box<dyn Portions + 'a> = Box::new(SqlitePortions { portions, is_at_end: false });
             Ok(portions)
         })
     }
@@ -107,11 +103,9 @@ impl Connection for SqliteConnection {
         self.thread.ask(|session, _| Ok(!session.has_transaction()?))
     }
 
-    /// The client has no way to end a statement from beside it. One that reads ends at its next row once its caller is
-    /// gone, and one that computes without a row runs to its end.
     #[unconfined]
     fn canceller(&self) -> Option<Arc<dyn Canceller>> {
-        None
+        Some(Arc::new(SqliteCanceller { interrupt: self.thread.interrupt_handle() }))
     }
 
     /// A job behind that of the call or the stream that was dropped, which has ended by the time this one runs.
@@ -122,7 +116,7 @@ impl Connection for SqliteConnection {
 
     #[unconfined]
     fn reset(&mut self) -> DriverFuture<'_, ()> {
-        self.thread.ask(|session, _| session.reset())
+        Box::pin(self.thread.reset())
     }
 
     #[unconfined]
@@ -139,11 +133,24 @@ impl Connection for SqliteConnection {
     }
 }
 
-/// The rows of a statement that runs on the thread. The drop ends it at its next row or its next portion.
+/// Ends the statement that the thread of a connection is at, also one that waits for a lock.
+struct SqliteCanceller {
+    interrupt: client::InterruptHandle,
+}
+
+impl Canceller for SqliteCanceller {
+    #[unconfined]
+    fn cancel(&self) -> DriverFuture<'_, ()> {
+        Box::pin(async move {
+            self.interrupt.interrupt();
+            Ok(())
+        })
+    }
+}
+
+/// The rows of a statement that runs on the thread. The drop ends it with its next portion.
 struct SqlitePortions {
     portions: Receiver<Portion>,
-    /// Its drop tells the thread that nobody reads any more, also before the first portion.
-    _reader: oneshot::Receiver<()>,
     is_at_end: bool,
 }
 
