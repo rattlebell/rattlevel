@@ -1,11 +1,12 @@
-//! The tests that other packages hand to a driver, over a pool or in each mode in which its server reads the text of a
+//! The tests that other packages hand to a driver, over a pool or in each mode in which its database reads the text of a
 //! statement.
 
-use rattlebell__rattlevel_database::DatabaseSettings;
+use beasync::Handle;
+use rattlebell__rattlevel_database::{Database, DatabaseSettings, Databases};
 
-use crate::database_tests::{open, DatabaseTests, TestRun};
+use crate::database_tests::{open, show_passed, DatabaseTests, PoolTest, TestRun, Waiting};
 use crate::driver_tests::bench::{ask, run as run_text};
-use crate::driver_tests::server::{ConnectionNeeds, TestServer};
+use crate::driver_tests::database::{ConnectionNeeds, TestDatabase};
 use crate::support::{with_runtime, Output};
 
 /// A mode in which a server reads quotes and backslashes in its own way.
@@ -19,25 +20,67 @@ pub struct Mode {
     pub answer: &'static str,
 }
 
-/// Fills the database of the tests, and runs them as they ask for it.
-pub fn run(server: &TestServer, modes: &[Mode], tests: &DatabaseTests) {
-    server.make_anew(tests.database);
-    let keeps_statements = matches!(tests.run, TestRun::OverPool(_));
-    let needs = ConnectionNeeds { keeps_statements, ..ConnectionNeeds::of(tests.database) };
+/// Fills the database of the tests, and runs them as they ask for it, but for those that wait. Without any mode they run
+/// once on a connection as it is. Those over a pool that are none for the database are told apart from those that wait.
+///
+/// Where all over a pool wait the database is not made, since what fills it can need the form that they wait for.
+pub fn run(place: &TestDatabase, modes: &[Mode], waiting: &Waiting, tests: &DatabaseTests) {
+    if let TestRun::OverPool(list) = &tests.run {
+        let foreign: Vec<&str> = list.iter().filter(|test| !is_for(place, test)).map(|test| test.name).collect();
+        if !foreign.is_empty() {
+            println!("{}: left out, since one transaction writes at a time: {}", tests.database, foreign.join(", "));
+        }
+        let own: Vec<&PoolTest> = list.iter().filter(|test| is_for(place, test)).collect();
+        if own.iter().all(|test| waiting.has(test.name)) {
+            println!("{}: {}", tests.database, show_passed(0, "tests", own.len()));
+            return;
+        }
+    }
+    fill(place, tests);
     with_runtime(|handle| async move {
-        let settings = DatabaseSettings::new(server.connection(&handle, &needs));
-        let databases = open(&handle, &Output::new(), settings);
-        (tests.fill)(databases.database()).await;
-        match tests.run {
-            TestRun::OverPool(run) => println!("over a pool: {}", run(databases).await),
+        let databases = open_for(&handle, place, tests);
+        match &tests.run {
+            TestRun::OverPool(list) => {
+                let (left_out, due): (Vec<&PoolTest>, Vec<&PoolTest>) =
+                    list.iter().filter(|test| is_for(place, test)).partition(|test| waiting.has(test.name));
+                for test in &due {
+                    (test.run)(databases.clone()).await;
+                }
+                println!("{}: {}", tests.database, show_passed(due.len(), "tests", left_out.len()));
+            }
+            TestRun::InEachMode(run) if modes.is_empty() => {
+                let held = databases.database().hold().await.unwrap();
+                println!("{}: {}", tests.database, run(held, waiting.clone()).await);
+            }
             TestRun::InEachMode(run) => {
                 for mode in modes {
                     let held = databases.database().hold().await.unwrap();
-                    run_text(&held, mode.enter).await;
-                    assert_eq!(ask(&held, mode.question).await, mode.answer);
-                    println!("{}: {}", mode.name, run(held).await);
+                    enter(&held, mode).await;
+                    println!("{} with {}: {}", tests.database, mode.name, run(held, waiting.clone()).await);
                 }
             }
         }
     });
+}
+
+/// Makes the database of the tests anew, and leaves it as it is before any of them.
+pub fn fill(place: &TestDatabase, tests: &DatabaseTests) {
+    place.make_anew(tests.database);
+    with_runtime(|handle| async move { (tests.fill)(open_for(&handle, place, tests).database()).await });
+}
+
+fn open_for(handle: &Handle, place: &TestDatabase, tests: &DatabaseTests) -> Databases {
+    let keeps_statements = matches!(tests.run, TestRun::OverPool(_));
+    let needs = ConnectionNeeds { keeps_statements, ..ConnectionNeeds::of(tests.database) };
+    open(handle, &Output::new(), DatabaseSettings::new(place.connection(handle, &needs)))
+}
+
+/// Whether the test can hold on the database, whatever its client takes.
+fn is_for(place: &TestDatabase, test: &PoolTest) -> bool {
+    place.has_two_writers || !test.needs_two_writers
+}
+
+async fn enter(held: &Database, mode: &Mode) {
+    run_text(held, mode.enter).await;
+    assert_eq!(ask::<String>(held, mode.question).await, mode.answer);
 }

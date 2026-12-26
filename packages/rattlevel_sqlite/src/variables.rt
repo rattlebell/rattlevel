@@ -1,0 +1,136 @@
+#![dialect(Rust)]
+
+//! The configuration of a database from the variables of an application, with every fault of them at once.
+
+use std::time::Duration;
+
+use rattlebell__rattlevel_app::{ConfigErrors, Env, FieldReader, FromEnv};
+use rattlebell__rattlevel_database::read_limits;
+use rattlebell__serialize::{Deserialize, Error, Source};
+
+use crate::config::{DatabaseFile, Journal, Place, SqliteConfig};
+use crate::place;
+
+/// The prefix of the variables.
+const PREFIX: &str = "DATABASE";
+
+const NO_SERVER: &str = "SQLite has no server: DATABASE_URL names its file";
+const NO_LOGIN: &str = "SQLite has no login: the rights of its file say who reads and writes it";
+const NO_NETWORK: &str = "SQLite is reached over no network, so there is nothing to encrypt";
+
+/// The variables of the drivers of servers that say nothing here, each with the reason.
+const VARIABLES_OF_SERVERS: [(&str, &str); 13] = [
+    ("HOST", NO_SERVER),
+    ("PORT", NO_SERVER),
+    ("NAME", NO_SERVER),
+    ("DIALECT", NO_SERVER),
+    ("READ_HOSTS", NO_SERVER),
+    ("USER", NO_LOGIN),
+    ("PASSWORD", NO_LOGIN),
+    ("TLS", NO_NETWORK),
+    ("TLS_ROOTS", NO_NETWORK),
+    ("SERVER_KEY", NO_NETWORK),
+    ("APPLICATION_NAME", "SQLite keeps no list of its connections that could show it"),
+    ("SEARCH_PATH", "a database of SQLite has no schemas to search"),
+    ("TIME_ZONE", "SQLite reads and writes each time in UTC"),
+];
+
+impl FromEnv for SqliteConfig {
+    fn from_env(env: &Env) -> Result<SqliteConfig, ConfigErrors> {
+        read(env, None)
+    }
+}
+
+impl SqliteConfig {
+    /// What `from_env` reads, but with this file where `DATABASE_URL` is not set, for a program that runs without any
+    /// variable. Every other one counts all the same and with its faults, `DATABASE_JOURNAL_MODE` for this file too.
+    ///
+    /// ```
+    /// let config = SqliteConfig::from_env_with_default(&env, DatabaseFile::at("shop.db"))?;
+    /// ```
+    pub fn from_env_with_default(env: &Env, file: DatabaseFile) -> Result<SqliteConfig, ConfigErrors> {
+        read(env, Some(file))
+    }
+}
+
+impl Deserialize for Journal {
+    fn deserialize<S: Source>(source: S) -> Result<Journal, Error> {
+        match String::deserialize(source)?.as_str() {
+            "delete" => Ok(Journal::Delete),
+            "truncate" => Ok(Journal::Truncate),
+            "persist" => Ok(Journal::Persist),
+            "wal" => Ok(Journal::Wal),
+            _ => Err(Error::custom("none of delete, truncate, persist, and wal")),
+        }
+    }
+}
+
+/// The configuration, whose database is the default one where `URL` is not set.
+fn read(env: &Env, default: Option<DatabaseFile>) -> Result<SqliteConfig, ConfigErrors> {
+    let env = env.prefixed(PREFIX);
+    let mut reader = FieldReader::new(&env);
+    let named = read_place(&mut reader, default);
+    let said: Option<Journal> = reader.read_optional("JOURNAL_MODE");
+    if let Some(reason) = said.zip(named.as_ref()).and_then(|(journal, place)| refuse_journal(journal, place)) {
+        reader.refuse("JOURNAL_MODE", reason);
+    }
+    let place = match (named, said) {
+        (Some(Place::File(file)), Some(journal)) => Some(Place::File(file.journal(journal))),
+        (named, _) => named,
+    };
+    let lock_wait: Option<u64> = reader.read_optional("LOCK_WAIT");
+    if lock_wait == Some(0) {
+        reader.refuse("LOCK_WAIT", "without a wait, one of two requests that write at once fails");
+    }
+    let prepared_statements = reader.read_optional("PREPARED_STATEMENTS");
+    let limits = reader.keep(read_limits(&env));
+    // By itself, so that a fault of the place or of another limit hides none of this one. Its own is told by now.
+    let connections = env.read::<Option<usize>>("POOL_CONNECTIONS").ok().flatten();
+    // The pool that nobody asked for is lowered without a word.
+    let connections_max = said.or_else(|| journal_of(place.as_ref()?)).and_then(Journal::connections_max);
+    if connections.zip(connections_max).is_some_and(|(asked, most)| asked > most) {
+        reader.refuse("POOL_CONNECTIONS", "a file in WAL serves one connection at a time so far");
+    }
+    for (key, reason) in VARIABLES_OF_SERVERS {
+        if env.is_set(key) {
+            reader.refuse(key, reason);
+        }
+    }
+    reader.finish(place.zip(limits).map(|(place, limits)| SqliteConfig {
+        lock_wait: lock_wait.map(Duration::from_secs),
+        prepared_statements,
+        limits,
+        ..SqliteConfig::at_place(place)
+    }))
+}
+
+/// The database of `URL`, or the default one where that is not set. `None` where a fault is kept.
+fn read_place(reader: &mut FieldReader<'_>, default: Option<DatabaseFile>) -> Option<Place> {
+    let url: Option<String> = reader.read_optional("URL");
+    match (url, default) {
+        (Some(url), _) => reader.accept("URL", place::read(&url)),
+        (None, Some(file)) if !reader.has_fault("URL") => Some(Place::File(file)),
+        (None, _) => {
+            reader.miss("URL");
+            None
+        }
+    }
+}
+
+/// Why a database at the place cannot have the journal that a variable says, or `None` where it can.
+fn refuse_journal(journal: Journal, place: &Place) -> Option<&'static str> {
+    match place {
+        Place::Memory => Some("a database in memory has no file to keep a journal for"),
+        Place::File(file) if file.is_read_only && journal == Journal::Wal => {
+            Some("a file in WAL cannot be only read so far, since a read of it writes beside it")
+        }
+        Place::File(_) => None,
+    }
+}
+
+fn journal_of(place: &Place) -> Option<Journal> {
+    match place {
+        Place::File(file) => Some(file.journal),
+        Place::Memory => None,
+    }
+}

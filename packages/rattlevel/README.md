@@ -1057,7 +1057,7 @@ What only some applications need is a package beside this one:
 | -------------------------------------------- | ----------------------------------------------------------------------- |
 | [`rattlevel_postgres`][rattlevel_postgres]   | the driver of PostgreSQL                                                |
 | [`rattlevel_mysql`][rattlevel_mysql]         | the driver of MySQL and MariaDB                                         |
-| `rattlevel_sqlite`                           | the driver of SQLite, which is not there yet                            |
+| [`rattlevel_sqlite`][rattlevel_sqlite]       | the driver of SQLite                                                    |
 | [`rattlevel_redis`][rattlevel_redis]         | cache, locks, rate limits, sessions, jobs, and a relay between programs |
 | [`rattlevel_mail`][rattlevel_mail]           | mail, through Resend or Amazon SES                                      |
 | [`rattlevel_view`][rattlevel_view]           | templates, the assets of Vite, and pages in React by Inertia            |
@@ -1132,6 +1132,7 @@ Apache License 2.0, see [LICENSE](LICENSE).
 [rattlevel_query]: https://rattlebell.com/packages/rattlebell__rattlevel_query
 [rattlevel_queue]: https://rattlebell.com/packages/rattlebell__rattlevel_queue
 [rattlevel_redis]: https://rattlebell.com/packages/rattlebell__rattlevel_redis
+[rattlevel_sqlite]: https://rattlebell.com/packages/rattlebell__rattlevel_sqlite
 [rattlevel_view]: https://rattlebell.com/packages/rattlebell__rattlevel_view
 [toolshed]: https://github.com/rattlebell/rattlevel/tree/main/examples/toolshed
 [tour]: https://github.com/rattlebell/rattlevel/tree/main/examples/tour

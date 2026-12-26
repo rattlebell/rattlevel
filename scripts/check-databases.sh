@@ -7,8 +7,10 @@
 #
 # On a server the test program runs them itself, over the driver of rattlevel_postgres or rattlevel_mysql, and behind
 # them the models of rattlevel_database and the tests of that driver. Then two processes of it at a time migrate one
-# database, and two at a time share the jobs of one queue. At last examples/toolshed runs its checks there. For SQLite,
-# which has no driver yet, the test program writes the cases as a script, and sqlite3 runs that.
+# database, and two at a time share the jobs of one queue. At last examples/toolshed runs its checks there.
+#
+# The driver of rattlevel_sqlite needs no server, so scripts/check.sh runs its tests. It stands on a port of SQLite, so
+# here the test program writes the cases as a script too, and sqlite3 answers it with the same due rows.
 #
 # scripts/servers.sh says where the servers come from, and the test program waits for each. Exit 0 is a pass.
 set -eu

@@ -1,0 +1,269 @@
+//! The failures that SQLite alone has: a lock that is not free, a file that is only read, damaged, or not there, a
+//! table without room, and a form of a statement that the client does not take.
+
+use std::fs;
+use std::time::{Duration, Instant};
+
+use rattlebell__rattlevel_database::{DatabaseError, FailureKind};
+use rattlebell__rattlevel_query::{col, set, table};
+use rattlebell__rattlevel_sqlite::{DatabaseFile, Journal, SqliteConfig};
+
+use crate::database_tests::raw as statement;
+use crate::driver_tests::failures::{describe, read, BrokenKey, DatabaseFailures};
+use crate::folder::Folder;
+use crate::rattlevel_sqlite::{
+    ask, file_in, fill_numbers, impatient, on_databases, on_one_connection, open_config, refuse, run_text, SECRET,
+};
+
+/// The codes for what every driver tells: the extended result code as a number.
+pub fn failures() -> DatabaseFailures {
+    DatabaseFailures {
+        unique: "2067",
+        primary_key: BrokenKey { code: "1555", constraint: None },
+        // SQLite keeps the name of a foreign key, and does not tell it.
+        foreign_key: BrokenKey { code: "787", constraint: None },
+        check: "275",
+        not_null: "1299",
+        // One code for whatever is wrong with the words of a statement.
+        missing_table: "1",
+        misspelled: "1",
+        misfit: "20",
+        keeps_connection: true,
+    }
+}
+
+pub fn run() {
+    busy();
+    only_read();
+    full_table();
+    full_disk();
+    transaction_ended_by_sqlite();
+    damaged();
+    unopened();
+    taken_in_wal();
+    refused_statements();
+    answers_too_large();
+    unreadable_texts();
+}
+
+/// The configuration of a file with one row in `notes`, which nobody has open.
+fn filled(folder: &Folder) -> SqliteConfig {
+    let config = SqliteConfig::file(file_in(folder));
+    on_databases(&config, |_, databases| async move {
+        run_text(&databases.database(), "create table notes (id integer primary key, name text)").await;
+        run_text(&databases.database(), "insert into notes values (1, 'a')").await;
+        databases.close().await.unwrap();
+    });
+    config
+}
+
+/// A second writer waits as long as it may, and then fails with nothing changed.
+fn busy() {
+    let folder = Folder::new("sqlite_busy");
+    let config = filled(&folder).lock_wait(Duration::from_millis(100));
+    on_databases(&config, |_, databases| async move {
+        let database = databases.database();
+        let writer = database.begin().await.unwrap();
+        let begun = Instant::now();
+        let refused = read(database.begin().await.map(|_| ()));
+        assert_eq!(describe(&refused), (FailureKind::LockUnavailable, Some("5"), None));
+        assert!(begun.elapsed() >= Duration::from_millis(50), "it waited {:?}", begun.elapsed());
+        writer.commit().await.unwrap();
+        database.begin().await.unwrap().commit().await.unwrap();
+        databases.close().await.unwrap();
+    });
+}
+
+fn only_read() {
+    let folder = Folder::new("sqlite_only_read");
+    filled(&folder);
+    on_databases(&SqliteConfig::file(file_in(&folder).read_only()), |_, databases| async move {
+        let database = databases.database();
+        assert_eq!(ask::<i64>(&database, "select count(*) from notes").await, 1);
+        let refused = refuse(&database, "insert into notes values (2, 'secret-4711')").await;
+        assert_eq!(describe(&refused), (FailureKind::Other, Some("8"), None));
+        assert_eq!(refused.detail(), Some("the database is only read"));
+    });
+}
+
+/// A table has no room behind the largest number of a row, for which SQLite has the code of a full disk.
+fn full_table() {
+    on_one_connection(|_, databases| async move {
+        let database = databases.database();
+        run_text(&database, "create table notes (id integer primary key autoincrement)").await;
+        run_text(&database, "insert into notes values (9223372036854775807)").await;
+        let refused = refuse(&database, "insert into notes default values").await;
+        assert_eq!(describe(&refused), (FailureKind::Other, Some("13"), None));
+        assert_eq!(refused.detail(), Some("the disk or the table is full"));
+    });
+}
+
+/// A database that may have no further page stands for a full disk. Whether the transaction ends by that is up to the
+/// client, and nothing of it stays either way.
+fn full_disk() {
+    on_one_connection(|_, databases| async move {
+        let database = databases.database();
+        run_text(&database, "create table notes (id integer primary key, body text)").await;
+        let held = database.hold().await.unwrap();
+        run_text(&held, "pragma max_page_count = 2").await;
+        let transaction = held.begin().await.unwrap();
+        run_text(&transaction, "insert into notes values (1, 'a')").await;
+        let refused = refuse(&transaction, "insert into notes values (2, hex(zeroblob(10000)))").await;
+        assert_eq!(describe(&refused), (FailureKind::Other, Some("13"), None));
+        assert_eq!(refused.detail(), Some("the disk or the table is full"));
+        drop((transaction, held));
+        assert_eq!(ask::<i64>(&database, "select count(*) from notes").await, 0);
+    });
+}
+
+/// SQLite ends a transaction by itself. The statement behind that does not run alone.
+fn transaction_ended_by_sqlite() {
+    on_one_connection(|_, databases| async move {
+        let database = databases.database();
+        run_text(&database, "create table notes (id integer primary key)").await;
+        run_text(&database, "insert into notes values (1)").await;
+        let transaction = database.begin().await.unwrap();
+        run_text(&transaction, "insert into notes values (2)").await;
+        let refused = refuse(&transaction, "insert or rollback into notes values (1)").await;
+        assert_eq!(describe(&refused), (FailureKind::UniqueViolation, Some("1555"), None));
+        let behind = transaction.run(&statement("insert into notes values (3)")).await;
+        assert_eq!(behind, Err(DatabaseError::Ended));
+        drop(transaction);
+        assert_eq!(ask::<i64>(&database, "select count(*) from notes").await, 1);
+    });
+}
+
+/// The page of the table is damaged, and that of the schema is not, so the connection opens.
+fn damaged() {
+    let folder = Folder::new("sqlite_damaged");
+    let config = filled(&folder);
+    let path = folder.path.join("shop.db");
+    let mut bytes = fs::read(&path).unwrap();
+    bytes[4096..4196].fill(0xff);
+    fs::write(&path, bytes).unwrap();
+    on_databases(&config, |_, databases| async move {
+        let refused = read(databases.database().all::<(i64,)>(&statement("select id from notes")).await);
+        assert_eq!(refused.kind(), FailureKind::Other);
+        assert_eq!(refused.detail(), Some("the file of the database is damaged"));
+    });
+}
+
+/// Why the file cannot be opened, with its code.
+fn why_unopened(config: &SqliteConfig) -> (Option<&'static str>, Option<String>) {
+    let refused = on_databases(config, |_, databases| async move {
+        read(databases.database().value::<i64>(&statement("select 1")).await)
+    });
+    assert_eq!(refused.kind(), FailureKind::Unreachable);
+    (refused.detail(), refused.code().map(str::to_string))
+}
+
+const NO_FILE: &str = "the file cannot be opened: its folder has to be there";
+const NO_FILE_TO_READ: &str =
+    "the file cannot be opened: one that is only read has to be there, and cannot be in WAL so far";
+
+fn unopened() {
+    let folder = Folder::new("sqlite_unopened");
+    let at = |name: &str| DatabaseFile::at(folder.path.join(name).to_str().unwrap());
+    let missing = (Some(NO_FILE), Some("14".to_string()));
+    assert_eq!(why_unopened(&SqliteConfig::file(at("nowhere/secret-4711.db"))), missing);
+    let missing_to_read = (Some(NO_FILE_TO_READ), Some("14".to_string()));
+    assert_eq!(why_unopened(&SqliteConfig::file(at("secret-4711.db").read_only())), missing_to_read);
+    assert!(!folder.path.join("secret-4711.db").exists());
+    assert_eq!(why_unopened(&SqliteConfig::file(at(""))), missing);
+    fs::write(folder.path.join("text.db"), "no database at all, but a text that goes on".repeat(20)).unwrap();
+    let no_database = (Some("the file is no database of SQLite"), Some("26".to_string()));
+    assert_eq!(why_unopened(&SqliteConfig::file(at("text.db"))), no_database);
+    // What a program may take from outside is an error too, and no panic.
+    for path in ["", "secret-4711\0.db", &"secret-4711/".repeat(1000)] {
+        why_unopened(&SqliteConfig::file(DatabaseFile::at(path)));
+    }
+}
+
+/// A file in WAL belongs to one connection that may write it, so any other one says why it does not open.
+fn taken_in_wal() {
+    let folder = Folder::new("sqlite_taken_in_wal");
+    filled(&folder);
+    let (plain, in_wal) = (file_in(&folder), file_in(&folder).journal(Journal::Wal));
+    on_databases(&SqliteConfig::file(in_wal.clone()), |handle, databases| async move {
+        assert_eq!(ask::<i64>(&databases.database(), "select count(*) from notes").await, 1);
+        // The second process, or the second pool of one, finds the file taken, whichever journal it asks for.
+        for (file, due) in [
+            (in_wal, "another connection has the file, which serves one at a time in WAL"),
+            (plain, "another connection held the lock of the file for longer than the wait for it"),
+        ] {
+            let beside = open_config(&handle, &impatient(file));
+            let refused = read(beside.database().value::<i64>(&statement("select 1")).await);
+            assert_eq!((refused.kind(), refused.code()), (FailureKind::Unreachable, Some("5")));
+            assert_eq!(refused.detail(), Some(due));
+        }
+        databases.close().await.unwrap();
+    });
+    for journal in [Journal::Delete, Journal::Wal] {
+        let only_read = SqliteConfig::file(file_in(&folder).read_only().journal(journal));
+        assert_eq!(why_unopened(&only_read), (Some(NO_FILE_TO_READ), Some("14".to_string())), "{:?}", journal);
+    }
+}
+
+fn refused_statements() {
+    on_one_connection(|_, databases| async move {
+        let database = databases.database();
+        run_text(&database, "create table notes (id integer primary key, name text)").await;
+        for (text, code, detail, position) in [
+            // The client counts it among its lasting differences to SQLite, so it waits for no later version.
+            ("pragma temp_store_directory = 'a'", "1", "the client does not take this form of a statement yet", None),
+            // The place counts characters, of which the first word has fewer than bytes.
+            ("select 'äöü', secret from notes", "1", "a word of the statement or a name in it is wrong", Some(15)),
+            ("insert into notes values ('secret-4711', 'b')", "20", "a value is no integer where one has to be", None),
+        ] {
+            let refused = refuse(&database, text).await;
+            assert_eq!(describe(&refused), (FailureKind::Other, Some(code), None), "{}", text);
+            assert_eq!(refused.detail(), Some(detail), "{}", text);
+            assert!(position.is_none() || refused.position() == position, "{:?}", refused);
+        }
+        // A trigger can say a value in the text of its error.
+        let trigger = "create trigger guarded before insert on notes begin select raise(abort, 'secret-4711'); end";
+        run_text(&database, trigger).await;
+        let refused = refuse(&database, "insert into notes values (1, 'b')").await;
+        assert_eq!(refused.detail(), Some("a trigger refused the change"));
+        // Two statements in one text are refused as a whole.
+        let refused = refuse(&database, "drop trigger guarded; drop table notes").await;
+        assert_eq!(refused.kind(), FailureKind::Other);
+        assert_eq!(ask::<i64>(&database, "select count(*) from notes").await, 0);
+    });
+}
+
+/// The rows of a call have a limit, and those of a stream have none. A statement that changed its rows has done so.
+fn answers_too_large() {
+    on_databases(&SqliteConfig::in_memory().answer_limit(100_000), |_, databases| async move {
+        let database = databases.database();
+        fill_numbers(&database).await;
+        let pairs = statement("select a.n, b.n from numbers a cross join digits b");
+        let refused = read(database.all::<(i64, i64)>(&pairs).await);
+        assert_eq!(describe(&refused), (FailureKind::AnswerTooLarge, None, None));
+        let mut rows = database.rows::<(i64, i64)>(&pairs).await.unwrap();
+        let mut count = 0;
+        while let Some(_) = rows.next().await.unwrap() {
+            count += 1;
+        }
+        assert_eq!(count, 10_000);
+        drop(rows);
+        run_text(&database, "create table letters (id integer primary key, words text)").await;
+        let words = SECRET.repeat(5_000);
+        let letters = (1i64..=3).map(|id| set! { id: id, words: words.clone() });
+        let insert = table("letters").insert(letters.collect::<Vec<_>>()).returning(col("words"));
+        let refused = read(database.all::<(String,)>(&insert).await);
+        assert_eq!(refused.kind(), FailureKind::AnswerTooLarge);
+        assert_eq!(database.count(&table("letters")).await, Ok(3));
+    });
+}
+
+/// SQLite holds any bytes as a text, and a `String` holds none that is no UTF-8.
+fn unreadable_texts() {
+    on_one_connection(|_, databases| async move {
+        let database = databases.database();
+        let refused = read(database.value::<String>(&statement("select cast(x'ff' as text)")).await);
+        assert_eq!(refused.kind(), FailureKind::Other);
+        assert_eq!(ask::<Vec<u8>>(&database, "select x'ff'").await, [0xff]);
+        assert_eq!(ask::<i64>(&database, "select 1").await, 1);
+    });
+}

@@ -1,0 +1,254 @@
+#![dialect(Rust)]
+
+//! What runs on the thread of a connection, with the connection of the client. Each call here blocks.
+
+use beasync::block_on;
+use beasync::sync::channel::Sender;
+use rattlebell__rattlevel_database::driver::{Answer, DriverError, FailureKind};
+use rattlebell__rattlevel_query::schema::{indexes, IndexRow};
+use rattlebell__rattlevel_query::{Dialect, FromRow, Row};
+use rattlebell__sqlite::{Connection, Error, InterruptHandle, Rows, Settings};
+
+use crate::failure::{lost, read_error, read_open_error};
+use crate::traces::can_leave_traces;
+use crate::value::{count_bytes, BoundStatement, RowReader};
+use crate::violation::{self, Told};
+
+/// Tells whether nobody waits any more for what runs.
+pub(crate) type IsLeft<'a> = &'a dyn Fn() -> bool;
+
+/// The next rows of a stream, none at its end, or why no more come.
+pub(crate) type Portion = Result<Vec<Row>, DriverError>;
+
+/// A connection of the client, and by what it opens anew.
+pub(crate) struct Session {
+    settings: Settings,
+    /// `None` where it could not be opened anew.
+    connection: Option<Connection>,
+    /// Whether something may be left on it that a rollback does not take back.
+    has_traces: bool,
+}
+
+impl Session {
+    /// The session, and what ends a statement on its connection from another thread.
+    #[unconfined]
+    pub(crate) fn open(settings: Settings) -> Result<(Session, InterruptHandle), DriverError> {
+        let connection = connect(&settings)?;
+        let interrupt = connection.interrupt_handle();
+        Ok((Session { settings, connection: Some(connection), has_traces: false }, interrupt))
+    }
+
+    #[unconfined]
+    fn connection(&self) -> Result<&Connection, DriverError> {
+        self.connection.as_ref().ok_or_else(lost)
+    }
+
+    /// Runs the statements in their order, up to the first that fails. Once the caller is gone, the rest of them does
+    /// not run, and nobody hears of the answers that are missing. An interrupt ends the statement that runs alone, and
+    /// one that comes between two of them ends none.
+    #[unconfined]
+    pub(crate) fn run(
+        &mut self,
+        statements: Vec<BoundStatement>,
+        is_left: IsLeft<'_>,
+    ) -> Result<Vec<Answer>, DriverError> {
+        let mut answers = Vec::new();
+        for statement in statements {
+            if is_left() {
+                break;
+            }
+            self.has_traces |= can_leave_traces(&statement.text);
+            let bytes_max = self.settings.limits.result_bytes;
+            answers.push(run_statement(self.connection()?, statement, bytes_max)?);
+        }
+        Ok(answers)
+    }
+
+    /// Sends the rows of the statement in portions, and waits before each until the one before it was taken. The last
+    /// one is empty, so that a channel that closes without it tells of a connection that was lost.
+    #[unconfined]
+    pub(crate) fn stream(&mut self, statement: BoundStatement, portion: usize, portions: &Sender<Portion>) {
+        self.has_traces |= can_leave_traces(&statement.text);
+        let connection = self.connection();
+        if let Err(error) = connection.and_then(|open| send_rows(open, statement, portion, portions)) {
+            // Nobody is there to hear of it where the reader is gone.
+            let _ = block_on(portions.send(Err(error)));
+        }
+    }
+
+    /// Runs the job of a program with the connection, on which it can leave anything.
+    #[unconfined]
+    pub(crate) fn work<T>(&mut self, job: impl FnOnce(&mut Connection) -> T) -> Result<T, DriverError> {
+        self.has_traces = true;
+        Ok(job(self.connection.as_mut().ok_or_else(lost)?))
+    }
+
+    /// Whether a transaction is open that a statement began.
+    #[unconfined]
+    pub(crate) fn has_transaction(&self) -> Result<bool, DriverError> {
+        let is_autocommit = self.connection()?.is_autocommit().map_err(|error| read_error("", &error))?;
+        Ok(!is_autocommit)
+    }
+
+    /// Whether the connection is there. Nothing has to be asked of the file, since no server could have ended it.
+    #[unconfined]
+    pub(crate) fn check(&self) -> Result<(), DriverError> {
+        self.connection().map(|_| ())
+    }
+
+    /// Makes the connection as new. That is a rollback, and only where more may be left another connection, which takes
+    /// back whatever it is without a list of it.
+    ///
+    /// It gives what interrupts the connection of now, also where that stayed: a reset whose caller was gone before its
+    /// answer may have changed it, and nobody heard of that.
+    #[unconfined]
+    pub(crate) fn reset(&mut self) -> Result<InterruptHandle, DriverError> {
+        if self.has_traces {
+            // The old one goes first, since a file in WAL serves one connection. What is open on it rolls back.
+            self.connection = None;
+            self.connection = Some(connect(&self.settings)?);
+            self.has_traces = false;
+        } else if self.has_transaction()? {
+            let rolled_back = self.connection()?.execute("rollback", ());
+            rolled_back.map_err(|error| read_error("rollback", &error))?;
+        }
+        Ok(self.connection()?.interrupt_handle())
+    }
+}
+
+/// Opens the database and asks it one question, since the client looks at a part of the file only then.
+#[unconfined]
+fn connect(settings: &Settings) -> Result<Connection, DriverError> {
+    let refuse = |error: Error| read_open_error(settings, &error);
+    let connection = Connection::open_with(settings.clone()).map_err(refuse)?;
+    connection.query_first("select 1 from sqlite_schema", ()).map_err(refuse)?;
+    Ok(connection)
+}
+
+/// Runs one statement, whose rows may have so many bytes.
+#[unconfined]
+fn run_statement(connection: &Connection, statement: BoundStatement, bytes_max: usize) -> Result<Answer, DriverError> {
+    let count_all = || connection.total_changes().map_err(|error| read_error("", &error));
+    let changed_before = count_all()?;
+    let mut run = Run::begin(connection, statement)?;
+    let rows = run.read(usize::MAX, bytes_max)?;
+    // The client keeps the count of the last statement that changed a row, also behind one that changes none.
+    let changed = if count_all()? == changed_before {
+        0
+    } else {
+        connection.changes().map_err(|error| read_error("", &error))?
+    };
+    Ok(Answer::new(rows, changed))
+}
+
+#[unconfined]
+fn send_rows(
+    connection: &Connection,
+    statement: BoundStatement,
+    portion: usize,
+    portions: &Sender<Portion>,
+) -> Result<(), DriverError> {
+    let mut run = Run::begin(connection, statement)?;
+    loop {
+        let rows = run.read(portion, usize::MAX)?;
+        let is_end = rows.is_empty();
+        if block_on(portions.send(Ok(rows))).is_err() {
+            return run.leave();
+        }
+        if is_end {
+            return Ok(());
+        }
+    }
+}
+
+/// A statement that runs, whose rows come one by one.
+struct Run<'c> {
+    connection: &'c Connection,
+    text: String,
+    rows: Rows<'c>,
+    reader: RowReader,
+    is_read_only: bool,
+}
+
+impl<'c> Run<'c> {
+    #[unconfined]
+    fn begin(connection: &'c Connection, statement: BoundStatement) -> Result<Run<'c>, DriverError> {
+        let BoundStatement { text, values } = statement;
+        let refuse = |error: Error| explain(connection, &text, &error);
+        let prepared = connection.prepare(&text).map_err(refuse)?;
+        let is_read_only = prepared.is_read_only();
+        let rows = prepared.stream(values).map_err(refuse)?;
+        let reader = RowReader::new(rows.columns());
+        Ok(Run { connection, text, rows, reader, is_read_only })
+    }
+
+    /// The next row of the client, or `None` behind the last one.
+    #[unconfined]
+    fn next(&mut self) -> Result<Option<rattlebell__sqlite::Row>, DriverError> {
+        self.rows.next().transpose().map_err(|error| explain(self.connection, &self.text, &error))
+    }
+
+    /// The next rows, at most `rows_max` of them and none at the end. More than `bytes_max` bytes of them are an error.
+    /// Before an error comes, the statement is left, so one that changes rows has changed them all.
+    #[unconfined]
+    fn read(&mut self, rows_max: usize, bytes_max: usize) -> Result<Vec<Row>, DriverError> {
+        let mut rows = Vec::new();
+        let mut bytes = 0_usize;
+        while rows.len() < rows_max {
+            let next = self.next().and_then(|row| {
+                let Some(row) = row else {
+                    return Ok(None);
+                };
+                bytes = bytes.saturating_add(count_bytes(&row));
+                if bytes > bytes_max {
+                    return Err(DriverError::new(FailureKind::AnswerTooLarge));
+                }
+                self.reader.read(row).map(Some)
+            });
+            match next {
+                Ok(Some(row)) => rows.push(row),
+                Ok(None) => break,
+                Err(error) => {
+                    self.leave()?;
+                    return Err(error);
+                }
+            }
+        }
+        Ok(rows)
+    }
+
+    /// Ends a statement whose further rows nobody takes. One that changes rows runs to its last one, since the client
+    /// keeps the changes either way and tells only there of a failure to keep them.
+    #[unconfined]
+    fn leave(&mut self) -> Result<(), DriverError> {
+        while !self.is_read_only && self.next()?.is_some() {}
+        Ok(())
+    }
+}
+
+/// The error of a statement on the connection, with the name of the constraint that does not hold, where it has one.
+#[unconfined]
+fn explain(connection: &Connection, text: &str, error: &Error) -> DriverError {
+    let found = read_error(text, error);
+    let constraint = match violation::read(error) {
+        Some(Told::Name(name)) => Some(name),
+        Some(Told::Columns(columns)) => find_index(connection, &columns),
+        None => None,
+    };
+    match constraint {
+        Some(name) => found.with_constraint(&name),
+        None => found,
+    }
+}
+
+/// The name of the index over the columns that were told, as the schema has it now. `None` also where the schema cannot
+/// be asked, which the client does not take yet.
+#[unconfined]
+fn find_index(connection: &Connection, columns: &str) -> Option<String> {
+    let table = violation::table_of(columns)?;
+    let BoundStatement { text, values } = BoundStatement::read(&indexes(table, Dialect::Sqlite).ok()?).ok()?;
+    let rows = connection.query(&text, values).ok()?;
+    let reader = RowReader::new(rows.first()?.columns());
+    let read = rows.into_iter().map(|row| IndexRow::from_row(&reader.read(row).ok()?).ok());
+    violation::choose_index(table, columns, &read.collect::<Option<Vec<IndexRow>>>()?)
+}
