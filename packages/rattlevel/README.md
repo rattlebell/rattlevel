@@ -24,7 +24,14 @@ member add one, and tells the others by mail. You need to know the web and a lit
 ## Install
 
 bell is the package manager of Rattle: it fetches packages and the compiler, and builds the program. It needs Node.js in
-a version that [Install the CLI](https://rattlebell.com/docs/install-the-cli) names.
+a version that [Install the CLI](https://rattlebell.com/docs/install-the-cli) names. What the compiler needs depends on
+the machine:
+
+- **Linux on x86-64** runs it directly, with Python, or in Docker where Python is missing or too old.
+- **macOS, and Linux on another processor,** run it in Docker.
+
+[Where the compiler runs](https://rattlebell.com/docs/building#where-the-compiler-runs) names the versions, and the
+machines that cannot build.
 
 ```sh
 npm install --global rattlebell
@@ -33,43 +40,30 @@ cd club
 bell init
 ```
 
-`bell init` writes a manifest for a library. Make a program of it in `rattlebell.json`, by three lines:
+`bell init` writes `rattlebell.json`, the manifest of a library, whose line `rattle` pins the newest compiler. Make a
+program of it by three more lines above that one, and leave the others as they are:
 
 ```json
-{
-  "name": "club",
-  "version": "0.1.0",
-  "description": "A walking club.",
-  "license": "MIT",
-  "root": "src/main.rt",
-  "private": true,
-  "minimumReleaseAgeExclude": ["rattlebell__*", "beasync"]
-}
+"root": "src/main.rt",
+"private": true,
+"minimumReleaseAgeExclude": ["rattlebell__*"],
 ```
 
 - `root` is the file the program starts with. Without it bell looks for `src/lib.rt`.
 - `private` keeps the program from being published.
-- `minimumReleaseAgeExclude` takes versions that are younger than 72 hours, which bell holds back otherwise.
-  [Using a version early][early] says more of this hold and of a second one.
+- `minimumReleaseAgeExclude` lifts a hold for the packages of `rattlebell`: bell takes no version that is younger than
+  72 hours, so that a bad one is noticed before it reaches you. Without this line the next command fails for that long
+  after a release, and names the time from which it works.
 
-Then add the framework and the compiler:
+Then add the framework:
 
 ```sh
 bell add @rattlebell/rattlevel
-bell toolchain install
 ```
 
-The first adds `"dependencies": { "rattlebell__rattlevel": "^0.1.0" }` to the manifest, and the second the line `rattle`
-with the version of the compiler. Both write `rattlebell.lock`, which belongs into git as the manifest does.
-
-**Nothing is published yet.** Until then `bell add` finds no package of this name. Clone
-[the repository](https://github.com/rattlebell/rattlevel), name the folder in the manifest, and run `bell install`:
-
-```json
-"dependencies": {
-  "rattlebell__rattlevel": { "path": "../rattlevel/packages/rattlevel" }
-}
-```
+It adds `"dependencies": { "rattlebell__rattlevel": "^0.1.0" }` to the manifest and writes `rattlebell.lock`, which
+belongs into git as the manifest does. If it says that a check at the platform still runs, the version is so new that
+rattlebell.com has not proven it yet: [Using a version early][early] says what you can do.
 
 At the end of this page the folder holds these files:
 
@@ -77,6 +71,7 @@ At the end of this page the folder holds these files:
 club/
   rattlebell.json    what the program is and needs
   rattlebell.lock    the exact versions of it
+  Rattle.json        the same for an editor, written by bell
   .env               the settings of your machine, never in git
   .rattlebell/       what bell fetched and built, never in git
   src/
@@ -89,15 +84,26 @@ club/
     checks.rt        the test
 ```
 
-With the `main.rt` of the next section in place, build and run it:
+With the `main.rt` of the next section in place, build and run it. The first build fetches the compiler:
 
 ```sh
 bell build
 .rattlebell/build/club
 ```
 
-The program is one for Linux on x86-64. On another machine run it in a container of that kind, and set
-`APP_ADDRESS=0.0.0.0:8000` there, or nothing outside of the container reaches it.
+The program is one for Linux on x86-64. On another machine run it in a container of that kind:
+
+```sh
+docker run --rm --platform linux/amd64 --publish 127.0.0.1:8000:8000 --env APP_ADDRESS=0.0.0.0:8000 \
+  --add-host host.docker.internal:host-gateway --volume "$PWD:/club" --workdir /club \
+  gcr.io/distroless/static-debian13 .rattlebell/build/club
+```
+
+Without `APP_ADDRESS` nothing outside of the container reaches the program. Later commands of the program, such as
+`migrate`, go to the end of this line. While the server runs, leave `--publish` and its value out of theirs.
+
+You can take another image in the place of `gcr.io/distroless/static-debian13`, as long as it holds the certificates of
+the usual authorities. The program needs them once it sends mails.
 
 ## The first route
 
@@ -143,10 +149,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 `http://localhost:8000/hello/Ada` answers `Hello, Ada!`, and the program writes one line for each request:
 
 ```text
-2026-12-25T09:04:28.254769205Z INFO  http: request {http.request.method=GET http.route=/hello/{name} http.response.status_code=200 duration_ms=0.952} trace_id=… span_id=…
+2026-12-25T09:04:28.254769205Z INFO  http: request {http.request.method=GET http.route="/hello/{name}" http.response.status_code=200 duration_ms=0.952} trace_id=… span_id=…
 ```
 
-- **`#![dialect(Rust)]`** is the first line of every file but a `src/lib.rt`. It says that the file is written as Rust.
+- **`#![dialect(Rust)]`** is the first line of `main.rt`. It says that the program is written as Rust, and with it each
+  file that `main.rt` names by `mod`.
 - **`sockets!`** writes two types into your program: `Listening`, which waits for visitors, and `Stream`, a connection.
   You choose the names, and never use the types but to name them.
 - **`config!`** declares the settings. `Env::load` reads the variables of the process and, below them, the file `.env`.
@@ -315,7 +322,7 @@ The rules, and how to write one, are in [`rattlevel_http`][rattlevel_http].
 ## A table
 
 The walks have to outlive the program, so they go into a database. Each kind of database has a **driver**, a package of
-its own, and this club takes PostgreSQL:
+its own: there is one for PostgreSQL, and one for MySQL and MariaDB. This club takes PostgreSQL:
 
 ```sh
 bell add @rattlebell/rattlevel_postgres
@@ -485,14 +492,17 @@ DATABASE_URL=postgresql://club:…@localhost/club
 `migrate` shows each migration that ran. `migrate:status` shows where each one stands, and `migrate:rollback` takes back
 the last ones.
 
+In a container `localhost` is the container itself. For a database on your machine write `host.docker.internal` in its
+place there, and `DATABASE_TLS=disable` on a line of its own, since the driver asks each host but `localhost` for TLS.
+
 What goes wrong the first time:
 
 | You see                                                                                  | Because                                                                              |
 | ---------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------ |
 | `DATABASE_URL: not set`                                                                  | the program runs in another folder than that of `.env`                               |
-| `the application has faults: … needs the service …, which nobody registered`             | a service is asked for, and no line of `.services` makes it                          |
+| `the application has faults:`, and below it a line with `nobody registered`              | a service is asked for, and no line of `.services` makes it                          |
 | the server starts, and `/walks` is a 500 whose line in the log says `gave no connection` | the database is down: the first query connects, not the start                        |
-| a 500 whose line in the log says that a relation does not exist                          | `migrate` did not run on this database: `migrate:status` shows what is still pending |
+| a 500 whose line in the log names `42P01`, the code of a missing table                   | `migrate` did not run on this database: `migrate:status` shows what is still pending |
 
 The visitor of a 500 sees `Internal Server Error` alone. The cause stands in the log.
 
@@ -1057,7 +1067,6 @@ What only some applications need is a package beside this one:
 | -------------------------------------------- | ----------------------------------------------------------------------- |
 | [`rattlevel_postgres`][rattlevel_postgres]   | the driver of PostgreSQL                                                |
 | [`rattlevel_mysql`][rattlevel_mysql]         | the driver of MySQL and MariaDB                                         |
-| `rattlevel_sqlite`                           | the driver of SQLite, which is not there yet                            |
 | [`rattlevel_redis`][rattlevel_redis]         | cache, locks, rate limits, sessions, jobs, and a relay between programs |
 | [`rattlevel_mail`][rattlevel_mail]           | mail, through Resend or Amazon SES                                      |
 | [`rattlevel_view`][rattlevel_view]           | templates, the assets of Vite, and pages in React by Inertia            |
@@ -1102,16 +1111,15 @@ prelude is no hindrance in a file that uses both.
   to match. Do not list one of the six beside this one: in another version its types are other types, and the compiler
   says that a `Database` is no `Database`.
 - **A package beside this one names the core packages too.** Raise them together with this one.
-- **`bell check`, the verified build, accepts less than `bell build`.** A program that passes its tests can be
-  refused or stay undecided there, and the message names a place that is not always the cause. An application meets three
-  forms first:
-  - A `const` whose value calls a function, as `Duration::from_secs(60)`. Write a function in its place.
-  - A variable that keeps a call with a reference to a `const` table, as `let call = send(&FIELDS);`. Await the call
-    where you write it.
-  - An `async fn` that borrows at an `await` from a value that is not `Sync`. Take what you need out of it before.
-
-  ["The verified build"][verified build] lists every form that we know, each with its way out. The proof of a whole
-  application takes memory, some 10 GB for [`examples/toolshed`][toolshed].
+- **MySQL is not reachable over TLS yet**, and a driver asks each host but `localhost` for TLS. For a MySQL on another
+  machine take a network that encrypts by itself. There, and from a container to your machine, set
+  `DATABASE_TLS=disable` and `DATABASE_SERVER_KEY`, as "TLS" in [`rattlevel_mysql`][rattlevel_mysql] says. MariaDB is
+  reachable over TLS, and so is PostgreSQL from version 18 on.
+- **`bell check`, the verified build, can accept less than `bell build`.** A program that passes its tests can be
+  refused or stay undecided there, and the message names a place that is not always the cause.
+  ["The verified build"][verified build] lists the forms that we know, each with its way out, as the compiler that the
+  repository pins has them. A newer one can accept more. The proof of a whole application takes memory, with that
+  compiler some 10 GB for [`examples/toolshed`][toolshed].
 
 [`examples/tour`][tour] is this club as a program, a file for each section, with its test. `examples/toolshed` is a
 whole application, with a frontend in React, mails, uploads, and changes that reach open pages.

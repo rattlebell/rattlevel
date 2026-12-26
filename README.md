@@ -65,8 +65,6 @@ run `bell install` in.
 "minimumReleaseAgeExclude": ["rattlebell__*"]
 ```
 
-A package that builds on `beasync` needs the name `beasync` in that list too while the version it pins is as young.
-
 **Until the platform accepted it.** rattlebell.com builds each published version itself with `bell check`. bell installs
 a version only after the platform accepted it, and none of a package that the registry does not check yet. To take a
 version the platform has not answered for, add the package with `--unsafe`, which lists it in `unsafeDependencies`:
