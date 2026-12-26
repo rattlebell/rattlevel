@@ -118,15 +118,18 @@ requests at once, so some of its defaults are others here:
 | foreign keys are on | SQLite leaves them off unless each connection asks for them, so a key would be declared and not kept. |
 | a wait of 5 seconds for a lock | SQLite itself does not wait, so one of two requests that write at once would fail. Five seconds are long for a write and short for a visitor. |
 | a transaction that may write takes the lock at its begin | `rattlevel_database` begins it by `begin immediate`. One that reads first and writes later would fail at once where another one wrote in between, whatever the wait. |
-| the journal `delete` | It is the one that works for every file. WAL would be the better one, since readers and the writer do not wait for each other there, and becomes the default once the client can do it. |
+| the journal `delete` | It serves every connection of the pool. WAL would be the better one, since readers and the writer do not wait for each other there, and becomes the default once the client lets several connections into such a file. |
 | one connection in WAL | The client gives such a file to one connection at a time. The pool is lowered to it, and a `DATABASE_POOL_CONNECTIONS` above it is a fault. |
 | 100 kept statements for each connection | An application asks the same statements again and again, and need not have them compiled each time. |
 | 64 MiB for the rows of one call | One query without a limit would fill the memory of all requests. `Database::rows` has no such limit. `SqliteConfig::answer_limit` says another one. |
 
-**A file in WAL needs `DATABASE_JOURNAL_MODE=wal`**, such as one that another program put into it. Without the word the
-first connection fails and says so, and so it does with the word for a file that is not in WAL. Such a file takes no
-reader without the right to write so far, since a read of it writes beside it: `?mode=ro` beside the word is a fault,
-and without the word the first connection fails.
+**The first connection gives the file the journal of the configuration**, with every row that it has. So a file that
+another program put into WAL leaves it, unless `DATABASE_JOURNAL_MODE=wal` is set, and with that word any file goes
+there. Nobody else may use the file while it changes between the two: the connection waits for that as it does for a
+lock, and fails where it was in vain.
+
+A file in WAL takes no reader without the right to write so far, since a read of it writes beside it: `?mode=ro` beside
+the word is a fault, and for a file that is in WAL the first connection fails.
 
 ## One writer at a time
 
@@ -266,8 +269,8 @@ A failure is a `DatabaseError` of `rattlevel_database`, with the extended result
 - **A unique index over columns has no name yet.** SQLite tells the columns, and the driver asks the schema for the
   index over them, in a form that the client does not take so far. Once it does, the name comes, unless two of them fit.
 - **A statement in a transaction that fails is taken back alone**, and the transaction goes on, other than on
-  PostgreSQL. A full disk ends the whole transaction, and so does `insert or rollback`. A statement behind that does not
-  run by itself, but is `DatabaseError::Ended`.
+  PostgreSQL. `insert or rollback` ends the whole transaction, and a full disk can do so. A statement behind that does
+  not run by itself, but is `DatabaseError::Ended`.
 - **A form that the client does not take is an `Other`** whose detail says so, and never a wrong answer.
 - `Deadlock` and `SerializationFailure` do not come, since a transaction has the one lock from its begin.
 
@@ -313,18 +316,18 @@ in a `RecordStore` of [`rattlevel_auth`][rattlevel_auth], which has one in memor
 
 ## Not here
 
-What the client answers as a form that it does not take yet:
+What the client does not do yet:
 
 - queries within an expression, such as `exists` and `in (select …)`, and behind `from`, so also `with` and a view;
 - `union`, `intersect`, and `except`, window functions, and `json_each`;
-- `attach`, `detach`, and `vacuum`;
-- most of the pragmas, and none of them as a table, such as `pragma_table_info('users')`.
+- a pragma as a table, such as `pragma_table_info('users')`;
+- `begin immediate` while a second database is attached, and so each transaction of `rattlevel_database` that may write.
 
 The migrator, the reader of a schema, the relations of models, and the store of jobs need some of these.
 
 And what the driver does not have:
 
-- a new file in WAL, and a file in WAL for more than one connection or for one that only reads;
+- a file in WAL for more than one connection, or for one that only reads;
 - a statement that ends once its call is cut;
 - an encrypted file.
 

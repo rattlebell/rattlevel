@@ -12,8 +12,7 @@ use crate::database_tests::raw as statement;
 use crate::driver_tests::failures::{describe, read, BrokenKey, DatabaseFailures};
 use crate::folder::Folder;
 use crate::rattlevel_sqlite::{
-    ask, file_in, fill_numbers, impatient, on_databases, on_one_connection, open_config, put_into_wal, refuse,
-    run_text, SECRET,
+    ask, file_in, fill_numbers, impatient, on_databases, on_one_connection, open_config, refuse, run_text, SECRET,
 };
 
 /// The codes for what every driver tells: the extended result code as a number.
@@ -37,10 +36,11 @@ pub fn run() {
     busy();
     only_read();
     full_table();
+    full_disk();
     transaction_ended_by_sqlite();
     damaged();
     unopened();
-    wrong_journal();
+    taken_in_wal();
     refused_statements();
     answers_too_large();
     unreadable_texts();
@@ -86,8 +86,7 @@ fn only_read() {
     });
 }
 
-/// SQLite has one code for a disk and for a table without room. No disk is full here without a mount, but a table is
-/// behind the largest number of a row.
+/// A table has no room behind the largest number of a row, for which SQLite has the code of a full disk.
 fn full_table() {
     on_one_connection(|_, databases| async move {
         let database = databases.database();
@@ -99,7 +98,25 @@ fn full_table() {
     });
 }
 
-/// SQLite ends a transaction by itself, as it does at a full disk. The statement behind that does not run alone.
+/// A database that may have no further page stands for a full disk. Whether the transaction ends by that is up to the
+/// client, and nothing of it stays either way.
+fn full_disk() {
+    on_one_connection(|_, databases| async move {
+        let database = databases.database();
+        run_text(&database, "create table notes (id integer primary key, body text)").await;
+        let held = database.hold().await.unwrap();
+        run_text(&held, "pragma max_page_count = 2").await;
+        let transaction = held.begin().await.unwrap();
+        run_text(&transaction, "insert into notes values (1, 'a')").await;
+        let refused = refuse(&transaction, "insert into notes values (2, hex(zeroblob(10000)))").await;
+        assert_eq!(describe(&refused), (FailureKind::Other, Some("13"), None));
+        assert_eq!(refused.detail(), Some("the disk or the table is full"));
+        drop((transaction, held));
+        assert_eq!(ask::<i64>(&database, "select count(*) from notes").await, 0);
+    });
+}
+
+/// SQLite ends a transaction by itself. The statement behind that does not run alone.
 fn transaction_ended_by_sqlite() {
     on_one_connection(|_, databases| async move {
         let database = databases.database();
@@ -162,31 +179,29 @@ fn unopened() {
     }
 }
 
-/// The client puts a file neither into WAL nor out of it, so the start says which word has to go or to come.
-fn wrong_journal() {
-    let folder = Folder::new("sqlite_wrong_journal");
+/// A file in WAL belongs to one connection that may write it, so any other one says why it does not open.
+fn taken_in_wal() {
+    let folder = Folder::new("sqlite_taken_in_wal");
     filled(&folder);
-    let in_wal = SqliteConfig::file(file_in(&folder).journal(Journal::Wal));
-    let (detail, _) = why_unopened(&in_wal);
-    let due = "the file is not in WAL, and the client does not put it there yet: leave DATABASE_JOURNAL_MODE out";
-    assert_eq!(detail, Some(due));
-    put_into_wal(&folder);
-    let (detail, _) = why_unopened(&SqliteConfig::file(file_in(&folder)));
-    assert_eq!(detail, Some("the file is in WAL, for which DATABASE_JOURNAL_MODE=wal has to be set"));
-    // The word does not help where the file is only read, so there the reason is another one.
+    let (plain, in_wal) = (file_in(&folder), file_in(&folder).journal(Journal::Wal));
+    on_databases(&SqliteConfig::file(in_wal.clone()), |handle, databases| async move {
+        assert_eq!(ask::<i64>(&databases.database(), "select count(*) from notes").await, 1);
+        // The second process, or the second pool of one, finds the file taken, whichever journal it asks for.
+        for (file, due) in [
+            (in_wal, "another connection has the file, which serves one at a time in WAL"),
+            (plain, "another connection held the lock of the file for longer than the wait for it"),
+        ] {
+            let beside = open_config(&handle, &impatient(file));
+            let refused = read(beside.database().value::<i64>(&statement("select 1")).await);
+            assert_eq!((refused.kind(), refused.code()), (FailureKind::Unreachable, Some("5")));
+            assert_eq!(refused.detail(), Some(due));
+        }
+        databases.close().await.unwrap();
+    });
     for journal in [Journal::Delete, Journal::Wal] {
         let only_read = SqliteConfig::file(file_in(&folder).read_only().journal(journal));
         assert_eq!(why_unopened(&only_read), (Some(NO_FILE_TO_READ), Some("14".to_string())), "{:?}", journal);
     }
-    // The second process, or the second pool of one, finds the file taken.
-    on_databases(&in_wal, |handle, databases| async move {
-        assert_eq!(ask::<i64>(&databases.database(), "select count(*) from notes").await, 1);
-        let beside = open_config(&handle, &impatient(file_in(&folder).journal(Journal::Wal)));
-        let refused = read(beside.database().value::<i64>(&statement("select 1")).await);
-        assert_eq!((refused.kind(), refused.code()), (FailureKind::Unreachable, Some("5")));
-        let due = "another connection has the file, which serves one at a time in WAL";
-        assert_eq!(refused.detail(), Some(due));
-    });
 }
 
 fn refused_statements() {
@@ -194,7 +209,8 @@ fn refused_statements() {
         let database = databases.database();
         run_text(&database, "create table notes (id integer primary key, name text)").await;
         for (text, code, detail, position) in [
-            ("vacuum", "1", "the client does not take this form of a statement yet", None),
+            // The client counts it among its lasting differences to SQLite, so it waits for no later version.
+            ("pragma temp_store_directory = 'a'", "1", "the client does not take this form of a statement yet", None),
             // The place counts characters, of which the first word has fewer than bytes.
             ("select 'äöü', secret from notes", "1", "a word of the statement or a name in it is wrong", Some(15)),
             ("insert into notes values ('secret-4711', 'b')", "20", "a value is no integer where one has to be", None),
