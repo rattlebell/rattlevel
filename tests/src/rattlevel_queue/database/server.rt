@@ -1,5 +1,5 @@
-//! The store on a server: the contract outside and within a transaction, callers that meet at one key or one queue, and
-//! rows that somebody else wrote.
+//! The store on a real database: the contract outside and within a transaction, callers that meet at one key or one
+//! queue, and rows that somebody else wrote.
 
 use std::sync::Arc;
 
@@ -9,7 +9,7 @@ use rattlebell__rattlevel_database::{Database, Databases, Transaction};
 use rattlebell__rattlevel_query::{col, set, table};
 use rattlebell__rattlevel_queue::{migrations, ClaimOrder, DatabaseQueue, End, KeyLife, Pushed};
 
-use crate::database_tests::{DatabaseTests, TestRun};
+use crate::database_tests::{pool_tests, DatabaseTests, PoolTest, TestRun};
 use crate::rattlevel_queue::database::batch::races;
 use crate::rattlevel_queue::shared::create_worker_tables;
 use crate::rattlevel_queue::support::{count, transactions_with_a_look, unless_ended};
@@ -26,8 +26,33 @@ pub fn database_tests() -> DatabaseTests {
     DatabaseTests {
         database: DATABASE,
         fill: |database| Box::pin(fill(database)),
-        run: TestRun::OverPool(|databases| Box::pin(run_all(databases))),
+        run: TestRun::OverPool(tests()),
     }
+}
+
+/// The tests of the store, each of which ends or deletes the jobs that it wrote, and behind them those of the runs.
+fn tests() -> Vec<PoolTest> {
+    let mut tests = pool_tests![databases => (&databases.database(), &store_of(&databases)):
+        contract,
+        contract_within_a_transaction,
+        races_of_every_store,
+        key_of_an_open_transaction,
+        key_freed_in_an_open_transaction,
+        goes_on_after_a_held_key,
+        key_taken_behind_a_look,
+        many_jobs,
+        broken_rows,
+        zero_byte,
+        races::run_all,
+        leaves_no_job,
+    ];
+    tests.extend(pool_tests![databases => (databases): hold_runs]);
+    tests
+}
+
+/// The store of a worker, which begins each transaction at the level that it needs.
+fn store_of(databases: &Databases) -> Store {
+    Arc::new(DatabaseQueue::new(databases.clone()))
 }
 
 async fn fill(database: Database) {
@@ -38,30 +63,25 @@ async fn fill(database: Database) {
     assert_eq!(migrator.run(MigrationCommand::Run).await.unwrap().len(), 0);
 }
 
-/// The store is the one of a worker, which begins each transaction at the level that it needs.
-async fn run_all(databases: Databases) -> String {
-    let database = databases.database();
-    let store: Store = Arc::new(DatabaseQueue::new(databases.clone()));
+async fn contract(_: &Database, store: &Store) {
     hold_queue_store(store.clone()).await;
+}
+
+async fn contract_within_a_transaction(database: &Database, store: &Store) {
     let transaction = database.begin().await.unwrap();
     hold_queue_store(store.within(&transaction).unwrap()).await;
     transaction.roll_back().await.unwrap();
+}
 
-    hold_queue_races(&store).await;
-    key_of_an_open_transaction(&database, &store).await;
-    key_freed_in_an_open_transaction(&database, &store).await;
-    goes_on_after_a_held_key(&database, &store).await;
-    key_taken_behind_a_look(&database, &store).await;
-    many_jobs(&database, &store).await;
-    broken_rows(&database, &store).await;
-    zero_byte(&store).await;
-    races::run_all(&database, &store).await;
+async fn races_of_every_store(_: &Database, store: &Store) {
+    hold_queue_races(store).await;
+}
 
+/// The tests before it left none, and the processes that come behind them find no key either.
+async fn leaves_no_job(database: &Database, _: &Store) {
     // Those that are held for a time outlast their jobs.
     database.run(&table("job_keys").delete()).await.unwrap();
-    assert_eq!(count(&database, "jobs").await, 0);
-    hold_runs(databases).await;
-    String::from("the store of the queue holds what it promises")
+    assert_eq!(count(database, "jobs").await, 0);
 }
 
 async fn end_transaction(transaction: Transaction, commits: bool) {
@@ -156,7 +176,7 @@ async fn broken_rows(database: &Database, store: &Store) {
 }
 
 /// PostgreSQL keeps no text with a zero byte, and the job ends all the same.
-async fn zero_byte(store: &Store) {
+async fn zero_byte(_: &Database, store: &Store) {
     push_one(store, job(1), 0).await;
     assert_eq!(claim_all(store).await.len(), 1);
     let failed = End::Failed { counts: Default::default(), error: String::from("a\0b") };
