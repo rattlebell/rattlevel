@@ -333,7 +333,7 @@ merged by squash or by rebase gives no entry.
 
 ## Adding a package
 
-A package is the parts below. `scripts/check.sh` holds those its header names; the review of its pull request holds the
+A package is the parts below. `scripts/check.sh` holds those its steps name; the review of its pull request holds the
 rest. Beside them, the verified build has to accept the package: see "The verified build" above.
 
 - `packages/<name>/`, where `rattlebell__<name>` is a package name bell takes, which `scripts/check.sh` checks, with

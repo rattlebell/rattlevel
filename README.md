@@ -128,7 +128,7 @@ pnpm run check
 
 `pnpm-lock.yaml` holds the integrity of what `package.json` pins.
 
-`pnpm run check` is `scripts/check.sh`, whose header says what it holds. bell runs no `#[test]` functions, so the tests
+`pnpm run check` is `scripts/check.sh`, whose steps say what it holds. bell runs no `#[test]` functions, so the tests
 are a program: the first failed assertion ends it. It opens sockets on the loopback interface alone. On another machine
 than x86-64 Linux, `scripts/check-processes.mjs` is left out, and CI runs it.
 
