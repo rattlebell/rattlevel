@@ -3,8 +3,9 @@
 Databases for the web framework rattlevel: it runs what [`rattlevel_query`][rattlevel_query] builds. It holds the
 connections of an application, gives each request a `Database`, reads rows as types, and runs transactions. On top of
 that it has models, which are structs that are rows of a table, answers lists in pages, checks an input against the
-rows, and changes the schema by migrations. It names no database and no socket: a driver is a package of its own, and
-this one holds the traits it implements.
+rows, and changes the schema by migrations. It opens no database and no socket: a driver is a package of its own, and
+this one holds the traits it implements. There are [`rattlevel_postgres`][rattlevel_postgres] for PostgreSQL,
+[`rattlevel_mysql`][rattlevel_mysql] for MySQL and MariaDB, and [`rattlevel_sqlite`][rattlevel_sqlite] for SQLite.
 
 Built without proofs so far: its functions are partial, so a `#[total]` caller cannot call them yet. Under 0.x a minor
 version may break the API.
@@ -1337,7 +1338,7 @@ that one the kind `SerializationFailure`, at which `retry_transaction` begins an
 thread: each future may wait for a thread of its own, and `begin immediate` takes its one lock to write at the begin,
 where a second writer waits. It ends a transaction by itself too, at some errors such as a full disk, and says so when
 it is asked for its state. Its driver gives an error of the code `SQLITE_BUSY` the kind `LockUnavailable`, for `attach`
-and for a pragma too, since the lock of a migrator waits by it, and its `reset` detaches what was attached.
+and for a pragma too, since the lock of a migrator waits by it, and its `reset` leaves nothing attached.
 
 ## For the driver of a server over the network
 
@@ -1491,5 +1492,8 @@ leaves its text out, which came from a client.
 Apache License 2.0, see [LICENSE](LICENSE).
 
 [rattlevel_auth]: https://rattlebell.com/packages/rattlebell__rattlevel_auth
+[rattlevel_mysql]: https://rattlebell.com/packages/rattlebell__rattlevel_mysql
+[rattlevel_postgres]: https://rattlebell.com/packages/rattlebell__rattlevel_postgres
 [rattlevel_query]: https://rattlebell.com/packages/rattlebell__rattlevel_query
+[rattlevel_sqlite]: https://rattlebell.com/packages/rattlebell__rattlevel_sqlite
 [pool_async]: https://rattlebell.com/packages/rattlebell__pool_async

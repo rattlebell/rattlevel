@@ -31,7 +31,7 @@ What an application can do without is a package of its own, which it adds:
 | ------------------------------------------------------------- | ------------------------------- |
 | [`rattlevel_postgres`](packages/rattlevel_postgres/README.md) | the driver of PostgreSQL        |
 | [`rattlevel_mysql`](packages/rattlevel_mysql/README.md)       | the driver of MySQL and MariaDB |
-| `rattlevel_sqlite`                                            | the driver of SQLite            |
+| [`rattlevel_sqlite`](packages/rattlevel_sqlite/README.md)     | the driver of SQLite            |
 | [`rattlevel_redis`](packages/rattlevel_redis/README.md)       | Redis and Valkey                |
 | [`rattlevel_mail`](packages/rattlevel_mail/README.md)         | mail                            |
 | [`rattlevel_view`](packages/rattlevel_view/README.md)         | views, Vite, Inertia            |
@@ -43,8 +43,8 @@ added.
 
 ## State
 
-- **The packages come one by one.** Of those that ["The packages"](#the-packages) lists, the ones with a link stand,
-  though not yet with all that their row names: the README of each says what it holds today.
+- **Every package stands, and none is complete.** Those that ["The packages"](#the-packages) lists do not yet hold all
+  that their row names: the README of each says what it holds today.
   [`examples/toolshed`](examples/toolshed/README.md) is an application that uses all of them, and one command starts it.
   [`examples/tour`](examples/tour/src/main.rt) is the application of the README of `rattlevel`, which lists that package
   alone. [`examples/hello`](examples/hello/src/main.rt) is the smallest one over the core packages themselves, and
@@ -129,11 +129,13 @@ pnpm run check
 `pnpm-lock.yaml` holds the integrity of what `package.json` pins.
 
 `pnpm run check` is `scripts/check.sh`, whose steps say what it holds. bell runs no `#[test]` functions, so the tests
-are a program: the first failed assertion ends it. It opens sockets on the loopback interface alone. On another machine
-than x86-64 Linux, `scripts/check-processes.mjs` is left out, and CI runs it.
+are a program: the first failed assertion ends it. It opens sockets on the loopback interface alone. SQLite needs no
+server, so the tests of its driver run here, and with them the statements, models, and migrations over it. On another
+machine than x86-64 Linux, `scripts/check-processes.mjs` is left out, and CI runs it.
 
-A change of `rattlevel_query`, `rattlevel_database`, or a driver takes a second check, since SQL that looks right can
-still be refused by a database, and a driver shows on a server alone what it does:
+A change of `rattlevel_query`, `rattlevel_database`, `rattlevel_postgres`, or `rattlevel_mysql` takes a second check,
+since SQL that looks right can still be refused by a database, and the driver of a server shows there alone what it
+does:
 
 ```sh
 scripts/check-databases.sh
