@@ -7,7 +7,7 @@ use beasync::sync::channel::Sender;
 use rattlebell__rattlevel_database::driver::{Answer, DriverError, FailureKind};
 use rattlebell__rattlevel_query::schema::{indexes, IndexRow};
 use rattlebell__rattlevel_query::{Dialect, FromRow, Row};
-use rattlebell__sqlite::{Connection, Error, Rows, Settings};
+use rattlebell__sqlite::{Connection, Error, InterruptHandle, Rows, Settings};
 
 use crate::failure::{lost, read_error, read_open_error};
 use crate::traces::can_leave_traces;
@@ -30,10 +30,12 @@ pub(crate) struct Session {
 }
 
 impl Session {
+    /// The session, and what ends a statement on its connection from another thread.
     #[unconfined]
-    pub(crate) fn open(settings: Settings) -> Result<Session, DriverError> {
+    pub(crate) fn open(settings: Settings) -> Result<(Session, InterruptHandle), DriverError> {
         let connection = connect(&settings)?;
-        Ok(Session { settings, connection: Some(connection), has_traces: false })
+        let interrupt = connection.interrupt_handle();
+        Ok((Session { settings, connection: Some(connection), has_traces: false }, interrupt))
     }
 
     #[unconfined]
@@ -42,7 +44,8 @@ impl Session {
     }
 
     /// Runs the statements in their order, up to the first that fails. Once the caller is gone, the rest of them does
-    /// not run, and nobody hears of the answers that are missing.
+    /// not run, and nobody hears of the answers that are missing. An interrupt ends the statement that runs alone, and
+    /// one that comes between two of them ends none.
     #[unconfined]
     pub(crate) fn run(
         &mut self,
@@ -56,7 +59,7 @@ impl Session {
             }
             self.has_traces |= can_leave_traces(&statement.text);
             let bytes_max = self.settings.limits.result_bytes;
-            answers.push(run_statement(self.connection()?, statement, bytes_max, is_left)?);
+            answers.push(run_statement(self.connection()?, statement, bytes_max)?);
         }
         Ok(answers)
     }
@@ -64,16 +67,10 @@ impl Session {
     /// Sends the rows of the statement in portions, and waits before each until the one before it was taken. The last
     /// one is empty, so that a channel that closes without it tells of a connection that was lost.
     #[unconfined]
-    pub(crate) fn stream(
-        &mut self,
-        statement: BoundStatement,
-        portion: usize,
-        portions: &Sender<Portion>,
-        is_left: IsLeft<'_>,
-    ) {
+    pub(crate) fn stream(&mut self, statement: BoundStatement, portion: usize, portions: &Sender<Portion>) {
         self.has_traces |= can_leave_traces(&statement.text);
         let connection = self.connection();
-        if let Err(error) = connection.and_then(|open| send_rows(open, statement, portion, portions, is_left)) {
+        if let Err(error) = connection.and_then(|open| send_rows(open, statement, portion, portions)) {
             // Nobody is there to hear of it where the reader is gone.
             let _ = block_on(portions.send(Err(error)));
         }
@@ -101,8 +98,11 @@ impl Session {
 
     /// Makes the connection as new. That is a rollback, and only where more may be left another connection, which takes
     /// back whatever it is without a list of it.
+    ///
+    /// It gives what interrupts the connection of now, also where that stayed: a reset whose caller was gone before its
+    /// answer may have changed it, and nobody heard of that.
     #[unconfined]
-    pub(crate) fn reset(&mut self) -> Result<(), DriverError> {
+    pub(crate) fn reset(&mut self) -> Result<InterruptHandle, DriverError> {
         if self.has_traces {
             // The old one goes first, since a file in WAL serves one connection. What is open on it rolls back.
             self.connection = None;
@@ -112,7 +112,7 @@ impl Session {
             let rolled_back = self.connection()?.execute("rollback", ());
             rolled_back.map_err(|error| read_error("rollback", &error))?;
         }
-        Ok(())
+        Ok(self.connection()?.interrupt_handle())
     }
 }
 
@@ -127,16 +127,11 @@ fn connect(settings: &Settings) -> Result<Connection, DriverError> {
 
 /// Runs one statement, whose rows may have so many bytes.
 #[unconfined]
-fn run_statement(
-    connection: &Connection,
-    statement: BoundStatement,
-    bytes_max: usize,
-    is_left: IsLeft<'_>,
-) -> Result<Answer, DriverError> {
+fn run_statement(connection: &Connection, statement: BoundStatement, bytes_max: usize) -> Result<Answer, DriverError> {
     let count_all = || connection.total_changes().map_err(|error| read_error("", &error));
     let changed_before = count_all()?;
     let mut run = Run::begin(connection, statement)?;
-    let rows = run.read(usize::MAX, bytes_max, is_left)?;
+    let rows = run.read(usize::MAX, bytes_max)?;
     // The client keeps the count of the last statement that changed a row, also behind one that changes none.
     let changed = if count_all()? == changed_before {
         0
@@ -152,11 +147,10 @@ fn send_rows(
     statement: BoundStatement,
     portion: usize,
     portions: &Sender<Portion>,
-    is_left: IsLeft<'_>,
 ) -> Result<(), DriverError> {
     let mut run = Run::begin(connection, statement)?;
     loop {
-        let rows = run.read(portion, usize::MAX, is_left)?;
+        let rows = run.read(portion, usize::MAX)?;
         let is_end = rows.is_empty();
         if block_on(portions.send(Ok(rows))).is_err() {
             return run.leave();
@@ -188,24 +182,20 @@ impl<'c> Run<'c> {
         Ok(Run { connection, text, rows, reader, is_read_only })
     }
 
-    /// The next row of the client, or `None` behind the last one, and once the caller of a statement that only reads
-    /// is gone. One that changes rows goes on without its caller, since it has changed them already.
+    /// The next row of the client, or `None` behind the last one.
     #[unconfined]
-    fn next(&mut self, is_left: IsLeft<'_>) -> Result<Option<rattlebell__sqlite::Row>, DriverError> {
-        if self.is_read_only && is_left() {
-            return Ok(None);
-        }
+    fn next(&mut self) -> Result<Option<rattlebell__sqlite::Row>, DriverError> {
         self.rows.next().transpose().map_err(|error| explain(self.connection, &self.text, &error))
     }
 
     /// The next rows, at most `rows_max` of them and none at the end. More than `bytes_max` bytes of them are an error.
     /// Before an error comes, the statement is left, so one that changes rows has changed them all.
     #[unconfined]
-    fn read(&mut self, rows_max: usize, bytes_max: usize, is_left: IsLeft<'_>) -> Result<Vec<Row>, DriverError> {
+    fn read(&mut self, rows_max: usize, bytes_max: usize) -> Result<Vec<Row>, DriverError> {
         let mut rows = Vec::new();
         let mut bytes = 0_usize;
         while rows.len() < rows_max {
-            let next = self.next(is_left).and_then(|row| {
+            let next = self.next().and_then(|row| {
                 let Some(row) = row else {
                     return Ok(None);
                 };
@@ -231,7 +221,7 @@ impl<'c> Run<'c> {
     /// keeps the changes either way and tells only there of a failure to keep them.
     #[unconfined]
     fn leave(&mut self) -> Result<(), DriverError> {
-        while !self.is_read_only && self.next(&|| false)?.is_some() {}
+        while !self.is_read_only && self.next()?.is_some() {}
         Ok(())
     }
 }
