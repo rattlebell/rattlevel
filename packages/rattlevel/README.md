@@ -97,7 +97,7 @@ The program starts in the folder of `rattlebell.json`, so it finds what stands t
 behind `--` goes to the program, as in `bell run -- migrate` later on. Ctrl+C ends it.
 
 Where the program runs in Docker, bell opens its port at `127.0.0.1` of your machine and writes a line with the address,
-so the addresses of this guide are the same there. [Running](https://rattlebell.com/docs/running) says more.
+so the addresses of this guide are the same there.
 
 For a server, take the file `.rattlebell/build/club`, which `bell run` leaves. It is a program for Linux on x86-64. If
 you put it into an image, that one has to hold the certificates of the usual authorities, which the program needs once

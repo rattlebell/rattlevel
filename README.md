@@ -192,11 +192,15 @@ A package publishes after the packages it depends on, since a publish refuses a 
 its range. Push one release tag at a time and wait for its run to end: of the runs that wait behind a running publish,
 GitHub keeps only the newest and cancels the others.
 
-The core packages and `rattlevel`, which depends on each of them, share one version, so a release takes all of them at
-once. One branch takes the first step for each, and raises the range by which each requires another, since `^0.1.0` does
-not take a `0.2.0`. It merges through one pull request, `release(rattlevel): <version>`, and each package gets its tag
-on that merge. A package among them that had no release yet has one section alone in its changelog: write the new version
-into the heading of that section before the script runs, so that its first release still says that the package was added.
+The core packages share one version, so a release takes all of them at once, and `rattlevel`, which depends on each of
+them, with them. One branch takes the first step for each, and raises the range by which each requires another, since
+`^0.1.0` does not take a `0.2.0`. It merges through one pull request, `release(rattlevel): <version>`, and each package
+gets its tag on that merge. A package among them that had no release yet has one section alone in its changelog: write
+the new version into the heading of that section before the script runs, so that its first release still says that the
+package was added.
+
+Where no core package changed, `rattlevel` takes a patch version alone, such as `0.1.1` beside core packages at `0.1.0`,
+and no range changes. The next version that all of them share is then above that one.
 
 ## What the owner sets up
 
