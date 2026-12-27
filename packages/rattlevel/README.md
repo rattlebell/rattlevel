@@ -1118,8 +1118,8 @@ prelude is no hindrance in a file that uses both.
 - **`bell check`, the verified build, can accept less than `bell build`.** A program that passes its tests can be
   refused or stay undecided there, and the message names a place that is not always the cause.
   ["The verified build"][verified build] lists the forms that we know, each with its way out, and says which compiler
-  they were found with. A newer one can accept more. The proof of a whole application, such as
-  [`examples/toolshed`][toolshed], takes several gigabytes of memory.
+  they were found with. A newer one can accept more. The proof of a whole application takes memory, some 10 GB for
+  [`examples/toolshed`][toolshed] with `rattle-foundation@0.1.0-preview.3`.
 
 [`examples/tour`][tour] is this club as a program, a file for each section, with its test. `examples/toolshed` is a
 whole application, with a frontend in React, mails, uploads, and changes that reach open pages.
