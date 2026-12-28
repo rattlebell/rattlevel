@@ -124,6 +124,8 @@ for route in build()?.routes().iter().filter(|route| route.pattern().starts_with
   where it answers that for a `GET`. A route has no method where more specific ones take every path of it.
 - `middleware` gives the names of what stands around the handler, from the outside in: that of the groups, then its own.
   One that says no name is a `None`, see "Middleware". `Dispatcher::global_middleware` gives those of `Router::global`.
+- A name says which middleware stands there, and not what it refuses. So the test above names one that lets no guest
+  through, while a middleware that only finds out who asks may stand around an open route.
 - A fallback is not in the list, since it has neither a pattern nor a method.
 
 ## Handlers and extractors
