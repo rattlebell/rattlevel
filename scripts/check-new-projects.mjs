@@ -84,6 +84,7 @@ await checkCases('check-new-projects.mjs', () => [
   buildNewCase(['sqlite'], endByItself(1, /^error: sqlite is there already and is no empty folder/u)),
   buildNewCase(['left'], endByItself(1, /\.left\.new is there already, from a call that still runs/u)),
   buildNewCase(['Club'], endByItself(2, /^NAME: expected lower-case letters and digits/u)),
+  buildNewCase(['beasync'], endByItself(2, /^NAME: this name is taken by Rattle or by the framework/u)),
   buildNewCase(['club', '--database', 'oracle'], endByItself(2, /expected one of sqlite, postgres, mysql/u)),
 ]);
 

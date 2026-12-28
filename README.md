@@ -113,6 +113,9 @@ build, which rule 9 of [CONTRIBUTING.md](CONTRIBUTING.md) answers.
 | `scripts/root-check.mjs`          | what the `.mjs` scripts share: the root, its files and their code, bell, and the faults |
 | `scripts/check-processes.mjs`     | the check of a process: its start, its end by a signal, and two at once on a file of SQLite |
 | `scripts/drive-pusher.mjs`        | the part of that check which visits an application with the published Pusher clients   |
+| `scripts/check-new-projects.mjs`  | the check of `rattlevel new`: a project of each choice, built, tested, and asked       |
+| `scripts/programs.mjs`            | how these two start a program, answer it, and judge its end                            |
+| `scripts/write-starters.mjs`      | writes the starters of `rattlevel new` and the versions it names into its program      |
 | `scripts/shared.sh`               | what the shell scripts share, such as how one fails and how it finds the pinned bell   |
 | `scripts/release`                 | the changelog and the title check of a pull request, with their tests                  |
 | `package.json`                    | pins the bell that builds, proves, and publishes, and the clients of the broadcasts    |
@@ -138,14 +141,14 @@ pnpm run check
 
 `pnpm run check` is `scripts/check.sh`, whose steps say what it holds. bell runs no `#[test]` functions, so the tests
 are a program: the first failed assertion ends it. It opens sockets on the loopback interface alone. On another machine
-than x86-64 Linux, `scripts/check-processes.mjs` is left out, and CI runs it.
+than x86-64 Linux, `scripts/check-processes.mjs` and `scripts/check-new-projects.mjs` are left out, and CI runs them.
 
 SQLite needs no server, so its driver passes the tests of every driver here, and with them the statements, migrations,
 models, and jobs of the other packages.
 
 A change of `rattlevel_query`, `rattlevel_database`, `rattlevel_postgres`, or `rattlevel_mysql` takes a second check,
 since SQL that looks right can still be refused by a database, and the driver of a server shows there alone what it
-does:
+does. So does one of what `rattlevel new` writes for a database:
 
 ```sh
 scripts/check-databases.sh
@@ -219,6 +222,10 @@ package was added.
 
 Where no core package changed, `rattlevel` takes a patch version alone, such as `0.1.1` beside core packages at `0.1.0`,
 and no range changes. The next version that all of them share is then above that one.
+
+`rattlevel new` writes the ranges of `rattlevel_view` and of the drivers into a project, and the pin of the compiler, and
+`scripts/check.sh` fails until `node scripts/write-starters.mjs` followed their manifests. So a new minor version of one
+of them, or another compiler, reaches a new project with a release of `rattlevel` alone, whose tag comes behind theirs.
 
 ## What the owner sets up
 

@@ -4,17 +4,17 @@ import { writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { describe, it } from 'node:test';
 
-import { buildInstalledBell, runGit, withTestRepository, withTestScript } from './release/test-repository.mjs';
+import {
+  buildInstalledBell,
+  linux,
+  mac,
+  runGit,
+  uname,
+  withTestRepository,
+  withTestScript,
+} from './release/test-repository.mjs';
 
 const readRepositoryFile = (path) => readFileSync(join(import.meta.dirname, '..', path), 'utf8');
-
-// The machine that SYSTEM and MACHINE name.
-const uname = `#!/usr/bin/env bash
-case "$1" in
-  -s) echo "$SYSTEM" ;;
-  -m) echo "$MACHINE" ;;
-esac
-`;
 
 // A docker that logs each argument as a shell quotes it, with the folder of the repository as ROOT.
 const docker = `#!/usr/bin/env bash
@@ -65,9 +65,6 @@ const blankFiles = {
   'examples/a tour/rattlebell.json': '{ "name": "tour" }\n',
   'examples/a tour/.rattlebell/build/tour': program,
 };
-
-const linux = { SYSTEM: 'Linux', MACHINE: 'x86_64' };
-const mac = { SYSTEM: 'Darwin', MACHINE: 'arm64' };
 
 const user = `--user ${process.getuid()}:${process.getgid()}`;
 const testServers = '--workdir /program --env TEST_DATABASE_URL --env TEST_REDIS_URL';
@@ -135,6 +132,16 @@ const runnerCases = [
     name: 'publishes no port in the network of a server',
     environment: { SERVER_CONTAINER: 'postgres-18', PUBLISHED_PORT: '8000' },
     options: `--network container:postgres-18 --volume ROOT/examples/a\\ tour:/program:ro ${testServers}`,
+  },
+  {
+    name: 'gives a program its database on a server, and none that the caller has for another program',
+    environment: {
+      SERVER_CONTAINER: 'postgres-18',
+      SERVER_DATABASE_URL: 'postgres://127.0.0.1/club',
+      DATABASE_URL: 'postgres://127.0.0.1/another',
+    },
+    options: `--network container:postgres-18 --volume ROOT/examples/a\\ tour:/program:ro ${testServers} ` +
+      '--env DATABASE_URL=postgres://127.0.0.1/club',
   },
 ];
 
