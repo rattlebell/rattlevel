@@ -43,8 +43,10 @@ stands in the two last layers of its frontend and in no other, so no file holds 
   the other. Every other path stands in one layer of a project alone, and `new` fails at a second one.
 - No layer holds `rattlebell.json` or `.env`, which `new` writes. Every project depends on `rattlevel`,
   `rattlevel_view`, and the driver of its database, so a frontend needs no line in the manifest.
-- Where a project holds `frontend/package.json`, the next steps that `new` prints begin with the install and the build
-  of the frontend, so no layer states them.
+- `.env` is `.env.example` with a key of its own, which goes into the line `APP_KEY=` of `common`. So that line stays as
+  it is, with nothing behind the `=`.
+- No layer states the install and the build of its frontend. The next steps that `new` prints are to begin with them
+  where a project holds `frontend/package.json`, which comes with the first such layer.
 
 ## How the program takes them in
 
