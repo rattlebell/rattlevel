@@ -127,6 +127,7 @@ for route in build()?.routes().iter().filter(|route| route.pattern().starts_with
 - A name says which middleware stands there, and not what it refuses. So the test above names one that lets no guest
   through, while a middleware that only finds out who asks may stand around an open route.
 - A fallback is not in the list, since it has neither a pattern nor a method.
+- The command `route:list` of `rattlevel_app` shows this list for a whole application.
 
 ## Handlers and extractors
 
