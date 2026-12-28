@@ -95,7 +95,8 @@ make_program_of_package() {
     const manifest = require(manifestPath);
     const { name, dependencies, unsafeDependencies } = require(packagePath);
     const wanted = new Map(Object.entries({ ...dependencies, ...unsafeDependencies, [name]: undefined }));
-    // An entry of the test program stays, since its path holds here too, and its list may waive the proof.
+    // The test program lists every package, so the package itself needs no version above. What it lists keeps its path,
+    // which holds here too, and stays under its key, since one below unsafeDependencies needs no proof.
     for (const key of Object.keys(manifest).filter((key) => /dependencies$/i.test(key))) {
       manifest[key] = Object.fromEntries(Object.entries(manifest[key]).filter(([entry]) => wanted.has(entry)));
       for (const entry of Object.keys(manifest[key])) wanted.delete(entry);

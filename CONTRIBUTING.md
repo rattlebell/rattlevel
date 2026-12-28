@@ -191,11 +191,11 @@ is no fault, since the compiler sees that bound and starts less at a time below 
 A library that is accepted can still fail each program that uses it, since the build follows a program into every
 function it can reach. So a new form counts as accepted only once a program that calls it is.
 
-It also searches the source for files and for code of another language that it does not follow, and does not stop at a
-string: a literal with `mod walk;`, `extern {`, or `include!` in it counts as such a place. bell then accepts every
-package of that proof "perhaps on trust", those that hold no such literal too, with the exit code 0 all the same, so
-`scripts/check-verified-build.sh` fails at such an answer. Search what you changed for one, and escape a character of
-the text, as in `"pub mod\x20walk;"`.
+The verified build also searches the source for files and for code of another language that it does not follow, and does
+not stop at a string: a literal with `mod walk;`, `extern {`, or `include!` in it counts as such a place. bell then
+accepts every package of that proof "perhaps on trust", those that hold no such literal too, with the exit code 0 all
+the same, so `scripts/check-verified-build.sh` fails at such an answer. Search what you changed for one, and escape a
+character of the text, as in `"pub mod\x20walk;"`.
 
 The verified build fails at forms that `bell build` takes. It calls the crate refused where Rattle names a place in it,
 or what nothing proves, undecided where Rattle names neither or calls the fault a compiler bug, and uncheckable where
