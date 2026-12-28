@@ -59,11 +59,9 @@ const judgeModuleFile = (textsByFile, macroFiles, file, text) =>
   const usedFilesOf = (path) =>
     [moduleFileOf(path), macroFiles.get(`${source}/${path}`)].filter((usedFile) => usedFile !== undefined);
   const paths = findCratePaths(text);
-  const isLibraryRoot = file === `${source}/lib.rt`;
-  const isRootFile = isLibraryRoot || file === `${source}/main.rt`;
   const faults = [];
 
-  if (!isLibraryRoot && !/^#!\[dialect\(Rust\)\]\r?(?:\n|$)/u.test(text))
+  if (file !== `${source}/lib.rt` && !/^#!\[dialect\(Rust\)\]\r?(?:\n|$)/u.test(text))
   {
     faults.push(`${file}: does not start with #![dialect(Rust)], which rule 1 asks of every module but src/lib.rt`);
   }
@@ -119,10 +117,11 @@ const judgeModuleFile = (textsByFile, macroFiles, file, text) =>
     );
   }
 
-  // A module uses each child it lists, since it can give on what that child holds. The root lists no child here.
-  const listedFiles = isRootFile
-    ? []
-    : [...text.matchAll(childPattern)].map((match) => `${file.slice(0, -'.rt'.length)}/${match[1]}.rt`);
+  // A module uses each child it lists, since it can give on what that child holds. Of the root these paths name no file,
+  // since its modules stand beside it.
+  const listedFiles = [...text.matchAll(childPattern)].map(
+    (match) => `${file.slice(0, -'.rt'.length)}/${match[1]}.rt`,
+  );
 
   return { faults, usedFiles: [...paths.flatMap(usedFilesOf), ...listedFiles] };
 };

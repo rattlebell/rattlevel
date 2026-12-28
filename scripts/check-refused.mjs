@@ -1,9 +1,9 @@
 // Holds each program in tests/refused to the errors its comments name, with the path of bell as its argument: a line
 // that ends in `//~ <text>` is refused, by errors that all hold the text, and no other line is refused. So what a type
-// of a package keeps out stays out. Each program builds in place of src/main.rt, with the manifest and the lock of the
-// test program, in the folder .rattlebell of the root, which no commit holds. Exit 0 is a pass.
+// of a package keeps out stays out. Each program builds in place of src/main.rt in the folder .rattlebell of the root,
+// an installed project that scripts/check.sh makes and no commit holds. Exit 0 is a pass.
 import { spawnSync } from 'node:child_process';
-import { copyFileSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
+import { writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 
 import { readFiles, reportFaults, root } from './root-check.mjs';
@@ -17,13 +17,13 @@ if (bellArgument === undefined)
 
 // Bell runs in the folder of the project, where a relative path of the caller would lead elsewhere.
 const bellPath = resolve(bellArgument);
-// Beside tests/, so that the paths of the manifest and the lock lead to the packages from here too.
 const projectFolder = join(root, '.rattlebell');
-const programPath = join(projectFolder, 'src', 'main.rt');
 
-const runBell = (...bellArguments) =>
+const buildProgram = (program) =>
 {
-  const run = spawnSync(bellPath, bellArguments, { cwd: projectFolder, encoding: 'utf8' });
+  writeFileSync(join(projectFolder, 'src', 'main.rt'), program);
+
+  const run = spawnSync(bellPath, ['build'], { cwd: projectFolder, encoding: 'utf8' });
 
   if (run.error)
   {
@@ -31,24 +31,6 @@ const runBell = (...bellArguments) =>
   }
 
   return { hasPassed: run.status === 0, output: run.stdout + run.stderr };
-};
-
-const installProject = () =>
-{
-  rmSync(projectFolder, { recursive: true, force: true });
-  mkdirSync(join(projectFolder, 'src'), { recursive: true });
-
-  for (const file of ['rattlebell.json', 'rattlebell.lock'])
-  {
-    copyFileSync(join(root, 'tests', file), join(projectFolder, file));
-  }
-
-  const install = runBell('install', '--frozen-lockfile');
-
-  if (!install.hasPassed)
-  {
-    throw new Error(`the install failed in ${projectFolder}:\n${install.output}`);
-  }
 };
 
 // The compiler gives some errors a code, as in `error[missing-arm]: this match has no arm for some values`.
@@ -76,9 +58,7 @@ const findFaults = ({ file, text: program }) =>
     return [`${file}: names no error`];
   }
 
-  writeFileSync(programPath, program);
-
-  const build = runBell('build');
+  const build = buildProgram(program);
 
   if (build.hasPassed)
   {
@@ -111,9 +91,6 @@ const findFaults = ({ file, text: program }) =>
 const checkRefused = () =>
 {
   const programs = readFiles('tests/refused/**/*.rt');
-
-  installProject();
-
   const faults = programs.flatMap(findFaults);
 
   reportFaults(faults);
