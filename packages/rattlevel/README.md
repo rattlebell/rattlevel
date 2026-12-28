@@ -320,7 +320,8 @@ The rules, and how to write one, are in [`rattlevel_http`][rattlevel_http].
 ## A table
 
 The walks have to outlive the program, so they go into a database. Each kind of database has a **driver**, a package of
-its own: there is one for PostgreSQL, and one for MySQL and MariaDB. This club takes PostgreSQL:
+its own: there is one for PostgreSQL, one for MySQL and MariaDB, and one for SQLite, which needs no server. This club
+takes PostgreSQL:
 
 ```sh
 bell add @rattlebell/rattlevel_postgres
