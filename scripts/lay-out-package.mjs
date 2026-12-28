@@ -1,7 +1,7 @@
 // Makes a folder that scripts/check-verified-build.sh proves the way rattlebell.com proves a published version: the
 // package as bell packs it, below no program, with the compiler of the test program and a lock of its own. Its
-// arguments are the path of bell, the folder name of the package, and the folder to make. That one stands nowhere yet,
-// and lies beside tests/, so that the paths of the test program lead to the packages from there too.
+// arguments are the path of bell, the folder of the package, and the folder to make. That one stands nowhere yet, and
+// lies beside tests/, so that the paths of the test program lead to the packages from there too.
 //
 // The lock takes each dependency from the registry, in the newest version bell installs today, as the platform does.
 // Where no version can be taken yet, as in a release of several packages at once, the packages of this repository come
@@ -9,17 +9,12 @@
 // release tag, which GITHUB_REF_TYPE tells, takes no path, so nothing goes out on a proof the platform does not make.
 import { execFileSync } from 'node:child_process';
 import { mkdir, readFile, rm, writeFile } from 'node:fs/promises';
-import { join } from 'node:path';
+import { basename, join } from 'node:path';
 
-import { askBell, root } from './root-check.mjs';
+import { askBell, readPathArguments, root } from './root-check.mjs';
 
-const [bellPath, packageName, packedFolder] = process.argv.slice(2);
-
-if (packedFolder === undefined)
-{
-  throw new Error('usage: node scripts/lay-out-package.mjs <bell> <name> <folder>');
-}
-
+const [bellPath, packageFolder, packedFolder] = readPathArguments('bell', 'package', 'folder');
+const packageName = basename(packageFolder);
 const packedManifestPath = join(packedFolder, 'rattlebell.json');
 
 // The faults of an install that finds no version to take: no package, none in the range, none there that is not yanked,
@@ -32,7 +27,7 @@ const unpackPackage = async () =>
 {
   await mkdir(packedFolder);
 
-  const pack = askBell(bellPath, join(root, 'packages', packageName), ['pack', '--overwrite']);
+  const pack = askBell(bellPath, packageFolder, ['pack', '--overwrite']);
 
   if (!pack.ok)
   {

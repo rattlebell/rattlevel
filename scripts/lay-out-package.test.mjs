@@ -127,7 +127,7 @@ const layOutPackage = ({ faults = {}, files = {}, refType = 'branch' } = {}) =>
     'tests/rattlebell.json': JSON.stringify(testManifest),
     ...files,
   };
-  const command = [process.execPath, 'scripts/lay-out-package.mjs', 'bin/bell', 'app', '.packed-app'];
+  const command = [process.execPath, 'scripts/lay-out-package.mjs', 'bin/bell', 'packages/app', '.packed-app'];
   const environment = { CI: 'true', GITHUB_REF_TYPE: refType };
 
   return withTestScript(checkoutFiles, command, environment, async ({ waitForExit, repositoryFolder }) =>

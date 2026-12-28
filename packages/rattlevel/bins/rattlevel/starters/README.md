@@ -49,5 +49,5 @@ stands in the two last layers of its frontend and in no other, so no file holds 
 ## How the program takes them in
 
 A pack of bell carries no `.html`, `.css`, or `.json`, and the verified build takes no `include_str!` of such a file. So
-the program holds the texts as code: `scripts/write-starters.mjs` writes the module `src/new/starters/<layer>.rt` of the
-program for each layer. It is committed with the layer, and `scripts/check.sh` fails where one is behind.
+the program holds the texts as code: `scripts/write-starters.mjs` writes its module `src/new/starters.rt`, with a
+constant for each layer. It is committed with the layers, and `scripts/check.sh` fails where it is behind.

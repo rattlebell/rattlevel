@@ -167,7 +167,7 @@ check_program() (
       ;;
     packages/*)
       rm -rf "$root/.verified-build"
-      node "$root/scripts/lay-out-package.mjs" "$bell" "${program#packages/}" "$root/.verified-build" || exit
+      node "$root/scripts/lay-out-package.mjs" "$bell" "$root/$program" "$root/.verified-build" || exit
       ;;
   esac
   cd "$root/$folder" && "$bell" install "$install_option" || exit
