@@ -142,8 +142,9 @@ beside it, also while it commits. A transaction that reads sees one state of the
 - **Keep a transaction short, and wait for nothing else in it**, such as a mail or another server. Every request that
   writes waits as long.
 - **Say of a transaction that only reads that it does**, by `TransactionOptions::read_only()`. It takes no lock to write
-  then, and any other one takes it at its begin, whatever it does later. One that writes after all fails at once, as
-  `SerializationFailure`, where another one has written since its first look.
+  then, and any other one takes it at its begin, whatever it does later. **SQLite refuses no change in it**, unlike a
+  server: one that writes after all fails at once, as `SerializationFailure`, where another one has written since its
+  first look, and else its change is committed.
 - **A long stream lets the log grow**: `rows` reads until its last row or until it is dropped, and what is committed
   meanwhile cannot go into the database before that. In any other journal it holds up each commit.
 - **More connections help those who read** and not those who write.
@@ -300,7 +301,7 @@ each since SQLite has nothing that it could show:
 
 | Test | Why not here |
 | --- | --- |
-| the level that a transaction asks for | There is one level, `serializable`. |
+| the level that a transaction asks for, and that one which only reads refuses a change | There is one level, `serializable`, and SQLite refuses no change there, as "One writer at a time" says. |
 | a deadlock of two transactions, and the second attempt of the one that lost | Each writer takes the one lock at its begin, so neither has what the other one wants. |
 | a row that another transaction holds, where nobody waits for it | There is no lock on a row. |
 | a model created, changed, or put into the search while another open transaction writes it: `created_at_once_within_a_transaction`, `created_at_once_behind_a_snapshot`, `snapshot::writes_settled_by_a_retry`, `snapshot::search_settled_by_a_retry` | No two open transactions can write. |
