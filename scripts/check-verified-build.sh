@@ -145,8 +145,8 @@ else
   run_measured() { "$@"; }
 fi
 
-# Passes on what bell says of a check, and fails where bell accepts a package on trust, which it says behind the word.
-# "The verified build" in CONTRIBUTING.md names what brings such an answer here.
+# Passes on what bell says of a check, and fails where bell accepts a package on trust, which it says behind the word
+# "accepted". "The verified build" in CONTRIBUTING.md names what brings such an answer here.
 refuse_trust() {
   awk '
     { print; fflush() }
