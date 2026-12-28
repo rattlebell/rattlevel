@@ -1,24 +1,28 @@
-import { spawn } from 'node:child_process';
-import { once } from 'node:events';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
-import { connect, createServer } from 'node:net';
-import { tmpdir } from 'node:os';
-import { dirname, join, resolve } from 'node:path';
-import { setTimeout as sleep } from 'node:timers/promises';
+import { mkdirSync } from 'node:fs';
+import { join, resolve } from 'node:path';
 
 import { drivePusher } from './drive-pusher.mjs';
-import { reportFaults } from './root-check.mjs';
+import {
+  answerEach,
+  checkCases,
+  endAfter,
+  endAfterPage,
+  endByItself,
+  expectEnd,
+  readUntil,
+  sendSignal,
+  sendTwoSignals,
+  SIGNALLED_EXIT_CODE,
+  startProgram,
+  typeLine,
+  waitForConnection,
+  waitForOutput,
+} from './programs.mjs';
 
 // How a process starts and ends: the example hello, the applications that the test program is with an argument, and the
-// program rattlevel. Beside them, two processes at once on the files of SQLite. No program of Rattle can hold it, since
-// none can start a process, send a signal, or open a terminal. It needs Linux, for /proc, and the program script of
-// util-linux, for the terminal.
+// program rattlevel. Beside them, two processes at once on the files of SQLite. It needs the program script of
+// util-linux, for the terminal, and what programs.mjs needs.
 
-const CASE_DEADLINE_MS = 10_000;
-const POLL_PAUSE_MS = 5;
-const SIGTERM_NUMBER = 15;
-// 128 and the number of the signal, as a shell tells it.
-const SIGNALLED_EXIT_CODE = 128 + SIGTERM_NUMBER;
 // What RunError::Cut shows, so that a program which fails for another reason does not pass.
 const cutPattern = /a second signal cut the stop short/u;
 const failedStartPattern = /on_start hook 2 failed at the start: the disk is full/u;
@@ -35,23 +39,6 @@ const pairs = [
     ['heir', 0],
   ],
 ];
-
-const stopHello = async (program, port, abortSignal) =>
-{
-  const socket = await waitForConnection(program, port, abortSignal);
-
-  socket.write('GET / HTTP/1.1\r\nhost: localhost\r\n\r\n');
-
-  const answer = await readUntil(socket, '</html>', abortSignal);
-
-  if (!answer.startsWith('HTTP/1.1 200 '))
-  {
-    throw new Error('it did not answer the page with a 200');
-  }
-
-  program.child.kill('SIGTERM');
-  await expectEnd(program, 0);
-};
 
 const cutRequestOfHello = async (program, port, abortSignal) =>
 {
@@ -154,7 +141,7 @@ ulimit -S -f 4
 "$0" full-output >&3 && cat <&4`;
 
 const buildCases = (hello, tests, rattlevel) => [
-  { name: 'hello ends at a signal', path: hello, judge: stopHello },
+  { name: 'hello ends at a signal', path: hello, judge: endAfterPage(/<h1>Guest book<\/h1>/u) },
   { name: 'hello with a request under way', path: hello, judge: cutRequestOfHello },
   {
     name: 'a word that is no UTF-8',
@@ -351,39 +338,15 @@ const buildSqliteCases = (tests, folder) =>
     };
   });
 
-
-const checkProcesses = async () =>
+if (process.argv.length !== 5)
 {
-  if (process.argv.length !== 5)
-  {
-    console.error('check-processes.mjs: usage: node scripts/check-processes.mjs <hello> <rattlevel_tests> <rattlevel>');
-    process.exitCode = 1;
+  throw new Error('usage: node scripts/check-processes.mjs <hello> <rattlevel_tests> <rattlevel>');
+}
 
-    return;
-  }
+// Absolute, since each program runs in its own folder.
+const [hello, tests, rattlevel] = process.argv.slice(2).map((path) => resolve(path));
 
-  // Absolute, since each program runs in its own folder.
-  const [hello, tests, rattlevel] = process.argv.slice(2).map((path) => resolve(path));
-  const folder = mkdtempSync(join(tmpdir(), 'rattlevel_processes_'));
-
-  try
-  {
-    const cases = [...buildCases(hello, tests, rattlevel), ...buildSqliteCases(tests, folder)];
-    const ports = await findFreePorts(cases.length);
-    const outcomes = await Promise.all(cases.map((processCase, index) => runCase(processCase, ports[index], folder)));
-    const faults = outcomes.filter((outcome) => outcome !== undefined);
-
-    reportFaults(faults.map((fault) => `check-processes.mjs: ${fault}`));
-
-    if (faults.length === 0)
-    {
-      console.log(`check-processes.mjs: ${cases.length} cases passed`);
-    }
-  }
-  finally
-  {
-    rmSync(folder, { recursive: true, force: true });
-  }
-};
-
-await checkProcesses();
+await checkCases('check-processes.mjs', (folder) => [
+  ...buildCases(hello, tests, rattlevel),
+  ...buildSqliteCases(tests, folder),
+]);

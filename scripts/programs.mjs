@@ -2,10 +2,13 @@
 // of Rattle can do it, since none can start a process, send a signal, or open a terminal. It needs Linux, for /proc.
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
-import { readFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { connect, createServer } from 'node:net';
-import { dirname } from 'node:path';
+import { tmpdir } from 'node:os';
+import { dirname, join } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
+
+import { reportFaults } from './root-check.mjs';
 
 const CASE_DEADLINE_MS = 10_000;
 const POLL_PAUSE_MS = 5;
@@ -35,18 +38,14 @@ const findFreePorts = async (count) =>
   return ports;
 };
 
-const startProgram = (path, programArguments, variables, options = {}) =>
+export const startProgram = (path, programArguments, variables, options = {}) =>
 {
   const program = {
     output: '',
     // Starts it once more, after it ended, and its output goes on.
     start: () =>
     {
-      const child = spawn(path, programArguments, {
-        ...options,
-        cwd: dirname(path),
-        env: variables,
-      });
+      const child = spawn(path, programArguments, { cwd: dirname(path), ...options, env: variables });
 
       program.child = child;
       program.ending = once(child, 'close');
@@ -80,7 +79,7 @@ const expectRunning = (program) =>
   }
 };
 
-const waitForOutput = (program, text, abortSignal) =>
+export const waitForOutput = (program, text, abortSignal) =>
   waitUntil(() =>
   {
     expectRunning(program);
@@ -95,26 +94,26 @@ const isSignalPending = ({ child }) =>
   return ((BigInt(`0x${pendingMask}`) >> BigInt(SIGTERM_NUMBER - 1)) & 1n) === 1n;
 };
 
-const sendSignal = async (program, abortSignal) =>
+export const sendSignal = async (program, abortSignal) =>
 {
   program.child.kill('SIGTERM');
   await waitUntil(() => !isRunning(program) || !isSignalPending(program), abortSignal);
 };
 
 // Two signals that are pending at one time are one, so the second waits until the program took the first.
-const sendTwoSignals = async (program, abortSignal) =>
+export const sendTwoSignals = async (program, abortSignal) =>
 {
   await sendSignal(program, abortSignal);
   program.child.kill('SIGTERM');
 };
 
-const typeLine = (line) => (program) =>
+export const typeLine = (line) => (program) =>
 {
   program.child.stdin.write(`${line}\n`);
 };
 
 // Types the line behind each prompt, as soon as it stands there.
-const answerEach = (prompt, line) => (program) =>
+export const answerEach = (prompt, line) => (program) =>
 {
   let answeredCount = 0;
   const answerPrompts = () =>
@@ -131,7 +130,7 @@ const answerEach = (prompt, line) => (program) =>
   program.child.stdout.on('data', answerPrompts);
 };
 
-const expectEnd = async (program, expectedCode, ...patterns) =>
+export const expectEnd = async (program, expectedCode, ...patterns) =>
 {
   const [exitCode, signalName] = await program.ending;
 
@@ -148,21 +147,6 @@ const expectEnd = async (program, expectedCode, ...patterns) =>
     }
   }
 };
-
-// The judges of most cases: the program ends by itself, or after what is done to it once it wrote a text.
-const endByItself =
-  (exitCode, ...patterns) =>
-  (program) =>
-    expectEnd(program, exitCode, ...patterns);
-
-const endAfter =
-  (text, act, exitCode, ...patterns) =>
-  async (program, _port, abortSignal) =>
-  {
-    await waitForOutput(program, text, abortSignal);
-    await act(program, abortSignal);
-    await expectEnd(program, exitCode, ...patterns);
-  };
 
 const openConnection = async (port, abortSignal) =>
 {
@@ -189,7 +173,7 @@ const openConnection = async (port, abortSignal) =>
   }
 };
 
-const waitForConnection = async (program, port, abortSignal) =>
+export const waitForConnection = async (program, port, abortSignal) =>
 {
   let socket;
 
@@ -204,7 +188,7 @@ const waitForConnection = async (program, port, abortSignal) =>
   return socket.setEncoding('utf8');
 };
 
-const readUntil = async (socket, text, abortSignal) =>
+export const readUntil = async (socket, text, abortSignal) =>
 {
   let received = '';
 
@@ -218,10 +202,46 @@ const readUntil = async (socket, text, abortSignal) =>
   return received;
 };
 
-const runCase = async ({ name, path, programArguments = [], judge }, port, folder) =>
+// The judges of most cases: the program ends by itself, after what is done to it once it wrote a text, or at a signal
+// once it answered its first page.
+export const endByItself =
+  (exitCode, ...patterns) =>
+  (program) =>
+    expectEnd(program, exitCode, ...patterns);
+
+export const endAfter =
+  (text, act, exitCode, ...patterns) =>
+  async (program, _port, abortSignal) =>
+  {
+    await waitForOutput(program, text, abortSignal);
+    await act(program, abortSignal);
+    await expectEnd(program, exitCode, ...patterns);
+  };
+
+export const endAfterPage =
+  (pattern) =>
+  async (program, port, abortSignal) =>
+  {
+    const socket = await waitForConnection(program, port, abortSignal);
+
+    socket.write('GET / HTTP/1.1\r\nhost: localhost\r\n\r\n');
+
+    const answer = await readUntil(socket, '</html>', abortSignal);
+
+    if (!answer.startsWith('HTTP/1.1 200 ') || !pattern.test(answer))
+    {
+      throw new Error(`it did not answer with a 200 and a page that matches ${pattern}:\n${answer}`);
+    }
+
+    program.child.kill('SIGTERM');
+    await expectEnd(program, 0);
+  };
+
+const runCase = async ({ name, path, programArguments = [], projectFolder = dirname(path), judge }, port, folder) =>
 {
   // The folder of a test stays behind where its process ends by a failure.
-  const program = startProgram(path, programArguments, { APP_PORT: String(port), TMPDIR: folder });
+  const variables = { APP_ADDRESS: `127.0.0.1:${port}`, APP_PORT: String(port), TMPDIR: folder };
+  const program = startProgram(path, programArguments, variables, { cwd: projectFolder });
   const abortController = new AbortController();
   const deadline = sleep(CASE_DEADLINE_MS, undefined, { signal: abortController.signal }).then(() =>
   {
@@ -253,5 +273,31 @@ const runCase = async ({ name, path, programArguments = [], judge }, port, folde
     {
       program.child.kill('SIGKILL');
     }
+  }
+};
+
+// Runs the cases that buildCases gives for a folder which is there until the last one ends, all at once, and reports
+// under the name of the script. A program runs in the folder it lies in, unless its case has a projectFolder.
+export const checkCases = async (scriptName, buildCases) =>
+{
+  const folder = mkdtempSync(join(tmpdir(), 'rattlevel_cases_'));
+
+  try
+  {
+    const cases = buildCases(folder);
+    const ports = await findFreePorts(cases.length);
+    const outcomes = await Promise.all(cases.map((programCase, index) => runCase(programCase, ports[index], folder)));
+    const faults = outcomes.filter((outcome) => outcome !== undefined);
+
+    reportFaults(faults.map((fault) => `${scriptName}: ${fault}`));
+
+    if (faults.length === 0)
+    {
+      console.log(`${scriptName}: ${cases.length} cases passed`);
+    }
+  }
+  finally
+  {
+    rmSync(folder, { recursive: true, force: true });
   }
 };
