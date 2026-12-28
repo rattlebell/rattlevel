@@ -25,19 +25,12 @@ if [ "$#" -gt 0 ]; then
   exit
 fi
 
-# Builds the program and prints the line of a new key alone. What the build says goes to the standard error.
-make_key() (
-  set -o pipefail
-  PUBLISHED_PORT="" run make-key | awk '/^APP_KEY=/ { print; next } { print > "/dev/stderr" }'
-)
+if [ ! -e "$settings" ]; then
+  key=$(draw_secret)
+  example=$(cat "$here/.env.example")
+  (umask 077 && printf '%s\n' "${example/APP_KEY=/APP_KEY=$key}" >"$settings")
+fi
 
 (cd "$root" && pnpm install --frozen-lockfile --silent)
-if [ ! -e "$settings" ]; then
-  key_line=$(make_key)
-  example=$(cat "$here/.env.example")
-  filled=${example/APP_KEY=/$key_line}
-  (umask 077 && printf '%s\n' "$filled" >"$settings")
-  export IS_BUILT=true
-fi
 PUBLISHED_PORT="" run migrate
 IS_BUILT=true PUBLISHED_PORT=8000 run serve

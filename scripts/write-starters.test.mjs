@@ -106,6 +106,16 @@ pub const RATTLEVEL_VIEW: Package = Package { name: "rattlebell__rattlevel_view"
     assert.deepEqual(run, tellBehind(startersFile, versionsFile));
   });
 
+  it('refuses an option that it does not know, and writes nothing', async () =>
+  {
+    const { status, stdout, stderr } = await runWithFiles(
+      `node scripts/write-starters.mjs --chekc || { cat ${startersFile} ${versionsFile}; exit 1; }`,
+    );
+
+    assert.deepEqual({ status, stdout }, { status: 1, stdout: '' });
+    assert.match(stderr, /usage: node scripts\/write-starters\.mjs \[--check\]$/mu);
+  });
+
   it('passes with --check what it wrote', async () =>
   {
     const run = await runWithFiles('node scripts/write-starters.mjs; node scripts/write-starters.mjs --check');

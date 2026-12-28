@@ -1,8 +1,8 @@
 // What the .mjs scripts of this folder share: the root of the checkout they stand in, how they read their arguments, its
 // files, the code of a module, and the paths in it, how they run bell, and how they tell the faults.
 import { spawnSync } from 'node:child_process';
-import { globSync, readFileSync } from 'node:fs';
-import { basename, join, resolve } from 'node:path';
+import { globSync, readdirSync, readFileSync } from 'node:fs';
+import { basename, join, relative, resolve } from 'node:path';
 
 export const root = join(import.meta.dirname, '..');
 
@@ -90,6 +90,13 @@ export const readFiles = (patterns) =>
   globSync(patterns, { cwd: root })
     .sort()
     .map((file) => ({ file, text: readFileSync(join(root, file), 'utf8') }));
+
+// The path of each file at any depth of the folder, below it and in order, also of one whose name starts with a dot.
+export const listFiles = (folder) =>
+  readdirSync(folder, { recursive: true, withFileTypes: true })
+    .filter((entry) => entry.isFile())
+    .map((entry) => relative(folder, join(entry.parentPath, entry.name)))
+    .sort();
 
 // Prints each fault on the standard error. The process then ends with 1 where there is one, and else with 0.
 export const reportFaults = (faults) =>
