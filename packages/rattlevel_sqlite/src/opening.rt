@@ -5,6 +5,8 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use beasync::block_on;
+use rattlebell__rattlevel_app::{Seat, Seats};
 use rattlebell__rattlevel_database::driver::DriverError;
 use rattlebell__sqlite::{
     Connection, DatabasePlace, Error, Flag, JournalMode, LinuxVfs, MemoryVfs, OpenMode, Settings, SharedVfs,
@@ -22,6 +24,12 @@ const MEMORY_PATH: &str = "/database";
 pub(crate) struct Opening {
     settings: Settings,
     files: SharedVfs,
+    /// One, for the connection that opens or closes.
+    ///
+    /// The first one gives the file its journal, and out of WAL that fails at once where another one has the file
+    /// already. The last one copies the log into the file and deletes it, and of two that close at once each takes the
+    /// other one for the last.
+    turn: Seats,
 }
 
 impl Opening {
@@ -36,20 +44,21 @@ impl Opening {
         settings.busy_timeout = config.lock_wait.unwrap_or(settings.busy_timeout);
         settings.cached_statements = config.prepared_statements.unwrap_or(settings.cached_statements);
         let system: SharedVfs = Arc::new(LinuxVfs);
+        let turn = Seats::new(1);
         match &config.place {
             Place::File(file) => {
                 let access = if file.is_read_only { OpenMode::ReadOnly } else { OpenMode::ReadWriteCreate };
                 settings.place = DatabasePlace::File { path: file.path.clone(), access };
                 // The mode stands in the file, so who only reads it cannot change that.
                 settings.journal_mode = (!file.is_read_only).then(|| mode_of(file.journal));
-                Opening { settings, files: system }
+                Opening { settings, files: system, turn }
             }
             Place::Memory => {
                 // A file in a file system in memory, since `DatabasePlace::Memory` is one database for each connection.
                 settings.place =
                     DatabasePlace::File { path: MEMORY_PATH.to_string(), access: OpenMode::ReadWriteCreate };
                 settings.journal_mode = Some(JournalMode::Wal);
-                Opening { settings, files: Arc::new(MemoryVfs::with_clock_of(system)) }
+                Opening { settings, files: Arc::new(MemoryVfs::with_clock_of(system)), turn }
             }
         }
     }
@@ -62,6 +71,13 @@ impl Opening {
     /// The most bytes that the rows of one call may have.
     pub(crate) fn answer_limit(&self) -> usize {
         self.settings.limits.result_bytes
+    }
+
+    /// Blocks until no other connection opens or closes. None does until the answer is dropped, but for those that take
+    /// the place of another one.
+    #[unconfined]
+    pub(crate) fn take_turn(&self) -> Seat {
+        block_on(self.turn.take())
     }
 
     /// Opens the database and asks it one question, since the client looks at a part of the file only then.

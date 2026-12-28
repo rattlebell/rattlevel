@@ -7,9 +7,6 @@ with, and its configuration from the variables of an application. The connection
 Built without proofs so far: its functions are partial, so a `#[total]` caller cannot call them yet. Under 0.x a minor
 version may break the API.
 
-**The client does not take all of SQLite yet.** "Not here" names what it lacks. The migrator of `rattlevel_database`
-needs some of that, so no migration runs over this driver so far.
-
 ## Example
 
 `bell add @rattlebell/rattlevel_sqlite` adds it. There is no server to start and no connector to declare:
@@ -71,7 +68,7 @@ on:
 | --- | --- |
 | `DATABASE_URL` | the database, see below; the only one that has to be set, unless the program names a file for itself |
 | `DATABASE_LOCK_WAIT` | how many seconds a statement waits for the lock of another connection, 5 unless it is set, and one at least |
-| `DATABASE_JOURNAL_MODE` | how a change stays whole in a crash: `delete`, which is the default, `truncate`, `persist`, or `wal` |
+| `DATABASE_JOURNAL_MODE` | how a change stays whole in a crash: `wal`, which is the default, `delete`, `truncate`, or `persist` |
 | `DATABASE_PREPARED_STATEMENTS` | how many statements each connection keeps, 100 unless it is set |
 | `DATABASE_POOL_CONNECTIONS` | the most connections at one time, 10 unless it is set |
 
@@ -85,8 +82,8 @@ on:
 
 - **In a URL a sign can be escaped**, such as `%20` for a blank, and a `?`, a `#`, and a `%` of the path have to be. A
   path alone has no escapes. One with a colon needs a `./` before it, or it reads as a URL.
-- **The file is created where it is missing, and its folder is not.** SQLite keeps its journal beside the file, so the
-  application has to be able to write in the folder too.
+- **The file is created where it is missing, and its folder is not.** SQLite keeps its log or its journal beside the
+  file, so the application has to be able to write in the folder too.
 - **The other limits of the pool** are `DATABASE_POOL_IDLE`, `_POOL_WAIT`, `_POOL_LIFE`, and `_POOL_IDLE_TIME`, as
   `read_limits` of `rattlevel_database` says.
 - **Every fault comes at once, by its key and never with its value**, as those of `config!` do.
@@ -118,30 +115,37 @@ requests at once, so some of its defaults are others here:
 | foreign keys are on | SQLite leaves them off unless each connection asks for them, so a key would be declared and not kept. |
 | a wait of 5 seconds for a lock | SQLite itself does not wait, so one of two requests that write at once would fail. Five seconds are long for a write and short for a visitor. |
 | a transaction that may write takes the lock at its begin | `rattlevel_database` begins it by `begin immediate`. One that reads first and writes later would fail at once where another one wrote in between, whatever the wait. |
-| the journal `delete` | It serves every connection of the pool. WAL would be the better one, since readers and the writer do not wait for each other there, and becomes the default once the client lets several connections into such a file. |
-| one connection in WAL | The client gives such a file to one connection at a time. The pool is lowered to it, and a `DATABASE_POOL_CONNECTIONS` above it is a fault. |
+| the journal `wal` | Readers and the writer do not wait for each other there. With `delete`, the default of SQLite, a commit waits until nobody reads, and nobody can read while it writes the file. |
+| each commit is on the disk before its answer | SQLite does so by itself, and it stays: a row that a visitor was told of is there behind a power cut too. |
 | 100 kept statements for each connection | An application asks the same statements again and again, and need not have them compiled each time. |
 | 64 MiB for the rows of one call | One query without a limit would fill the memory of all requests. `Database::rows` has no such limit. `SqliteConfig::answer_limit` says another one. |
 
-**The first connection gives the file the journal of the configuration**, with every row that it has. So a file that
-another program put into WAL leaves it, unless `DATABASE_JOURNAL_MODE=wal` is set, and with that word any file goes
-there. Nobody else may use the file while it changes between the two: the connection waits for that as it does for a
-lock, and fails where it was in vain.
-
-A file in WAL takes no reader without the right to write so far, since a read of it writes beside it: `?mode=ro` beside
-the word is a fault, and for a file that is in WAL the first connection fails.
+- **The first connection gives the file the journal of the configuration**, with every row that it has. So a file of
+  another program goes into WAL, where any other one of this machine can use it too. For that the connection waits until
+  nobody reads or writes the file.
+- **The way out of WAL waits for nobody.** Behind a `DATABASE_JOURNAL_MODE=delete` the first connection fails while
+  another process has the file open, also one that does nothing, so end them all before that.
+- **In WAL two files stand beside the database**, `-wal` and `-shm`, and what was committed last is in the first one.
+  The last connection copies it into the database and deletes both, so `Databases::close` leaves one file that is
+  whole. Behind a crash they stay, and the next connection takes them up, so move the database with them. For a copy
+  beside a running application let the statement `vacuum into 'copy.db'` write it.
+- **A file that is only read keeps the journal that it has**, so `DATABASE_JOURNAL_MODE` beside `?mode=ro` is a fault.
+  For one in WAL the application needs the right to write in the folder, unless both files are there: a reader keeps
+  its place in the log in `-shm`.
 
 ## One writer at a time
 
 A database has one lock to write, and not one for each row. While one transaction writes, any other one waits at its
 begin, for as long as `DATABASE_LOCK_WAIT` says, and is then an error of the kind `LockUnavailable`. Reading goes on
-beside a transaction that writes, up to its commit, which waits until nobody reads.
+beside it, also while it commits. A transaction that reads sees one state of the database, that of its first look.
 
 - **Keep a transaction short, and wait for nothing else in it**, such as a mail or another server. Every request that
   writes waits as long.
 - **Say of a transaction that only reads that it does**, by `TransactionOptions::read_only()`. It takes no lock to write
-  then, and any other one takes it at its begin, whatever it does later.
-- **A long stream holds up each commit**: `rows` reads the file until its last row or until it is dropped.
+  then, and any other one takes it at its begin, whatever it does later. One that writes after all fails at once, as
+  `SerializationFailure`, where another one has written since its first look.
+- **A long stream lets the log grow**: `rows` reads until its last row or until it is dropped, and what is committed
+  meanwhile cannot go into the database before that. In any other journal it holds up each commit.
 - **More connections help those who read** and not those who write.
 - **Who waits longest does not come first.** SQLite has no queue, so each one tries again after a short pause. Under a
   steady load of writes some request can wait for its whole time.
@@ -159,8 +163,8 @@ be on a disk of this machine, since the locks of a network drive are not to be r
 let databases = Databases::open(&handle, &log, DatabaseSettings::new(SqliteConfig::in_memory().connection(&handle)))?;
 ```
 
-- **All connections of a pool share it**, with the locks that a file has, so a test sees what the application does with
-  a file. SQLite itself gives each connection a database of its own.
+- **All connections of a pool share it**, with the locks and the journal that a file has, so a test sees what the
+  application does with a file. SQLite itself gives each connection a database of its own.
 - **Each call of `connection` makes a new one**, so two tests do not meet.
 - It lives as long as its `Databases`, also while no connection is open.
 
@@ -211,14 +215,13 @@ changes the schema.
 
 ## What a use leaves behind
 
-What a use of a connection left open or set is gone with it: a transaction, a `pragma`, and a temporary table. The
-driver rolls back, and opens the connection anew where a statement ran that can leave more, or where a program had the
-connection of the client. That costs about a millisecond.
+Nothing that the next one could meet. What a use of a connection left open, set, or attached is gone with it: a
+transaction, a `pragma`, a temporary table, a second database, and what `last_insert_rowid()`, `changes()`, and
+`total_changes()` tell. So a `select last_insert_rowid()` by itself is 0, and never the key of another request's row.
+Take the key by `Database::insert_for_key`, or call the function in the transaction of the insert.
 
-**Three numbers stay**: `last_insert_rowid()`, `changes()`, and `total_changes()` still tell of the use before, since
-the client cannot set them back. So a `select last_insert_rowid()` by itself can answer the key of another request's
-row. Take the key by `Database::insert_for_key`, which asks with the insert, or call the function in the same
-transaction, behind the insert.
+Where a program had the connection of the client, another one takes its place, since the client keeps a function or a
+hook for as long as the connection is open. That costs about a millisecond.
 
 ## What only SQLite can
 
@@ -260,23 +263,21 @@ A failure is a `DatabaseError` of `rattlevel_database`, with the extended result
 | `CheckViolation` | `275` |
 | `NotNullViolation` | `1299` |
 | `LockUnavailable` | `5` and `6`, where a lock was not free in time |
+| `SerializationFailure` | `517`, where a transaction read first and writes behind the commit of another one |
 | `Cancelled` | `9`, where something ended the statement |
 | `AnswerTooLarge` | none: the rows of a call have more bytes than its limit |
-| `Unreachable` | why no connection opens, such as `14` for a missing folder and `26` for a file of another kind; none where every thread of the pool still computes |
-| `ConnectionLost` | none: the connection could not be opened anew |
+| `Unreachable` | why no connection opens, such as `14` for a missing folder or right and `26` for a file of another kind; none where every thread of the pool still computes |
+| `ConnectionLost` | none: the thread of the connection has ended |
 | `Other` | any other one, such as `8` for a database that is only read, `13` for a full disk, and `11` for a damaged file |
 
-- **The name of a constraint** is there for a check whose name needs no quotes, which is one of letters, digits, `_`,
-  and `$` with no digit at its beginning, and for a unique index over an expression. A check without a name that is a
-  column alone, such as `check (active)`, has the name of the column. A foreign key, a primary key, and a `unique` in
-  the declaration of a table have none.
-- **A unique index over columns has no name yet.** SQLite tells the columns, and the driver asks the schema for the
-  index over them, in a form that the client does not take so far. Once it does, the name comes, unless two of them fit.
+- **The name of a constraint** is there for a check and for a unique index, as `unique` of the schema builder makes one.
+  A primary key and a `unique` in the declaration of a table have none: SQLite makes up a name for their index, such as
+  `sqlite_autoindex_users_1`, which counts them and so changes with another one. For a foreign key it tells no name.
 - **A statement in a transaction that fails is taken back alone**, and the transaction goes on, other than on
   PostgreSQL. `insert or rollback` ends the whole transaction, and a full disk can do so. A statement behind that does
   not run by itself, but is `DatabaseError::Ended`.
-- **A form that the client does not take is an `Other`** whose detail says so, and never a wrong answer.
-- `Deadlock` and `SerializationFailure` do not come, since a transaction has the one lock from its begin.
+- **What the client does not do is an `Other`** whose detail says so, and never a wrong answer. "Not here" names it.
+- `Deadlock` does not come, since a transaction that may write has the one lock from its begin.
 
 ## Beside the drivers for servers
 
@@ -287,6 +288,10 @@ What an application notices that moves here from [`rattlevel_postgres`][rattleve
 - There is one isolation level, and it is the strictest: `serializable`.
 - No lock on a row, no copy that is only read, and no login. The rights of the file say who reads and writes it.
 - One text has one statement, but for `run_script`.
+- The client is slower than SQLite in C where a statement computes, and about as fast where a commit waits for the disk,
+  as its README measures.
+- **A condition on a query behind `from` is not taken into that so far**, so the inner query runs whole: a row of
+  100,000 comes by its key at once, and behind `from` in a tenth of a second. Write the condition into the inner query.
 
 ## What only a server shows
 
@@ -319,19 +324,10 @@ in a `RecordStore` of [`rattlevel_auth`][rattlevel_auth], which has one in memor
 
 ## Not here
 
-What the client does not do yet:
-
-- queries within an expression, such as `exists` and `in (select …)`, and behind `from`, so also `with` and a view;
-- `union`, `intersect`, and `except`, window functions, and `json_each`;
-- a pragma as a table, such as `pragma_table_info('users')`;
-- `begin immediate` while a second database is attached, and so each transaction of `rattlevel_database` that may write.
-
-The migrator, the reader of a schema, the relations of models, and the store of jobs need some of these.
-
-And what the driver does not have:
-
-- a file in WAL for more than one connection, or for one that only reads;
-- an encrypted file.
+- **A transaction that changes two databases.** Beside one that is attached, the first statement that would change a
+  second one is an `Other` and undone, and what the transaction did before can still be committed.
+- **An extension of SQLite in C**, which the client loads none of. Full text search by `fts5` is part of it.
+- **An encrypted file.**
 
 ## License
 
