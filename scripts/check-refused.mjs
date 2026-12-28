@@ -2,36 +2,21 @@
 // that ends in `//~ <text>` is refused, by errors that all hold the text, and no other line is refused. So what a type
 // of a package keeps out stays out. Each program builds in place of src/main.rt, with the manifest and the lock of the
 // test program, in the folder .rattlebell of the root, which no commit holds. Exit 0 is a pass.
-import { spawnSync } from 'node:child_process';
 import { copyFileSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
-import { join, resolve } from 'node:path';
+import { join } from 'node:path';
 
-import { readFiles, reportFaults, root } from './root-check.mjs';
+import { readFiles, reportFaults, root, runBell } from './root-check.mjs';
 
-const [bellArgument] = process.argv.slice(2);
+const [bellPath] = process.argv.slice(2);
 
-if (bellArgument === undefined)
+if (bellPath === undefined)
 {
   throw new Error('usage: node scripts/check-refused.mjs <bell>');
 }
 
-// Bell runs in the folder of the project, where a relative path of the caller would lead elsewhere.
-const bellPath = resolve(bellArgument);
 // Beside tests/, so that the paths of the manifest and the lock lead to the packages from here too.
 const projectFolder = join(root, '.rattlebell');
 const programPath = join(projectFolder, 'src', 'main.rt');
-
-const runBell = (...bellArguments) =>
-{
-  const run = spawnSync(bellPath, bellArguments, { cwd: projectFolder, encoding: 'utf8' });
-
-  if (run.error)
-  {
-    throw run.error;
-  }
-
-  return { hasPassed: run.status === 0, output: run.stdout + run.stderr };
-};
 
 const installProject = () =>
 {
@@ -43,7 +28,7 @@ const installProject = () =>
     copyFileSync(join(root, 'tests', file), join(projectFolder, file));
   }
 
-  const install = runBell('install', '--frozen-lockfile');
+  const install = runBell(bellPath, projectFolder, ['install', '--frozen-lockfile']);
 
   if (!install.hasPassed)
   {
@@ -78,7 +63,7 @@ const findFaults = ({ file, text: program }) =>
 
   writeFileSync(programPath, program);
 
-  const build = runBell('build');
+  const build = runBell(bellPath, projectFolder, ['build']);
 
   if (build.hasPassed)
   {

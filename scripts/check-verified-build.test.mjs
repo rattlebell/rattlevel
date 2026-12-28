@@ -18,6 +18,22 @@ const installedBell = {
   'node_modules/rattlebell/package.json': '{ "version": "1.1.0" }',
 };
 
+// In place of the script that lays a package out: it copies the package, and fails on one that holds a file unpackable.
+const layOutPackage = `import { cpSync, existsSync } from 'node:fs';
+
+const [bell, name] = process.argv.slice(2);
+
+process.chdir(import.meta.dirname + '/..');
+console.log('lay out ' + name + ' with ' + bell.split('/').slice(-2).join('/'));
+
+if (existsSync('packages/' + name + '/unpackable'))
+{
+  process.exit(1);
+}
+
+cpSync('packages/' + name, '.packed-' + name, { recursive: true });
+`;
+
 // Four modules of tests, and support, which they share.
 const testModules = ['big', 'middle', 'small', 'tiny'];
 const mainLines = [
@@ -46,9 +62,17 @@ const checkoutFiles = {
   'tests/src/small.rt': '/'.repeat(20),
   'tests/src/support.rt': '/'.repeat(90),
   'tests/src/tiny.rt': '/'.repeat(10),
+  'examples/first/rattlebell.json': '{}',
   'examples/first/src/main.rt': `// first ${'/'.repeat(30)}\n`,
+  'examples/second/rattlebell.json': '{}',
   'examples/second/src/main.rt': '// second\n',
+  'examples/third/rattlebell.json': '{}',
   'examples/third/src/main.rt': '// third\n',
+  'scripts/lay-out-package.mjs': layOutPackage,
+  'packages/hex/rattlebell.json': '{}',
+  'packages/hex/src/main.rt': '// hex\n',
+  'packages/http/rattlebell.json': '{}',
+  'packages/http/src/main.rt': `// http ${'/'.repeat(30)}\n`,
 };
 
 const checkVerifiedBuild = (scriptArguments, files) =>
@@ -64,6 +88,14 @@ const describeCheck = (program, programLines, checkArguments = '') => [
 
 const describeExample = (name, checkArguments) =>
   describeCheck(`examples/${name}`, [checkoutFiles[`examples/${name}/src/main.rt`].trimEnd()], checkArguments);
+
+const describePackage = (name, checkArguments) =>
+{
+  const programLines = [checkoutFiles[`packages/${name}/src/main.rt`].trimEnd()];
+  const [programLine, ...checkLines] = describeCheck(`.packed-${name}`, programLines, checkArguments);
+
+  return [programLine, `lay out ${name} with .bin/bell`, ...checkLines];
+};
 
 const describeTests = (names, checkArguments) =>
 {
@@ -87,6 +119,7 @@ describe('check-verified-build.sh', () =>
 {
   const timeout = ' --timeout 1800';
   const describeExamples = (...names) => names.flatMap((name) => describeExample(name, timeout));
+  const describePackages = (...names) => names.flatMap((name) => describePackage(name, timeout));
   const checkedCases = [
     { asked: ['tests', '1/2'], due: describeTests(['big', 'tiny'], timeout) },
     { asked: ['tests', '2/2'], due: describeTests(['middle', 'small'], timeout) },
@@ -95,6 +128,8 @@ describe('check-verified-build.sh', () =>
     { asked: ['examples', '1/2'], due: describeExamples('first') },
     { asked: ['examples', '2/2'], due: describeExamples('second', 'third') },
     { asked: ['examples', 'third', 'first'], due: describeExamples('third', 'first') },
+    { asked: ['packages', 'hex'], due: describePackages('hex') },
+    { asked: ['packages', '1/1'], due: describePackages('http', 'hex') },
   ];
 
   for (const { asked, due } of checkedCases)
@@ -135,6 +170,17 @@ describe('check-verified-build.sh', () =>
     ]);
   });
 
+  it('checks each package behind one it cannot lay out, and fails all the same', async () =>
+  {
+    const { status, stdout } = await checkVerifiedBuild(['packages', 'http', 'hex'], {
+      ...checkoutFiles,
+      'packages/http/unpackable': '',
+    });
+
+    assert.equal(status, 1);
+    assert.deepEqual(readLines(stdout), [...describePackage('http').slice(0, 2), ...describePackage('hex')]);
+  });
+
   it('starts no further check after Ctrl-C, which bell itself outlives', async () =>
   {
     const { status, stdout } = await checkVerifiedBuild(['examples', '1/1'], {
@@ -159,14 +205,15 @@ describe('check-verified-build.sh', () =>
   });
 
   const refusedCases = [
-    { asked: [], text: /usage: scripts\/check-verified-build\.sh tests\|examples/u },
-    { asked: ['packages/hex'], text: /usage: scripts\/check-verified-build\.sh tests\|examples/u },
+    { asked: [], text: /usage: scripts\/check-verified-build\.sh tests\|examples\|packages/u },
+    { asked: ['packages/hex'], text: /usage: scripts\/check-verified-build\.sh tests\|examples\|packages/u },
     { asked: ['tests'], text: /tests: give a share, such as 1\/5, or some of big, middle, small, tiny/u },
     { asked: ['tests', '--timeout', '1800'], text: /tests: give a share/u },
     { asked: ['tests', 'support'], text: /tests: there is no support/u },
     { asked: ['tests', '5/5'], text: /tests: the share 5\/5 holds nothing/u },
     { asked: ['tests', '3/2'], text: /tests: the share 3\/2 holds nothing/u },
     { asked: ['examples', 'second', 'fourth'], text: /examples: there is no fourth/u },
+    { asked: ['packages', 'cookie'], text: /packages: there is no cookie/u },
   ];
 
   for (const { asked, text } of refusedCases)
