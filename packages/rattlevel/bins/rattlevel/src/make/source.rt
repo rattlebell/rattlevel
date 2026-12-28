@@ -3,6 +3,36 @@
 //! What the text of a source shows without a compiler: its types, the names of its migrations, and its words. It reads
 //! past comments, and tells a text from the code around it.
 
+use rattlebell__rattlevel_http::{Error, Result};
+
+/// The folder of the sources of an application.
+pub const SOURCE_FOLDER: &str = "src";
+
+/// The root of the crate of an application.
+pub const ROOT_FILE: &str = "src/main.rt";
+
+/// A source of an application.
+pub struct Source {
+    /// The module that it is, where that is the root of the crate or stands right below it.
+    module: Option<SourceModule>,
+    text: String,
+}
+
+/// A module that a path from the crate on reaches by one name at most.
+enum SourceModule {
+    /// The root, `src/main.rt`.
+    Root,
+    /// One of the name, `src/walks.rt` or `src/walks/mod.rt`.
+    Named(String),
+}
+
+impl Source {
+    /// The source with the text that stands at the path, such as `src/walks.rt`.
+    pub fn of(path: &str, text: String) -> Source {
+        Source { module: name_module(path), text }
+    }
+}
+
 /// A piece of a source. Blanks and comments are none.
 #[derive(Clone, Copy, PartialEq)]
 enum Token<'a> {
@@ -15,34 +45,50 @@ enum Token<'a> {
 }
 
 /// How a module shows a type to the others of its crate.
-pub enum Showing {
+enum Showing {
     /// It declares the type.
     Declared,
     /// It gives the type on by `pub use`.
     GivenOn,
 }
 
-/// How other modules reach a `struct` or an `enum` of the name by the path of this one, where they do. What a module
-/// within the text declares does not count.
-pub fn find_showing(text: &str, name: &str) -> Option<Showing> {
-    let tokens = leave_out_inner_modules(read_tokens(text));
-    (0..tokens.len()).find_map(|index| match behind_public(tokens.get(index..).unwrap_or(&[]))? {
-        [Token::Word("use"), path @ ..] => gives_on(path, name).then_some(Showing::GivenOn),
-        item => declares(item, name).then_some(Showing::Declared),
-    })
+/// The path of the type, by the one module right below the crate that shows it, or by the root itself.
+pub fn find_type(sources: &[Source], type_name: &str) -> Result<String> {
+    let (mut declared, mut given_on) = (Vec::new(), Vec::new());
+    for source in sources {
+        match &source.module {
+            Some(SourceModule::Root) if has_type_declaration(&source.text, type_name) => {
+                declared.push(format!("crate::{}", type_name));
+            }
+            Some(SourceModule::Named(module)) => {
+                let path = format!("crate::{}::{}", module, type_name);
+                match find_showing(&source.text, type_name) {
+                    Some(Showing::Declared) => declared.push(path),
+                    Some(Showing::GivenOn) => given_on.push(path),
+                    None => {}
+                }
+            }
+            Some(SourceModule::Root) | None => {}
+        }
+    }
+    // Beside the module that declares the type, one that gives it on is another path to the same type.
+    let paths = if declared.is_empty() { given_on } else { declared };
+    match paths.as_slice() {
+        [path] => Ok(path.clone()),
+        [] => {
+            let fault = format!("no module right below src/ shows a type `{0}` by `pub struct {0}`", type_name);
+            Err(Error::internal(&fault))
+        }
+        _ => Err(Error::internal(&format!("several modules show a type `{}`: {}", type_name, paths.join(", ")))),
+    }
 }
 
-/// Whether the text declares a `struct` or an `enum` of the name, public or not.
-pub fn declares_type(text: &str, name: &str) -> bool {
-    let tokens = leave_out_inner_modules(read_tokens(text));
-    (0..tokens.len()).any(|index| declares(tokens.get(index..).unwrap_or(&[]), name))
-}
-
-/// The names of the migrations that the text holds: each text that begins as a date does, such as
+/// The names of the migrations that the sources hold: each text that begins as a date does, such as
 /// `2026_12_25_create_walks`. Whether the calendar has the day is for whoever reads the date.
-pub fn list_migration_names(text: &str) -> Vec<String> {
-    let names = read_tokens(text).into_iter().filter_map(|token| match token {
-        Token::Text(text) if begins_as_date(text) => Some(text.to_string()),
+pub fn list_migration_names(sources: &[Source]) -> Vec<String> {
+    let tokens = sources.iter().flat_map(|source| read_tokens(&source.text));
+    let names = tokens.filter_map(|token| match token {
+        Token::Text(text) if is_dated(text) => Some(text.to_string()),
         _ => None,
     });
     names.collect()
@@ -57,7 +103,34 @@ pub fn list_words(text: &str) -> Vec<String> {
     words.collect()
 }
 
-fn begins_as_date(text: &str) -> bool {
+/// The module of the source, where one name at most leads to it. The root of a library is none of the program.
+fn name_module(path: &str) -> Option<SourceModule> {
+    if path == ROOT_FILE {
+        return Some(SourceModule::Root);
+    }
+    let below = path.strip_prefix(SOURCE_FOLDER)?.strip_prefix('/')?;
+    let name = below.strip_suffix("/mod.rt").or_else(|| below.strip_suffix(".rt"))?;
+    (!name.contains('/') && name != "lib").then(|| SourceModule::Named(name.to_string()))
+}
+
+/// How other modules reach a `struct` or an `enum` of the name by the path of this one, where they do. What a module
+/// within the text declares does not count.
+fn find_showing(text: &str, name: &str) -> Option<Showing> {
+    let tokens = leave_out_inner_modules(read_tokens(text));
+    (0..tokens.len()).find_map(|index| match behind_public(tokens.get(index..).unwrap_or(&[]))? {
+        [Token::Word("use"), path @ ..] => has_reexport_of(path, name).then_some(Showing::GivenOn),
+        item => is_declaration_of(item, name).then_some(Showing::Declared),
+    })
+}
+
+/// Whether the text declares a `struct` or an `enum` of the name, public or not.
+fn has_type_declaration(text: &str, name: &str) -> bool {
+    let tokens = leave_out_inner_modules(read_tokens(text));
+    (0..tokens.len()).any(|index| is_declaration_of(tokens.get(index..).unwrap_or(&[]), name))
+}
+
+/// Whether the text begins as a date does, such as `2026_12_25_`.
+fn is_dated(text: &str) -> bool {
     let mut characters = text.chars();
     "0000_00_00_".chars().all(|form| match characters.next() {
         Some(character) if form == '0' => character.is_ascii_digit(),
@@ -74,12 +147,12 @@ fn behind_public<'a, 'b>(tokens: &'b [Token<'a>]) -> Option<&'b [Token<'a>]> {
     }
 }
 
-fn declares(item: &[Token<'_>], name: &str) -> bool {
+fn is_declaration_of(item: &[Token<'_>], name: &str) -> bool {
     matches!(item, [Token::Word("struct" | "enum"), Token::Word(own), ..] if *own == name)
 }
 
 /// Whether the path of a `use` ends in the name, alone, in a group, or behind an `as`.
-fn gives_on(path: &[Token<'_>], name: &str) -> bool {
+fn has_reexport_of(path: &[Token<'_>], name: &str) -> bool {
     let end = path.iter().position(|token| *token == Token::Mark(';')).unwrap_or(path.len());
     (0..end).any(|index| {
         matches!(path.get(index..), Some([Token::Word(own), Token::Mark(',' | '}' | ';'), ..]) if *own == name)

@@ -1,14 +1,14 @@
-// Holds what the program `rattlevel make` writes to the framework, with the path of bell as its argument: it makes one
-// part of each kind in a copy of examples/tour, puts the lines that the program prints where they belong, and holds the
-// calls that it refuses. The copy is left in .rattlebell/made of the root, which no commit holds, for the caller to
-// build and to run with the argument test, by which tests/made/made_checks.rt runs what was made. Exit 0 is a pass.
-import { spawnSync } from 'node:child_process';
-import { copyFileSync, cpSync, globSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+// Holds what the program `rattlevel make` writes to the framework: it makes one part of each kind in a copy of
+// examples/tour, puts the lines that the program prints where they belong, and holds the calls that it refuses. Its
+// arguments are the path of bell, and how the built program starts: `directly`, or `by-bell` where this machine does
+// not run it. The copy is left in .rattlebell/made of the root, which no commit holds, for the caller to build and to
+// run with the argument test, by which tests/made/made_checks.rt runs what was made. Exit 0 is a pass.
+import { copyFileSync, cpSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { delimiter, dirname, join, resolve } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 
-import { installBellProject } from './bell-project.mjs';
-import { reportFaults, root } from './root-check.mjs';
+import { installBellProject, runProgram } from './bell-project.mjs';
+import { readFiles, reportFaults, root } from './root-check.mjs';
 
 const MANIFEST_FILE = 'rattlebell.json';
 const MAIN_FILE = 'src/main.rt';
@@ -18,9 +18,14 @@ const LISTED_MIGRATIONS_FILE = 'src/listed_migrations.rt';
 const LISTED_MIGRATIONS_START = '// The function comes here.';
 // The examples lie as deep as the copy, so the paths of the manifest lead to the packages from there too.
 const copyFolder = join(root, '.rattlebell', 'made');
+const programPath = join(copyFolder, '.rattlebell/build/dependency-programs/rattlebell__rattlevel/rattlevel');
+// The lock of the copy does not fit its manifest, and bell changes no lock by itself where the environment sets CI.
+const installArguments = ['--no-frozen-lockfile'];
 
-// A part of each kind, with the file and the places of its lines that are due. The tour has a `Hut` of its own, in
-// macros.rt, beside which the policy of a second one would have two types to choose from.
+// A part of each kind, with the file, the places of its lines, and texts of the file that are due. The tour has a `Hut`
+// of its own, in macros.rt, beside which the policy of a second one would have two types to choose from. The form
+// `Cabin` is a second type of its name, so it comes behind the policy of the model. The handler has the same name, and
+// the routes of both have to start.
 export const parts = [
   { words: ['model', 'Cabin', '--migration'], file: 'src/cabins.rt', places: ['modules', 'migrations'] },
   {
@@ -35,12 +40,23 @@ export const parts = [
     isPlacedByList: true,
   },
   { words: ['handler', 'Cabin'], file: 'src/cabin_handlers.rt', places: ['modules', 'routes'] },
-  { words: ['form', 'NewCabin'], file: 'src/new_cabin.rt', places: ['modules', 'routes'] },
   { words: ['job', 'OpenCabin'], file: 'src/open_cabin.rt', places: ['modules', 'jobs'] },
   { words: ['mail', 'CabinMail'], file: 'src/cabin_mail.rt', places: ['modules', 'packages'] },
   { words: ['command', 'CountCabins'], file: 'src/count_cabins.rt', places: ['modules', 'commands'] },
   { words: ['event', 'CabinOpened'], file: 'src/cabin_opened.rt', places: ['modules', 'listeners'] },
-  { words: ['policy', 'Cabin', '--user', 'Member'], file: 'src/cabin_policy.rt', places: ['modules'] },
+  {
+    words: ['policy', 'Cabin', '--user', 'Member'],
+    file: 'src/cabin_policy.rt',
+    places: ['modules'],
+    dueTexts: ['use crate::cabins::Cabin;', 'use crate::members::Member;'],
+  },
+  {
+    words: ['policy', 'APIKey', '--user', 'HTTPUser'],
+    file: 'src/api_key_policy.rt',
+    places: ['modules'],
+    dueTexts: ['use crate::acronyms::APIKey;', 'use crate::acronyms::HTTPUser;', 'pub enum APIKeyAction {'],
+  },
+  { words: ['form', 'Cabin'], file: 'src/cabin.rt', places: ['modules', 'routes'] },
   { words: ['test', 'Cabin'], file: 'src/cabin_checks.rt', places: ['modules', 'checks'] },
   { words: ['middleware', 'CheckKey'], file: 'src/check_key.rt', places: ['modules', 'middleware'] },
   {
@@ -52,6 +68,13 @@ export const parts = [
 ];
 
 export const kinds = [...new Set(parts.map(({ words }) => words[0]))];
+
+// The types with an acronym in capitals that a policy of the parts is for.
+const ACRONYMS_FILE = 'src/acronyms.rt';
+const acronymsModule = `pub struct APIKey;
+
+pub struct HTTPUser;
+`;
 
 // The text of the tour that the lines of a place go before, so that several of them keep their order.
 const anchors = {
@@ -83,6 +106,29 @@ const parseJson = (text) =>
   {
     return undefined;
   }
+};
+
+const fencedBlockPattern = /^ *(`{3,}|~{3,})[\s\S]*?^ *\1[`~]*$/gmu;
+const headingPattern = /^#{1,6} +(.+)$/gmu;
+
+// The anchors that GitHub gives the headings of a text in Markdown.
+export const listAnchors = (markdown) =>
+  [...markdown.replaceAll(fencedBlockPattern, '').matchAll(headingPattern)].map(([, heading]) =>
+    heading
+      .trim()
+      .toLowerCase()
+      .replaceAll(/[^\p{L}\p{N}_ -]/gu, '')
+      .replaceAll(' ', '-'),
+  );
+
+// Whether the guide is a heading in the README of a package here, as the registry shows it.
+const isGuide = (guide) =>
+{
+  const pattern = /^https:\/\/rattlebell\.com\/packages\/rattlebell__(\w+)#user-content-(.+)$/u;
+  const [, name, anchor] = String(guide).match(pattern) ?? [];
+  const readmes = name === undefined ? [] : readFiles(`packages/${name}/README.md`);
+
+  return readmes.some(({ text }) => listAnchors(text).includes(anchor));
 };
 
 // What the program said of a part it made, as `{ lines, faults }`. There are no lines where there is a fault.
@@ -117,16 +163,19 @@ export const readAnswer = ({ words, file, places }, run) =>
     }
   }
 
-  if (typeof answer.guide !== 'string' || !answer.guide.startsWith('https://'))
+  if (!isGuide(answer.guide))
   {
-    faults.push(`${call}: gives no guide to read on, but ${JSON.stringify(answer.guide)}`);
+    faults.push(`${call}: gives no guide that a README of a package has, but ${JSON.stringify(answer.guide)}`);
   }
 
   return { lines: faults.length === 0 ? answer.lines : [], faults };
 };
 
-export const findPlaceholderFaults = (file, text) =>
-  [...text.matchAll(/\$\w+/gu)].map(([placeholder]) => `${file}: still holds the placeholder ${placeholder}`);
+// The faults of the text of a made file: a placeholder that is left, and a due text that is missing.
+export const findTextFaults = ({ file, dueTexts = [] }, text) => [
+  ...[...text.matchAll(/\$\w+/gu)].map(([placeholder]) => `${file}: still holds the placeholder ${placeholder}`),
+  ...dueTexts.filter((dueText) => !text.includes(dueText)).map((dueText) => `${file}: does not hold "${dueText}"`),
+];
 
 const buildLineEdit = (place, line) =>
 {
@@ -190,6 +239,7 @@ export const placeLines = (texts, madeParts) =>
   const placedTexts = new Map([...texts, [LISTED_MIGRATIONS_FILE, LISTED_MIGRATIONS_START]]);
   const faults = [];
   const edits = [
+    buildLineEdit('modules', 'mod acronyms;'),
     buildLineEdit('modules', 'mod made_checks;'),
     buildLineEdit('checks', 'crate::made_checks::check(&handle).await?;'),
     ...madeParts.flatMap(({ lines, isPlacedByList }) => lines.flatMap((line) => buildEdits(line, isPlacedByList))),
@@ -240,6 +290,27 @@ export const findListFaults = (run) =>
   return [`make: does not list each kind in a line of its own (${missingKinds.join(', ')}), but ${describeRun(run)}`];
 };
 
+// The faults of the same call with `--json`: the program has the kinds of which a part is made here, and no other.
+export const findKindFaults = (run) =>
+{
+  const answer = run.status === 0 ? parseJson(run.stdout) : undefined;
+  const isListed = ({ kind, about }) => typeof kind === 'string' && typeof about === 'string';
+
+  if (!Array.isArray(answer) || !answer.every(isListed))
+  {
+    return [`make --json: gives no JSON with the kinds, but ${describeRun(run)}`];
+  }
+
+  const listedKinds = answer.map(({ kind }) => kind);
+
+  return [
+    ...kinds.filter((kind) => !listedKinds.includes(kind)).map((kind) => `make --json: does not list the kind ${kind}`),
+    ...listedKinds
+      .filter((kind) => !kinds.includes(kind))
+      .map((kind) => `make --json: lists the kind ${kind}, of which scripts/check-make.mjs makes no part`),
+  ];
+};
+
 // The faults of a migration made beside one with a later date: its name has to sort behind that one.
 export const findOrderFaults = (file, text, laterName) =>
 {
@@ -257,6 +328,10 @@ const refusals = [
     status: 2,
     saidTexts: [USAGE],
   })),
+  { words: ['model', 'A'], status: 2, saidTexts: [USAGE, '`as`'] },
+  { words: ['model', 'Require'], status: 2, saidTexts: [USAGE, '`requires`'] },
+  { words: ['command', 'Serve'], status: 2, saidTexts: [USAGE, '`serve`'] },
+  { words: ['command', 'Help'], status: 2, saidTexts: [USAGE, '`help`'] },
   { words: ['job', 'CloseCabin', '--migration'], status: 2, saidTexts: [USAGE, '--migration'] },
   { words: ['model', 'Tent', '--user', 'Member'], status: 2, saidTexts: [USAGE, '--user'] },
   { words: ['policy', 'Cabin'], status: 2, saidTexts: [USAGE, '--user'] },
@@ -278,8 +353,7 @@ pub fn migrations() -> Vec<Migration> {
 
 const readCopyFile = (file) => readFileSync(join(copyFolder, file), 'utf8');
 
-const readSources = () =>
-  new Map(globSync('src/**/*.rt', { cwd: copyFolder }).sort().map((file) => [file, readCopyFile(file)]));
+const readSources = () => readFiles('.rattlebell/made/src/**/*.rt');
 
 const fillCopy = () =>
 {
@@ -294,19 +368,7 @@ const fillCopy = () =>
   // does not.
   copyFileSync(join(root, 'tests', 'rattlebell.lock'), join(copyFolder, 'rattlebell.lock'));
   copyFileSync(join(root, 'tests', 'made', 'made_checks.rt'), join(copyFolder, 'src', 'made_checks.rt'));
-};
-
-const startProgram = (words, folder) =>
-{
-  const program = join(copyFolder, '.rattlebell/build/dependency-programs/rattlebell__rattlevel/rattlevel');
-  const run = spawnSync(program, ['make', ...words], { cwd: folder, encoding: 'utf8' });
-
-  if (run.error)
-  {
-    throw run.error;
-  }
-
-  return run;
+  writeFileSync(join(copyFolder, ACRONYMS_FILE), acronymsModule);
 };
 
 // Makes each part, and gives the parts with their lines, and the faults.
@@ -321,7 +383,7 @@ const makeParts = (runBell, runMake) =>
     return {
       ...part,
       lines,
-      faults: faults.length > 0 ? faults : findPlaceholderFaults(part.file, readCopyFile(part.file)),
+      faults: faults.length > 0 ? faults : findTextFaults(part, readCopyFile(part.file)),
     };
   });
 
@@ -356,16 +418,16 @@ const checkOrder = (runMake) =>
   return orderFaults;
 };
 
-const checkMake = (bell) =>
+const checkMake = (bell, isStartedDirectly) =>
 {
   // The script of the copy calls bell by its name.
   process.env.PATH = `${dirname(resolve(bell))}${delimiter}${process.env.PATH}`;
 
-  const runBell = installBellProject({ bell, folder: copyFolder, fillFolder: fillCopy, installArguments: [] });
-  // The program is one for x86-64 Linux. Elsewhere bell starts it in a container, which takes longer for each call.
-  const runsPrograms = process.platform === 'linux' && process.arch === 'x64';
+  const runBell = installBellProject({ bell, folder: copyFolder, fillFolder: fillCopy, installArguments });
+  const makeDirectly = (words, folder) => runProgram(programPath, ['make', ...words], folder);
+  // Where bell starts the program, it does so in a container, which takes longer for each call.
   const runMake = (words) =>
-    runsPrograms ? startProgram(words, copyFolder) : runBell('run', 'rattlevel', 'make', ...words);
+    isStartedDirectly ? makeDirectly(words, copyFolder) : runBell('run', 'rattlevel', 'make', ...words);
   const { madeParts, faults: makeFaults } = makeParts(runBell, runMake);
 
   // What follows rests on the made parts, so it would only repeat their faults.
@@ -376,11 +438,12 @@ const checkMake = (bell) =>
 
   // Bell starts a program in the folder of a project alone, so only a direct call gets into a folder that is none.
   const outsideCall = { words: ['model', 'Tent'], status: 1, saidTexts: [MAIN_FILE] };
-  const outsideFaults = runsPrograms
-    ? findRefusalFaults(outsideCall, startProgram(outsideCall.words, join(copyFolder, 'src')))
+  const outsideFaults = isStartedDirectly
+    ? findRefusalFaults(outsideCall, makeDirectly(outsideCall.words, join(copyFolder, 'src')))
     : [];
   const callFaults = [
     ...findListFaults(runMake([])),
+    ...findKindFaults(runMake(['--json'])),
     ...checkRefusals(runMake),
     ...outsideFaults,
     ...checkOrder(runMake),
@@ -395,7 +458,7 @@ const checkMake = (bell) =>
     writeFileSync(join(copyFolder, file), text);
   }
 
-  const install = runBell('install');
+  const install = runBell('install', ...installArguments);
   const installFaults = install.status === 0 ? [] : [`the install with the added package: ${describeRun(install)}`];
 
   return [...callFaults, ...placeFaults, ...installFaults];
@@ -403,14 +466,14 @@ const checkMake = (bell) =>
 
 if (import.meta.main)
 {
-  const [bellArgument] = process.argv.slice(2);
+  const [bellArgument, startArgument] = process.argv.slice(2);
 
-  if (bellArgument === undefined)
+  if (bellArgument === undefined || !['directly', 'by-bell'].includes(startArgument))
   {
-    throw new Error('usage: node scripts/check-make.mjs <bell>');
+    throw new Error('usage: node scripts/check-make.mjs <bell> directly|by-bell');
   }
 
-  const faults = checkMake(bellArgument);
+  const faults = checkMake(bellArgument, startArgument === 'directly');
 
   reportFaults(faults);
 
