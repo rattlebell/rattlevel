@@ -113,7 +113,7 @@ hold applies to it here. What a package takes from the registry is held, which r
 | `.tool-versions`                  | pins Node.js and pnpm                                                                  |
 
 `tests/rattlebell.json` pins the compiler of the whole repository under `rattle`, a release of the Rattle Foundation
-such as `rattle-foundation@0.1.0-preview.3`, and `tests/rattlebell.lock` its integrity. To renew the pin, run
+such as `rattle-foundation@0.1.0-preview.4`, and `tests/rattlebell.lock` its integrity. To renew the pin, run
 `bell toolchain install <release>` and then `bell install` in `tests/`, and the same in each example. The install moves
 each package of the registry to a version that is proved with the new release.
 
