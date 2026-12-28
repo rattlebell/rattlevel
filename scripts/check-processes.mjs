@@ -523,6 +523,15 @@ const buildCases = (hello, tests) => [
     programArguments: ['help'],
     judge: endByItself(0, /^no command ran alone\n$/u),
   },
+  {
+    name: 'the word serve in a program without a server',
+    path: tests,
+    programArguments: ['serve'],
+    judge: endByItself(
+      2,
+      /^there is no such command\n\nUsage: .*\n\nCommands:\n {2}help .*\n {2}lone .*\n {2}lone-wait .*\n\n.*\n$/u,
+    ),
+  },
   { name: 'the clients of the broadcasts', path: tests, programArguments: ['broadcast'], judge: visitWithPusher },
 ];
 
