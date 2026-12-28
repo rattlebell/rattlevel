@@ -1,5 +1,5 @@
-import { Deferred, router, useForm } from '@inertiajs/react';
-import type { ReactNode, SubmitEvent } from 'react';
+import { Deferred, Form, router } from '@inertiajs/react';
+import type { ReactNode } from 'react';
 import { useEffect, useState } from 'react';
 
 type Note = { number: number; text: string };
@@ -13,31 +13,26 @@ type NotesProps = {
 };
 
 const NoteForm = (): ReactNode => {
-  const form = useForm({ text: '' });
-  const error = form.errors.text;
-
-  const submit = (event: SubmitEvent<HTMLFormElement>) => {
-    event.preventDefault();
-    form.post('/notes', { preserveScroll: true, onSuccess: () => form.reset() });
-  };
-
   return (
-    <form onSubmit={submit}>
-      <label htmlFor="text">New note</label>
-      <input
-        id="text"
-        value={form.data.text}
-        onChange={(event) => form.setData('text', event.target.value)}
-        aria-invalid={error !== undefined}
-        aria-describedby={error === undefined ? undefined : 'text-error'}
-      />{' '}
-      <button disabled={form.processing}>Add</button>
-      {error !== undefined && (
-        <p id="text-error" className="error" role="alert">
-          {error}
-        </p>
+    <Form<{ text: string }> action="/notes" method="post" options={{ preserveScroll: true }} resetOnSuccess>
+      {({ errors, processing }) => (
+        <>
+          <label htmlFor="text">New note</label>
+          <input
+            id="text"
+            name="text"
+            aria-invalid={errors.text !== undefined}
+            aria-describedby={errors.text === undefined ? undefined : 'text-error'}
+          />{' '}
+          <button disabled={processing}>Add</button>
+          {errors.text !== undefined && (
+            <p id="text-error" className="error" role="alert">
+              {errors.text}
+            </p>
+          )}
+        </>
       )}
-    </form>
+    </Form>
   );
 };
 
