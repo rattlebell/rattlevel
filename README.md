@@ -81,8 +81,9 @@ install takes.
 
 The test program and the examples of this repository take every package by path, which names no version of the registry,
 so neither hold applies to it there. The proof of a package as it is published takes the others from the registry, where
-both holds apply, and only the one for the age is waived. What a package takes from elsewhere is held in every build,
-which rule 9 of [CONTRIBUTING.md](CONTRIBUTING.md) answers.
+both holds apply, and only the one for the age is waived. Where the registry has no version of one to take yet, CI
+takes them by path there too, but for the run of a release tag. What a package takes from elsewhere is held in every
+build, which rule 9 of [CONTRIBUTING.md](CONTRIBUTING.md) answers.
 
 ## Layout
 
@@ -190,15 +191,16 @@ version, which shows before a release what the platform would refuse.
    place of that one.
 2. Merge the branch to `main` through a pull request titled `release(<name>): <version>`. A first release that changed
    nothing needs none.
-3. Wait for the run of CI on `main` for that merge to pass. It proves the package as rattlebell.com will, too, in the
-   job `verified-build (package <name>)`. Then tag the merge, not the tip of the branch, with `<name>-v<version>`, such
-   as `rattlevel_http-v0.1.0`, and push the tag.
+3. Wait for the run of CI on `main` for that merge to pass. It also proves the package as it is published, in the job
+   `verified-build (package <name>)`, though with the packages of this repository by path where the registry has no
+   version of one yet. Then tag the merge, not the tip of the branch, with `<name>-v<version>`, such as
+   `rattlevel_http-v0.1.0`, and push the tag.
 4. `.github/workflows/publish.yml` checks the tag with `scripts/check-tag.sh`, which refuses a version without its
    section in the changelog and one whose changelog leaves out a pull request of the package that the tag holds. Then it
-   proves the package once more, now from the registry alone, which takes from a quarter of an hour to over an hour. For
-   the rest it takes the verdict of the run on `main`. For a tag on a commit whose run on `main` has not passed, or is
-   still at work, it runs the whole check of CI itself, about an hour. Then, in the environment `release`, it runs
-   `bell publish` in the package folder. No token is stored: bell publishes through the trusted publisher of the
+   proves the package from the registry alone, as rattlebell.com will, which takes from a quarter of an hour to over an
+   hour. For the rest it takes the verdict of the run on `main`. For a tag on a commit whose run on `main` has not
+   passed, or is still at work, it runs the whole check of CI itself, about an hour. Then, in the environment `release`,
+   it runs `bell publish` in the package folder. No token is stored: bell publishes through the trusted publisher of the
    package.
 
 A version that rattlebell.com refuses stays refused, so nothing is published without that proof. It takes only versions
