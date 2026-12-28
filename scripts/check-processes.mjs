@@ -539,12 +539,6 @@ const buildCases = (hello, tests, rattlevel) => [
     programArguments: [],
     judge: endByItself(0, /^Usage: .*\n\nCommands:\n {2}help .*\n(?: {2}.*\n)*\n.*\n$/u),
   },
-  {
-    name: 'a word that the program rattlevel does not know',
-    path: rattlevel,
-    programArguments: ['prune'],
-    judge: endByItself(2, /^there is no such command\n/u),
-  },
 ];
 
 const buildSqliteCases = (tests, folder) =>

@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 
-import { withTestScript } from './release/test-repository.mjs';
+import { buildInstalledBell, withTestScript } from './release/test-repository.mjs';
 
 // Prints what it is asked for, and the main.rt it checks, then does what the file in src/ that has the name of the
 // command says.
@@ -10,13 +10,6 @@ echo "bell $*"
 [ "$1" != check ] || cat src/main.rt
 [ ! -f "src/$1" ] || . "./src/$1"
 `;
-
-// The bell a checkout pins, as pnpm installs it.
-const installedBell = {
-  'package.json': '{ "devDependencies": { "rattlebell": "1.1.0" } }',
-  'node_modules/.bin/bell': bell,
-  'node_modules/rattlebell/package.json': '{ "version": "1.1.0" }',
-};
 
 // In place of the script that lays a package out: it copies the package, and fails on one that holds a file unpackable.
 const layOutPackage = `import { cpSync, existsSync } from 'node:fs';
@@ -51,9 +44,27 @@ const mainLines = [
   '}',
 ];
 
+// The test program depends on every package by its path, and a package on another one by a path from its own folder.
+const testManifest = {
+  name: 'tests',
+  rattle: 'rattle@1.0.0',
+  dependencies: {
+    rattlebell__base64: { path: '../packages/base64' },
+    rattlebell__hex: { path: '../packages/hex' },
+    rattlebell__json: '^0.1.0',
+  },
+};
+const hexManifest = {
+  name: 'rattlebell__hex',
+  dependencies: {
+    rattlebell__args: '^0.1.0',
+    rattlebell__base64: { path: '../base64', version: '^0.1.0' },
+  },
+};
+
 const checkoutFiles = {
-  ...installedBell,
-  'tests/rattlebell.json': '{}',
+  ...buildInstalledBell(bell),
+  'tests/rattlebell.json': JSON.stringify(testManifest),
   'tests/rattlebell.lock': '{}',
   'tests/src/main.rt': `${mainLines.join('\n')}\n`,
   'tests/src/big.rt': '/'.repeat(40),
@@ -62,14 +73,11 @@ const checkoutFiles = {
   'tests/src/small.rt': '/'.repeat(20),
   'tests/src/support.rt': '/'.repeat(90),
   'tests/src/tiny.rt': '/'.repeat(10),
-  'examples/first/rattlebell.json': '{}',
   'examples/first/src/main.rt': `// first ${'/'.repeat(30)}\n`,
-  'examples/second/rattlebell.json': '{}',
   'examples/second/src/main.rt': '// second\n',
-  'examples/third/rattlebell.json': '{}',
   'examples/third/src/main.rt': '// third\n',
   'scripts/lay-out-package.mjs': layOutPackage,
-  'packages/hex/rattlebell.json': '{}',
+  'packages/hex/rattlebell.json': JSON.stringify(hexManifest),
   'packages/hex/src/main.rt': '// hex\n',
   'packages/hex/bins/dump/src/main.rt': `// dump ${'/'.repeat(20)}\n`,
   'packages/http/rattlebell.json': '{}',
@@ -79,10 +87,11 @@ const checkoutFiles = {
 const checkVerifiedBuild = (scriptArguments, files) =>
   withTestScript(files, ['scripts/check-verified-build.sh', ...scriptArguments]);
 
-// What the script prints for a program with this main.rt whose check gets these arguments.
+// What the script prints for a program with this main.rt whose check gets these arguments. The lock of the test program
+// holds more than a program of a package needs, so its install changes the copy.
 const describeCheck = (program, programLines, checkArguments = '') => [
   `check-verified-build.sh: ${program}`,
-  'bell install --frozen-lockfile',
+  `bell install ${program.includes('/bins/') ? '--no-frozen-lockfile' : '--frozen-lockfile'}`,
   `bell check${checkArguments}`,
   ...programLines,
 ];
@@ -143,6 +152,27 @@ describe('check-verified-build.sh', () =>
       assert.deepEqual(readLines(stdout), due);
     });
   }
+
+  it('checks a program of a package with its own proofs, and with what the package depends on alone', async () =>
+  {
+    const { status, stdout } = await checkVerifiedBuild(['programs', dump], {
+      ...checkoutFiles,
+      [`${dump}/proofs/Lib.antt`]: 'its tactic\n',
+      [`${dump}/src/check`]: 'cat proofs/Lib.antt rattlebell.json\n',
+    });
+    const [tactic, manifest] = readLines(stdout).slice(-2);
+
+    assert.equal(status, 0);
+    assert.equal(tactic, 'its tactic');
+    assert.deepEqual(JSON.parse(manifest), {
+      ...testManifest,
+      dependencies: {
+        rattlebell__args: '^0.1.0',
+        rattlebell__base64: { path: '../packages/base64' },
+        rattlebell__hex: { path: '../packages/hex' },
+      },
+    });
+  });
 
   it('takes nothing from the share of a call before', async () =>
   {
@@ -250,6 +280,7 @@ describe('check-verified-build.sh', () =>
     { asked: ['programs', 'examples/second', 'second'], text: /programs: there is no second/u },
     { asked: ['programs', 'packages/hex'], text: /programs: there is no packages\/hex/u },
     { asked: ['packages', 'cookie'], text: /packages: there is no cookie/u },
+    { asked: ['programs', '1/1', '--json'], text: /--json hides an answer on trust/u },
   ];
 
   for (const { asked, text } of refusedCases)
