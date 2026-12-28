@@ -80,6 +80,10 @@ for dir in "$root"/packages/*/; do
       fail "packages/$(basename "$dir")/$file is missing or differs from the root $file"
   done
 done
+for dir in "$root"/packages/*/bins/*/; do
+  cmp -s "$root/proofs/Lib.antt" "$dir/proofs/Lib.antt" ||
+    fail "${dir#"$root/"}proofs/Lib.antt is missing or differs from the root proofs/Lib.antt"
+done
 
 step="hold each module of a package to its rules"
 node "$root/scripts/check-modules.mjs" ||
@@ -118,7 +122,11 @@ done
 
 # Before the refused programs, whose script empties the folder .rattlebell that holds the copy.
 step="make a part of each kind in a copy of the tour"
-node "$root/scripts/check-make.mjs" "$bell"
+program_start=by-bell
+if runs_programs; then
+  program_start=directly
+fi
+node "$root/scripts/check-make.mjs" "$bell" "$program_start"
 step="build the copy of the tour and run it with the argument test"
 "$root/scripts/run-program.sh" .rattlebell/made test
 
