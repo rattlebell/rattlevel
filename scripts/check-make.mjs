@@ -3,12 +3,11 @@
 // arguments are the path of bell, and how the built program starts: `directly`, or `by-bell` where this machine does
 // not run it. The copy is left in .rattlebell/made of the root, which no commit holds, for the caller to build and to
 // run with the argument test, by which tests/made/made_checks.rt runs what was made. Exit 0 is a pass.
-import { copyFileSync, cpSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { copyFileSync, cpSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { delimiter, dirname, join, resolve } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 
-import { installBellProject, runProgram } from './bell-project.mjs';
-import { readFiles, reportFaults, root } from './root-check.mjs';
+import { readFiles, reportFaults, root, runProgram } from './root-check.mjs';
 
 const MANIFEST_FILE = 'rattlebell.json';
 const MAIN_FILE = 'src/main.rt';
@@ -19,8 +18,6 @@ const LISTED_MIGRATIONS_START = '// The function comes here.';
 // The examples lie as deep as the copy, so the paths of the manifest lead to the packages from there too.
 const copyFolder = join(root, '.rattlebell', 'made');
 const programPath = join(copyFolder, '.rattlebell/build/dependency-programs/rattlebell__rattlevel/rattlevel');
-// The lock of the copy does not fit its manifest, and bell changes no lock by itself where the environment sets CI.
-const installArguments = ['--no-frozen-lockfile'];
 
 // A part of each kind, with the file, the places of its lines, and texts of the file that are due. They are about a
 // `Cabin`, a type that the tour does not have, since a policy finds its type by the name alone and is refused where two
@@ -372,8 +369,12 @@ const readCopyFile = (file) => readFileSync(join(copyFolder, file), 'utf8');
 
 const readSources = () => readFiles('.rattlebell/made/src/**/*.rt');
 
-const fillCopy = () =>
+// Makes the copy anew, with a lock that the first install brings up to its manifest.
+const makeCopy = () =>
 {
+  rmSync(copyFolder, { recursive: true, force: true });
+  mkdirSync(copyFolder, { recursive: true });
+
   const tourFolder = join(root, 'examples', 'tour');
   const manifest = JSON.parse(readFileSync(join(tourFolder, MANIFEST_FILE), 'utf8'));
   // The script that `rattlevel new` writes into the manifest of an application.
@@ -386,6 +387,14 @@ const fillCopy = () =>
   copyFileSync(join(root, 'tests', 'rattlebell.lock'), join(copyFolder, 'rattlebell.lock'));
   copyFileSync(join(root, 'tests', 'made', 'made_checks.rt'), join(copyFolder, 'src', 'made_checks.rt'));
   writeFileSync(join(copyFolder, STANDING_TYPES_FILE), standingTypesModule);
+};
+
+// The faults of an install in the copy. Where the environment sets CI, bell changes no lock without the flag.
+const installCopy = (runBell) =>
+{
+  const install = runBell('install', '--no-frozen-lockfile');
+
+  return install.status === 0 ? [] : [`${copyFolder}: the install fails: ${describeRun(install)}`];
 };
 
 // Makes each part, and gives the parts with their lines, and the faults.
@@ -438,10 +447,20 @@ const checkOrder = (runMake) =>
 const checkMake = (bell, isStartedDirectly) =>
 {
   // The script of the copy calls bell by its name.
-  process.env.PATH = `${dirname(resolve(bell))}${delimiter}${process.env.PATH}`;
+  process.env.PATH = `${dirname(bell)}${delimiter}${process.env.PATH}`;
 
-  const runBell = installBellProject({ bell, folder: copyFolder, fillFolder: fillCopy, installArguments });
-  const makeDirectly = (words, folder) => runProgram(programPath, ['make', ...words], folder);
+  const runBell = (...bellArguments) => runProgram(bell, copyFolder, bellArguments);
+
+  makeCopy();
+
+  const copyFaults = installCopy(runBell);
+
+  if (copyFaults.length > 0)
+  {
+    return copyFaults;
+  }
+
+  const makeDirectly = (words, folder) => runProgram(programPath, folder, ['make', ...words]);
   // Where bell starts the program, it does so in a container, which takes longer for each call.
   const runMake = (words) =>
     isStartedDirectly ? makeDirectly(words, copyFolder) : runBell('run', 'rattlevel', 'make', ...words);
@@ -475,10 +494,8 @@ const checkMake = (bell, isStartedDirectly) =>
     writeFileSync(join(copyFolder, file), text);
   }
 
-  const install = runBell('install', ...installArguments);
-  const installFaults = install.status === 0 ? [] : [`the install with the added package: ${describeRun(install)}`];
-
-  return [...callFaults, ...placeFaults, ...installFaults];
+  // The lines of the made parts add a package.
+  return [...callFaults, ...placeFaults, ...installCopy(runBell)];
 };
 
 if (import.meta.main)
@@ -490,7 +507,8 @@ if (import.meta.main)
     throw new Error('usage: node scripts/check-make.mjs <bell> directly|by-bell');
   }
 
-  const faults = checkMake(bellArgument, startArgument === 'directly');
+  // Every call runs in another folder, where a relative path of the caller would lead elsewhere.
+  const faults = checkMake(resolve(bellArgument), startArgument === 'directly');
 
   reportFaults(faults);
 

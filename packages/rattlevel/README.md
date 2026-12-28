@@ -1015,8 +1015,8 @@ does so for every page and form of this club, over a database of SQLite in memor
 
 ## Make a part
 
-The parts of this guide have forms that come back in each application. The command `make` writes the file of one, which
-compiles as it stands. It is in this package, and needs bell 0.12.0 or later:
+The parts of this guide have forms that come back in each application. The command `make` of this package writes the
+file of one, which compiles as it stands:
 
 ```sh
 bell run rattlevel make handler Walk
