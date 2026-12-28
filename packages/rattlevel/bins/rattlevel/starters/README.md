@@ -1,8 +1,7 @@
 # The starters of `rattlevel new`
 
 `rattlevel new` writes a new project out of the layers in this folder. This page is the contract that the command and the
-layers are written to. None of them stands yet, and neither do `scripts/write-starters.mjs` and its step in
-`scripts/check.sh`: they come with the command.
+layers are written to. Those of React, of Vue, and of Tailwind do not stand yet, so `new` does not offer them.
 
 ## The layers
 

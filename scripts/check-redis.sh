@@ -52,7 +52,7 @@ done
 # While its image makes the first database, the server takes no connection from a network, and then starts again.
 wait_for_server PostgreSQL docker exec "$database" pg_isready --host 127.0.0.1
 # Each run of the example empties the database before its checks.
-TEST_DATABASE_URL=$(make_database "$database")
+TEST_DATABASE_URL=$(make_database "$database" toolshed)
 export TEST_DATABASE_URL
 
 failed=0

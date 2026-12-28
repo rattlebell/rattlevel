@@ -61,25 +61,25 @@ read_address() {
   head -n 1 <<<"$addresses"
 }
 
-# Makes the empty database toolshed on the server in the container $1, and prints its URL. A server of MySQL is reached
+# Makes the empty database $2 on the server in the container $1, and prints its URL. A server of MySQL is reached
 # by it in the network of its container alone, since a client without TLS may log in on the loopback interface only. For
 # PostgreSQL it is the other way round: on that interface its image asks for no password, and the client wants to prove
 # one.
 make_database() {
   image=$(read_image "$1")
-  statement="create database toolshed"
+  statement="create database $2"
   case $image in
     postgis/postgis:*)
       docker exec "$1" psql --username postgres --command "$statement" >/dev/null || return 1
       login=postgres:$password
-      echo "postgresql://$login@$(read_address "$1")/toolshed?sslmode=disable"
+      echo "postgresql://$login@$(read_address "$1")/$2?sslmode=disable"
       ;;
     *)
       # Either image has a client of its name, which is the scheme of the URL too.
       server=${image%%:*}
       docker exec --env MYSQL_PWD="$password" "$1" "$server" --execute "$statement" >/dev/null || return 1
       login=root:$password
-      echo "$server://$login@127.0.0.1/toolshed"
+      echo "$server://$login@127.0.0.1/$2"
       ;;
   esac
 }

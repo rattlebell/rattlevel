@@ -93,6 +93,10 @@ step="give on in rattlevel what the core packages show"
 node "$root/scripts/check-given-on.mjs" ||
   fail "packages/rattlevel gives on every public name of the core packages, and examples/tour calls every macro"
 
+step="hold the starters in the program rattlevel to their files"
+node "$root/scripts/write-starters.mjs" --check ||
+  fail "a module of the program rattlevel is behind its source: run node scripts/write-starters.mjs"
+
 step="hold the code in the README of rattlevel to a source"
 node "$root/scripts/check-readme-code.mjs" ||
   fail "packages/rattlevel/README.md shows the code named above, which no source holds word for word"
@@ -120,15 +124,17 @@ step="build and run the test program"
 "$root/scripts/run-program.sh" tests
 
 step="build the program rattlevel in a project that depends on its package"
-(cd "$root/examples/tour" && "$bell" run rattlevel help)
+build_rattlevel
 
-step="start and end the programs as processes"
 if runs_programs; then
+  step="start and end the programs as processes"
   node "$root/scripts/check-processes.mjs" "$root/examples/hello/.rattlebell/build/hello" \
-    "$root/tests/.rattlebell/build/rattlevel_tests" \
-    "$root/examples/tour/.rattlebell/build/dependency-programs/rattlebell__rattlevel/rattlevel"
+    "$root/tests/.rattlebell/build/rattlevel_tests" "$rattlevel"
+  step="make a new project of each choice, build it, and ask its first page"
+  node "$root/scripts/check-new-projects.mjs" "$rattlevel"
 else
-  echo "check.sh: left out scripts/check-processes.mjs, which needs x86-64 Linux: CI runs it"
+  echo "check.sh: left out scripts/check-processes.mjs and scripts/check-new-projects.mjs, which need x86-64 Linux: CI" \
+    "runs them"
 fi
 
 step="hold the refused programs to their errors"
