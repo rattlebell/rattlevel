@@ -206,18 +206,20 @@ describe('check-verified-build.sh', () =>
     assert.deepEqual(readLines(stdout), [...describeProgram('examples/first'), 'its verdict']);
   });
 
+  const onTrust = 'hex 0.1.0: accepted, perhaps on trust in contracts of functions of another language';
   const answerCases = [
-    { answer: 'hex 0.1.0: accepted', due: 0 },
-    { answer: 'hex 0.1.0: accepted, perhaps on trust in contracts of functions of another language', due: 3 },
+    { answer: 'hex 0.1.0: accepted', bellStatus: 0, due: 0 },
+    { answer: onTrust, bellStatus: 0, due: 3 },
+    { answer: onTrust, bellStatus: 2, due: 2 },
   ];
 
-  for (const { answer, due } of answerCases)
+  for (const { answer, bellStatus, due } of answerCases)
   {
-    it(`exits with ${due} where bell says "${answer}"`, async () =>
+    it(`exits with ${due} where bell says "${answer}" and exits with ${bellStatus}`, async () =>
     {
       const { status, stdout } = await checkVerifiedBuild(['programs', 'examples/second'], {
         ...checkoutFiles,
-        'examples/second/src/check': `echo '${answer}'\necho 'the last line'\n`,
+        'examples/second/src/check': `echo '${answer}'\necho 'the last line'\nexit ${bellStatus}\n`,
       });
 
       assert.equal(status, due);

@@ -1,7 +1,8 @@
 # The starters of `rattlevel new`
 
-`rattlevel new` writes a new project out of the layers in this folder. The command does not stand yet, and no layer
-does: this page is the contract that both are written to.
+`rattlevel new` writes a new project out of the layers in this folder. This page is the contract that the command and the
+layers are written to. None of them stands yet, and neither do `scripts/write-starters.mjs` and its step in
+`scripts/check.sh`: they come with the command.
 
 ## The layers
 
@@ -49,5 +50,5 @@ stands in the two last layers of its frontend and in no other, so no file holds 
 ## How the program takes them in
 
 A pack of bell carries no `.html`, `.css`, or `.json`, and the verified build takes no `include_str!` of such a file. So
-the program holds the texts as code: `scripts/write-starters.mjs` writes a module for each layer, which is committed
-beside the layer, and `scripts/check.sh` fails where one is behind.
+the program holds the texts as code: `scripts/write-starters.mjs` writes the module `src/new/starters/<layer>.rt` of the
+program for each layer. It is committed with the layer, and `scripts/check.sh` fails where one is behind.

@@ -96,7 +96,7 @@ build, which rule 9 of [CONTRIBUTING.md](CONTRIBUTING.md) answers.
 | `tests/src/<part>_of_<name>.rt`   | a part of these checks that the verified build can prove apart from the others         |
 | `tests/refused/<name>`            | programs the compiler has to refuse, for what the types of a package keep out          |
 | `examples/<name>`                 | a private program that shows the packages at work, and checks itself                   |
-| `proofs/Lib.antt`                 | the default tactic of the verified build, which each package carries a copy of         |
+| `proofs/Lib.antt`                 | the default tactic of the verified build, copied into each package and each of its programs |
 | `scripts/check.sh`                | the check that builds and tests, the same on a machine and in CI                       |
 | `scripts/run-program.sh`          | the part of that check which builds and runs the test program and each example         |
 | `scripts/check-refused.mjs`       | the part of that check which builds the programs of `tests/refused`                    |
