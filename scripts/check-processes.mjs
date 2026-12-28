@@ -1,16 +1,18 @@
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
-import { readFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { connect, createServer } from 'node:net';
-import { dirname, resolve } from 'node:path';
+import { tmpdir } from 'node:os';
+import { dirname, join, resolve } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 
 import { drivePusher } from './drive-pusher.mjs';
 import { reportFaults } from './root-check.mjs';
 
 // How a process with an application starts and ends: the example hello, and the applications that the test program is
-// with an argument. No program of Rattle can hold it, since none can start a process, send a signal, or open a
-// terminal. It needs Linux, for /proc, and the program script of util-linux, for the terminal.
+// with an argument. Beside them, two processes at once on the files of SQLite. No program of Rattle can hold it, since
+// none can start a process, send a signal, or open a terminal. It needs Linux, for /proc, and the program script of
+// util-linux, for the terminal.
 
 const CASE_DEADLINE_MS = 10_000;
 const POLL_PAUSE_MS = 5;
@@ -20,6 +22,19 @@ const SIGNALLED_EXIT_CODE = 128 + SIGTERM_NUMBER;
 // What RunError::Cut shows, so that a program which fails for another reason does not pass.
 const cutPattern = /a second signal cut the stop short/u;
 const failedStartPattern = /on_start hook 2 failed at the start: the disk is full/u;
+// With this one a process ends that dies in the middle of its work, as DEATH in tests/src/database_tests.rt.
+const DEATH_EXIT_CODE = 3;
+// The parts of a task that run at once, with their exit codes.
+const pairs = [
+  [
+    ['twin', 0],
+    ['twin', 0],
+  ],
+  [
+    ['dying', DEATH_EXIT_CODE],
+    ['heir', 0],
+  ],
+];
 
 const waitUntil = async (isReached, abortSignal) =>
 {
@@ -43,7 +58,7 @@ const findFreePorts = async (count) =>
   return ports;
 };
 
-const startProgram = (path, programArguments, variables) =>
+const startProgram = (path, programArguments, variables, options = {}) =>
 {
   const program = {
     output: '',
@@ -51,6 +66,7 @@ const startProgram = (path, programArguments, variables) =>
     start: () =>
     {
       const child = spawn(path, programArguments, {
+        ...options,
         cwd: dirname(path),
         env: variables,
       });
@@ -289,6 +305,46 @@ const visitWithPusher = async (program, port, abortSignal) =>
   await stopProgram();
 };
 
+// The parts of a task at once, each with the exit code that is due, as run_at_once of check-databases.sh runs them on a
+// server. What they write stands behind that of the program.
+const runAtOnce = async (program, [path, task, folder], parts, abortSignal) =>
+{
+  await Promise.all(
+    parts.map(async ([part, dueExitCode]) =>
+    {
+      const beside = startProgram(path, [task, folder, part], {}, { signal: abortSignal, killSignal: 'SIGKILL' });
+
+      for (const stream of [beside.child.stdout, beside.child.stderr])
+      {
+        stream.on('data', (text) =>
+        {
+          program.output += text;
+        });
+      }
+
+      try
+      {
+        await expectEnd(beside, dueExitCode);
+      }
+      catch (error)
+      {
+        throw new Error(`the part ${part}: ${error.message}`, { cause: error });
+      }
+    }),
+  );
+};
+
+// The program makes the databases of the folder for the processes.
+const runPairs = (words) => async (program, _port, abortSignal) =>
+{
+  await expectEnd(program, 0);
+
+  for (const parts of pairs)
+  {
+    await runAtOnce(program, words, parts, abortSignal);
+  }
+};
+
 // The program behind a pseudo terminal, which `script` of util-linux opens. It ends as the program does.
 const onTerminal = (path, word) => ({
   path: '/usr/bin/script',
@@ -470,9 +526,25 @@ const buildCases = (hello, tests) => [
   { name: 'the clients of the broadcasts', path: tests, programArguments: ['broadcast'], judge: visitWithPusher },
 ];
 
-const runCase = async ({ name, path, programArguments = [], judge }, port) =>
+const buildSqliteCases = (tests, folder) =>
+  ['sqlite-migrator', 'sqlite-worker'].map((task) =>
+  {
+    const databases = join(folder, task);
+
+    mkdirSync(databases);
+
+    return {
+      name: `two processes at once with ${task}`,
+      path: tests,
+      programArguments: [task, databases, 'prepare'],
+      judge: runPairs([tests, task, databases]),
+    };
+  });
+
+const runCase = async ({ name, path, programArguments = [], judge }, port, folder) =>
 {
-  const program = startProgram(path, programArguments, { APP_PORT: String(port) });
+  // The folder of a test stays behind where its process ends by a failure.
+  const program = startProgram(path, programArguments, { APP_PORT: String(port), TMPDIR: folder });
   const abortController = new AbortController();
   const deadline = sleep(CASE_DEADLINE_MS, undefined, { signal: abortController.signal }).then(() =>
   {
@@ -519,16 +591,25 @@ const checkProcesses = async () =>
 
   // Absolute, since each program runs in its own folder.
   const [hello, tests] = process.argv.slice(2).map((path) => resolve(path));
-  const cases = buildCases(hello, tests);
-  const ports = await findFreePorts(cases.length);
-  const outcomes = await Promise.all(cases.map((processCase, index) => runCase(processCase, ports[index])));
-  const faults = outcomes.filter((outcome) => outcome !== undefined);
+  const folder = mkdtempSync(join(tmpdir(), 'rattlevel_processes_'));
 
-  reportFaults(faults.map((fault) => `check-processes.mjs: ${fault}`));
-
-  if (faults.length === 0)
+  try
   {
-    console.log(`check-processes.mjs: ${cases.length} cases passed`);
+    const cases = [...buildCases(hello, tests), ...buildSqliteCases(tests, folder)];
+    const ports = await findFreePorts(cases.length);
+    const outcomes = await Promise.all(cases.map((processCase, index) => runCase(processCase, ports[index], folder)));
+    const faults = outcomes.filter((outcome) => outcome !== undefined);
+
+    reportFaults(faults.map((fault) => `check-processes.mjs: ${fault}`));
+
+    if (faults.length === 0)
+    {
+      console.log(`check-processes.mjs: ${cases.length} cases passed`);
+    }
+  }
+  finally
+  {
+    rmSync(folder, { recursive: true, force: true });
   }
 };
 

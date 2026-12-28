@@ -31,7 +31,7 @@ What an application can do without is a package of its own, which it adds:
 | ------------------------------------------------------------- | ------------------------------- |
 | [`rattlevel_postgres`](packages/rattlevel_postgres/README.md) | the driver of PostgreSQL        |
 | [`rattlevel_mysql`](packages/rattlevel_mysql/README.md)       | the driver of MySQL and MariaDB |
-| `rattlevel_sqlite`                                            | the driver of SQLite            |
+| [`rattlevel_sqlite`](packages/rattlevel_sqlite/README.md)     | the driver of SQLite            |
 | [`rattlevel_redis`](packages/rattlevel_redis/README.md)       | Redis and Valkey                |
 | [`rattlevel_mail`](packages/rattlevel_mail/README.md)         | mail                            |
 | [`rattlevel_view`](packages/rattlevel_view/README.md)         | views, Vite, Inertia            |
@@ -43,12 +43,12 @@ added.
 
 ## State
 
-- **The packages come one by one.** Of those that ["The packages"](#the-packages) lists, the ones with a link stand,
-  though not yet with all that their row names: the README of each says what it holds today.
-  [`examples/toolshed`](examples/toolshed/README.md) is an application that uses all of them, and one command starts it.
-  [`examples/tour`](examples/tour/src/main.rt) is the application of the README of `rattlevel`, which lists that package
-  alone. [`examples/hello`](examples/hello/src/main.rt) is the smallest one over the core packages themselves, and
-  [`examples/notes`](examples/notes/src/main.rt) one with a frontend in React.
+- **Every package stands, and none is complete.** Those that ["The packages"](#the-packages) lists do not yet hold all
+  that their row names: the README of each says what it holds today.
+  [`examples/toolshed`](examples/toolshed/README.md) is an application that uses all of them but the driver of SQLite,
+  and one command starts it. [`examples/tour`](examples/tour/src/main.rt) is the application of the README of
+  `rattlevel`, which lists that package alone. [`examples/hello`](examples/hello/src/main.rt) is the smallest one over
+  the core packages themselves, and [`examples/notes`](examples/notes/src/main.rt) one with a frontend in React.
 - **No contracts and no proofs so far.** No function states a contract, so no theorem covers what it returns, also
   where `bell check`, the verified build of bell, accepts the package. Contracts and proofs come as later versions of
   each package, and the README of each package says what that means for a caller today.
@@ -105,7 +105,7 @@ hold applies to it here. What a package takes from the registry is held, which r
 | `scripts/check-readme-code.mjs`   | the check that a source holds the Rust code in the README of `rattlevel`, with its test |
 | `scripts/check-growing-enums.mjs` | the check that a public enum can get a case or is closed on purpose, with its test     |
 | `scripts/root-check.mjs`          | what the `.mjs` checks share: the root, its files, the code in them, and the faults    |
-| `scripts/check-processes.mjs`     | the check of how a process with an application starts, and ends by a signal           |
+| `scripts/check-processes.mjs`     | the check of a process: its start, its end by a signal, and two at once on a file of SQLite |
 | `scripts/drive-pusher.mjs`        | the part of that check which visits an application with the published Pusher clients   |
 | `scripts/shared.sh`               | what the shell scripts share, such as how one fails and how it finds the pinned bell   |
 | `scripts/release`                 | the changelog and the title check of a pull request, with their tests                  |
@@ -134,8 +134,12 @@ pnpm run check
 are a program: the first failed assertion ends it. It opens sockets on the loopback interface alone. On another machine
 than x86-64 Linux, `scripts/check-processes.mjs` is left out, and CI runs it.
 
-A change of `rattlevel_query`, `rattlevel_database`, or a driver takes a second check, since SQL that looks right can
-still be refused by a database, and a driver shows on a server alone what it does:
+SQLite needs no server, so its driver passes the tests of every driver here, and with them the statements, migrations,
+models, and jobs of the other packages.
+
+A change of `rattlevel_query`, `rattlevel_database`, `rattlevel_postgres`, or `rattlevel_mysql` takes a second check,
+since SQL that looks right can still be refused by a database, and the driver of a server shows there alone what it
+does:
 
 ```sh
 scripts/check-databases.sh
@@ -160,10 +164,10 @@ The verified build is the last check. This proves every package, and the tests o
 scripts/check-verified-build.sh tests rattlevel_http
 ```
 
-In the place of the name it takes several, or a share of all tests, such as `1/7`.
+In the place of the name it takes several, or a share of all tests, such as `1/9`.
 `scripts/check-verified-build.sh examples hello` proves an example. The header of the script says more. It needs what a
 build needs, and the proof kit of the compiler, which bell fetches with the first proof: the two take 3.3 GB of disk,
-once for all programs. A proof of the test program with the tests of one package takes 30 to 45 minutes on four cores,
+once for all programs. A proof of the test program with the tests of one package takes 40 to 60 minutes on four cores,
 and some 30 GB beside them while it runs. A machine with 16 GB of memory has enough for a share of CI. Where GNU time is
 installed, the script prints the seconds and the memory each program took, as in the log of CI. The run of CI on your
 pull request gives the verdict on every share.

@@ -1,7 +1,9 @@
-//! What the tests on a server share: databases over its driver, and a second pool that watches the server beside them.
+//! What the tests of a driver share: databases over it, and a second pool that watches the database beside them. A test
+//! that takes a `Bench` runs over any database, and one that takes a `ServerBench` on a server alone.
 
 use std::cell::Cell;
 use std::future::Future;
+use std::ops::Deref;
 use std::time::Duration;
 
 use beasync::time::sleep;
@@ -11,9 +13,11 @@ use rattlebell__rattlevel_database::{
     CallEvent, ConnectionSettings, Database, DatabaseError, DatabaseSettings, Databases, TakeError,
 };
 use rattlebell__rattlevel_query::schema::Change;
+use rattlebell__rattlevel_query::FromValue;
 
-use crate::database_tests::{one_connection, open, raw, until_answered};
-use crate::driver_tests::server::{ConnectionNeeds, TestServer};
+use crate::database_tests::{holds, open, raw, until_answered};
+use crate::driver_tests::database::{ConnectionNeeds, TestDatabase};
+use crate::driver_tests::server::{ServerNeeds, TestServer};
 use crate::support::{cut, soon, until_async, with_runtime, Output, Steps};
 
 /// The database of the tests that need none of their own. It is made anew before the first of them.
@@ -30,32 +34,39 @@ pub struct Bench {
     pub databases: Databases,
     /// The text of each statement that ran over them, once it was over.
     pub heard: Steps,
-    pub server: TestServer,
-    /// Has connections of its own, so that it sees what the others leave at the server.
+    /// Where they are. A test reaches it by `numbers`, `letters`, and `number_of`.
+    place: TestDatabase,
+    /// Has connections of its own, so that it sees what the others leave in the database.
     pub watcher: Database,
 }
 
+/// The same databases on a server, with what the server tells of them and does to them.
+pub struct ServerBench {
+    bench: Bench,
+    pub server: TestServer,
+}
+
 /// Runs the test over the database of the tests.
-pub fn on_bench<F: Future, T: FnOnce(Bench) -> F>(server: &TestServer, test: T) -> F::Output {
-    on_bench_with(server, ConnectionNeeds::of(DATABASE), test)
+pub fn on_bench<F: Future, T: FnOnce(Bench) -> F>(place: &TestDatabase, test: T) -> F::Output {
+    on_bench_with(place, ConnectionNeeds::of(DATABASE), test)
 }
 
 /// The same with a pool of one.
-pub fn on_one_connection<F: Future, T: FnOnce(Bench) -> F>(server: &TestServer, test: T) -> F::Output {
-    on_bench_with(server, ConnectionNeeds { limits: one_connection(), ..ConnectionNeeds::of(DATABASE) }, test)
+pub fn on_one_connection<F: Future, T: FnOnce(Bench) -> F>(place: &TestDatabase, test: T) -> F::Output {
+    on_bench_with(place, ConnectionNeeds::of_one_connection(DATABASE), test)
 }
 
 /// The same with connections as the test needs them, which can be to another database.
-pub fn on_bench_with<F, T>(server: &TestServer, needs: ConnectionNeeds, test: T) -> F::Output
+pub fn on_bench_with<F, T>(place: &TestDatabase, needs: ConnectionNeeds, test: T) -> F::Output
 where
     F: Future,
     T: FnOnce(Bench) -> F,
 {
-    on_bench_over(server, &needs.database, |handle| server.connection(handle, &needs), test)
+    on_bench_over(place, &needs.database, |handle| place.connection(handle, &needs), test)
 }
 
-/// The same with a connection to the database that a driver makes itself, for what no `ConnectionNeeds` says.
-pub fn on_bench_over<F, C, T>(server: &TestServer, database: &str, connect: C, test: T) -> F::Output
+/// The same with a connection to the database that a driver makes itself, for what no needs say.
+pub fn on_bench_over<F, C, T>(place: &TestDatabase, database: &str, connect: C, test: T) -> F::Output
 where
     F: Future,
     C: FnOnce(&Handle) -> ConnectionSettings,
@@ -63,21 +74,56 @@ where
 {
     with_runtime(|handle| {
         let connection = connect(&handle);
-        test(Bench::open(handle, server, database, connection))
+        test(Bench::open(handle, place, database, connection))
     })
+}
+
+/// `on_bench` for a test that only a server passes.
+pub fn on_server<F: Future, T: FnOnce(ServerBench) -> F>(server: &TestServer, test: T) -> F::Output {
+    on_server_with(server, ServerNeeds::of(DATABASE), test)
+}
+
+/// `on_one_connection` for such a test.
+pub fn on_one_server_connection<F, T>(server: &TestServer, test: T) -> F::Output
+where
+    F: Future,
+    T: FnOnce(ServerBench) -> F,
+{
+    on_server_with(server, ConnectionNeeds::of_one_connection(DATABASE).into(), test)
+}
+
+/// `on_bench_with` for such a test.
+pub fn on_server_with<F, T>(server: &TestServer, needs: ServerNeeds, test: T) -> F::Output
+where
+    F: Future,
+    T: FnOnce(ServerBench) -> F,
+{
+    with_runtime(|handle| {
+        let connection = server.connection(&handle, &needs);
+        let bench = Bench::open(handle, &server.database(), &needs.connection.database, connection);
+        test(ServerBench { bench, server: server.clone() })
+    })
+}
+
+impl Deref for ServerBench {
+    type Target = Bench;
+
+    fn deref(&self) -> &Bench {
+        &self.bench
+    }
 }
 
 impl Bench {
     /// The bench over a connection to the database.
-    fn open(handle: Handle, server: &TestServer, database: &str, connection: ConnectionSettings) -> Bench {
+    fn open(handle: Handle, place: &TestDatabase, database: &str, connection: ConnectionSettings) -> Bench {
         let output = Output::new();
         let heard = Steps::new();
         let hearing = heard.clone();
         let hear = move |event: &CallEvent<'_>| event.texts().iter().for_each(|text| hearing.add(text));
         let databases = open(&handle, &output, DatabaseSettings::new(connection).on_call(hear));
-        let watching = server.connection(&handle, &ConnectionNeeds::of(database));
+        let watching = place.connection(&handle, &ConnectionNeeds::of(database));
         let watcher = open(&handle, &output, DatabaseSettings::new(watching)).database();
-        Bench { handle, output, databases, heard, server: server.clone(), watcher }
+        Bench { handle, output, databases, heard, place: place.clone(), watcher }
     }
 
     pub fn database(&self) -> Database {
@@ -112,11 +158,33 @@ impl Bench {
         ask(&self.watcher, text).await
     }
 
-    /// Waits until the condition holds at the server.
+    /// Whether the condition holds in the database.
+    pub async fn holds(&self, condition: &str) -> bool {
+        holds(&self.watcher, condition).await
+    }
+
+    /// Waits until the condition holds in the database.
     pub async fn until(&self, what: &str, condition: &str) {
         until_answered(&self.handle, &self.watcher, what, condition).await
     }
 
+    /// The numbers from 1 to `last` in the column `n`, as what stands behind `from`.
+    pub fn numbers(&self, last: u32) -> String {
+        self.place.numbers.replace("{}", &last.to_string())
+    }
+
+    /// The expression of a text that has the letter `x` so many times.
+    pub fn letters(&self, count: u32) -> String {
+        self.place.letters.replace("{}", &count.to_string())
+    }
+
+    /// The number of the connection, before which a test looks at what is left on it, as `TestDatabase` says.
+    pub async fn number_of(&self, database: &Database) -> i64 {
+        (self.place.number_of)(database).await
+    }
+}
+
+impl ServerBench {
     /// Whether the server runs the statement now.
     pub async fn is_active(&self, text: &str) -> bool {
         self.watcher.exists(&(self.server.running)(text)).await.unwrap()
@@ -139,11 +207,6 @@ impl Bench {
     pub async fn until_over(&self, text: &str) {
         let is_over = || async { !self.is_active(text).await };
         until_async(&self.handle, "the end of the statement at the server", is_over).await
-    }
-
-    /// The number by which the server knows the connection.
-    pub async fn number_of(&self, database: &Database) -> i64 {
-        database.value(&raw(self.server.own_number)).await.unwrap().unwrap()
     }
 
     /// Runs the call until the server runs the statement, and drops it there.
@@ -189,7 +252,8 @@ pub async fn run(database: &Database, text: &str) -> u64 {
     database.run(&raw(text)).await.unwrap_or_else(|error| panic!("{}", error.log_text()))
 }
 
-pub async fn ask(database: &Database, text: &str) -> String {
+/// The one value of the answer, which has to be there.
+pub async fn ask<V: FromValue>(database: &Database, text: &str) -> V {
     database.value(&raw(text)).await.unwrap_or_else(|error| panic!("{}", error.log_text())).unwrap()
 }
 

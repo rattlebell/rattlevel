@@ -41,6 +41,7 @@ export const closedEnums = [
   'rattlevel_query/schema/kind::GeometryKind',
   'rattlevel_query/tree/call::FrameBound',
   'rattlevel_query/tree::Division',
+  'rattlevel_sqlite/config::Journal',
 
   // It is complete by its nature, so no case comes.
   'rattlevel_database/migrations/migration::Direction',

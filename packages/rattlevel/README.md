@@ -320,7 +320,8 @@ The rules, and how to write one, are in [`rattlevel_http`][rattlevel_http].
 ## A table
 
 The walks have to outlive the program, so they go into a database. Each kind of database has a **driver**, a package of
-its own: there is one for PostgreSQL, and one for MySQL and MariaDB. This club takes PostgreSQL:
+its own: there is one for PostgreSQL, one for MySQL and MariaDB, and one for SQLite, which needs no server. This club
+takes PostgreSQL:
 
 ```sh
 bell add @rattlebell/rattlevel_postgres
@@ -1066,6 +1067,7 @@ What only some applications need is a package beside this one:
 | -------------------------------------------- | ----------------------------------------------------------------------- |
 | [`rattlevel_postgres`][rattlevel_postgres]   | the driver of PostgreSQL                                                |
 | [`rattlevel_mysql`][rattlevel_mysql]         | the driver of MySQL and MariaDB                                         |
+| [`rattlevel_sqlite`][rattlevel_sqlite]       | the driver of SQLite                                                    |
 | [`rattlevel_redis`][rattlevel_redis]         | cache, locks, rate limits, sessions, jobs, and a relay between programs |
 | [`rattlevel_mail`][rattlevel_mail]           | mail, through Resend or Amazon SES                                      |
 | [`rattlevel_view`][rattlevel_view]           | templates, the assets of Vite, and pages in React by Inertia            |
@@ -1119,7 +1121,7 @@ prelude is no hindrance in a file that uses both.
   refused or stay undecided there, and the message names a place that is not always the cause.
   ["The verified build"][verified build] lists the forms that we know, each with its way out, and says which compiler
   they were found with. A newer one can accept more. The proof of a whole application takes memory, some 10 GB for
-  [`examples/toolshed`][toolshed] with `rattle-foundation@0.1.0-preview.3`.
+  [`examples/toolshed`][toolshed] with `rattle-foundation@0.1.0-preview.4`.
 
 [`examples/tour`][tour] is this club as a program, a file for each section, with its test. `examples/toolshed` is a
 whole application, with a frontend in React, mails, uploads, and changes that reach open pages.
@@ -1140,6 +1142,7 @@ Apache License 2.0, see [LICENSE](LICENSE).
 [rattlevel_query]: https://rattlebell.com/packages/rattlebell__rattlevel_query
 [rattlevel_queue]: https://rattlebell.com/packages/rattlebell__rattlevel_queue
 [rattlevel_redis]: https://rattlebell.com/packages/rattlebell__rattlevel_redis
+[rattlevel_sqlite]: https://rattlebell.com/packages/rattlebell__rattlevel_sqlite
 [rattlevel_view]: https://rattlebell.com/packages/rattlebell__rattlevel_view
 [toolshed]: https://github.com/rattlebell/rattlevel/tree/main/examples/toolshed
 [tour]: https://github.com/rattlebell/rattlevel/tree/main/examples/tour

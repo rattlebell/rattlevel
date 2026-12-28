@@ -1,10 +1,10 @@
-//! What only a server can show of the models: that a row comes back as it was written, what two requests at once do to
-//! each other, and what an index refuses. `database_tests` above it hands them to the tests of each driver.
+//! What only a real database can show of the models: that a row comes back as it was written, what two requests at once
+//! do to each other, and what an index refuses. `database_tests` above it hands them to the tests of each driver.
 
 use beasync::join;
 use rattlebell__datetime::DateTime;
 use rattlebell__rattlevel_database::{
-    Database, Databases, Encrypted, FoundOrCreated, IsolationLevel, Model, Transaction, TransactionOptions,
+    Database, Encrypted, FoundOrCreated, IsolationLevel, Model, Transaction, TransactionOptions,
 };
 use rattlebell__rattlevel_http::{Result as HttpResult, Status};
 use rattlebell__rattlevel_query::schema::{
@@ -13,7 +13,7 @@ use rattlebell__rattlevel_query::schema::{
 };
 use rattlebell__rattlevel_query::{sql, Assignment, Dialect, Json, SearchLanguage};
 
-use crate::database_tests::{has_lock_wait, raw};
+use crate::database_tests::{of_two_writers, pool_tests, raw, until_lock_wait, PoolTest};
 use crate::fake_database::asked;
 use crate::models_of_rattlevel_database::encrypted::{address, Patient, Turning};
 use crate::models_of_rattlevel_database::fixture::{
@@ -29,11 +29,16 @@ mod search;
 mod snapshot;
 mod users;
 
-/// How often the server is asked whether a statement waits there. Each question has a short pause of its own.
-const ATTEMPTS: u32 = 2_000;
-
 /// Makes the tables of the models.
 pub async fn fill(database: Database) {
+    let notes = create("notes")
+        .add(id("id"))
+        .add(big_integer("tenant_id"))
+        .add(text("text"))
+        .add(timestamp("deleted_at").nullable());
+    // The schema builder makes no such index on SQLite.
+    let has_full_text = database.dialect() != Dialect::Sqlite;
+    let notes = if has_full_text { notes.add(full_text("text", SearchLanguage::simple())) } else { notes };
     let tables = [
         create("users")
             .add(id("id"))
@@ -67,12 +72,7 @@ pub async fn fill(database: Database) {
             .add(text("text"))
             .add(big_integer("votes").default(0)),
         create("countries").add(string("code", 80)).add(string("name", 80)).add(primary_key("code")),
-        create("notes")
-            .add(id("id"))
-            .add(big_integer("tenant_id"))
-            .add(text("text"))
-            .add(timestamp("deleted_at").nullable())
-            .add(full_text("text", SearchLanguage::simple())),
+        notes,
         create("patients")
             .add(id("id"))
             .add(text("phone").nullable())
@@ -110,31 +110,46 @@ pub async fn fill(database: Database) {
     }
 }
 
-/// Runs the tests. One that needs no second connection writes in a transaction that is rolled back.
-pub async fn run(databases: Databases) -> String {
-    let database = databases.database();
-    rows_come_back_as_they_are_stored(&database).await;
-    changes_of_one_row(&database).await;
-    deleted_rows(&database).await;
-    found_or_created(&database).await;
-    counts_at_once(&database).await;
-    created_at_once(&database).await;
-    created_at_once_within_a_transaction(&database).await;
-    created_at_once_behind_a_snapshot(&database).await;
-    more_rows_than_a_statement_takes(&database).await;
-    upserts(&database).await;
-    a_value_of_a_deleted_row(&database).await;
-    rows_of_a_tenant(&database).await;
-    facts_of_groups_and_of_some_rows(&database).await;
-    pages_and_portions(&database).await;
-    encrypted_values(&database).await;
-    related::run(&database).await;
-    events::run(&database).await;
-    factory::run(&database).await;
-    search::run(&database).await;
-    snapshot::run(&database).await;
-    users::run(&databases).await;
-    "the models passed".to_string()
+/// The tests. One that needs no second connection writes in a transaction that is rolled back, and each other one
+/// deletes what it wrote.
+pub fn tests() -> Vec<PoolTest> {
+    let mut tests = pool_tests![databases => (&databases.database()):
+        rows_come_back_as_they_are_stored,
+        changes_of_one_row,
+        deleted_rows,
+        found_or_created,
+        counts_at_once,
+        created_at_once,
+        more_rows_than_a_statement_takes,
+        upserts,
+        a_value_of_a_deleted_row,
+        rows_of_a_tenant,
+        facts_of_groups_and_of_some_rows,
+        pages_and_portions,
+        encrypted_values,
+        related::rows_of_each_parent,
+        related::conditions_over_related_rows,
+        related::changes_by_related_rows,
+        related::numbers_over_related_rows,
+        related::parents_of_two_kinds,
+        related::links_of_a_post,
+        related::linked_at_once,
+        events::refused_by_a_listener,
+        events::heard_behind_the_commit,
+        events::deleted_once,
+        factory::rows_with_what_is_related,
+        factory::rows_beside_each_other,
+        search::rows_of_a_text,
+        search::put_behind_the_commit,
+    ];
+    tests.extend(of_two_writers(pool_tests![databases => (&databases.database()):
+        created_at_once_within_a_transaction,
+        created_at_once_behind_a_snapshot,
+        snapshot::writes_settled_by_a_retry,
+        snapshot::search_settled_by_a_retry,
+    ]));
+    tests.extend(pool_tests![databases => (&databases): users::found_by_a_name]);
+    tests
 }
 
 /// A post that was written last at the start of the year, so that each later write has another time.
@@ -228,12 +243,7 @@ async fn found_or_created(database: &Database) {
 
 /// Commits the transaction once a statement of another one waits for it.
 async fn commit_once_awaited(database: &Database, transaction: Transaction) {
-    let question = raw(&["select ", has_lock_wait(database.dialect())].concat());
-    let mut attempts = 0;
-    while database.value::<bool>(&question).await.unwrap() != Some(true) {
-        attempts += 1;
-        assert!(attempts < ATTEMPTS, "no statement waits for the transaction");
-    }
+    until_lock_wait(database).await;
     transaction.commit().await.unwrap();
 }
 

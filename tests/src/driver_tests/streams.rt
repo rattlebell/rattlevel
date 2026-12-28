@@ -1,12 +1,16 @@
-//! Many rows from a server: as a stream, and in portions by their keys.
+//! Many rows from a database: as a stream, and in portions by their keys. A server tells too that a stream which is
+//! left is over there.
 
 use rattlebell__rattlevel_database::FailureKind;
 use rattlebell__rattlevel_query::schema::{big_integer, create};
 use rattlebell__rattlevel_query::{col, set, table, Keyset};
 
-use crate::database_tests::{one_connection, raw};
-use crate::driver_tests::bench::{driver_error, on_bench_with, Bench, DATABASE};
-use crate::driver_tests::server::{ConnectionNeeds, TestServer};
+use crate::database_tests::raw;
+use crate::driver_tests::bench::{
+    driver_error, on_bench_with, on_one_server_connection, Bench, ServerBench, DATABASE,
+};
+use crate::driver_tests::database::{ConnectionNeeds, TestDatabase};
+use crate::driver_tests::server::TestServer;
 
 rattlebell__rattlevel_query::table! {
     struct Numbers("numbers") { id: i64 }
@@ -15,24 +19,20 @@ rattlebell__rattlevel_query::table! {
 /// Fewer bytes than the rows of a stream here have, so that no answer as a whole would pass.
 const ANSWER_LIMIT: usize = 500_000;
 
-/// A stream that the server ends by an error.
-pub struct ServerStreams {
-    /// A statement whose rows, each a number, the server gives until one of them fails.
+/// A stream that the database ends by an error.
+pub struct DatabaseStreams {
+    /// A statement whose rows, each a number, the database gives until one of them fails.
     pub broken: &'static str,
     /// How many rows a reader gets before the error.
     pub rows: usize,
     pub code: &'static str,
 }
 
-pub fn run(server: &TestServer, streams: &ServerStreams) {
-    let needs = ConnectionNeeds {
-        limits: one_connection(),
-        answer_limit: Some(ANSWER_LIMIT),
-        ..ConnectionNeeds::of(DATABASE)
-    };
-    on_bench_with(server, needs, |bench| async move {
+pub fn run(place: &TestDatabase, streams: &DatabaseStreams) {
+    let needs = ConnectionNeeds { answer_limit: Some(ANSWER_LIMIT), ..ConnectionNeeds::of_one_connection(DATABASE) };
+    on_bench_with(place, needs, |bench| async move {
         bench.change(&create("numbers").add(big_integer("id"))).await;
-        bench.run(&["insert into numbers (id) select n from ", &numbers(&bench, 2500)].concat()).await;
+        bench.run(&["insert into numbers (id) select n from ", &bench.numbers(2500)].concat()).await;
         reads_every_row(&bench).await;
         left_by_its_reader(&bench).await;
         fails_in_the_middle(&bench, streams).await;
@@ -41,14 +41,13 @@ pub fn run(server: &TestServer, streams: &ServerStreams) {
     });
 }
 
-/// The numbers from 1 to `last`, as what stands behind `from`.
-fn numbers(bench: &Bench, last: u32) -> String {
-    bench.server.numbers.replace("{}", &last.to_string())
+pub fn run_on_server(server: &TestServer) {
+    on_one_server_connection(server, |bench| async move { is_over_once_left(&bench).await });
 }
 
 async fn reads_every_row(bench: &Bench) {
     let database = bench.database();
-    let numbers = raw(&["select n, repeat('x', 10) from ", &numbers(bench, 100_000)].concat());
+    let numbers = raw(&["select n, ", &bench.letters(10), " from ", &bench.numbers(100_000)].concat());
     assert_eq!(driver_error(database.run(&numbers).await).kind(), FailureKind::AnswerTooLarge);
     let mut rows = database.rows::<(i64, String)>(&numbers).await.unwrap();
     let mut sum = 0;
@@ -58,20 +57,32 @@ async fn reads_every_row(bench: &Bench) {
     assert_eq!(sum, 5_000_050_000);
 }
 
-/// A stream that is left long before its end is over at the server, and gives the one connection of the pool back.
+/// A stream that is left long before its end gives the one connection of the pool back.
 async fn left_by_its_reader(bench: &Bench) {
-    let database = bench.database();
-    let number = bench.number_of(&database).await;
-    let text = ["select n, repeat('x', 100) from ", &numbers(bench, 100_000)].concat();
-    let mut rows = database.rows::<(i64, String)>(&raw(&text)).await.unwrap();
-    assert!(rows.next().await.unwrap().is_some());
-    drop(rows);
-    assert_eq!(bench.number_of(&database).await, number);
+    let number = bench.number_of(&bench.database()).await;
+    leave_a_stream(bench).await;
+    assert_eq!(bench.number_of(&bench.database()).await, number);
+}
+
+/// The statement of such a stream is over at the server by the next call on its connection.
+async fn is_over_once_left(bench: &ServerBench) {
+    let text = leave_a_stream(bench).await;
+    bench.run("select 1").await;
     assert!(!bench.is_active(&text).await);
 }
 
+/// Leaves a stream behind its first row, and gives its statement.
+async fn leave_a_stream(bench: &Bench) -> String {
+    let text = ["select n, ", &bench.letters(100), " from ", &bench.numbers(100_000)].concat();
+    let database = bench.database();
+    let mut rows = database.rows::<(i64, String)>(&raw(&text)).await.unwrap();
+    assert!(rows.next().await.unwrap().is_some());
+    drop(rows);
+    text
+}
+
 /// An error between two rows comes behind those before it, and the connection goes on.
-async fn fails_in_the_middle(bench: &Bench, streams: &ServerStreams) {
+async fn fails_in_the_middle(bench: &Bench, streams: &DatabaseStreams) {
     let database = bench.database();
     let number = bench.number_of(&database).await;
     let mut rows = database.rows::<(i64,)>(&raw(streams.broken)).await.unwrap();
