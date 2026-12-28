@@ -92,13 +92,14 @@ tags on one commit, and the whole CI, which each tag runs there, takes about an 
 
    **Differs:** `scripts/check-processes.mjs`, which `scripts/check.sh` runs on x86-64 Linux, starts programs as
    processes, sends them signals, answers them on a terminal, and judges their end, since `std` can do none of the
-   first three. It starts the example `hello`, and the test program with an argument, which is then one application of
-   the `processes.rt` in the tests of a package. `scripts/drive-pusher.mjs` visits that of `rattlevel_broadcast` with
-   the published clients of its protocol, which `package.json` pins. With other arguments the test program is one of two
-   processes that migrate the same file of SQLite, or work on the jobs in it, at once.
+   first three. It starts the example `hello`, the program `rattlevel`, and the test program with an argument, which is
+   then one application of the `processes.rt` in the tests of a package. `scripts/drive-pusher.mjs` visits that of
+   `rattlevel_broadcast` with the published clients of its protocol, which `package.json` pins. With other arguments the
+   test program is one of two processes that migrate the same file of SQLite, or work on the jobs in it, at once.
 8. **`proofs/Lib.antt` and nothing else of proofs.** Safe code that calls the kernel or awaits a future leaves goals, so
-   each package carries this one file, a copy of `proofs/Lib.antt` at the root, which has the default tactic of Rattle
-   try them. No function states a contract yet, as "State" in the README says, so no manifest has a `proof` key.
+   each package, and each program in one, carries this one file, a copy of `proofs/Lib.antt` at the root, which has the
+   default tactic of Rattle try them. No function states a contract yet, as "State" in the README says, so no manifest
+   has a `proof` key.
 9. **No `minimumReleaseAgeExclude` in the manifest of a package.** bell reads it only in the root project of an install,
    so in a package it does nothing. The README shows the line a project of a user adds.
 
@@ -349,6 +350,10 @@ rest. Beside them, the verified build has to accept the package: see "The verifi
 - In `tests/src/main.rt`, the line `mod <name>;` and, in `main`, the call `<name>::run();` on a line of its own, and
   the module `tests/src/<name>.rt`.
 - A program in `tests/refused/<name>/` where the package promises that something does not compile, as rule 7 says.
+- A program that the package brings, which `bell run <program>` starts in each project that depends on it, in
+  `packages/<name>/bins/<program>/`: `src/main.rt`, a dialect module, and `proofs/Lib.antt`. It has no manifest of its
+  own, uses the dependencies of the package, and names the library by its crate name. The verified build of the package
+  proves it with the library.
 - In `README.md`, a link to the README of the package in its row under "The packages", which says that it stands.
 - The section of that version in `CHANGELOG.md`, which comes with the pull request that adds the package, once its number
   is known, so that the package stands on `main` ready for its release tag.

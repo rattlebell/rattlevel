@@ -80,6 +80,10 @@ for dir in "$root"/packages/*/; do
       fail "packages/$(basename "$dir")/$file is missing or differs from the root $file"
   done
 done
+for dir in "$root"/packages/*/bins/*/; do
+  cmp -s "$root/proofs/Lib.antt" "$dir/proofs/Lib.antt" ||
+    fail "${dir#"$root/"}proofs/Lib.antt is missing or differs from the root proofs/Lib.antt"
+done
 
 step="hold each module of a package to its rules"
 node "$root/scripts/check-modules.mjs" ||
@@ -119,10 +123,14 @@ done
 step="build and run the test program"
 "$root/scripts/run-program.sh" tests
 
+step="build the program rattlevel in a project that depends on its package"
+(cd "$root/examples/tour" && "$bell" run rattlevel help)
+
 step="start and end the programs as processes"
 if runs_programs; then
   node "$root/scripts/check-processes.mjs" "$root/examples/hello/.rattlebell/build/hello" \
-    "$root/tests/.rattlebell/build/rattlevel_tests"
+    "$root/tests/.rattlebell/build/rattlevel_tests" \
+    "$root/examples/tour/.rattlebell/build/dependency-programs/rattlebell__rattlevel/rattlevel"
 else
   echo "check.sh: left out scripts/check-processes.mjs, which needs x86-64 Linux: CI runs it"
 fi

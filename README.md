@@ -88,6 +88,7 @@ hold applies to it here. What a package takes from the registry is held, which r
 | Path                              | What it holds                                                                          |
 | --------------------------------- | -------------------------------------------------------------------------------------- |
 | `packages/<name>`                 | a package: manifest, `LICENSE`, `README.md`, `CHANGELOG.md`, `src/`, `proofs/Lib.antt` |
+| `packages/<name>/bins/<program>`  | a program that the package brings, with `src/main.rt` and `proofs/Lib.antt`            |
 | `tests`                           | `rattlevel_tests`, the one private test program of every package                       |
 | `tests/src/<name>.rt`             | the checks of one package, with a submodule per part of it in `tests/src/<name>/`      |
 | `tests/src/<part>_of_<name>.rt`   | a part of these checks that the verified build can prove apart from the others         |
