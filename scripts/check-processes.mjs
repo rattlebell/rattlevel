@@ -513,7 +513,7 @@ const buildCases = (hello, tests) => [
     programArguments: ['lone-faulty'],
     judge: endByItself(
       1,
-      /^error: the application has faults:\n- the command lacking needs the service \S*Database, which nobody registered\n(?:- the command \w+ is registered twice\n){2}$/u,
+      /^error: the application has faults:\n- the command lacking needs the service \S*Database, which nobody registered\n(?:- the command \w+ is registered twice\n){3}$/u,
     ),
   },
   {
