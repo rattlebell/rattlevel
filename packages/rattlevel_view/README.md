@@ -41,7 +41,7 @@ fn define_routes(routes: &mut Routes) {
 }
 
 fn build_application() -> Result<Application> {
-    let vite = Vite::built("frontend/dist", "/build", &["src/main.tsx"])?;
+    let vite = Vite::built("frontend/dist", "/build", &["src/main.ts"])?;
     let router = Router::new().routes(define_routes).routes(|routes| serve_build(routes, &vite));
     let head = Head::new().title("Shop").title_template("{title} · Shop");
     let views = Views::builder().folder("views").names::<AppViews>().head(head).vite(vite).read()?;
@@ -82,7 +82,7 @@ The package gives some values itself, so no other can have their names:
 | Name      | In a template                                                                                       |
 | --------- | --------------------------------------------------------------------------------------------------- |
 | `head`    | the elements of the head of the page                                                                |
-| `vite`    | the elements of each entry of the frontend, `{{ vite["src/main.tsx"] }}`                            |
+| `vite`    | the elements of each entry of the frontend, `{{ vite["src/main.ts"] }}`                             |
 | `nonce`   | the nonce of `ContentSecurityPolicy`, for a script of the template, or null                         |
 | `errors`  | the first text of each field that was wrong, `{{ errors.email ?? "" }}`                             |
 | `flash`   | what the last request left, `{{ flash.status ?? "" }}`                                              |
@@ -124,7 +124,7 @@ the files of the running server of Vite in place of it. `Vite::of` takes the ser
 the build:
 
 ```rust
-let vite = Vite::of(config.vite.as_deref(), "frontend/dist", "/build", &["src/main.tsx"])?;
+let vite = Vite::of(config.vite.as_deref(), "frontend/dist", "/build", &["src/main.ts"])?;
 let router = Router::new().routes(|routes| serve_build(routes, &vite));
 ```
 
@@ -139,9 +139,6 @@ let router = Router::new().routes(|routes| serve_build(routes, &vite));
 - A browser keeps a file below `assets/` for good, since Vite writes a hash of the content into its name. A frontend
   that names its files otherwise, or has an `assets/` in its folder `public`, takes the `Files` of `rattlevel_http` in a
   handler of its own. The manifest and every other hidden file are a 404.
-- React needs `import "@vitejs/plugin-react/preamble"` as the first line of the entry, since no template writes the
-  script that Vite puts into a page of its own.
-- The server of Vite stands on another port, so its configuration names that of the application in `server.cors`.
 
 `ContentSecurityPolicy` sends a policy with a new nonce for each request, and each element of `Vite` names it:
 
@@ -152,6 +149,38 @@ let router = Router::new().global(ContentSecurityPolicy::new(policy)?);
 
 `reporting_only` makes it one that refuses nothing, to try a policy before it counts. A handler that writes a script of
 its own takes the `Nonce` as an argument.
+
+### The configuration of Vite
+
+`vite.config.ts` names the path below which `serve_build` serves the build, asks for the manifest, and lists each entry
+that a template names. `server.origin` is the address of the server of Vite, so that an image or a font which a
+stylesheet names comes from there too:
+
+```ts
+export default defineConfig({
+  base: '/build/',
+  build: { manifest: true, rollupOptions: { input: ['src/main.ts', 'src/site.css'] } },
+  plugins: [vue()],
+  server: { host: '127.0.0.1', port: 5173, strictPort: true, origin: 'http://127.0.0.1:5173' },
+});
+```
+
+The address that `Vite::of` takes for this server is `http://127.0.0.1:5173/build`, with the `base` behind the port.
+
+- **Vue** needs its plugin, `@vitejs/plugin-vue`, and nothing else. `vue-tsc` 3.4, which checks its types, does not
+  start with TypeScript 7, so such a frontend stays at TypeScript 6.
+- **React** needs `import '@vitejs/plugin-react/preamble'` as the first line of the entry beside its plugin, since no
+  template writes the script that Vite puts into a page of its own.
+- **Tailwind** needs its plugin, `@tailwindcss/vite`. It finds the classes in the folder of the frontend by itself. The
+  templates stand outside it, so the stylesheet names their folder, by the path from its own:
+
+  ```css
+  @import "tailwindcss";
+  @source "../../views";
+  ```
+
+- The server of Vite gives its files to a page from any port of `localhost` and `127.0.0.1`. Where a developer opens the
+  application under another host, `server.cors` names its origin.
 
 ## Inertia
 
@@ -165,11 +194,15 @@ the page as data, and each later one, which the client of Inertia makes, gets th
   <head>
     <meta charset="utf-8">
     {{ head }}
-    {{ vite["src/main.tsx"] }}
+    {{ vite["src/main.ts"] }}
   </head>
   <body>{{ inertia }}</body>
 </html>
 ```
+
+The entry of the frontend starts the client of Inertia, `@inertiajs/react` or `@inertiajs/vue3`, as the documentation of
+Inertia shows it for each. `serverHead: true` among the options of `createInertiaApp` has the client take the head of
+each later page too.
 
 `HandleInertia` is a global middleware. It answers a client with older assets with a 409, on which it loads the whole
 page anew, and it turns each redirect into the form that the client can follow: a 303 after a `PUT`, `PATCH`, or
