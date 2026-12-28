@@ -5,7 +5,7 @@
 import { writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 
-import { readFiles, reportFaults, root, runBell } from './root-check.mjs';
+import { readFiles, reportFaults, root, runProgram } from './root-check.mjs';
 
 const [bellPath] = process.argv.slice(2);
 
@@ -43,18 +43,19 @@ const findFaults = ({ file, text: program }) =>
 
   writeFileSync(join(projectFolder, 'src', 'main.rt'), program);
 
-  const build = runBell(bellPath, projectFolder, ['build']);
+  const { status, stdout, stderr } = runProgram(bellPath, projectFolder, ['build']);
 
-  if (build.hasPassed)
+  if (status === 0)
   {
     return [`${file}: builds`];
   }
 
-  const errors = parseErrors(build.output);
+  const output = stdout + stderr;
+  const errors = parseErrors(output);
 
   if (errors.length === 0)
   {
-    return [`${file}: fails without an error in the program:\n${build.output}`];
+    return [`${file}: fails without an error in the program:\n${output}`];
   }
 
   const missing = [...dueTexts].filter(([dueLine]) => !errors.some(({ line }) => line === dueLine));

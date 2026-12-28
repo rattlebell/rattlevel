@@ -102,7 +102,6 @@ build, which rule 9 of [CONTRIBUTING.md](CONTRIBUTING.md) answers.
 | `scripts/run-program.sh`          | the part of that check which builds a program and runs it, such as each example        |
 | `scripts/check-make.mjs`          | the part of that check which makes a part of each kind in a copy of `examples/tour`    |
 | `scripts/check-refused.mjs`       | the part of that check which builds the programs of `tests/refused`                    |
-| `scripts/bell-project.mjs`        | what these two share: a project of bell in a folder that they fill and throw away      |
 | `scripts/check-databases.sh`      | the statements, the drivers, and migrations on real databases, also in CI              |
 | `scripts/check-redis.sh`          | the tests of `rattlevel_redis` and `toolshed` that need a server, also in CI           |
 | `scripts/servers.sh`              | how these two get their servers: those of CI, or containers they start themselves      |

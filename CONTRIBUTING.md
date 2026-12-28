@@ -12,11 +12,11 @@ repository. Mend a fault of one there too.
 **Differs:** `scripts/run-program.sh`, `scripts/check-refused.mjs`, `scripts/check-databases.sh`,
 `scripts/check-redis.sh`, `scripts/servers.sh`, `scripts/check-modules.mjs`, `scripts/check-given-on.mjs`,
 `scripts/check-readme-code.mjs`, `scripts/check-growing-enums.mjs`, `scripts/check-make.mjs`,
-`scripts/bell-project.mjs`, `scripts/list-packages-to-prove.mjs`, `scripts/lay-out-package.mjs`,
-`scripts/root-check.mjs`, and the tests beside them have no counterpart there: only here does a package promise what
-does not compile, write text that a database reads, hold the stores on a server to the promises of those in memory, have
-so many modules that their order needs a check, let its enums get cases, write the files of an application, give on what
-others hold, with a README that builds a whole application, and prove what it publishes before its release.
+`scripts/list-packages-to-prove.mjs`, `scripts/lay-out-package.mjs`, `scripts/root-check.mjs`, and the tests beside
+them have no counterpart there: only here does a package promise what does not compile, write text that a database
+reads, hold the stores on a server to the promises of those in memory, have so many modules that their order needs a
+check, let its enums get cases, write the files of an application, give on what others hold, with a README that builds a
+whole application, and prove what it publishes before its release.
 
 **Differs:** a release tag takes the verdict of the run of CI on `main` for its commit, which
 `scripts/has-passed-on-main.mjs` finds for `.github/workflows/publish.yml`. A release here gives many packages their
