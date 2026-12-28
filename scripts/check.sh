@@ -80,10 +80,6 @@ for dir in "$root"/packages/*/; do
       fail "packages/$(basename "$dir")/$file is missing or differs from the root $file"
   done
 done
-for dir in "$root"/packages/*/bins/*/; do
-  cmp -s "$root/proofs/Lib.antt" "$dir/proofs/Lib.antt" ||
-    fail "${dir#"$root/"}proofs/Lib.antt is missing or differs from the root proofs/Lib.antt"
-done
 
 step="hold each module of a package to its rules"
 node "$root/scripts/check-modules.mjs" ||
@@ -136,5 +132,7 @@ else
 fi
 
 step="hold the refused programs to their errors"
+make_project .rattlebell
+(cd "$root/.rattlebell" && "$bell" install --frozen-lockfile)
 node "$root/scripts/check-refused.mjs" "$bell"
 echo "check.sh: every package passed"

@@ -4,7 +4,7 @@ import { writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { describe, it } from 'node:test';
 
-import { runGit, withTestRepository, withTestScript } from './release/test-repository.mjs';
+import { buildInstalledBell, runGit, withTestRepository, withTestScript } from './release/test-repository.mjs';
 
 const readRepositoryFile = (path) => readFileSync(join(import.meta.dirname, '..', path), 'utf8');
 
@@ -43,25 +43,19 @@ echo "bell $*" >>"$COMMAND_LOG"
 [ "$1" != build ] || { mkdir -p .rattlebell/build && cp program .rattlebell/build/tour; }
 `;
 
-const buildBellFiles = (folder) => ({
-  [`${folder}/.bin/bell`]: bell,
-  [`${folder}/rattlebell/package.json`]: '{ "version": "0.9.1" }\n',
-});
-
 const cloneFiles = {
   'bin/uname': uname,
   'bin/docker': docker,
   'bin/pnpm': pnpm,
-  'package.json': '{ "devDependencies": { "rattlebell": "0.9.1" } }\n',
   'examples/tour/dev.sh': readRepositoryFile('examples/tour/dev.sh'),
   'examples/tour/rattlebell.json': '{ "name": "tour" }\n',
   'examples/tour/program': program,
-  ...buildBellFiles('to-install'),
+  ...buildInstalledBell(bell, 'to-install'),
 };
 
 const builtFiles = {
   ...cloneFiles,
-  ...buildBellFiles('node_modules'),
+  ...buildInstalledBell(bell),
   'examples/tour/.rattlebell/build/tour': program,
 };
 

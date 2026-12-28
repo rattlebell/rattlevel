@@ -97,8 +97,9 @@ tags on one commit, and the whole CI, which each tag runs there, takes about an 
    `rattlevel_broadcast` with the published clients of its protocol, which `package.json` pins. With other arguments the
    test program is one of two processes that migrate the same file of SQLite, or work on the jobs in it, at once.
 8. **`proofs/Lib.antt` and nothing else of proofs.** Safe code that calls the kernel or awaits a future leaves goals, so
-   each package, and each program in one, carries this one file, a copy of `proofs/Lib.antt` at the root, which has the
-   default tactic of Rattle try them. No function states a contract yet, as "State" in the README says, so no manifest
+   each package carries this one file, a copy of `proofs/Lib.antt` at the root, which has the default tactic of Rattle
+   try them. bell takes it for the package alone, and not for a program in it, which gets a copy of its own once its
+   proof leaves a goal: none does yet. No function states a contract yet, as "State" in the README says, so no manifest
    has a `proof` key.
 9. **No `minimumReleaseAgeExclude` in the manifest of a package.** bell reads it only in the root project of an install,
    so in a package it does nothing. The README shows the line a project of a user adds.
@@ -191,9 +192,10 @@ A library that is accepted can still fail each program that uses it, since the b
 function it can reach. So a new form counts as accepted only once a program that calls it is.
 
 It also searches the source for files and for code of another language that it does not follow, and does not stop at a
-string: a literal with `mod walk;`, `extern {`, or `include!` in it counts as such a place. bell then accepts that
-package and each one above it "perhaps on trust", with the exit code 0 all the same, so
-`scripts/check-verified-build.sh` fails at such an answer. Escape a character of the text, as in `"pub mod\x20walk;"`.
+string: a literal with `mod walk;`, `extern {`, or `include!` in it counts as such a place. bell then accepts every
+package of that proof "perhaps on trust", those that hold no such literal too, with the exit code 0 all the same, so
+`scripts/check-verified-build.sh` fails at such an answer. Search what you changed for one, and escape a character of
+the text, as in `"pub mod\x20walk;"`.
 
 The verified build fails at forms that `bell build` takes. It calls the crate refused where Rattle names a place in it,
 or what nothing proves, undecided where Rattle names neither or calls the fault a compiler bug, and uncheckable where
@@ -351,8 +353,8 @@ rest. Beside them, the verified build has to accept the package: see "The verifi
   the module `tests/src/<name>.rt`.
 - A program in `tests/refused/<name>/` where the package promises that something does not compile, as rule 7 says.
 - A program that the package brings, which `bell run <program>` starts in each project that depends on it, in
-  `packages/<name>/bins/<program>/`: `src/main.rt`, a dialect module, and `proofs/Lib.antt`. It has no manifest of its
-  own, uses the dependencies of the package, and names the library by its crate name.
+  `packages/<name>/bins/<program>/`, with `src/main.rt`, a dialect module. It has no manifest of its own, uses the
+  dependencies of the package, and names the library by its crate name.
   `scripts/check-verified-build.sh programs packages/<name>/bins/<program>` proves it, and its shares in CI take it in by
   themselves.
 - In `README.md`, a link to the README of the package in its row under "The packages", which says that it stands.

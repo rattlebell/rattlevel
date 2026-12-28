@@ -12,8 +12,8 @@
 # program is checked without the lines of its main.rt that name others.
 #
 # programs checks each program of its share, or those with these names. An example, such as examples/hello, is checked in
-# its own folder. A program of a package, such as packages/rattlevel/bins/rattlevel, takes the manifest and the lock of
-# the test program, since a package pins no compiler and locks no version.
+# its own folder. A program of a package, such as packages/rattlevel/bins/rattlevel, depends on its package and on what
+# that depends on. It takes the compiler and the locked versions of the test program, since a package pins neither.
 #
 # What is not checked in its own folder is checked in .verified-build of the root, which no commit holds and each check
 # makes anew, so one call at a time.
@@ -81,23 +81,36 @@ else
   [ "${#names[@]}" -gt 0 ] || fail "$kind: give a share, such as 1/5, or some of ${known_names//$'\n'/, }"
 fi
 
+[[ " $* " != *" --json"* ]] || fail "--json hides an answer on trust, which this script reads in the text of bell"
+
 find_bell
 
-# Makes the folder .verified-build, a project of the source $1 with the manifest and the lock of the test program. It
-# lies beside tests/, so that the paths of both lead to the packages from there too.
-make_project() {
-  rm -rf "$root/.verified-build"
-  mkdir "$root/.verified-build"
-  cp -R "$root/tests/rattlebell.json" "$root/tests/rattlebell.lock" "$root/$1" "$root/.verified-build"
+# Makes .verified-build of the program $1 of a package, with all its folder holds. It depends on that package, and on
+# what the package depends on, as a published program does.
+make_program_of_package() {
+  make_project .verified-build
+  cp -R "$root/$1/." "$root/.verified-build"
+  node -e '
+    const [manifestPath, packagePath] = process.argv.slice(1);
+    const manifest = require(manifestPath);
+    const { name, dependencies = {} } = require(packagePath);
+    const programDependencies = { ...dependencies, [name]: manifest.dependencies[name] };
+    // The test program names the path of each package here from a folder beside this one.
+    for (const [dependency, wanted] of Object.entries(dependencies)) {
+      if (wanted.path) programDependencies[dependency] = manifest.dependencies[dependency];
+    }
+    require("node:fs").writeFileSync(manifestPath, JSON.stringify({ ...manifest, dependencies: programDependencies }));
+  ' "$root/.verified-build/rattlebell.json" "$root/${1%/bins/*}/rattlebell.json"
 }
 
-# Makes it of the test program with these modules of tests alone.
+# Makes .verified-build of the test program with these modules of tests alone.
 make_share_of_tests() {
   local names_of_share deletions
   names_of_share=$(IFS='|' && echo "$*")
   # A command of sed for each line, such as 12d.
   deletions=$(list_lines_of_test_modules | grep -vE ":($names_of_share)\$" | sed 's/:.*/d/')
-  make_project tests/src
+  make_project .verified-build
+  cp -R "$root/tests/src" "$root/.verified-build"
   sed "$deletions" "$root/tests/src/main.rt" >"$root/.verified-build/src/main.rt"
 }
 
@@ -135,11 +148,14 @@ refuse_trust() (
 
 check_program() (
   folder=$program
+  install_option=--frozen-lockfile
   if [[ $program = packages/* ]]; then
     folder=.verified-build
-    make_project "$program/src"
+    make_program_of_package "$program" || exit
+    # The lock loses what the tests alone depend on. The other versions stay.
+    install_option=--no-frozen-lockfile
   fi
-  cd "$root/$folder" && "$bell" install --frozen-lockfile || exit
+  cd "$root/$folder" && "$bell" install "$install_option" || exit
   run_measured "$bell" check "$@" | refuse_trust
   statuses=("${PIPESTATUS[@]}")
   # A check that fails says more than an answer on trust beside it.
