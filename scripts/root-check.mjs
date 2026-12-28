@@ -1,4 +1,4 @@
-// What the scripts share that judge the files of the checkout they stand in: its root, how they read its files, the code
+// What the .mjs scripts of this folder share: the root of the checkout they stand in, how they read its files, the code
 // of a module, and the paths in it, how they run bell, and how they tell the faults.
 import { spawnSync } from 'node:child_process';
 import { globSync, readFileSync } from 'node:fs';
