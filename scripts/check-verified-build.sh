@@ -98,13 +98,15 @@ make_program_of_package() {
   node -e '
     const [manifestPath, packagePath] = process.argv.slice(1);
     const manifest = require(manifestPath);
-    const { name, dependencies = {} } = require(packagePath);
-    const programDependencies = { ...dependencies, [name]: manifest.dependencies[name] };
-    // The test program names the path of each package here from a folder beside this one.
-    for (const [dependency, wanted] of Object.entries(dependencies)) {
-      if (wanted.path) programDependencies[dependency] = manifest.dependencies[dependency];
+    const { name, dependencies, unsafeDependencies } = require(packagePath);
+    const wanted = new Map(Object.entries({ ...dependencies, ...unsafeDependencies, [name]: undefined }));
+    // An entry of the test program stays, since its path holds here too, and its list may waive the proof.
+    for (const key of Object.keys(manifest).filter((key) => /dependencies$/i.test(key))) {
+      manifest[key] = Object.fromEntries(Object.entries(manifest[key]).filter(([entry]) => wanted.has(entry)));
+      for (const entry of Object.keys(manifest[key])) wanted.delete(entry);
     }
-    require("node:fs").writeFileSync(manifestPath, JSON.stringify({ ...manifest, dependencies: programDependencies }));
+    Object.assign(manifest.dependencies, Object.fromEntries(wanted));
+    require("node:fs").writeFileSync(manifestPath, JSON.stringify(manifest));
   ' "$root/.verified-build/rattlebell.json" "$root/${1%/bins/*}/rattlebell.json"
 }
 
@@ -143,15 +145,14 @@ else
 fi
 
 # Passes on what bell says of a check, and fails where bell accepts a package on trust, which it says behind the word.
-# "The verified build" in CONTRIBUTING.md names what brings such an answer here. It outlives Ctrl-C, as bell does.
-refuse_trust() (
-  trap '' INT
+# "The verified build" in CONTRIBUTING.md names what brings such an answer here.
+refuse_trust() {
   awk '
     { print; fflush() }
     /: accepted, / { is_on_trust = 1 }
     END { exit is_on_trust ? 3 : 0 }
   '
-)
+}
 
 check_program() (
   folder=.verified-build
@@ -169,7 +170,9 @@ check_program() (
       ;;
   esac
   cd "$root/$folder" && "$bell" install "$install_option" || exit
-  run_measured "$bell" check "$@" | refuse_trust
+  # Ctrl-C is for bell alone, so what reads its last words has to start without it.
+  trap '' INT
+  (trap - INT && run_measured "$bell" check "$@") | refuse_trust
   statuses=("${PIPESTATUS[@]}")
   # A check that fails says more than an answer on trust beside it.
   [ "${statuses[0]}" -eq 0 ] || exit "${statuses[0]}"
