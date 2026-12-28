@@ -1,0 +1,134 @@
+#![dialect(Rust)]
+
+//! The test of what `rattlevel make` wrote into a copy of the tour, one part of each kind. `scripts/check-make.mjs`
+//! puts this module beside the `checks.rt` of the copy, whose command `test` runs it.
+
+use rattlebell__rattlevel::app::{Application, Env, FromEnv, Handle};
+use rattlebell__rattlevel::auth::Policy;
+use rattlebell__rattlevel::console::Commands;
+use rattlebell__rattlevel::database::Databases;
+use rattlebell__rattlevel::events::Events;
+use rattlebell__rattlevel::http::{DateTime, Method};
+use rattlebell__rattlevel::log::Logger;
+use rattlebell__rattlevel::prelude::*;
+use rattlebell__rattlevel::queue::{MemoryQueue, Queue, QueueSettings};
+use rattlebell__rattlevel::testing::{Client, Reply};
+use rattlebell__rattlevel_mail::{Address, Mailers, Outbox};
+
+use crate::cabin_mail::CabinMail;
+use crate::cabin_opened::CabinOpened;
+use crate::cabin_policy::CabinAction;
+use crate::cabins::Cabin;
+use crate::members::Member;
+use crate::open_cabin::OpenCabin;
+use crate::{build_application, open_databases, ClubConfig};
+
+pub async fn check(handle: &Handle) -> Result<()> {
+    check_tables(handle).await?;
+    check_routes(handle).await?;
+    check_command(handle).await?;
+    check_job(handle).await?;
+    check_event(handle).await?;
+    check_mail().await?;
+    check_policy();
+    println!("made: every check passed");
+    Ok(())
+}
+
+/// The settings of a club whose database lies in memory.
+fn read_config() -> Result<ClubConfig> {
+    Ok(ClubConfig::from_env(&Env::of([("DATABASE_URL", "sqlite::memory:")]))?)
+}
+
+/// What a command prints that has to pass.
+async fn run_command(handle: &Handle, application: Application, words: &[&str]) -> String {
+    let ran = application.command(handle, words, &[]).await;
+    assert_eq!(ran.code(), 0, "{:?}: {}", words, ran.errors());
+    ran.output().to_string()
+}
+
+/// The migrations run and are taken back, the seeder runs, and the model writes and reads its row.
+async fn check_tables(handle: &Handle) -> Result<()> {
+    let config = read_config()?;
+    let log = Logger::to(std::io::sink()).log();
+    let databases: Databases = open_databases(config.database.clone(), handle.clone(), log).await?;
+    let database = databases.database();
+    let club = || build_application(&config).replace(databases.clone());
+
+    let migrated = run_command(handle, club(), &["migrate"]).await;
+    for name in ["_create_cabins", "_add_beds_to_cabins", "_clean_cabins"] {
+        assert!(migrated.contains(name), "{} is not in {}", name, migrated);
+    }
+    let seeded = run_command(handle, club(), &["seed"]).await;
+    assert!(seeded.contains("Seeders that ran: cabin"), "{}", seeded);
+    let cabin = Cabin::create(&database, []).await?;
+    assert_eq!(Cabin::find(&database, cabin.id).await?.map(|found| found.id), Some(cabin.id));
+
+    // The three made ones are the last of the list. Those of the queue before them have no way back.
+    run_command(handle, club(), &["migrate:rollback", "--steps", "3"]).await;
+    assert!(Cabin::find(&database, cabin.id).await.is_err(), "the table still stands");
+    Ok(())
+}
+
+/// The reply to the made form. The `Csrf` of the club stands before every route of the router, so the header says that
+/// the form comes from a page of the club.
+async fn send_form(client: &Client, name: &str) -> Result<Reply> {
+    let form = Request::builder(Method::Post, "/new-cabin").header("sec-fetch-site", "same-origin");
+    Ok(client.send(form.form(&[("name", name)]).build()?).await)
+}
+
+/// The made middleware runs around each of these routes, and passes the request on.
+async fn check_routes(handle: &Handle) -> Result<()> {
+    let application = build_application(&read_config()?).log(Logger::to(std::io::sink()));
+    let started = application.start(handle).await?;
+    let client = Client::new(started.dispatcher().clone());
+    assert_eq!(client.get("/cabin").await?.status(), Status::OK);
+    assert!(client.get("/new-cabin").await?.text()?.contains("name=\"name\""));
+    assert_eq!(send_form(&client, "By the lake").await?.status(), Status::SEE_OTHER);
+    assert_eq!(send_form(&client, "").await?.status(), Status::UNPROCESSABLE_CONTENT);
+    Ok(started.stop().await?)
+}
+
+async fn check_command(handle: &Handle) -> Result<()> {
+    run_command(handle, build_application(&read_config()?), &["count-cabins", "--dry-run"]).await;
+    Ok(())
+}
+
+async fn check_job(handle: &Handle) -> Result<()> {
+    let queue = Queue::open(QueueSettings::new(MemoryQueue::new()))?;
+    queue.dispatch(OpenCabin { id: 1 }).await?;
+    let worker = build_application(&read_config()?).replace(queue);
+    let worked = run_command(handle, worker, &["queue:work", "--until-empty"]).await;
+    assert_eq!(worked, "1 done, 0 to come again, 0 failed\n");
+    Ok(())
+}
+
+/// The made listener writes the event into the log, which a command has on its standard error.
+async fn check_event(handle: &Handle) -> Result<()> {
+    let fire = |events: Events| async move { events.fire(CabinOpened { id: 7 }).await };
+    let application = build_application(&read_config()?).commands(Commands::new().add("open-cabin", "", fire));
+    let ran = application.command(handle, &["open-cabin"], &[]).await;
+    assert_eq!(ran.code(), 0, "{}", ran.errors());
+    let heard = ran.errors().lines().any(|line| line.contains("CabinOpened") && line.contains("id=7"));
+    assert!(heard, "{}", ran.errors());
+    Ok(())
+}
+
+async fn check_mail() -> Result<()> {
+    let outbox = Outbox::new();
+    let mailers = Mailers::new("test").with("test", outbox.clone()).from(Address::parse("club@example.com")?);
+    let mailer = mailers.build(&Logger::to(std::io::sink()).log())?;
+    mailer.send(&CabinMail { to: Address::parse("ada@example.com")? }).await?;
+    assert_eq!(outbox.sent().of::<CabinMail>().to("ada@example.com").count(), 1);
+    Ok(())
+}
+
+/// A policy lets nobody in before somebody says who may.
+fn check_policy() {
+    let time = DateTime::UNIX_EPOCH;
+    let cabin = Cabin { id: 1, created_at: time, updated_at: time };
+    let member =
+        Member { id: 1, email: "ada@example.com".to_string(), password_hash: None, stamp: String::new() };
+    assert!(!cabin.access(&member, CabinAction::Read).is_allowed());
+    assert!(!cabin.access(&member, CabinAction::Change).is_allowed());
+}
