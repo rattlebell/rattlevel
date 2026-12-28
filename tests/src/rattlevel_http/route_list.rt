@@ -1,0 +1,150 @@
+//! What a dispatcher tells of its routes: their patterns, names, and methods, and the middleware around them.
+
+use rattlebell__rattlevel_http::{
+    route_names, BodyLimit, Dispatcher, IntoResponse, Method, Middleware, Next, Request, Response, Router, Routes,
+    SecurityHeaders, Status,
+};
+
+use super::support::Trace;
+
+pub fn run() {
+    patterns_and_names();
+    answered_methods();
+    methods_beside_other_routes();
+    middleware_from_the_outside_in();
+    global_middleware();
+}
+
+route_names! {
+    names TeamRoutes {
+        "teams." {
+            TeamsIndex() = "index";
+            TeamsShow(u64) = "show";
+        }
+    }
+}
+
+fn dispatcher_of<F: FnOnce(&mut Routes)>(define: F) -> Dispatcher {
+    Router::new().routes(define).build().unwrap()
+}
+
+/// Behind the routes of a group stand those of the groups in it, wherever these were written, and a fallback nowhere.
+fn patterns_and_names() {
+    let router = Router::new().names::<TeamRoutes>().routes(|routes| {
+        routes.group(|teams| {
+            teams.group(|members| {
+                members.prefix("/{team:int}/members").get("/{name?}", || async {});
+            });
+            teams.prefix("/teams").get("/", || async {}).name(TeamsIndex);
+            teams.get("/{team:int}", || async {}).name(TeamsShow);
+            teams.fallback(|| async {});
+        });
+        routes.redirect("/old/{rest*}", "/teams");
+    });
+    let dispatcher = router.build().unwrap();
+    let listed: Vec<(&str, Option<&str>)> =
+        dispatcher.routes().iter().map(|route| (route.pattern(), route.name())).collect();
+    let due = [
+        ("/old/{rest*}", None),
+        ("/teams", Some("teams.index")),
+        ("/teams/{team:int}", Some("teams.show")),
+        ("/teams/{team:int}/members/{name?}", None),
+    ];
+    assert_eq!(listed, due);
+    assert_eq!(dispatcher_of(|_| {}).routes().len(), 0);
+}
+
+/// The pattern of each route with its methods, such as `/a GET HEAD`.
+fn methods_in(dispatcher: &Dispatcher) -> Vec<String> {
+    let show = |pattern: &str, methods: &[Method]| {
+        std::iter::once(pattern).chain(methods.iter().map(Method::as_str)).collect::<Vec<&str>>().join(" ")
+    };
+    dispatcher.routes().iter().map(|route| show(route.pattern(), route.methods())).collect()
+}
+
+fn answered_methods() {
+    let purge = Method::parse("PURGE").unwrap();
+    let dispatcher = dispatcher_of(|routes| {
+        routes.get("/get", || async {});
+        routes.post("/post", || async {});
+        routes.any("/any", || async {});
+        routes.on(&[purge, Method::Put, Method::Put], "/on", || async {});
+    });
+    let due = ["/get GET HEAD", "/post POST", "/any GET HEAD POST PUT DELETE PATCH", "/on PUT PURGE"];
+    assert_eq!(methods_in(&dispatcher), due);
+}
+
+/// A route has a method as soon as it answers one path by it. So one for `HEAD` takes that from the `GET` beside it
+/// alone where it is as specific and has all of its paths.
+fn methods_beside_other_routes() {
+    let head = [Method::Head];
+    let dispatcher = dispatcher_of(|routes| {
+        routes.get("/own", || async {});
+        routes.on(&head, "/own", || async {});
+        routes.get("/one/{id}", || async {});
+        routes.on(&head, "/one/7", || async {});
+        routes.get("/wide/7", || async {});
+        routes.on(&head, "/wide/{id}", || async {});
+        routes.get("/list/{kind:a|b}", || async {});
+        routes.get("/list/a", || async {});
+        routes.get("/list/b", || async {});
+    });
+    let due = [
+        "/own GET",
+        "/own HEAD",
+        "/one/{id} GET HEAD",
+        "/one/7 HEAD",
+        "/wide/7 GET HEAD",
+        "/wide/{id} HEAD",
+        "/list/{kind:a|b}",
+        "/list/a GET HEAD",
+        "/list/b GET HEAD",
+    ];
+    assert_eq!(methods_in(&dispatcher), due);
+}
+
+/// A guard that says its name.
+struct RequireToken;
+
+impl Middleware for RequireToken {
+    const NAME: Option<&'static str> = Some("RequireToken");
+
+    async fn handle(&self, _request: Request, _next: Next) -> Response {
+        Status::UNAUTHORIZED.into_response()
+    }
+}
+
+async fn pass_on(request: Request, next: Next) -> Response {
+    next.run(request).await
+}
+
+fn middleware_from_the_outside_in() {
+    let dispatcher = dispatcher_of(|routes| {
+        routes.get("/open", || async {});
+        routes.group(|admin| {
+            admin.prefix("/admin").middleware(RequireToken).middleware(pass_on);
+            admin.get("/", || async {}).middleware(BodyLimit::new(1));
+            admin.group(|inner| {
+                inner.middleware(Trace("a type without a name")).get("/inner", || async {}).middleware(RequireToken);
+            });
+        });
+    });
+    let listed: Vec<Vec<Option<&str>>> = dispatcher.routes().iter().map(|route| route.middleware()).collect();
+    let due = [
+        vec![],
+        vec![Some("RequireToken"), None, Some("BodyLimit")],
+        vec![Some("RequireToken"), None, None, Some("RequireToken")],
+    ];
+    assert_eq!(listed, due);
+}
+
+/// The global ones stand in a list of their own, and what is wrapped around the dispatcher in none.
+fn global_middleware() {
+    let router = Router::new().global(SecurityHeaders::new()).global(pass_on).routes(|routes| {
+        routes.get("/", || async {}).middleware(RequireToken);
+    });
+    let dispatcher = router.build().unwrap().wrapped_in(RequireToken);
+    assert_eq!(dispatcher.global_middleware(), [Some("SecurityHeaders"), None]);
+    let listed: Vec<Vec<Option<&str>>> = dispatcher.routes().iter().map(|route| route.middleware()).collect();
+    assert_eq!(listed, [vec![Some("RequireToken")]]);
+}
