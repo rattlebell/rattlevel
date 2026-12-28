@@ -11,10 +11,11 @@ repository. Mend a fault of one there too.
 
 **Differs:** `scripts/run-program.sh`, `scripts/check-refused.mjs`, `scripts/check-databases.sh`,
 `scripts/check-redis.sh`, `scripts/servers.sh`, `scripts/check-modules.mjs`, `scripts/check-given-on.mjs`,
-`scripts/check-readme-code.mjs`, `scripts/check-growing-enums.mjs`, `scripts/list-packages-to-prove.mjs`,
-`scripts/lay-out-package.mjs`, `scripts/root-check.mjs`, and the tests beside them have no counterpart there: only here
-does a package promise what does not compile, write text that a database reads, hold the stores on a server to the
-promises of those in memory, have so many modules that their order needs a check, let its enums get cases, give on what
+`scripts/check-readme-code.mjs`, `scripts/check-growing-enums.mjs`, `scripts/check-make.mjs`,
+`scripts/bell-project.mjs`, `scripts/list-packages-to-prove.mjs`, `scripts/lay-out-package.mjs`,
+`scripts/root-check.mjs`, and the tests beside them have no counterpart there: only here does a package promise what
+does not compile, write text that a database reads, hold the stores on a server to the promises of those in memory, have
+so many modules that their order needs a check, let its enums get cases, write the files of an application, give on what
 others hold, with a README that builds a whole application, and prove what it publishes before its release.
 
 **Differs:** a release tag takes the verdict of the run of CI on `main` for its commit, which
@@ -118,6 +119,9 @@ tags on one commit, and the whole CI, which each tag runs there, takes about an 
     `pub use path::Path;` in `extract` does. A child names through its parent only an item that the parent declares
     itself, and every other thing by the path of the module that holds it.
 
+    A program of a package, below `bins/`, has an order of its own, which the script holds in the same way. Its root is
+    `main.rt`, which is in the Rust dialect as its other modules are.
+
     **Differs:** the packages here have some thirty modules each, where those of `rattlebell/io` have a few.
 
 Every public item has a doc comment.
@@ -170,6 +174,11 @@ These have no counterpart in `rattlebell/io`, whose packages stand alone. Here o
    reaches everything through its own crate. And a Rust block of the README of `rattlevel` stands word for word in
    `examples/tour/src` or, where it needs a package that the tour does not list, in `tests/src/rattlevel`, so change
    both. `scripts/check-given-on.mjs` and `scripts/check-readme-code.mjs`, which `scripts/check.sh` runs, hold this.
+7. **What `make` writes compiles as it stands.** The command `make` of the program `rattlevel` has a text for each part
+   of an application, in `packages/rattlevel/bins/rattlevel/src/make/kinds/`. `scripts/check-make.mjs`, which
+   `scripts/check.sh` runs, makes one part of each kind in a copy of `examples/tour` and puts in the lines that the
+   command prints. The copy then has to build and to pass its test, with `tests/made/made_checks.rt` beside it. So a
+   change of the framework that breaks a form fails there: change the text of the kind with it.
 
 ## The verified build
 
