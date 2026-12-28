@@ -171,21 +171,21 @@ These have no counterpart in `rattlebell/io`, whose packages stand alone. Here o
 
 ## The verified build
 
-CI holds every package, the tests of each package, and each example to `bell check`, the verified build of bell.
-"Checking it on your machine" in the README says how to run it, and the doc of `tests/src/main.rt` what it asks of the
-test program.
+CI holds every package, the tests of each package, each program of a package, and each example to `bell check`, the
+verified build of bell. "Checking it on your machine" in the README says how to run it, and the doc of
+`tests/src/main.rt` what it asks of the test program.
 
 It proves a program as one, in a number of steps that nothing raises and in memory that grows with the program, behind a
 proof of every package below it. Nothing of a proof is kept for the next one.
 
 **Differs:** the tests here are one program, and too much for the step limit and for the 13 GB that CI gives a proof. So
 `scripts/check-verified-build.sh` deals the modules of tests out to shares, and CI proves each share in a job of its
-own, where `rattlebell/io` has several test programs, each proved whole. A new module of tests or a new example joins by
-itself. Add a share in `.github/workflows/ci.yml` once a proof ends with "stopped at the step limit" or "crashed
-(signal: 9, SIGKILL)", and where the tests of one package are too much alone, split them as rule 7 says. The log of a job
-names what each check took, as in `at most 9437184 KB in one process`. A number near 13 GB is no fault, since the
-compiler sees that bound and starts less at a time below it. The check to wait for is `verified-build`, which passes
-once every job did.
+own, where `rattlebell/io` has several test programs, each proved whole. A new module of tests, a new program of a
+package, or a new example joins by itself. Add a share in `.github/workflows/ci.yml` once a proof ends with "stopped at
+the step limit" or "crashed (signal: 9, SIGKILL)", and where the tests of one package are too much alone, split them as
+rule 7 says. The log of a job names what each check took, as in `at most 9437184 KB in one process`. A number near 13 GB
+is no fault, since the compiler sees that bound and starts less at a time below it. The check to wait for is
+`verified-build`, which passes once every job did.
 
 **Differs:** CI also proves a package the way rattlebell.com proves a published version, which is another proof than the
 one below the test program. The header of `scripts/lay-out-package.mjs` says what the form of that proof is, and the one
@@ -200,6 +200,11 @@ with 25 GB its proof ends at the crate the platform named. The answer keeps only
 
 A library that is accepted can still fail each program that uses it, since the build follows a program into every
 function it can reach. So a new form counts as accepted only once a program that calls it is.
+
+It also searches the source for files and for code of another language that it does not follow, and does not stop at a
+string: a literal with `mod walk;`, `extern {`, or `include!` in it counts as such a place. bell then accepts that
+package and each one above it "perhaps on trust", with the exit code 0 all the same, so
+`scripts/check-verified-build.sh` fails at such an answer. Escape a character of the text, as in `"pub mod\x20walk;"`.
 
 The verified build fails at forms that `bell build` takes. It calls the crate refused where Rattle names a place in it,
 or what nothing proves, undecided where Rattle names neither or calls the fault a compiler bug, and uncheckable where

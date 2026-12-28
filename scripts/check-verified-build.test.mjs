@@ -71,6 +71,7 @@ const checkoutFiles = {
   'scripts/lay-out-package.mjs': layOutPackage,
   'packages/hex/rattlebell.json': '{}',
   'packages/hex/src/main.rt': '// hex\n',
+  'packages/hex/bins/dump/src/main.rt': `// dump ${'/'.repeat(20)}\n`,
   'packages/http/rattlebell.json': '{}',
   'packages/http/src/main.rt': `// http ${'/'.repeat(30)}\n`,
 };
@@ -86,13 +87,12 @@ const describeCheck = (program, programLines, checkArguments = '') => [
   ...programLines,
 ];
 
-const describeExample = (name, checkArguments) =>
-  describeCheck(`examples/${name}`, [checkoutFiles[`examples/${name}/src/main.rt`].trimEnd()], checkArguments);
+const describeProgram = (program, checkArguments) =>
+  describeCheck(program, [checkoutFiles[`${program}/src/main.rt`].trimEnd()], checkArguments);
 
 const describePackage = (name, checkArguments) =>
 {
-  const programLines = [checkoutFiles[`packages/${name}/src/main.rt`].trimEnd()];
-  const [programLine, ...checkLines] = describeCheck(`.packed-${name}`, programLines, checkArguments);
+  const [programLine, ...checkLines] = describeProgram(`packages/${name}`, checkArguments);
 
   return [programLine, `lay out ${name} with .bin/bell`, ...checkLines];
 };
@@ -109,7 +109,7 @@ const describeTests = (names, checkArguments) =>
 
   return [
     `check-verified-build.sh: the tests of ${names.join(' ')}`,
-    ...describeCheck('.share-of-tests', keptLines, checkArguments),
+    ...describeCheck('.verified-build', keptLines, checkArguments),
   ];
 };
 
@@ -118,16 +118,17 @@ const readLines = (stdout) => stdout.trimEnd().split('\n');
 describe('check-verified-build.sh', () =>
 {
   const timeout = ' --timeout 1800';
-  const describeExamples = (...names) => names.flatMap((name) => describeExample(name, timeout));
+  const describePrograms = (...programs) => programs.flatMap((program) => describeProgram(program, timeout));
   const describePackages = (...names) => names.flatMap((name) => describePackage(name, timeout));
+  const dump = 'packages/hex/bins/dump';
   const checkedCases = [
     { asked: ['tests', '1/2'], due: describeTests(['big', 'tiny'], timeout) },
     { asked: ['tests', '2/2'], due: describeTests(['middle', 'small'], timeout) },
     { asked: ['tests', '1/1'], due: describeTests(['big', 'middle', 'small', 'tiny'], timeout) },
     { asked: ['tests', 'tiny', 'middle'], due: describeTests(['tiny', 'middle'], timeout) },
-    { asked: ['examples', '1/2'], due: describeExamples('first') },
-    { asked: ['examples', '2/2'], due: describeExamples('second', 'third') },
-    { asked: ['examples', 'third', 'first'], due: describeExamples('third', 'first') },
+    { asked: ['programs', '1/2'], due: describePrograms('examples/first') },
+    { asked: ['programs', '2/2'], due: describePrograms(dump, 'examples/second', 'examples/third') },
+    { asked: ['programs', 'examples/third', dump], due: describePrograms('examples/third', dump) },
     { asked: ['packages', 'hex'], due: describePackages('hex') },
     { asked: ['packages', '1/1'], due: describePackages('http', 'hex') },
   ];
@@ -147,7 +148,7 @@ describe('check-verified-build.sh', () =>
   {
     const { status, stdout } = await checkVerifiedBuild(['tests', 'tiny'], {
       ...checkoutFiles,
-      '.share-of-tests/src/check': 'exit 2\n',
+      '.verified-build/src/check': 'exit 2\n',
     });
 
     assert.equal(status, 0);
@@ -158,7 +159,7 @@ describe('check-verified-build.sh', () =>
   {
     const { status, stdout } = await checkVerifiedBuild(['packages', 'hex'], {
       ...checkoutFiles,
-      '.packed-hex/src/check': 'exit 2\n',
+      '.verified-build/src/check': 'exit 2\n',
     });
 
     assert.equal(status, 0);
@@ -167,17 +168,19 @@ describe('check-verified-build.sh', () =>
 
   it('checks each program behind one that failed, and exits with the status of the first', async () =>
   {
-    const { status, stdout } = await checkVerifiedBuild(['examples', '1/1'], {
+    const { status, stdout } = await checkVerifiedBuild(['programs', '1/1'], {
       ...checkoutFiles,
-      'examples/first/src/check': 'exit 3\n',
+      'examples/first/src/check': 'exit 2\n',
+      [`${dump}/src/check`]: 'exit 3\n',
       'examples/second/src/install': 'exit 1\n',
     });
 
-    assert.equal(status, 3);
+    assert.equal(status, 2);
     assert.deepEqual(readLines(stdout), [
-      ...describeExample('first'),
-      ...describeExample('second').slice(0, 2),
-      ...describeExample('third'),
+      ...describeProgram('examples/first'),
+      ...describeProgram(dump),
+      ...describeProgram('examples/second').slice(0, 2),
+      ...describeProgram('examples/third'),
     ]);
   });
 
@@ -194,36 +197,56 @@ describe('check-verified-build.sh', () =>
 
   it('starts no further check after Ctrl-C, which bell itself outlives', async () =>
   {
-    const { status, stdout } = await checkVerifiedBuild(['examples', '1/1'], {
+    const { status, stdout } = await checkVerifiedBuild(['programs', '1/1'], {
       ...checkoutFiles,
       'examples/first/src/check': "trap '' INT\nkill -INT 0\necho 'its verdict'\nexit 3\n",
     });
 
     assert.equal(status, 130);
-    assert.deepEqual(readLines(stdout), [...describeExample('first'), 'its verdict']);
+    assert.deepEqual(readLines(stdout), [...describeProgram('examples/first'), 'its verdict']);
   });
+
+  const answerCases = [
+    { answer: 'hex 0.1.0: accepted', due: 0 },
+    { answer: 'hex 0.1.0: accepted, perhaps on trust in contracts of functions of another language', due: 3 },
+  ];
+
+  for (const { answer, due } of answerCases)
+  {
+    it(`exits with ${due} where bell says "${answer}"`, async () =>
+    {
+      const { status, stdout } = await checkVerifiedBuild(['programs', 'examples/second'], {
+        ...checkoutFiles,
+        'examples/second/src/check': `echo '${answer}'\necho 'the last line'\n`,
+      });
+
+      assert.equal(status, due);
+      assert.deepEqual(readLines(stdout), [...describeProgram('examples/second'), answer, 'the last line']);
+    });
+  }
 
   it('checks on a machine without GNU time', async () =>
   {
-    const { status, stdout, stderr } = await checkVerifiedBuild(['examples', 'second'], {
+    const { status, stdout, stderr } = await checkVerifiedBuild(['programs', 'examples/second'], {
       ...checkoutFiles,
       'examples/second/src/check': 'exit 2\n',
       'bin/time': '#!/bin/sh\nexit 1\n',
     });
 
     assert.deepEqual({ status, stderr }, { status: 2, stderr: '' });
-    assert.deepEqual(readLines(stdout), describeExample('second'));
+    assert.deepEqual(readLines(stdout), describeProgram('examples/second'));
   });
 
   const refusedCases = [
-    { asked: [], text: /usage: scripts\/check-verified-build\.sh tests\|examples\|packages/u },
-    { asked: ['packages/hex'], text: /usage: scripts\/check-verified-build\.sh tests\|examples\|packages/u },
+    { asked: [], text: /usage: scripts\/check-verified-build\.sh tests\|programs\|packages/u },
+    { asked: ['examples'], text: /usage: scripts\/check-verified-build\.sh tests\|programs\|packages/u },
     { asked: ['tests'], text: /tests: give a share, such as 1\/5, or some of big, middle, small, tiny/u },
     { asked: ['tests', '--timeout', '1800'], text: /tests: give a share/u },
     { asked: ['tests', 'support'], text: /tests: there is no support/u },
     { asked: ['tests', '5/5'], text: /tests: the share 5\/5 holds nothing/u },
     { asked: ['tests', '3/2'], text: /tests: the share 3\/2 holds nothing/u },
-    { asked: ['examples', 'second', 'fourth'], text: /examples: there is no fourth/u },
+    { asked: ['programs', 'examples/second', 'second'], text: /programs: there is no second/u },
+    { asked: ['programs', 'packages/hex'], text: /programs: there is no packages\/hex/u },
     { asked: ['packages', 'cookie'], text: /packages: there is no cookie/u },
   ];
 

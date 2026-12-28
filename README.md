@@ -102,7 +102,7 @@ build, which rule 9 of [CONTRIBUTING.md](CONTRIBUTING.md) answers.
 | `scripts/check-databases.sh`      | the statements, the drivers, and migrations on real databases, also in CI              |
 | `scripts/check-redis.sh`          | the tests of `rattlevel_redis` and `toolshed` that need a server, also in CI           |
 | `scripts/servers.sh`              | how these two get their servers: those of CI, or containers they start themselves      |
-| `scripts/check-verified-build.sh` | the verified build of the packages, the tests, and each example, on a machine as in CI |
+| `scripts/check-verified-build.sh` | the verified build of the packages, the tests, and the programs, also in CI            |
 | `scripts/lay-out-package.mjs`     | the part of that check which makes a program of a package as rattlebell.com gets it    |
 | `scripts/list-packages-to-prove.mjs` | which packages a run of CI proves so                                                |
 | `scripts/check-modules.mjs`       | the check of the dialect, of `unsafe`, and of circles in the modules, with its test    |
@@ -170,12 +170,12 @@ scripts/check-verified-build.sh tests rattlevel_http
 ```
 
 In the place of the name it takes several, or a share of all tests, such as `1/9`.
-`scripts/check-verified-build.sh examples hello` proves an example. The header of the script says more. It needs what a
-build needs, and the proof kit of the compiler, which bell fetches with the first proof: the two take 3.3 GB of disk,
-once for all programs. A proof of the test program with the tests of one package takes 40 to 60 minutes on four cores,
-and some 30 GB beside them while it runs. A machine with 16 GB of memory has enough for a share of CI. Where GNU time is
-installed, the script prints the seconds and the memory each program took, as in the log of CI. The run of CI on your
-pull request gives the verdict on every share.
+`scripts/check-verified-build.sh programs examples/hello` proves an example, and a program of a package in the same way.
+The header of the script says more. It needs what a build needs, and the proof kit of the compiler, which bell fetches
+with the first proof: the two take 3.3 GB of disk, once for all programs. A proof of the test program with the tests of
+one package takes 40 to 60 minutes on four cores, and some 30 GB beside them while it runs. A machine with 16 GB of
+memory has enough for a share of CI. Where GNU time is installed, the script prints the seconds and the memory each
+program took, as in the log of CI. The run of CI on your pull request gives the verdict on every share.
 
 `scripts/check-verified-build.sh packages rattlevel_sqlite` proves a package the way rattlebell.com proves a published
 version, which shows before a release what the platform would refuse.
