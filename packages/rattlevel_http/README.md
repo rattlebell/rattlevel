@@ -111,6 +111,21 @@ whole path, segment by segment, each decoded once:
   is a fault of the build, as an empty one is, one that stands twice, and one that `Router::names` was not given. Each
   is a `NameFault`, which the lists of other packages give too.
 
+`Dispatcher::routes` lists what was built, the routes that a package adds among it, so a test can hold all of them to a
+rule of the application:
+
+```rust
+for route in build()?.routes().iter().filter(|route| route.pattern().starts_with("/admin")) {
+    assert!(route.middleware().contains(&Some("RequireToken")), "{} is open", route.pattern());
+}
+```
+
+- A `BuiltRoute` gives its `pattern` with the prefixes of its groups, its `name`, and its `methods`, `HEAD` among them
+  where it answers that for a `GET`. A route has no method where more specific ones take every path of it.
+- `middleware` gives the names of what stands around the handler, from the outside in: that of the groups, then its own.
+  One that says no name is a `None`, see "Middleware". `Dispatcher::global_middleware` gives those of `Router::global`.
+- A fallback is not in the list, since it has neither a pattern nor a method.
+
 ## Handlers and extractors
 
 A handler is an async function of up to eight arguments. Each comes out of the request by the trait `Extract`, in their
@@ -390,6 +405,10 @@ they see every request, one for a path without a route too, and `request.route()
 
 `Dispatcher::wrapped_in` puts one more around everything, the rendering of errors among it. It sees what the client
 gets, and beside that the error with its detail and the `RouteMatch`, which is what a log of requests needs.
+
+A struct says by the constant `Middleware::NAME` how a list of the routes shows it, such as
+`const NAME: Option<&'static str> = Some("RequireToken");`, and each middleware of these packages does. Rattle tells no
+name of a function, so a guard that a list should show is a struct.
 
 A middleware can be missing, or stand behind one that needs it, and the build tells it where both sides say so. By
 `Middleware::check` one tells which types it puts into the extensions of the request, and what it needs itself:
