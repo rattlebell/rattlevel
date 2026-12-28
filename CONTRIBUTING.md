@@ -11,10 +11,11 @@ repository. Mend a fault of one there too.
 
 **Differs:** `scripts/run-program.sh`, `scripts/check-refused.mjs`, `scripts/check-databases.sh`,
 `scripts/check-redis.sh`, `scripts/servers.sh`, `scripts/check-modules.mjs`, `scripts/check-given-on.mjs`,
-`scripts/check-readme-code.mjs`, `scripts/check-growing-enums.mjs`, `scripts/root-check.mjs`, and the tests beside them
-have no counterpart there: only here does a package promise what does not compile, write text that a database reads,
-hold the stores on a server to the promises of those in memory, have so many modules that their order needs a check, let
-its enums get cases, and give on what others hold, with a README that builds a whole application.
+`scripts/check-readme-code.mjs`, `scripts/check-growing-enums.mjs`, `scripts/list-packages-to-prove.mjs`,
+`scripts/lay-out-package.mjs`, `scripts/root-check.mjs`, and the tests beside them have no counterpart there: only here
+does a package promise what does not compile, write text that a database reads, hold the stores on a server to the
+promises of those in memory, have so many modules that their order needs a check, let its enums get cases, give on what
+others hold, with a README that builds a whole application, and prove what it publishes before its release.
 
 **Differs:** a release tag takes the verdict of the run of CI on `main` for its commit, which
 `scripts/has-passed-on-main.mjs` finds for `.github/workflows/publish.yml`. A release here gives many packages their
@@ -185,6 +186,17 @@ itself. Add a share in `.github/workflows/ci.yml` once a proof ends with "stoppe
 names what each check took, as in `at most 9437184 KB in one process`. A number near 13 GB is no fault, since the
 compiler sees that bound and starts less at a time below it. The check to wait for is `verified-build`, which passes
 once every job did.
+
+**Differs:** CI also proves a package the way rattlebell.com proves a published version, which is another proof than the
+one below the test program: the packed package is the root, and each dependency is the newest version of the registry. A
+pull request and the run on `main` do so for each package they change whose version is not published yet, and take the
+packages of this repository by path where the registry has no version for them. The run of a release tag does so for its
+package, from the registry alone, before it publishes. rattlebell.com refused `rattlevel_sqlite` 0.1.0 after CI had
+proved the same versions below the test program alone.
+
+A proof writes tens of gigabytes, and on a full disk it can end as if the package were at fault: the compiler names the
+error "no part of module … can be written: … No space left on device" and exits as it does for a refused crate. So look
+at the disk before you look for a fault in the package.
 
 A library that is accepted can still fail each program that uses it, since the build follows a program into every
 function it can reach. So a new form counts as accepted only once a program that calls it is.

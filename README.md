@@ -101,6 +101,8 @@ hold applies to it here. What a package takes from the registry is held, which r
 | `scripts/check-redis.sh`          | the tests of `rattlevel_redis` and `toolshed` that need a server, also in CI           |
 | `scripts/servers.sh`              | how these two get their servers: those of CI, or containers they start themselves      |
 | `scripts/check-verified-build.sh` | the verified build of the packages, the tests, and each example, on a machine as in CI |
+| `scripts/lay-out-package.mjs`     | the part of that check which makes a program of a package as rattlebell.com gets it    |
+| `scripts/list-packages-to-prove.mjs` | which packages a run of CI proves so                                                |
 | `scripts/check-modules.mjs`       | the check of the dialect, of `unsafe`, and of circles in the modules, with its test    |
 | `scripts/check-given-on.mjs`      | the check that `rattlevel` gives on what the core packages show, with its test         |
 | `scripts/check-readme-code.mjs`   | the check that a source holds the Rust code in the README of `rattlevel`, with its test |
@@ -173,6 +175,11 @@ and some 30 GB beside them while it runs. A machine with 16 GB of memory has eno
 installed, the script prints the seconds and the memory each program took, as in the log of CI. The run of CI on your
 pull request gives the verdict on every share.
 
+`scripts/check-verified-build.sh packages rattlevel_sqlite` proves a package the way rattlebell.com proves a published
+version: as `bell pack` packs it, below no program, and with its dependencies from the registry in their newest
+versions. Where the registry has no version of one yet, the packages of this repository come by path, and the script
+says so.
+
 ## Releasing a package
 
 1. On a branch from a freshly fetched `origin/main`, set the version of the release in
@@ -184,18 +191,22 @@ pull request gives the verdict on every share.
    place of that one.
 2. Merge the branch to `main` through a pull request titled `release(<name>): <version>`. A first release that changed
    nothing needs none.
-3. Wait for the run of CI on `main` for that merge to pass. Then tag the merge, not the tip of the branch, with
-   `<name>-v<version>`, such as `rattlevel_http-v0.1.0`, and push the tag.
-4. `.github/workflows/publish.yml` takes the verdict of that run. For a tag on a commit whose run on `main` has not
-   passed, or is still at work, it runs the whole check of CI itself, about an hour. Then, in the environment
-   `release`, it checks the tag with `scripts/check-tag.sh`, which refuses a version without its section in the
-   changelog and one whose changelog leaves out a pull request of the package that the tag holds, and runs
+3. Wait for the run of CI on `main` for that merge to pass. It proves the package as rattlebell.com will, too, in the
+   job `verified-build (package <name>)`. Then tag the merge, not the tip of the branch, with `<name>-v<version>`, such
+   as `rattlevel_http-v0.1.0`, and push the tag.
+4. `.github/workflows/publish.yml` checks the tag with `scripts/check-tag.sh`, which refuses a version without its
+   section in the changelog and one whose changelog leaves out a pull request of the package that the tag holds. Then it
+   proves the package once more, now from the registry alone, which takes from a quarter of an hour to over an hour. For
+   the rest it takes the verdict of the run on `main`. For a tag on a commit whose run on `main` has not passed, or is
+   still at work, it runs the whole check of CI itself, about an hour. Then, in the environment `release`, it runs
    `bell publish` in the package folder. No token is stored: bell publishes through the trusted publisher of the
    package.
 
-A package publishes after the packages it depends on, since a publish refuses a dependency with no published version in
-its range. Push one release tag at a time and wait for its run to end: of the runs that wait behind a running publish,
-GitHub keeps only the newest and cancels the others.
+A version that rattlebell.com refuses stays refused, so nothing is published without that proof. It takes only versions
+the platform has accepted. So a package gets its tag after the platform has accepted the packages it depends on. A tag
+that came too early fails within minutes, with what bell says of the missing version: run its failed jobs again on
+GitHub once that version is accepted. Push one release tag at a time and wait for its run to end: of the runs that wait
+behind a running publish, GitHub keeps only the newest and cancels the others.
 
 The core packages share one version, so a release takes all of them at once, and `rattlevel`, which depends on each of
 them, with them. One branch takes the first step for each, and raises the range by which each requires another, since

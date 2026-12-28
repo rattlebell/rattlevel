@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process';
-import { readFile, writeFile } from 'node:fs/promises';
+import { readdir, readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 
 import {
@@ -105,6 +105,17 @@ export const formatManifestFailure = (packageName, failure) =>
 const readGit = (gitArguments) =>
 {
   return execFileSync('git', gitArguments, { cwd: rootFolder, encoding: 'utf8' });
+};
+
+// The folders of the packages that differ between the revision and HEAD, by name, without one that HEAD no longer holds.
+export const loadChangedPackageNames = async (baseRevision) =>
+{
+  const changedPaths = readGit(['diff', '--name-only', '-z', baseRevision, 'HEAD', '--', 'packages']).split('\0');
+  const packageNames = await readdir(join(rootFolder, 'packages'));
+
+  return packageNames
+    .filter((packageName) => changedPaths.some((path) => path.startsWith(`packages/${packageName}/`)))
+    .sort();
 };
 
 // The pull requests merged into the revision, the newest first. git log leaves out the merges at the boundary of a
