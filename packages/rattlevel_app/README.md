@@ -550,7 +550,7 @@ An application has two commands by itself, beside `serve` and `help`, and names 
 | Command                                      | Does                                                                  |
 | -------------------------------------------- | --------------------------------------------------------------------- |
 | `route:list [--path TEXT] [--method METHOD]` | shows each route: its methods, its path, its name, and its middleware |
-| `cache:clear [--force]`                      | empties the cache, where a single service of the application is one   |
+| `cache:clear [--force]`                      | empties the cache, where the application has a single service `Cache` |
 
 - **`route:list` looks at the application and does not run it.** `main` reads the configuration and builds the router as
   ever. Then every check of the start runs, and the list comes before the first factory and before any hook. So it works
