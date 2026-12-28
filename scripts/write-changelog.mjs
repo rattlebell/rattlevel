@@ -6,14 +6,7 @@ import {
   hasChangelogSection,
   insertChangelogSection,
 } from './release/changelog.mjs';
-import {
-  formatManifestFailure,
-  formatMergedPullRequestsFailure,
-  loadChangelog,
-  loadManifest,
-  loadMergedPullRequests,
-  saveChangelog,
-} from './release/checkout.mjs';
+import { loadChangelog, loadManifest, loadMergedPullRequests, saveChangelog } from './release/checkout.mjs';
 
 const refuse = (message) =>
 {
@@ -48,7 +41,7 @@ const writeChangelog = async () =>
 
   if (!manifestLoad.isLoaded)
   {
-    refuse(formatManifestFailure(packageName, manifestLoad.failure));
+    refuse(manifestLoad.failure);
 
     return;
   }
@@ -59,7 +52,7 @@ const writeChangelog = async () =>
 
   if (!pullRequestsLoad.isLoaded)
   {
-    refuse(formatMergedPullRequestsFailure(pullRequestsLoad.failure));
+    refuse(pullRequestsLoad.failure);
 
     return;
   }

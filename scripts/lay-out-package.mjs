@@ -1,6 +1,7 @@
-// Makes the folder .packed-<name> of the root, which no commit holds: the package as rattlebell.com gets it, with the
-// compiler of the test program and a lock of its own, for scripts/check-verified-build.sh to prove. Its arguments are
-// the path of bell and the folder name of the package.
+// Makes a folder that scripts/check-verified-build.sh proves the way rattlebell.com proves a published version: the
+// package as bell packs it, below no program, with the compiler of the test program and a lock of its own. Its
+// arguments are the path of bell, the folder name of the package, and the folder to make. That one stands nowhere yet,
+// and lies beside tests/, so that the paths of the test program lead to the packages from there too.
 //
 // The lock takes each dependency from the registry, in the newest version bell installs today, as the platform does.
 // Where no version can be taken yet, as in a release of several packages at once, the packages of this repository come
@@ -12,25 +13,23 @@ import { join } from 'node:path';
 
 import { askBell, root } from './root-check.mjs';
 
-const [bellPath, packageName] = process.argv.slice(2);
+const [bellPath, packageName, packedFolder] = process.argv.slice(2);
 
-if (packageName === undefined)
+if (packedFolder === undefined)
 {
-  throw new Error('usage: node scripts/lay-out-package.mjs <bell> <name>');
+  throw new Error('usage: node scripts/lay-out-package.mjs <bell> <name> <folder>');
 }
 
-// Beside tests/, so that the paths of the test program lead to the packages from here too.
-const packedFolder = join(root, `.packed-${packageName}`);
 const packedManifestPath = join(packedFolder, 'rattlebell.json');
 
-// The faults of an install that finds no version to take: no package, none in the range, none the platform accepted.
-const missingVersionCodes = ['not-found', 'version-unsatisfied', 'version-not-accepted'];
+// The faults of an install that finds no version to take: no package, none in the range, none there that is not yanked,
+// and none that the platform accepted.
+const missingVersionCodes = ['not-found', 'version-unsatisfied', 'version-yanked', 'version-not-accepted'];
 
 const loadJson = async (path) => JSON.parse(await readFile(path, 'utf8'));
 
 const unpackPackage = async () =>
 {
-  await rm(packedFolder, { recursive: true, force: true });
   await mkdir(packedFolder);
 
   const pack = askBell(bellPath, join(root, 'packages', packageName), ['pack', '--overwrite']);
@@ -48,7 +47,8 @@ const installDependencies = async (manifest, dependencies) =>
 {
   await writeFile(packedManifestPath, `${JSON.stringify({ ...manifest, dependencies: dependencies }, null, 2)}\n`);
 
-  return askBell(bellPath, packedFolder, ['install']);
+  // Without the option, bell writes no lock where the environment sets CI.
+  return askBell(bellPath, packedFolder, ['install', '--no-frozen-lockfile']);
 };
 
 const layOutPackage = async () =>

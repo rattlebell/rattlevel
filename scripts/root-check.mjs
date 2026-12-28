@@ -21,7 +21,18 @@ export const runBell = (bellPath, folder, bellArguments) =>
 
 // What bell answers in the folder: `result` behind a true `ok`, and `error`, a code and a message, behind a false one.
 export const askBell = (bellPath, folder, bellArguments) =>
-  JSON.parse(runBell(bellPath, folder, [...bellArguments, '--json']).stdout);
+{
+  const { stdout, output } = runBell(bellPath, folder, [...bellArguments, '--json']);
+
+  try
+  {
+    return JSON.parse(stdout);
+  }
+  catch (e)
+  {
+    throw new Error(`bell ${bellArguments.join(' ')} ended without an answer: ${output}`, { cause: e });
+  }
+};
 
 // A path below `crate`. A `$crate::` path of a macro is left out: it is read where the macro is expanded, which no scan
 // here follows.

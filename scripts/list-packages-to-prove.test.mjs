@@ -34,27 +34,34 @@ const checkoutFiles = {
   'packages/down/rattlebell.json': formatManifest('down', '0.1.0'),
   'packages/hex/rattlebell.json': formatManifest('hex', '0.1.1'),
   'packages/json/rattlebell.json': formatManifest('json', '0.1.1'),
+  'packages/json/escape.rt': 'pub fn escape() {}\n\npub fn unescape() {}\n',
   'packages/url/rattlebell.json': formatManifest('url', '0.1.0'),
   'packages/view/rattlebell.json': formatManifest('view', '0.1.0'),
 };
 
-// The list in a repository whose last commit writes a file into the folder of each of these packages, and deletes url.
-const listPackages = (changedPackageNames, refType = 'branch') =>
+// The list in a repository whose last commit holds what changeFiles does in its folder, and deletes url.
+const listPackagesAfter = (changeFiles) =>
   withTestFiles(checkoutFiles, async (repositoryFolder) =>
   {
-    for (const packageName of changedPackageNames)
-    {
-      // Git quotes such a name unless it is asked not to.
-      await writeFile(join(repositoryFolder, 'packages', packageName, 'größe.md'), 'more\n');
-    }
-
+    await changeFiles(repositoryFolder);
     runGit(repositoryFolder, ['rm', '--quiet', '-r', 'packages/url']);
     runGit(repositoryFolder, ['add', '.']);
     runGit(repositoryFolder, ['commit', '--quiet', '--message', 'feat(hex): say more']);
 
     const command = [process.execPath, 'scripts/list-packages-to-prove.mjs', 'bin/bell'];
 
-    return await runTestScript(repositoryFolder, command, { GITHUB_REF_TYPE: refType });
+    return await runTestScript(repositoryFolder, command);
+  });
+
+// The list after a commit that writes a file into the folder of each of these packages.
+const listPackages = (changedPackageNames) =>
+  listPackagesAfter(async (repositoryFolder) =>
+  {
+    for (const packageName of changedPackageNames)
+    {
+      // Git quotes such a name unless it is asked not to.
+      await writeFile(join(repositoryFolder, 'packages', packageName, 'größe.md'), 'more\n');
+    }
   });
 
 const assertListed = async (run, packageNames) =>
@@ -71,9 +78,14 @@ describe('list-packages-to-prove.mjs', () =>
     await assertListed(listPackages(['hex']), []);
   });
 
-  it('lists none for a release tag, whose package publish.yml proves', async () =>
+  it('lists both packages of a file that moves from one to the other', async () =>
   {
-    await assertListed(listPackages(['view', 'json'], 'tag'), []);
+    const run = listPackagesAfter((repositoryFolder) =>
+    {
+      runGit(repositoryFolder, ['mv', 'packages/json/escape.rt', 'packages/view/escape.rt']);
+    });
+
+    await assertListed(run, ['json', 'view']);
   });
 
   it('fails on a registry that does not answer, and lists nothing', async () =>

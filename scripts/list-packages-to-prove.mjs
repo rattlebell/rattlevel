@@ -2,9 +2,8 @@
 // the names of their folders, as one line of JSON such as ["rattlevel_sqlite"]. Its argument is the path of bell.
 //
 // They are those the merge at HEAD changes, on main or for a pull request, whose version the registry does not hold
-// yet, since no other version can still go out. In the run of a release tag, which GITHUB_REF_TYPE tells, there are
-// none: publish.yml proves the package of the tag itself.
-import { formatManifestFailure, loadChangedPackageNames, loadManifest } from './release/checkout.mjs';
+// yet, since no other version can still go out.
+import { loadChangedPackageNames, loadManifest } from './release/checkout.mjs';
 import { askBell, root } from './root-check.mjs';
 
 const [bellPath] = process.argv.slice(2);
@@ -37,7 +36,7 @@ const isPublished = async (packageName) =>
 
   if (!manifestLoad.isLoaded)
   {
-    throw new Error(formatManifestFailure(packageName, manifestLoad.failure));
+    throw new Error(manifestLoad.failure);
   }
 
   const { name, version } = manifestLoad.manifest;
@@ -48,7 +47,7 @@ const isPublished = async (packageName) =>
 const listPackagesToProve = async () =>
 {
   // GitHub checks out a pull request as its merge into the base, so the first parent is what stood before in both runs.
-  const changedPackageNames = process.env.GITHUB_REF_TYPE === 'tag' ? [] : await loadChangedPackageNames('HEAD^1');
+  const changedPackageNames = await loadChangedPackageNames('HEAD^1');
   const packageNames = [];
 
   for (const packageName of changedPackageNames)

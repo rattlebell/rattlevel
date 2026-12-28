@@ -21,7 +21,7 @@ const installedBell = {
 // In place of the script that lays a package out: it copies the package, and fails on one that holds a file unpackable.
 const layOutPackage = `import { cpSync, existsSync } from 'node:fs';
 
-const [bell, name] = process.argv.slice(2);
+const [bell, name, folder] = process.argv.slice(2);
 
 process.chdir(import.meta.dirname + '/..');
 console.log('lay out ' + name + ' with ' + bell.split('/').slice(-2).join('/'));
@@ -31,7 +31,7 @@ if (existsSync('packages/' + name + '/unpackable'))
   process.exit(1);
 }
 
-cpSync('packages/' + name, '.packed-' + name, { recursive: true });
+cpSync('packages/' + name, folder, { recursive: true });
 `;
 
 // Four modules of tests, and support, which they share.
@@ -152,6 +152,17 @@ describe('check-verified-build.sh', () =>
 
     assert.equal(status, 0);
     assert.deepEqual(readLines(stdout), describeTests(['tiny']));
+  });
+
+  it('takes nothing from the folder of a package that a call before made', async () =>
+  {
+    const { status, stdout } = await checkVerifiedBuild(['packages', 'hex'], {
+      ...checkoutFiles,
+      '.packed-hex/src/check': 'exit 2\n',
+    });
+
+    assert.equal(status, 0);
+    assert.deepEqual(readLines(stdout), describePackage('hex'));
   });
 
   it('checks each program behind one that failed, and exits with the status of the first', async () =>

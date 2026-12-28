@@ -79,9 +79,10 @@ A package it requires that the platform has not accepted needs an entry of its o
 command. [Platform checks](https://rattlebell.com/docs/platform-checks) says what the platform checks and what an
 install takes.
 
-Inside this repository every package reaches the build by path, which names no version of the registry, so neither
-hold applies to it here. What a package takes from the registry is held, which rule 9 of
-[CONTRIBUTING.md](CONTRIBUTING.md) answers.
+The test program and the examples of this repository take every package by path, which names no version of the registry,
+so neither hold applies to it there. The proof of a package as it is published takes the others from the registry, where
+both holds apply, and only the one for the age is waived. What a package takes from elsewhere is held in every build,
+which rule 9 of [CONTRIBUTING.md](CONTRIBUTING.md) answers.
 
 ## Layout
 
@@ -107,7 +108,7 @@ hold applies to it here. What a package takes from the registry is held, which r
 | `scripts/check-given-on.mjs`      | the check that `rattlevel` gives on what the core packages show, with its test         |
 | `scripts/check-readme-code.mjs`   | the check that a source holds the Rust code in the README of `rattlevel`, with its test |
 | `scripts/check-growing-enums.mjs` | the check that a public enum can get a case or is closed on purpose, with its test     |
-| `scripts/root-check.mjs`          | what the `.mjs` checks share: the root, its files, the code in them, and the faults    |
+| `scripts/root-check.mjs`          | what the `.mjs` scripts share: the root, its files and their code, bell, and the faults |
 | `scripts/check-processes.mjs`     | the check of a process: its start, its end by a signal, and two at once on a file of SQLite |
 | `scripts/drive-pusher.mjs`        | the part of that check which visits an application with the published Pusher clients   |
 | `scripts/shared.sh`               | what the shell scripts share, such as how one fails and how it finds the pinned bell   |
@@ -176,9 +177,7 @@ installed, the script prints the seconds and the memory each program took, as in
 pull request gives the verdict on every share.
 
 `scripts/check-verified-build.sh packages rattlevel_sqlite` proves a package the way rattlebell.com proves a published
-version: as `bell pack` packs it, below no program, and with its dependencies from the registry in their newest
-versions. Where the registry has no version of one yet, the packages of this repository come by path, and the script
-says so.
+version, which shows before a release what the platform would refuse.
 
 ## Releasing a package
 
