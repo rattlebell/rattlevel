@@ -63,13 +63,13 @@ const judgeModuleFile = (textsByFile, macroFiles, file, text) =>
   const isRootFile = isLibraryRoot || file === `${source}/main.rt`;
   const faults = [];
 
-  if (!isLibraryRoot &&!/^#!\[dialect\(Rust\)\]\r?(?:\n|$)/u.test(text))
+  if (!isLibraryRoot && !/^#!\[dialect\(Rust\)\]\r?(?:\n|$)/u.test(text))
   {
     faults.push(`${file}: does not start with #![dialect(Rust)], which rule 1 asks of every module but src/lib.rt`);
   }
 
   // The word is a keyword, so in code it stands for nothing else.
-  if (/\bunsafe\b/u.test(toBareCode(text)))
+  if (/\bunsafe\b/u.test(text))
   {
     faults.push(`${file}: holds unsafe, which rule 6 forbids`);
   }
@@ -172,7 +172,8 @@ const findCircleFaults = (usedBy) =>
 const findModuleFaults = () =>
 {
   const files = readFiles(['packages/*/src/**/*.rt', 'packages/*/bins/*/src/**/*.rt']);
-  const textsByFile = new Map(files.map(({ file, text }) => [file, text]));
+  // A program that writes code holds paths and modules in its literals, which are no uses of its own.
+  const textsByFile = new Map(files.map(({ file, text }) => [file, toBareCode(text)]));
   const macroFiles = findMacroFiles(textsByFile);
   const judgements = [...textsByFile].map(([file, text]) => ({
     file,
