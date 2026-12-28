@@ -5,21 +5,32 @@ import { basename, join, resolve } from 'node:path';
 
 export const root = join(import.meta.dirname, '..');
 
-// The arguments of the script, a path for each of these names. A program runs in a folder of its own, where a relative
-// path of the caller would lead elsewhere, so each is absolute.
-export const readPathArguments = (...names) =>
+// The arguments of the script: a path for each of these names, and which of the options the caller gives, such as
+// `--write`. A program runs in a folder of its own, where a relative path of the caller would lead elsewhere, so each
+// path is absolute.
+export const readArguments = (names, options) =>
 {
-  const paths = process.argv.slice(2);
+  const words = process.argv.slice(2);
+  const paths = words.filter((word) => !options.includes(word));
 
-  if (paths.length !== names.length)
+  if (paths.length !== names.length || paths.some((path) => path.startsWith('--')))
   {
-    const usage = [basename(process.argv[1]), ...names.map((name) => `<${name}>`)].join(' ');
+    const usage = [
+      basename(process.argv[1]),
+      ...names.map((name) => `<${name}>`),
+      ...options.map((option) => `[${option}]`),
+    ].join(' ');
 
     throw new Error(`usage: node scripts/${usage}`);
   }
 
-  return paths.map((path) => resolve(path));
+  return {
+    paths: paths.map((path) => resolve(path)),
+    givenOptions: options.filter((option) => words.includes(option)),
+  };
 };
+
+export const readPathArguments = (...names) => readArguments(names, []).paths;
 
 // A path below `crate`. A `$crate::` path of a macro is left out: it is read where the macro is expanded, which no scan
 // here follows.
