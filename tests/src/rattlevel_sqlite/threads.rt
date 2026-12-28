@@ -18,7 +18,7 @@ use std::time::Duration;
 use beasync::time::sleep;
 use beasync::{block_on, race, Either, Handle, Runtime};
 use rattlebell__rattlevel_database::{Database, DatabaseError, Databases, FailureKind, Limits};
-use rattlebell__rattlevel_sqlite::{connection_of, DatabaseFile, SqliteConfig};
+use rattlebell__rattlevel_sqlite::{connection_of, DatabaseFile, Journal, SqliteConfig};
 
 use crate::database_tests::{one_connection, raw as statement};
 use crate::folder::Folder;
@@ -207,9 +207,14 @@ fn failed_open_frees_its_place() {
     });
 }
 
-/// The file with `numbers`, an empty table `notes`, and the row of `tries`, which nobody has open.
-fn filled(folder: &Folder) -> SqliteConfig {
-    let config = SqliteConfig::file(file_in(folder));
+/// A file whose readers keep each writer out, by which a test sees from beside that a query runs.
+fn file_that_readers_lock(folder: &Folder) -> DatabaseFile {
+    file_in(folder).journal(Journal::Delete)
+}
+
+/// The configuration of the file with `numbers`, an empty table `notes`, and the row of `tries`, which nobody has open.
+fn filled(file: DatabaseFile) -> SqliteConfig {
+    let config = SqliteConfig::file(file);
     on_databases(&config, |_, databases| async move {
         fill_numbers(&databases.database()).await;
         run_text(&databases.database(), "create table notes (id integer)").await;
@@ -235,7 +240,7 @@ async fn is_locked_out(beside: &Database) -> bool {
 /// lock is free for whoever writes next.
 fn dropped_in_a_transaction() {
     let folder = Folder::new("sqlite_dropped");
-    let config = filled(&folder).limits(one_connection());
+    let config = filled(file_in(&folder)).limits(one_connection());
     on_databases(&config, |handle, databases| async move {
         let watcher = open_config(&handle, &impatient(file_in(&folder)));
         let beside = watcher.database();
@@ -265,9 +270,9 @@ async fn comes_back(handle: &Handle, database: &Database, thread: &Path) {
 /// A query ends once its request is gone or its deadline is over, one that gives rows and one that computes.
 fn cut_while_it_reads() {
     let folder = Folder::new("sqlite_reads");
-    let config = filled(&folder).limits(one_connection()).answer_limit(usize::MAX);
+    let config = filled(file_that_readers_lock(&folder)).limits(one_connection()).answer_limit(usize::MAX);
     on_databases(&config, |handle, databases| async move {
-        let watcher = open_config(&handle, &impatient(file_in(&folder)));
+        let watcher = open_config(&handle, &impatient(file_that_readers_lock(&folder)));
         let beside = watcher.database();
         let database = databases.database();
         let thread = thread_of(&database).await;
@@ -291,7 +296,7 @@ fn cut_while_it_reads() {
 /// So does one that waits for the lock of another connection.
 fn cut_while_it_waits() {
     let folder = Folder::new("sqlite_waits");
-    let config = filled(&folder).limits(one_connection()).lock_wait(hour());
+    let config = filled(file_in(&folder)).limits(one_connection()).lock_wait(hour());
     on_databases(&config, |handle, databases| async move {
         let watcher = open_config(&handle, &impatient(file_in(&folder)));
         let held = watcher.database().hold().await.unwrap();
@@ -394,13 +399,13 @@ fn writing_stream_that_is_left() {
 /// The runtime ends while a statement computes, so nobody is left to cancel it. The drop of its connection ends it.
 fn runtime_that_ends() {
     let folder = Folder::new("sqlite_runtime");
-    let config = filled(&folder);
+    let config = filled(file_that_readers_lock(&folder));
     on_databases(&config.clone(), |handle, databases| async move {
         let runtime = Runtime::new().unwrap();
         let ending = open_config(runtime.handle(), &config);
         let database = ending.database();
         let thread = thread_of(&database).await;
-        let beside = open_config(&handle, &impatient(file_in(&folder)));
+        let beside = open_config(&handle, &impatient(file_that_readers_lock(&folder)));
         let watcher = beside.database();
         let query = statement(ENDLESS_COUNT);
         let computing = async { database.value::<i64>(&query).await };
@@ -419,7 +424,8 @@ fn runtime_that_ends() {
 /// gives the file up with its next step, and nobody waits for it.
 fn dropped_while_it_opens() {
     let folder = Folder::new("sqlite_opens");
-    let config = filled(&folder).limits(Limits { idle: 0, ..one_connection() });
+    // In WAL nobody who opens the file waits for one who writes it.
+    let config = filled(file_that_readers_lock(&folder)).limits(Limits { idle: 0, ..one_connection() });
     let config_beside = config.clone();
     on_databases(&config, |handle, databases| async move {
         let held = databases.database().hold().await.unwrap();

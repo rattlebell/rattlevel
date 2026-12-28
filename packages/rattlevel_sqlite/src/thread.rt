@@ -12,9 +12,10 @@ use beasync::sync::oneshot;
 use beasync::Handle;
 use rattlebell__rattlevel_app::Seat;
 use rattlebell__rattlevel_database::driver::{DriverError, DriverFuture};
-use rattlebell__sqlite::{InterruptHandle, Settings};
+use rattlebell__sqlite::{spawn_with_deep_stack, InterruptHandle};
 
 use crate::failure::lost;
+use crate::opening::Opening;
 use crate::session::{IsLeft, Session};
 
 /// The name of each thread, within the program alone. Linux is not told of it, since a thread there takes the name of
@@ -37,7 +38,7 @@ pub(crate) struct SessionThread {
     thread: JoinHandle<()>,
 }
 
-/// Ends the statement that runs on the thread. It does so with its drop too, since nobody waits for one any more then.
+/// Ends the statement that runs on the thread with its drop, since nobody waits for one any more then.
 struct Interrupter {
     /// That of the connection which the session has now.
     current: InterruptHandle,
@@ -53,18 +54,19 @@ impl SessionThread {
     /// Starts the thread in its place, and waits until its connection is open. Dropped before that, it leaves no thread
     /// behind: it ends once the client has opened the file or given it up.
     #[unconfined]
-    pub(crate) async fn start(handle: &Handle, settings: Settings, place: Seat) -> Result<SessionThread, DriverError> {
+    pub(crate) async fn start(handle: &Handle, opening: Opening, place: Seat) -> Result<SessionThread, DriverError> {
         let (jobs, queue) = channel();
-        let (opened, opening) = oneshot::channel();
+        let (opened, outcome) = oneshot::channel();
         let (ending, ended) = oneshot::channel::<()>();
-        let started = Builder::new().name(NAME.to_string()).spawn(move || {
-            run(settings, opened, queue);
+        // The client starts a thread for each statement that it compiles where the stack is an ordinary one.
+        let started = spawn_with_deep_stack(Builder::new().name(NAME.to_string()), move || {
+            run(opening, opened, queue);
             // The connection is closed by now, so the next one finds none of its locks.
             drop(ending);
             drop(place);
         });
         let thread = started.map_err(|_| DriverError::unreachable("the system gave no thread for the connection"))?;
-        let current = opening.await.unwrap_or_else(|_| Err(lost()))?;
+        let current = outcome.await.unwrap_or_else(|_| Err(lost()))?;
         Ok(SessionThread { handle: handle.clone(), jobs, interrupter: Interrupter { current }, ended, thread })
     }
 
@@ -128,15 +130,15 @@ impl SessionThread {
 }
 
 #[unconfined]
-fn run(settings: Settings, opened: oneshot::Sender<Result<InterruptHandle, DriverError>>, jobs: Receiver<Job>) {
-    let (mut session, interrupt) = match Session::open(settings) {
-        Ok(open) => open,
+fn run(opening: Opening, opened: oneshot::Sender<Result<InterruptHandle, DriverError>>, jobs: Receiver<Job>) {
+    let mut session = match Session::open(opening) {
+        Ok(session) => session,
         Err(error) => {
             let _ = opened.send(Err(error));
             return;
         }
     };
-    if opened.send(Ok(interrupt)).is_ok() {
+    if opened.send(Ok(session.interrupt_handle())).is_ok() {
         for job in jobs {
             job(&mut session);
         }

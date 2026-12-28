@@ -105,7 +105,7 @@ hold applies to it here. What a package takes from the registry is held, which r
 | `scripts/check-readme-code.mjs`   | the check that a source holds the Rust code in the README of `rattlevel`, with its test |
 | `scripts/check-growing-enums.mjs` | the check that a public enum can get a case or is closed on purpose, with its test     |
 | `scripts/root-check.mjs`          | what the `.mjs` checks share: the root, its files, the code in them, and the faults    |
-| `scripts/check-processes.mjs`     | the check of what needs a process: its start, its end by a signal, two at once on a file of SQLite, and each test that waits for the client of SQLite |
+| `scripts/check-processes.mjs`     | the check of a process: its start, its end by a signal, and two at once on a file of SQLite |
 | `scripts/drive-pusher.mjs`        | the part of that check which visits an application with the published Pusher clients   |
 | `scripts/shared.sh`               | what the shell scripts share, such as how one fails and how it finds the pinned bell   |
 | `scripts/release`                 | the changelog and the title check of a pull request, with their tests                  |
@@ -134,9 +134,8 @@ pnpm run check
 are a program: the first failed assertion ends it. It opens sockets on the loopback interface alone. On another machine
 than x86-64 Linux, `scripts/check-processes.mjs` is left out, and CI runs it.
 
-SQLite needs no server, so its driver passes the tests of every driver here, and with them the statements, models, and
-jobs of the other packages. Those that need a form which its client does not take yet, such as every migration, wait by
-their names in `tests/src/rattlevel_sqlite/waiting.rt`. The check fails once one of them passes.
+SQLite needs no server, so its driver passes the tests of every driver here, and with them the statements, migrations,
+models, and jobs of the other packages.
 
 A change of `rattlevel_query`, `rattlevel_database`, `rattlevel_postgres`, or `rattlevel_mysql` takes a second check,
 since SQL that looks right can still be refused by a database, and the driver of a server shows there alone what it

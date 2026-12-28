@@ -1,24 +1,52 @@
 //! Many requests that write at once: SQLite takes one writer at a time, so each has to wait for its turn, and none may
-//! fail.
+//! fail. Those who read wait for no writer in WAL, and none waits for them.
+
+use std::time::Duration;
 
 use beasync::Handle;
-use rattlebell__rattlevel_database::{Database, DatabaseError, Databases, TransactionOptions};
+use rattlebell__rattlevel_database::{Database, DatabaseError, Databases, FailureKind, TransactionOptions};
 use rattlebell__rattlevel_sqlite::{Journal, SqliteConfig};
 
 use crate::database_tests::raw as statement;
+use crate::driver_tests::failures::{describe, read};
 use crate::folder::Folder;
-use crate::rattlevel_sqlite::{ask, file_in, on_databases, run_text};
+use crate::rattlevel_sqlite::{ask, file_in, impatient, on_databases, run_text};
 
 /// More than the pool has connections, so some wait for one and the rest for the lock.
 const REQUESTS: i64 = 40;
 
 pub fn run() {
-    for journal in [Journal::Delete, Journal::Truncate, Journal::Persist] {
+    for journal in [Journal::Wal, Journal::Delete, Journal::Truncate, Journal::Persist] {
         let folder = Folder::new("sqlite_writers");
         let config = SqliteConfig::file(file_in(&folder).journal(journal));
         on_databases(&config, |handle, databases| write_at_once(handle, databases));
     }
     on_databases(&SqliteConfig::in_memory(), |handle, databases| write_at_once(handle, databases));
+
+    // None of them waits for a lock, so where one needed that of another one, it would fail.
+    let folder = Folder::new("sqlite_readers");
+    for config in [impatient(file_in(&folder)), SqliteConfig::in_memory().lock_wait(Duration::ZERO)] {
+        on_databases(&config, |_, databases| read_beside_a_writer(databases));
+    }
+}
+
+/// A transaction that reads sees one state of the database from its first look to its end, whatever is committed
+/// meanwhile. So it cannot write any more once something was.
+async fn read_beside_a_writer(databases: Databases) {
+    let database = databases.database();
+    run_text(&database, "create table notes (id integer primary key)").await;
+    let count = "select count(*) from notes";
+    let reader = database.begin_with(TransactionOptions::default().read_only()).await.unwrap();
+    assert_eq!(ask::<i64>(&reader, count).await, 0);
+    let writer = database.begin().await.unwrap();
+    run_text(&writer, "insert into notes values (1)").await;
+    assert_eq!(ask::<i64>(&reader, count).await, 0);
+    writer.commit().await.unwrap();
+    assert_eq!((ask::<i64>(&reader, count).await, ask::<i64>(&database, count).await), (0, 1));
+    let refused = read(reader.run(&statement("insert into notes values (2)")).await);
+    assert_eq!(describe(&refused), (FailureKind::SerializationFailure, Some("517"), None));
+    reader.commit().await.unwrap();
+    databases.close().await.unwrap();
 }
 
 async fn write_at_once(handle: Handle, databases: Databases) {
