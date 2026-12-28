@@ -34,8 +34,8 @@ const ENDLESS: &str = "select a.n from numbers a cross join numbers b cross join
 /// One that takes as long and gives no row before its end.
 const ENDLESS_COUNT: &str = "select count(*) from numbers a cross join numbers b cross join numbers c";
 
-/// How often the end of the threads is looked for, and the pause before the next look: a minute, since the slow test
-/// alone takes more than ten seconds.
+/// How often `wait_until` looks, and the pause before the next look: a minute, since the slow test alone takes more than
+/// ten seconds.
 const LOOKS: usize = 6_000;
 const LOOK_AGAIN: Duration = Duration::from_millis(10);
 
@@ -69,10 +69,13 @@ pub fn run() {
 fn leaves_no_thread(test: impl FnOnce()) {
     let before = list_threads();
     test();
-    let has_left_one = || list_threads().iter().any(|thread| !before.contains(thread));
-    // No runtime waits here, since one starts workers later too, which would count as left.
-    let looks = (0..LOOKS).take_while(|_| has_left_one()).map(|_| thread::sleep(LOOK_AGAIN)).count();
-    assert!(looks < LOOKS, "a thread of the test goes on behind it");
+    wait_until("the end of the threads", || list_threads().iter().all(|thread| before.contains(thread)));
+}
+
+/// Blocks until it holds, without a runtime, since one starts workers later too, which would count as left.
+fn wait_until(what: &str, holds: impl Fn() -> bool) {
+    let looks = (0..LOOKS).take_while(|_| !holds()).map(|_| thread::sleep(LOOK_AGAIN)).count();
+    assert!(looks < LOOKS, "{} does not come", what);
 }
 
 /// The number of each thread of the program.
@@ -89,12 +92,20 @@ pub async fn thread_of(database: &Database) -> PathBuf {
     Path::new("/proc").join(link)
 }
 
-/// How often the program has the database of the folder open.
-fn count_opened(folder: &Folder) -> usize {
-    let file = fs::canonicalize(folder.path.join("shop.db")).unwrap();
+/// How often the program has the file open, which is never where there is none.
+fn count_opened(file: &Path) -> usize {
+    let Ok(file) = fs::canonicalize(file) else {
+        return 0;
+    };
     let descriptors = fs::read_dir("/proc/self/fd").unwrap();
     // One that is closed meanwhile leads nowhere any more.
     descriptors.filter_map(|one| fs::read_link(one.ok()?.path()).ok()).filter(|opened| *opened == file).count()
+}
+
+/// Blocks until no connection of the program has the file any more. One that was dropped closes it later, on its thread,
+/// and the last one deletes the log before that.
+pub fn wait_until_left(file: &Path) {
+    wait_until("the end of the connections", || count_opened(file) == 0);
 }
 
 /// Beside a statement that computes, the only worker of the runtime runs a timer.
@@ -257,6 +268,12 @@ async fn is_locked_out(beside: &Database) -> bool {
     }
 }
 
+/// Waits until no other connection keeps this one from writing. One that opens does for a moment too, such as the one
+/// that takes the place of a connection behind `work`.
+async fn until_free(handle: &Handle, beside: &Database) {
+    until_async(handle, "the end of the lock", || async { !is_locked_out(beside).await }).await;
+}
+
 /// The request is dropped in the middle of its transaction, while a statement of it computes. Its row is gone, and its
 /// lock is free for whoever writes next.
 fn dropped_in_a_transaction() {
@@ -265,6 +282,9 @@ fn dropped_in_a_transaction() {
     on_databases(&config, |handle, databases| async move {
         let watcher = open_config(&handle, &impatient(file_in(&folder)));
         let beside = watcher.database();
+        // It opens before the other one does, since two that open a file in WAL at once can meet at a lock, and this one
+        // waits for none.
+        assert!(!is_locked_out(&beside).await);
         let request = async {
             let transaction = databases.database().begin().await.unwrap();
             run_text(&transaction, "insert into notes values (1)").await;
@@ -272,13 +292,13 @@ fn dropped_in_a_transaction() {
         };
         let is_open = until_async(&handle, "the transaction", || is_locked_out(&beside));
         cut(request, is_open).await;
-        until_async(&handle, "the end of the transaction", || async { !is_locked_out(&beside).await }).await;
+        until_free(&handle, &beside).await;
         assert_eq!(ask::<i64>(&beside, "select count(*) from notes").await, 0);
         // The same pool of one goes on.
         assert_eq!(run_text(&databases.database(), "insert into notes values (2)").await, 1);
         watcher.close().await.unwrap();
         databases.close().await.unwrap();
-        assert_eq!(count_opened(&folder), 0);
+        assert_eq!(count_opened(&folder.path.join("shop.db")), 0);
     });
 }
 
@@ -303,7 +323,7 @@ fn cut_while_it_reads() {
             let is_reading = until_async(&handle, "the query", || is_locked_out(&beside));
             cut(database.all::<(i64,)>(&query), is_reading).await;
             comes_back(&handle, &database, &thread).await;
-            assert!(!is_locked_out(&beside).await);
+            until_free(&handle, &beside).await;
             let hurried = database.with_deadline(Duration::from_millis(50));
             let late = hurried.all::<(i64,)>(&query).await.unwrap_err();
             assert_eq!(late.kind(), Some(FailureKind::TimedOut), "{}", late.log_text());
@@ -448,6 +468,7 @@ fn dropped_while_it_opens() {
     // In WAL nobody who opens the file waits for one who writes it.
     let config = filled(file_that_readers_lock(&folder)).limits(Limits { idle: 0, ..one_connection() });
     let config_beside = config.clone();
+    let file = folder.path.join("shop.db");
     on_databases(&config, |handle, databases| async move {
         let held = databases.database().hold().await.unwrap();
         run_text(&held, "begin exclusive").await;
@@ -455,7 +476,7 @@ fn dropped_while_it_opens() {
         let waiting = open_config(runtime.handle(), &config_beside);
         let database = waiting.database();
         let opening = async { database.value::<i64>(&statement("select 1")).await };
-        cut(opening, until(&handle, "the second connection", || count_opened(&folder) == 2)).await;
+        cut(opening, until(&handle, "the second connection", || count_opened(&file) == 2)).await;
         // On a thread of its own, since the drop of a runtime blocks.
         drop(database);
         drop(waiting);
@@ -463,6 +484,6 @@ fn dropped_while_it_opens() {
         run_text(&held, "commit").await;
         drop(held);
         databases.close().await.unwrap();
-        until(&handle, "the end of the connection that opened", || count_opened(&folder) == 0).await;
+        until(&handle, "the end of the connection that opened", || count_opened(&file) == 0).await;
     });
 }
