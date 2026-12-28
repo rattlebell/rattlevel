@@ -179,8 +179,11 @@ These have no counterpart in `rattlebell/io`, whose packages stand alone. Here o
 
    The README goes on from a new project, so the tour is the project that `rattlevel new` writes, with what the README
    adds. `scripts/check-tour.mjs`, which `scripts/check.sh` runs on x86-64 Linux, holds it to that, and writes the files
-   that the README leaves alone with `--write`. Where a starter changes a file that the README adds to, the tour and the
-   block follow by hand, and where the manifest of a new project changes, that of the tour does.
+   that the README leaves alone with `--write`. It takes the path of the program, which `bell run rattlevel help` in
+   `examples/tour` builds to
+   `examples/tour/.rattlebell/build/dependency-programs/rattlebell__rattlevel/rattlevel`. Where a starter changes a file
+   that the README adds to, the tour and the block follow by hand, and where the manifest of a new project changes, that
+   of the tour does.
 
 ## The verified build
 
