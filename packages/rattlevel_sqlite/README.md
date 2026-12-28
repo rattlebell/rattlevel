@@ -9,7 +9,9 @@ version may break the API.
 
 ## Example
 
-`bell add @rattlebell/rattlevel_sqlite` adds it. There is no server to start and no connector to declare:
+`bell add @rattlebell/rattlevel_sqlite` adds it. A project that pins a compiler before
+`rattle-foundation@0.1.0-preview.4` raises it first, by `bell toolchain install`: rattlebell.com proved the client with
+none of those, so bell holds it back there. There is no server to start and no connector to declare:
 
 ```rust
 #![dialect(Rust)]
