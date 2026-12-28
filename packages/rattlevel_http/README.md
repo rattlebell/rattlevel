@@ -407,8 +407,8 @@ they see every request, one for a path without a route too, and `request.route()
 gets, and beside that the error with its detail and the `RouteMatch`, which is what a log of requests needs.
 
 A struct says by the constant `Middleware::NAME` how a list of the routes shows it, such as
-`const NAME: Option<&'static str> = Some("RequireToken");`, and each middleware of these packages does. Rattle tells no
-name of a function, so a guard that a list should show is a struct.
+`const NAME: Option<&'static str> = Some("RequireToken");`, and each public middleware of these packages does. Rattle
+tells no name of a function, so a guard that a list should show by its name is a struct.
 
 A middleware can be missing, or stand behind one that needs it, and the build tells it where both sides say so. By
 `Middleware::check` one tells which types it puts into the extensions of the request, and what it needs itself:
