@@ -241,7 +241,7 @@ templates once, at the start, by a line in the chain of `build_application`, for
 ```
 
 A template that a page names and the folder lacks fails that start, not the visit. The same package hands pages to
-React, by Inertia: see [`rattlevel_view`][rattlevel_view].
+React or Vue, by Inertia: see [`rattlevel_view`][rattlevel_view].
 
 ## A form with validation
 
@@ -1070,7 +1070,7 @@ What only some applications need is a package beside this one:
 | [`rattlevel_sqlite`][rattlevel_sqlite]       | the driver of SQLite                                                    |
 | [`rattlevel_redis`][rattlevel_redis]         | cache, locks, rate limits, sessions, jobs, and a relay between programs |
 | [`rattlevel_mail`][rattlevel_mail]           | mail, through Resend or Amazon SES                                      |
-| [`rattlevel_view`][rattlevel_view]           | templates, the assets of Vite, and pages in React by Inertia            |
+| [`rattlevel_view`][rattlevel_view]           | templates, the assets of Vite, and pages in React or Vue by Inertia     |
 | [`rattlevel_broadcast`][rattlevel_broadcast] | messages from the server to open pages                                  |
 
 You add each of them in the same steps, as the club did with PostgreSQL and mail:
