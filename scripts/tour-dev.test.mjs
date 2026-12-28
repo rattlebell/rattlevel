@@ -1,25 +1,11 @@
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { describe, it } from 'node:test';
 
-import {
-  buildInstalledBell,
-  linux,
-  mac,
-  runGit,
-  uname,
-  withTestRepository,
-  withTestScript,
-} from './release/test-repository.mjs';
+import { buildInstalledBell, linux, mac, uname, withTestScript } from './release/test-repository.mjs';
 
 const readRepositoryFile = (path) => readFileSync(join(import.meta.dirname, '..', path), 'utf8');
-
-const keyLine = 'APP_KEY=drawn-by-the-test';
-
-// What the program says when it is to make a key, whether it runs by itself or in a container.
-const answerMakeKey = `[[ " $* " != *" make-key "* ]] || echo ${keyLine}`;
 
 // A docker that logs each argument as a shell quotes it, with the folder of the repository as ROOT.
 const docker = `#!/usr/bin/env bash
@@ -29,7 +15,6 @@ root=$(cd -P "$(dirname "$0")/.." && pwd -P)
   printf ' %q' "\${@//"$root"/ROOT}"
   echo
 } >>"$COMMAND_LOG"
-${answerMakeKey}
 `;
 
 // Installs the bell of the checkout, which has none before.
@@ -40,14 +25,13 @@ mv to-install node_modules
 
 const program = `#!/usr/bin/env bash
 echo "program $* in \${PWD##*/examples/}" >>"$COMMAND_LOG"
-${answerMakeKey}
 `;
 
-// Its build puts the program where the one of bell does, and says so on the standard output, as bell does.
+// Its build puts the program where the one of bell does.
 const bell = `#!/usr/bin/env bash
 set -eu
 echo "bell $*" >>"$COMMAND_LOG"
-[ "$1" != build ] || { mkdir -p .rattlebell/build && cp program .rattlebell/build/tour && echo built; }
+[ "$1" != build ] || { mkdir -p .rattlebell/build && cp program .rattlebell/build/tour; }
 `;
 
 const settingsExample = 'APP_ENV=local\nAPP_KEY=\nDATABASE_URL=sqlite:tour.db\n';
@@ -62,10 +46,6 @@ const cloneFiles = {
   'examples/tour/.env.example': settingsExample,
   ...buildInstalledBell(bell, 'to-install'),
 };
-
-// A clone whose settings somebody wrote.
-const ownSettings = 'APP_KEY=of-somebody\n';
-const settledFiles = { ...cloneFiles, 'examples/tour/.env': ownSettings };
 
 const builtFiles = {
   ...cloneFiles,
@@ -96,21 +76,18 @@ const lonePrefix = 'docker run --rm --platform linux/amd64 --network none --volu
 
 const cases = [
   {
-    name: 'makes a key, migrates, and serves in a container that this machine alone reaches, on a fresh clone on a Mac',
+    name: 'migrates and then serves in a container that this machine alone reaches, on a fresh clone on a Mac',
     files: cloneFiles,
     command: ['examples/tour/dev.sh'],
     // One of the caller does not count.
     environment: { ...mac, PUBLISHED_PORT: '9000' },
     commands: [
       ...startCommands,
-      `${lonePrefix} make-key`,
       `${lonePrefix} migrate`,
       'docker run --rm --platform linux/amd64 --network bridge --publish 127.0.0.1:8000:8000 ' +
         `--env APP_ADDRESS=0.0.0.0:8000 --volume ROOT/examples/tour:/program ${testServers} ${user} ` +
         `${runnerCommand} serve`,
     ],
-    // The build speaks beside the key, whose line alone goes into the settings.
-    complaint: 'built\n',
   },
   {
     name: 'runs a command in a container without a port and without a build on a Mac',
@@ -121,8 +98,8 @@ const cases = [
     commands: [`${lonePrefix} queue:work --until-empty`],
   },
   {
-    name: 'migrates before it serves, without a container on x86-64 Linux, and makes no key where the settings stand',
-    files: settledFiles,
+    name: 'migrates and then serves without a container on x86-64 Linux',
+    files: cloneFiles,
     command: ['examples/tour/dev.sh'],
     environment: linux,
     commands: [...startCommands, 'program migrate in tour', 'program serve in tour'],
@@ -165,18 +142,18 @@ const runnerCases = [
   },
 ];
 
-const assertCommands = (files, command, environment, commands, complaint = '') =>
+const assertCommands = (files, command, environment, commands) =>
 {
   return withTestScript(files, command, environment, async ({ waitForExit, readCommands }) =>
   {
     const { status, stderr } = await waitForExit();
 
-    assert.deepEqual({ status, stderr }, { status: 0, stderr: complaint });
+    assert.deepEqual({ status, stderr }, { status: 0, stderr: '' });
     assert.deepEqual(readCommands('pnpm', 'bell', 'docker', 'program'), commands);
   });
 };
 
-// Starts the tour, and shows its settings after what the start itself shows.
+// Starts the tour, and shows its settings with who may read them.
 const startAndShowSettings = (files) =>
 {
   const show = 'cd examples/tour; ls -l .env | cut -c1-10; cat .env';
@@ -186,31 +163,36 @@ const startAndShowSettings = (files) =>
 
 describe('dev.sh of the tour', () =>
 {
-  for (const { name, files, command, environment, commands, complaint } of cases)
+  for (const { name, files, command, environment, commands } of cases)
   {
-    it(name, () => assertCommands(files, command, environment, commands, complaint));
+    it(name, () => assertCommands(files, command, environment, commands));
   }
 
-  it('writes the settings with a new key for their owner alone, and shows the build and not the key', async () =>
+  it('writes the settings with a new key for their owner alone, and shows no key', async () =>
   {
-    assert.deepEqual(await startAndShowSettings(cloneFiles), {
+    const { status, stdout, stderr } = await startAndShowSettings(cloneFiles);
+    // 32 bytes as base64url.
+    const shown = stdout.replace(/^APP_KEY=[\w-]{43}$/mu, 'APP_KEY=<key>');
+
+    assert.deepEqual({ status, shown, stderr }, {
       status: 0,
-      stdout: `-rw-------\n${settingsExample.replace('APP_KEY=', keyLine)}`,
-      stderr: 'built\n',
+      shown: `-rw-------\n${settingsExample.replace('APP_KEY=', 'APP_KEY=<key>')}`,
+      stderr: '',
     });
   });
 
   it('leaves the settings that are there as they are', async () =>
   {
-    const { status, stdout } = await startAndShowSettings(settledFiles);
+    const ownSettings = 'APP_KEY=of-somebody\n';
+    const { status, stdout } = await startAndShowSettings({ ...cloneFiles, 'examples/tour/.env': ownSettings });
 
     assert.equal(status, 0);
     assert.ok(stdout.endsWith(`\n${ownSettings}`), stdout);
   });
 
-  it('writes no settings and serves nothing where no key is made', async () =>
+  it('writes no settings and serves nothing where node draws no key', async () =>
   {
-    const failingFiles = { ...cloneFiles, 'examples/tour/program': '#!/usr/bin/env bash\nexit 7\n' };
+    const failingFiles = { ...cloneFiles, 'bin/node': '#!/usr/bin/env bash\nexit 7\n' };
     const command = 'examples/tour/dev.sh; echo "status $?"; [ -e examples/tour/.env ] || echo "no settings"';
     const { stdout } = await withTestScript(failingFiles, ['bash', '-c', command], linux);
 
@@ -236,19 +218,17 @@ describe('dev.sh of the tour', () =>
 
   it('writes nothing that git takes', async () =>
   {
-    await withTestRepository(async (repositoryFolder) =>
-    {
-      const names = ['tour.db', 'tour.db-journal', 'tour.db-wal', 'tour.db-migration-lock'];
-      const folders = ['examples/tour', 'examples/tour/data'];
-      const databasePaths = folders.flatMap((folder) => names.map((name) => `${folder}/${name}`));
-      const paths = ['examples/tour/.env', ...databasePaths];
+    const names = ['tour.db', 'tour.db-journal', 'tour.db-wal', 'tour.db-migration-lock'];
+    const folders = ['examples/tour', 'examples/tour/data'];
+    const databasePaths = folders.flatMap((folder) => names.map((name) => `${folder}/${name}`));
+    const paths = ['examples/tour/.env', ...databasePaths];
+    const ignoreFiles = ['.gitignore', 'examples/tour/.gitignore'];
+    const { stdout } = await withTestScript(
+      Object.fromEntries(ignoreFiles.map((path) => [path, readRepositoryFile(path)])),
+      ['git', 'check-ignore', '--no-index', ...paths],
+    );
 
-      await writeFile(join(repositoryFolder, '.gitignore'), readRepositoryFile('.gitignore'));
-
-      const ignored = runGit(repositoryFolder, ['check-ignore', '--no-index', '--stdin'], paths.join('\n'));
-
-      assert.deepEqual(ignored.trimEnd().split('\n'), paths);
-    });
+    assert.deepEqual(stdout.trimEnd().split('\n'), paths);
   });
 });
 

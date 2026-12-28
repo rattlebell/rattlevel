@@ -3,24 +3,27 @@
 //
 //   node scripts/check-tour.mjs <rattlevel> [--write]
 //
-// <rattlevel> is the path of the program. A file that no list below names is the same byte for byte, and --write first
+// <rattlevel> is the path of the program. A file that nothing below names is the same byte for byte, and --write first
 // writes these into the tour. A file that the guide adds to holds each line of the new one, in the same order, with its
-// own lines between them.
+// own lines between them. The manifest has the same keys with the same values, but for a description and a license of
+// its own, and depends at least on the packages of the new one, wherever it takes them from.
 //
-// It does not see what a starter only drops: a line of a file that the guide adds to, or a whole file. The tour keeps
-// it then, as it keeps what the guide adds. Exit 0 is a pass.
+// It does not see what a starter only drops: a line of a file that the guide adds to, a dependency, or a whole file.
+// The tour keeps it then, as it keeps what the guide adds. Exit 0 is a pass.
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { dirname, join, relative } from 'node:path';
+import { dirname, join } from 'node:path';
+import { isDeepStrictEqual } from 'node:util';
 
-import { readArguments, reportFaults, root } from './root-check.mjs';
+import { listFiles, readArguments, reportFaults, root } from './root-check.mjs';
 
 const tour = 'examples/tour';
 const writeOption = '--write';
 
 // Each file that the guide adds lines to, with the lines that it replaces, by their text.
 const replacedLines = {
+  '.env.example': [],
   'src/checks.rt': ['use rattlebell__rattlevel::testing::Client;'],
   'src/main.rt': [],
   'src/migrations.rt': ['    vec![', '    ]'],
@@ -31,17 +34,14 @@ const replacedLines = {
   ],
 };
 
-// The page that the reader makes their own, which the guide replaces as a whole.
-const replacedFiles = ['views/home.html'];
+const manifestFile = 'rattlebell.json';
 
-// The tour takes its packages by their paths and has a description of its own, and no commit holds a key.
-const uncomparedFiles = ['.env', 'rattlebell.json'];
+// The keys of the manifest that are not compared by their values: the first two are the tour's own, and the
+// dependencies are compared by their names.
+const uncomparedKeys = ['description', 'license', 'dependencies'];
 
-const listFiles = (folder) =>
-  readdirSync(folder, { recursive: true, withFileTypes: true })
-    .filter((entry) => entry.isFile())
-    .map((entry) => relative(folder, join(entry.parentPath, entry.name)))
-    .sort();
+// No commit holds a key, and the reader of the guide makes the first page their own.
+const uncomparedFiles = ['.env', 'views/home.html'];
 
 // The text of each file of a new project by its path.
 const readNewProject = (rattlevel) =>
@@ -65,12 +65,11 @@ const readNewProject = (rattlevel) =>
   }
 };
 
-const isUntouched = (file) =>
-  !Object.hasOwn(replacedLines, file) && !replacedFiles.includes(file) && !uncomparedFiles.includes(file);
+const namedFiles = [...Object.keys(replacedLines), manifestFile, ...uncomparedFiles];
 
 const writeUntouchedFiles = (newTexts) =>
 {
-  for (const [file, text] of [...newTexts].filter(([file]) => isUntouched(file)))
+  for (const [file, text] of [...newTexts].filter(([file]) => !namedFiles.includes(file)))
   {
     const path = join(root, tour, file);
 
@@ -81,6 +80,7 @@ const writeUntouchedFiles = (newTexts) =>
 
 const writeCommand = `so run node scripts/check-tour.mjs <rattlevel> ${writeOption}`;
 const followRequest = 'so the tour has to follow, and with it the block of the guide in packages/rattlevel/README.md';
+const manifestRequest = 'so the tour has to follow by hand';
 
 const quoteLine = (line) => (line === '' ? 'an empty line' : `the line "${line}"`);
 
@@ -136,35 +136,58 @@ const findExtendedFaults = (file, newText, tourText) =>
   ];
 };
 
+const formatValue = (value) => (value === undefined ? 'missing' : JSON.stringify(value));
+
+const findManifestFaults = (file, newText, tourText) =>
+{
+  const newManifest = JSON.parse(newText);
+  const tourManifest = JSON.parse(tourText);
+  const differentKeys = Object.keys({ ...newManifest, ...tourManifest })
+    .filter((key) => !uncomparedKeys.includes(key))
+    .filter((key) => !isDeepStrictEqual(newManifest[key], tourManifest[key]));
+  const lackingPackages = Object.keys(newManifest.dependencies)
+    .filter((name) => !Object.hasOwn(tourManifest.dependencies, name));
+
+  return [
+    ...differentKeys.map((key) =>
+      `${tour}/${file}: "${key}" is ${formatValue(tourManifest[key])}, and in a new project ` +
+      `${formatValue(newManifest[key])}, ${manifestRequest}`),
+    ...lackingPackages.map((name) =>
+      `${tour}/${file}: lacks the dependency "${name}" of a new project, ${manifestRequest}`),
+  ];
+};
+
+// How a file of the tour is compared, and what mends one that is missing.
+const chooseComparison = (file) =>
+{
+  if (file === manifestFile)
+  {
+    return { findFaults: findManifestFaults, remedy: manifestRequest };
+  }
+
+  return Object.hasOwn(replacedLines, file)
+    ? { findFaults: findExtendedFaults, remedy: followRequest }
+    : { findFaults: findUntouchedFaults, remedy: writeCommand };
+};
+
 const findFileFaults = ([file, newText]) =>
 {
-  const path = join(root, tour, file);
-
   if (uncomparedFiles.includes(file))
   {
     return [];
   }
 
-  if (!existsSync(path))
-  {
-    const remedy = isUntouched(file) ? writeCommand : followRequest;
+  const path = join(root, tour, file);
+  const { findFaults, remedy } = chooseComparison(file);
 
-    return [`${tour}/${file}: is missing, and a new project has it, ${remedy}`];
-  }
-
-  if (replacedFiles.includes(file))
-  {
-    return [];
-  }
-
-  const findFaults = isUntouched(file) ? findUntouchedFaults : findExtendedFaults;
-
-  return findFaults(file, newText, readFileSync(path, 'utf8'));
+  return existsSync(path)
+    ? findFaults(file, newText, readFileSync(path, 'utf8'))
+    : [`${tour}/${file}: is missing, and a new project has it, ${remedy}`];
 };
 
-// A list above that names a file which a new project has no longer.
+// A name above of a file which a new project has no longer.
 const findUnknownFileFaults = (newTexts) =>
-  [...Object.keys(replacedLines), ...replacedFiles, ...uncomparedFiles]
+  namedFiles
     .filter((file) => !newTexts.has(file))
     .map((file) =>
       `${tour}/${file}: a new project has no longer this file, which scripts/check-tour.mjs names, ${followRequest}`);

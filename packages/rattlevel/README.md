@@ -132,10 +132,11 @@ If bell says that a check at the platform still runs, the version is so new that
 `bell run -- help` shows its commands. Ctrl+C ends it. In Docker, bell opens the port of the program at `127.0.0.1` of
 your machine and writes a line with the address, so the addresses of this guide are the same there.
 
-For a server, take the file `.rattlebell/build/club`, which `bell run` leaves, with `views/` and `public/` beside it. It
-is a program for Linux on x86-64. If you put it into an image, that one has to hold the certificates of the usual
-authorities, which the program needs once it sends mails, and nothing outside of the container reaches the program
-without `APP_ADDRESS=0.0.0.0:8000`.
+For a server, take the file `.rattlebell/build/club`, which `bell run` leaves, and the folders `views/` and `public/`.
+It is a program for Linux on x86-64. Start it in the folder that holds the two: it looks for them, and for `.env`, where
+it is started, not where its file lies. If you put it into an image, that folder is the working directory, `WORKDIR` in
+a `Dockerfile`. The image has to hold the certificates of the usual authorities too, which the program needs once it
+sends mails, and nothing outside of the container reaches the program without `APP_ADDRESS=0.0.0.0:8000`.
 
 ## The first route
 
@@ -294,15 +295,23 @@ pub async fn take_walk(log: Log, Valid(_walk): Valid<NewWalk>) -> Result<Redirec
 <main>
   <h1>A new walk</h1>
   <form method="post" action="/walks">
-    <p><label>Name <input name="title" value="{{ flash.old_input.title ?? "" }}"></label> {{ errors.title ?? "" }}</p>
-    <p>
-      <label>Kilometres <input name="kilometres" type="number" value="{{ flash.old_input.kilometres ?? "" }}"></label>
-      {{ errors.kilometres ?? "" }}
-    </p>
+    {% component "field" name="title", value=flash.old_input.title ?? "", error=errors.title ?? "" %}Name{% endcomponent %}
+    {% component "field" name="kilometres", type="number", value=flash.old_input.kilometres ?? "", error=errors.kilometres ?? "" %}Kilometres{% endcomponent %}
     <p><button>Add the walk</button></p>
   </form>
 </main>
 {% endblock %}
+```
+
+Each field is a call of a **component**, a template that others put into their pages. It sees only the values that the
+call names, and what stands between `component` and `endcomponent` goes to the place of its `slot`. This one is
+`views/field.html`, and like `layout` it needs no line in `view_names!`, which names the pages alone:
+
+```html
+<p>
+  <label>{% slot %}{% endslot %} <input name="{{ name }}" type="{{ type ?? "text" }}" value="{{ value ?? "" }}"></label>
+  {{ error }}
+</p>
 ```
 
 `main.rt` gets `mod form;`. In `routes.rt` the two handlers get their lines,
@@ -310,9 +319,10 @@ pub async fn take_walk(log: Log, Valid(_walk): Valid<NewWalk>) -> Result<Redirec
 
 - **`by Anyone`** says who may send this input. Leave it out and the input does not compile, so nobody forgets the
   question.
-- **A form that is refused leads back to its page.** There `errors` holds the first text for each field, and
+- **A form that `input!` refuses leads back to its page.** There `errors` holds the first text for each field, and
   `flash.old_input` what the visitor had typed, both for this one time. The sessions of your project do that, by the
-  first line of `define_routes`. `?? ""` stands for a value that is not there.
+  first line of `define_routes`. `?? ""` stands for a value that is not there. What a handler refuses by itself, as
+  those of [the login](#the-forms-and-the-routes) do, brings its text and no old input.
 - **A redirect follows the form.** A page as the answer to a `POST` is sent again when the visitor reloads it, and the
   walk with it.
 - **Only the fields of the struct reach you.** A request that adds `is_admin=true` adds nothing.
@@ -646,6 +656,8 @@ pub async fn show_me(SignedIn(user): SignedIn<User>) -> String {
 - `Secret` keeps the password out of the log and out of `flash.old_input`, and `expose` hands it over.
 - `beside` shows a failed sign in beside the field `email`. It does not say whether the name or the password was wrong,
   since that would tell who has an account.
+- After `beside` and `refuse_taken` the fields come back empty, unless the handler gives what was typed along, by
+  `InputErrors::of_field(…).with_old_input(…)`, as [`rattlevel_auth`][rattlevel_auth] shows.
 - `intended_or` leads back to the page that asked for the sign in, and else to its argument.
 - `SignedIn<User>` as an argument is the user. A guest gets a 401 there.
 
@@ -657,20 +669,31 @@ pub async fn show_me(SignedIn(user): SignedIn<User>) -> String {
 <main>
   <h1>Join the club</h1>
   <form method="post">
-    <p><label>Name <input name="name" value="{{ flash.old_input.name ?? "" }}"></label> {{ errors.name ?? "" }}</p>
-    <p>
-      <label>Email <input name="email" type="email" value="{{ flash.old_input.email ?? "" }}"></label>
-      {{ errors.email ?? "" }}
-    </p>
-    <p><label>Password <input name="password" type="password"></label> {{ errors.password ?? "" }}</p>
+    {% component "field" name="name", value=flash.old_input.name ?? "", error=errors.name ?? "" %}Name{% endcomponent %}
+    {% component "field" name="email", type="email", value=flash.old_input.email ?? "", error=errors.email ?? "" %}Email{% endcomponent %}
+    {% component "field" name="password", type="password", error=errors.password ?? "" %}Password{% endcomponent %}
     <p><button>Join</button></p>
   </form>
 </main>
 {% endblock %}
 ```
 
-`views/sign-in.html` is the same with the heading and the button `Sign in`, without the field `name`, and with a link to
-`/join` below the form.
+And this is `views/sign-in.html`:
+
+```html
+{% extends "layout" %}
+{% block body %}
+<main>
+  <h1>Sign in</h1>
+  <form method="post">
+    {% component "field" name="email", type="email", value=flash.old_input.email ?? "", error=errors.email ?? "" %}Email{% endcomponent %}
+    {% component "field" name="password", type="password", error=errors.password ?? "" %}Password{% endcomponent %}
+    <p><button>Sign in</button></p>
+  </form>
+  <p><a href="/join">Join the club</a></p>
+</main>
+{% endblock %}
+```
 
 In `routes.rt`, `Guard` stands behind the two middleware that are there, and the pages of the account get their lines.
 Those of `/walks/new` and of `add_walk` move into the group:
@@ -910,7 +933,7 @@ use rattlebell__rattlevel::prelude::*;
 use rattlebell__rattlevel::query::{Dialect, Value};
 use rattlebell__rattlevel::queue::{MemoryQueue, Queue, QueueSettings};
 use rattlebell__rattlevel::testing::{Client, FakeDriver};
-use rattlebell__rattlevel_mail::{Address, Mailers, Outbox};
+use rattlebell__rattlevel_mail::{Address, Mailer, Mailers, Outbox};
 ```
 
 ```rust
@@ -918,6 +941,12 @@ use rattlebell__rattlevel_mail::{Address, Mailers, Outbox};
 fn open_fake(handle: &Handle, driver: &FakeDriver) -> Result<Databases> {
     let settings = DatabaseSettings::new(ConnectionSettings::new(driver.clone()));
     Ok(Databases::open(handle, &Logger::to(std::io::sink()).log(), settings)?)
+}
+
+/// A mailer whose mails go into the outbox.
+fn build_mailer(outbox: &Outbox) -> Result<Mailer> {
+    let mailers = Mailers::new("test").with("test", outbox.clone()).from(Address::parse("club@example.com")?);
+    Ok(mailers.build(&Logger::to(std::io::sink()).log())?)
 }
 
 fn answer_walk() -> Result<Answer> {
@@ -946,8 +975,6 @@ async fn check_mail(handle: &Handle, config: &AppConfig) -> Result<()> {
     let queue = Queue::open(QueueSettings::new(MemoryQueue::new()))?;
     queue.dispatch(TellUser { walk: 7, user: 1 }).await?;
     let outbox = Outbox::new();
-    let mailers = Mailers::new("test").with("test", outbox.clone()).from(Address::parse("club@example.com")?);
-    let mailer = mailers.build(&Logger::to(std::io::sink()).log())?;
 
     let driver = FakeDriver::new(Dialect::Sqlite);
     driver.reply(Ok(answer_walk()?));
@@ -955,8 +982,9 @@ async fn check_mail(handle: &Handle, config: &AppConfig) -> Result<()> {
     let user = [vec![Value::BigInt(1)], texts.to_vec()].concat();
     driver.reply(Ok(Answer::of_rows(&["id", "name", "email", "password_hash", "stamp"], vec![user])?));
 
-    let application = build_application(config)?.replace(open_fake(handle, &driver)?).replace(queue).replace(mailer);
-    let ran = application.command(handle, &["queue:work", "--until-empty"], &[]).await;
+    let application = build_application(config)?.replace(open_fake(handle, &driver)?);
+    let worker = application.replace(queue).replace(build_mailer(&outbox)?);
+    let ran = worker.command(handle, &["queue:work", "--until-empty"], &[]).await;
     assert_eq!((ran.code(), ran.output()), (0, "1 done, 0 to come again, 0 failed\n"));
     assert_eq!(outbox.sent().of::<WalkMail>().to("ada@example.com").with_text("Round the lake").count(), 1);
     Ok(())
@@ -1069,9 +1097,8 @@ prelude is no hindrance in a file that uses both.
   they were found with. A newer one can accept more. The proof of a whole application takes memory, some 10 GB for
   [`examples/toolshed`][toolshed] with `rattle-foundation@0.1.0-preview.4`.
 
-[`examples/tour`][tour] is this club as a program: the new project, a file for each section, and its test. Its job
-writes into the log, where that of this guide sends a mail. `examples/toolshed` is a whole application, with a frontend
-in React, mails, uploads, and changes that reach open pages.
+[`examples/tour`][tour] is this club as a program: the new project with what this guide adds, and a test of every page.
+`examples/toolshed` is a whole application, with a frontend in React, mails, uploads, and changes that reach open pages.
 
 ## License
 

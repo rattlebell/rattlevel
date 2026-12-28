@@ -29,6 +29,11 @@ require_build() {
   [ -x "$1" ] || fail "the program is not built yet: start dev.sh without an argument first"
 }
 
+# Prints 32 random bytes, as the command make-key of a program draws them.
+draw_secret() {
+  node -p 'require("node:crypto").randomBytes(32).toString("base64url")'
+}
+
 # Waits until a server answers, which the other arguments ask as one command. $1 names it in the complaint.
 wait_for_server() {
   asked_server=$1

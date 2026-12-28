@@ -170,16 +170,17 @@ These have no counterpart in `rattlebell/io`, whose packages stand alone. Here o
    what was read.
 6. **`rattlevel` gives on every public name of the core packages.** An application lists that package alone, so a name
    it lacks is out of reach. A new one goes into the module of its task there. A macro is called in `examples/tour` too,
-   which lists `rattlevel` and one driver, and never another core package, so what a macro of the core writes still
-   reaches everything through its own crate. And a Rust block of the README of `rattlevel` stands word for word in
-   `examples/tour/src`, so change both. One that shows a file as `rattlevel new` writes it stands in the starters, and
-   one that needs a package which the tour does not list, or that a later section replaces, in `tests/src/rattlevel`.
-   `scripts/check-given-on.mjs` and `scripts/check-readme-code.mjs`, which `scripts/check.sh` runs, hold this.
+   which lists `rattlevel`, one driver, and the packages that the README adds, such as `rattlevel_view` and
+   `rattlevel_mail`, and never another core package, so what a macro of the core writes still reaches everything through
+   its own crate. And a Rust or an HTML block of the README of `rattlevel` stands word for word in `examples/tour`, so
+   change both. A Rust block that shows a file as `rattlevel new` writes it stands in the starters, and one that a later
+   section replaces in `tests/src/rattlevel.rt`. `scripts/check-given-on.mjs` and `scripts/check-readme-code.mjs`, which
+   `scripts/check.sh` runs, hold this.
 
    The README goes on from a new project, so the tour is the project that `rattlevel new` writes, with what the README
    adds. `scripts/check-tour.mjs`, which `scripts/check.sh` runs on x86-64 Linux, holds it to that, and writes the files
    that the README leaves alone with `--write`. Where a starter changes a file that the README adds to, the tour and the
-   block follow by hand.
+   block follow by hand, and where the manifest of a new project changes, that of the tour does.
 
 ## The verified build
 

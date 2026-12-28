@@ -108,7 +108,7 @@ build, which rule 9 of [CONTRIBUTING.md](CONTRIBUTING.md) answers.
 | `scripts/list-packages-to-prove.mjs` | which packages a run of CI proves so                                                |
 | `scripts/check-modules.mjs`       | the check of the dialect, of `unsafe`, and of circles in the modules, with its test    |
 | `scripts/check-given-on.mjs`      | the check that `rattlevel` gives on what the core packages show, with its test         |
-| `scripts/check-readme-code.mjs`   | the check that a source holds the Rust code in the README of `rattlevel`, with its test |
+| `scripts/check-readme-code.mjs`   | the check that a source holds the Rust and the HTML in the README of `rattlevel`, with its test |
 | `scripts/check-growing-enums.mjs` | the check that a public enum can get a case or is closed on purpose, with its test     |
 | `scripts/root-check.mjs`          | what the `.mjs` scripts share: arguments, the root, its files, bell, and the faults    |
 | `scripts/check-processes.mjs`     | the check of a process: its start, its end by a signal, and two at once on a file of SQLite |
