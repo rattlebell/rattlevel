@@ -1,0 +1,84 @@
+#![dialect(Rust)]
+
+//! How each connection to the database of a configuration is opened.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use rattlebell__rattlevel_database::driver::DriverError;
+use rattlebell__sqlite::{
+    Connection, DatabasePlace, Error, Flag, JournalMode, LinuxVfs, MemoryVfs, OpenMode, Settings, SharedVfs,
+};
+
+use crate::config::{Journal, Place, SqliteConfig};
+use crate::failure::read_open_error;
+
+/// The name of the one database in its file system in memory.
+const MEMORY_PATH: &str = "/database";
+
+/// What opens the connections to one database. A database in memory lives as long as one of the clones or of the
+/// connections.
+#[derive(Clone)]
+pub(crate) struct Opening {
+    settings: Settings,
+    files: SharedVfs,
+}
+
+impl Opening {
+    /// By the defaults of the client, but for what the configuration says and what an application rests on. A database
+    /// in memory is a new one each time.
+    #[unconfined]
+    pub(crate) fn new(config: &SqliteConfig) -> Opening {
+        let mut settings = Settings::default();
+        // SQLite leaves them off, for programs from before it had them.
+        settings.flags.set(Flag::ForeignKeys, true);
+        settings.limits.result_bytes = config.answer_limit;
+        settings.busy_timeout = config.lock_wait.unwrap_or(settings.busy_timeout);
+        settings.cached_statements = config.prepared_statements.unwrap_or(settings.cached_statements);
+        let system: SharedVfs = Arc::new(LinuxVfs);
+        match &config.place {
+            Place::File(file) => {
+                let access = if file.is_read_only { OpenMode::ReadOnly } else { OpenMode::ReadWriteCreate };
+                settings.place = DatabasePlace::File { path: file.path.clone(), access };
+                // The mode stands in the file, so who only reads it cannot change that.
+                settings.journal_mode = (!file.is_read_only).then(|| mode_of(file.journal));
+                Opening { settings, files: system }
+            }
+            Place::Memory => {
+                // A file in a file system in memory, since `DatabasePlace::Memory` is one database for each connection.
+                settings.place =
+                    DatabasePlace::File { path: MEMORY_PATH.to_string(), access: OpenMode::ReadWriteCreate };
+                settings.journal_mode = Some(JournalMode::Wal);
+                Opening { settings, files: Arc::new(MemoryVfs::with_clock_of(system)) }
+            }
+        }
+    }
+
+    /// How long a call on a connection waits for the locks of others.
+    pub(crate) fn lock_wait(&self) -> Duration {
+        self.settings.busy_timeout
+    }
+
+    /// The most bytes that the rows of one call may have.
+    pub(crate) fn answer_limit(&self) -> usize {
+        self.settings.limits.result_bytes
+    }
+
+    /// Opens the database and asks it one question, since the client looks at a part of the file only then.
+    #[unconfined]
+    pub(crate) fn connect(&self) -> Result<Connection, DriverError> {
+        let refuse = |error: Error| read_open_error(&self.settings, &error);
+        let connection = Connection::open_on(self.settings.clone(), Arc::clone(&self.files)).map_err(refuse)?;
+        connection.query_first("select 1 from sqlite_schema", ()).map_err(refuse)?;
+        Ok(connection)
+    }
+}
+
+fn mode_of(journal: Journal) -> JournalMode {
+    match journal {
+        Journal::Wal => JournalMode::Wal,
+        Journal::Delete => JournalMode::Delete,
+        Journal::Truncate => JournalMode::Truncate,
+        Journal::Persist => JournalMode::Persist,
+    }
+}

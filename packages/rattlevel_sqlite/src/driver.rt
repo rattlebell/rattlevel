@@ -8,13 +8,12 @@ use beasync::time::timeout;
 use beasync::Handle;
 use rattlebell__rattlevel_app::{Seat, Seats, Stopwatch};
 use rattlebell__rattlevel_database::driver::{Connection, Driver, DriverError, DriverFuture, NoConnection};
-use rattlebell__rattlevel_database::{ConnectionSettings, Limits};
+use rattlebell__rattlevel_database::ConnectionSettings;
 use rattlebell__rattlevel_query::Dialect;
-use rattlebell__sqlite::{DatabasePlace, Flag, JournalMode, OpenMode, Settings};
 
-use crate::config::{Journal, Place, SqliteConfig};
+use crate::config::SqliteConfig;
 use crate::connection::SqliteConnection;
-use crate::memory::in_new_memory;
+use crate::opening::Opening;
 
 /// How long the system may take to open a file, beside the wait for its lock.
 const OPEN_SECS: u64 = 5;
@@ -24,19 +23,23 @@ const NO_THREAD: &str = "every thread of the pool is still at work for a call th
 /// The driver of one database.
 struct Sqlite {
     handle: Handle,
-    settings: Settings,
+    opening: Opening,
     /// As many as the pool may have connections. Nothing beside the pool opens one, so no caller waits for itself.
     ///
     /// The pool counts a connection only until its patience with the close of it is over. Then it lets the next one
     /// open. A thread that still computes would go on beside that, uncounted and with its locks.
     places: Seats,
+    /// One, for the connection that opens. The first one gives the file its journal, and out of WAL that fails at once
+    /// where another one has the file already.
+    turn: Seats,
 }
 
 impl Sqlite {
     #[unconfined]
     async fn open(&self, place: Seat) -> Result<Box<dyn Connection>, DriverError> {
+        let _turn = self.turn.take().await;
         let connection: Box<dyn Connection> =
-            Box::new(SqliteConnection::open(&self.handle, self.settings.clone(), place).await?);
+            Box::new(SqliteConnection::open(&self.handle, self.opening.clone(), place).await?);
         Ok(connection)
     }
 }
@@ -49,7 +52,7 @@ impl Driver for Sqlite {
     #[unconfined]
     fn connect(&self) -> DriverFuture<'_, Box<dyn Connection>> {
         Box::pin(async move {
-            let deadline = self.settings.busy_timeout.saturating_add(Duration::from_secs(OPEN_SECS));
+            let deadline = self.opening.lock_wait().saturating_add(Duration::from_secs(OPEN_SECS));
             let watch = Stopwatch::start();
             let taken = timeout(&self.handle, deadline, self.places.take()).await;
             let place = taken.map_err(|_| DriverError::unreachable(NO_THREAD))?;
@@ -69,49 +72,12 @@ impl SqliteConfig {
     /// number here wait for a thread and fail.
     #[unconfined]
     pub fn connection(&self, handle: &Handle) -> ConnectionSettings {
-        let limits = Limits { connections: self.count_connections(), ..self.limits };
-        let places = Seats::new(limits.connections);
-        ConnectionSettings::new(Sqlite { handle: handle.clone(), settings: self.settings(), places }).limits(limits)
-    }
-
-    /// The most connections of the pool, those that the journal of a file allows.
-    fn count_connections(&self) -> usize {
-        let asked = self.limits.connections;
-        match &self.place {
-            Place::File(file) => file.journal.connections_max().map_or(asked, |most| asked.min(most)),
-            Place::Memory => asked,
-        }
-    }
-
-    /// How the client opens each connection: by its defaults, but for what the configuration says and what an
-    /// application rests on.
-    #[unconfined]
-    fn settings(&self) -> Settings {
-        let mut settings = Settings::default();
-        // SQLite leaves them off, for programs from before it had them.
-        settings.flags.set(Flag::ForeignKeys, true);
-        settings.limits.result_bytes = self.answer_limit;
-        settings.busy_timeout = self.lock_wait.unwrap_or(settings.busy_timeout);
-        settings.cached_statements = self.prepared_statements.unwrap_or(settings.cached_statements);
-        match &self.place {
-            Place::File(file) => {
-                let access = if file.is_read_only { OpenMode::ReadOnly } else { OpenMode::ReadWriteCreate };
-                settings.place = DatabasePlace::File { path: file.path.clone(), access };
-                // By its name, and never what the file says: one in WAL would let the second connection of a pool in
-                // only to refuse its first statement. The open takes such a file out of WAL.
-                settings.journal_mode = Some(mode_of(file.journal));
-                settings
-            }
-            Place::Memory => in_new_memory(settings),
-        }
-    }
-}
-
-fn mode_of(journal: Journal) -> JournalMode {
-    match journal {
-        Journal::Delete => JournalMode::Delete,
-        Journal::Truncate => JournalMode::Truncate,
-        Journal::Persist => JournalMode::Persist,
-        Journal::Wal => JournalMode::Wal,
+        let driver = Sqlite {
+            handle: handle.clone(),
+            opening: Opening::new(self),
+            places: Seats::new(self.limits.connections),
+            turn: Seats::new(1),
+        };
+        ConnectionSettings::new(driver).limits(self.limits)
     }
 }

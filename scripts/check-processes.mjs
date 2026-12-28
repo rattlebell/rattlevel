@@ -1,4 +1,4 @@
-import { execFileSync, spawn } from 'node:child_process';
+import { spawn } from 'node:child_process';
 import { once } from 'node:events';
 import { mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { connect, createServer } from 'node:net';
@@ -10,9 +10,9 @@ import { drivePusher } from './drive-pusher.mjs';
 import { reportFaults } from './root-check.mjs';
 
 // How a process with an application starts and ends: the example hello, and the applications that the test program is
-// with an argument. Beside them, two processes at once on the files of SQLite, and each test that waits for the client
-// of SQLite, whose failure ends its process. No program of Rattle can hold it, since none can start a process, send a
-// signal, or open a terminal. It needs Linux, for /proc, and the program script of util-linux, for the terminal.
+// with an argument. Beside them, two processes at once on the files of SQLite. No program of Rattle can hold it, since
+// none can start a process, send a signal, or open a terminal. It needs Linux, for /proc, and the program script of
+// util-linux, for the terminal.
 
 const CASE_DEADLINE_MS = 10_000;
 const POLL_PAUSE_MS = 5;
@@ -22,7 +22,6 @@ const SIGNALLED_EXIT_CODE = 128 + SIGTERM_NUMBER;
 // What RunError::Cut shows, so that a program which fails for another reason does not pass.
 const cutPattern = /a second signal cut the stop short/u;
 const failedStartPattern = /on_start hook 2 failed at the start: the disk is full/u;
-const panicPattern = /^panicked at /mu;
 // With this one a process ends that dies in the middle of its work, as DEATH in tests/src/database_tests.rt.
 const DEATH_EXIT_CODE = 3;
 // The parts of a task that run at once, with their exit codes.
@@ -346,30 +345,6 @@ const runPairs = (words) => async (program, _port, abortSignal) =>
   }
 };
 
-// The judge of what waits for the client: it fails by itself. Once it passes, its name goes from the list.
-const failSoFar = (judge) => async (program, port, abortSignal) =>
-{
-  let hasPassed = false;
-
-  try
-  {
-    await judge(program, port, abortSignal);
-    hasPassed = true;
-  }
-  catch (error)
-  {
-    if (!panicPattern.test(program.output))
-    {
-      throw error;
-    }
-  }
-
-  if (hasPassed)
-  {
-    throw new Error('it passes, so its name goes from the list in tests/src/rattlevel_sqlite/waiting.rt');
-  }
-};
-
 // The program behind a pseudo terminal, which `script` of util-linux opens. It ends as the program does.
 const onTerminal = (path, word) => ({
   path: '/usr/bin/script',
@@ -551,21 +526,10 @@ const buildCases = (hello, tests) => [
   { name: 'the clients of the broadcasts', path: tests, programArguments: ['broadcast'], judge: visitWithPusher },
 ];
 
-// What waits for the client of SQLite, as the test program tells it: the tasks, and the names of the tests.
-const readWaiting = (tests) =>
-{
-  const lines = execFileSync(tests, ['sqlite-waiting'], { encoding: 'utf8' }).split('\n');
-  const readKind = (kind) => lines.filter((line) => line.startsWith(kind)).map((line) => line.slice(kind.length));
-
-  return { tasks: readKind('task '), names: readKind('test ') };
-};
-
-const buildSqliteCases = (tests, folder, waiting) =>
-{
-  const ofTasks = ['sqlite-migrator', 'sqlite-worker'].map((task) =>
+const buildSqliteCases = (tests, folder) =>
+  ['sqlite-migrator', 'sqlite-worker'].map((task) =>
   {
     const databases = join(folder, task);
-    const judge = runPairs([tests, task, databases]);
 
     mkdirSync(databases);
 
@@ -573,18 +537,9 @@ const buildSqliteCases = (tests, folder, waiting) =>
       name: `two processes at once with ${task}`,
       path: tests,
       programArguments: [task, databases, 'prepare'],
-      judge: waiting.tasks.includes(task) ? failSoFar(judge) : judge,
+      judge: runPairs([tests, task, databases]),
     };
   });
-  const ofTests = waiting.names.map((name) => ({
-    name: `the waiting test ${name}`,
-    path: tests,
-    programArguments: ['sqlite-waiting', name],
-    judge: failSoFar(endByItself(0)),
-  }));
-
-  return [...ofTasks, ...ofTests];
-};
 
 const runCase = async ({ name, path, programArguments = [], judge }, port, folder) =>
 {
@@ -636,13 +591,11 @@ const checkProcesses = async () =>
 
   // Absolute, since each program runs in its own folder.
   const [hello, tests] = process.argv.slice(2).map((path) => resolve(path));
-  const waiting = readWaiting(tests);
-  const waitingCount = waiting.tasks.length + waiting.names.length;
   const folder = mkdtempSync(join(tmpdir(), 'rattlevel_processes_'));
 
   try
   {
-    const cases = [...buildCases(hello, tests), ...buildSqliteCases(tests, folder, waiting)];
+    const cases = [...buildCases(hello, tests), ...buildSqliteCases(tests, folder)];
     const ports = await findFreePorts(cases.length);
     const outcomes = await Promise.all(cases.map((processCase, index) => runCase(processCase, ports[index], folder)));
     const faults = outcomes.filter((outcome) => outcome !== undefined);
@@ -651,14 +604,7 @@ const checkProcesses = async () =>
 
     if (faults.length === 0)
     {
-      console.log(`check-processes.mjs: ${cases.length - waitingCount} cases passed`);
-    }
-
-    if (waitingCount > 0)
-    {
-      const names = [...waiting.tasks, ...waiting.names].join(', ');
-
-      console.log(`check-processes.mjs: ${waitingCount} wait for the client of SQLite: ${names}`);
+      console.log(`check-processes.mjs: ${cases.length} cases passed`);
     }
   }
   finally
