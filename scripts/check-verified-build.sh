@@ -1,44 +1,49 @@
 #!/usr/bin/env bash
-# The verified build of the packages with their tests, or of the examples: bell check with the bell package.json pins,
-# the compiler each program pins, and each rattlebell.lock as it stands. rattlebell.com proves a published version with
-# that compiler too, but below a program of its own and with the versions that are newest then: a pass here is no
-# promise that the platform accepts.
+# The verified build of the packages with their tests, or of the programs beside them: bell check with the bell
+# package.json pins, the compiler each program pins, and each rattlebell.lock as it stands. rattlebell.com proves a
+# published version with that compiler too, but below a program of its own and with the versions that are newest then: a
+# pass here is no promise that the platform accepts.
 #
-#   scripts/check-verified-build.sh tests|examples <n>/<total> [<argument of bell check>...]
-#   scripts/check-verified-build.sh tests|examples <name>... [<argument of bell check>...]
+#   scripts/check-verified-build.sh tests|programs <n>/<total> [<argument of bell check>...]
+#   scripts/check-verified-build.sh tests|programs <name>... [<argument of bell check>...]
 #
 # tests proves the test program, and every package with it. The proof of all its tests at once outgrows the memory of a
 # runner, so a call takes a share of them, such as 2/5, or modules of tests by their names, such as rattlevel_http. The
-# program is checked without the lines of its main.rt that name others, in the folder .share-of-tests of the root, which
-# no commit holds and each call makes anew, so one call at a time. examples checks each example of its share, or those
-# with these names, in its own folder.
+# program is checked without the lines of its main.rt that name others.
+#
+# programs checks each program of its share, or those with these names. An example, such as examples/hello, is checked in
+# its own folder. A program of a package, such as packages/rattlevel/bins/rattlevel, takes the manifest and the lock of
+# the test program, since a package pins no compiler and locks no version.
+#
+# What is not checked in its own folder is checked in .verified-build of the root, which no commit holds and each check
+# makes anew, so one call at a time.
 #
 # The shares of one total hold each name once. The largest name goes first, by the size of its source, each to the share
 # that holds the least so far.
 #
 # Each program gets its verdict, also behind one that failed. The exit status is the one of the first program that
 # failed, which https://rattlebell.com/docs/checking explains under "Exit status", or 0; Ctrl-C ends the script with
-# 130.
+# 130. A package that bell accepts on trust alone counts as one it cannot decide, with 3.
 set -eu
 . "$(dirname "$0")/shared.sh"
 
-# Prints what the folder $1 holds, one name a line.
+# Prints what $1 stands for, one name a line.
 list_names() {
   case $1 in
     tests) list_test_modules ;;
-    examples) (cd "$root/examples" && ls -d -- */src/main.rt | cut -d/ -f1) ;;
+    programs) (cd "$root" && ls -d -- examples/*/src/main.rt packages/*/bins/*/src/main.rt | sed 's@/src/main\.rt$@@') ;;
   esac
 }
 
-# Prints the bytes of the source of the name $2 in the folder $1.
+# Prints the bytes of the source of the name $2 of $1.
 count_source_bytes() {
   case $1 in
     tests) (cd "$root/tests/src" && find . \( -path "./$2.rt" -o -path "./$2/*.rt" \) -exec cat {} +) ;;
-    examples) (cd "$root/examples/$2/src" && find . -name '*.rt' -exec cat {} +) ;;
+    programs) (cd "$root/$2/src" && find . -name '*.rt' -exec cat {} +) ;;
   esac | wc -c
 }
 
-# Prints the names of the folder $1 that go to the share $2 of $3.
+# Prints the names of $1 that go to the share $2 of $3.
 list_share() {
   local name
   list_names "$1" |
@@ -56,47 +61,52 @@ list_share() {
     '
 }
 
-folder=${1:-}
-[[ $folder = tests || $folder = examples ]] ||
-  fail "usage: scripts/check-verified-build.sh tests|examples <n>/<total>|<name>... [<argument of bell check>...]"
+kind=${1:-}
+[[ $kind = tests || $kind = programs ]] ||
+  fail "usage: scripts/check-verified-build.sh tests|programs <n>/<total>|<name>... [<argument of bell check>...]"
 shift
 
 names=()
 if [[ ${1:-} =~ ^([1-9][0-9]*)/([1-9][0-9]*)$ ]]; then
-  while read -r name; do names+=("$name"); done < <(list_share "$folder" "${BASH_REMATCH[1]}" "${BASH_REMATCH[2]}")
-  [ "${#names[@]}" -gt 0 ] || fail "$folder: the share $1 holds nothing"
+  while read -r name; do names+=("$name"); done < <(list_share "$kind" "${BASH_REMATCH[1]}" "${BASH_REMATCH[2]}")
+  [ "${#names[@]}" -gt 0 ] || fail "$kind: the share $1 holds nothing"
   shift
 else
-  known_names=$(list_names "$folder")
+  known_names=$(list_names "$kind")
   while [[ ${1:-} =~ ^[^-] ]]; do
-    grep -Fqx -- "$1" <<<"$known_names" || fail "$folder: there is no $1"
+    grep -Fqx -- "$1" <<<"$known_names" || fail "$kind: there is no $1"
     names+=("$1")
     shift
   done
-  [ "${#names[@]}" -gt 0 ] || fail "$folder: give a share, such as 1/5, or some of ${known_names//$'\n'/, }"
+  [ "${#names[@]}" -gt 0 ] || fail "$kind: give a share, such as 1/5, or some of ${known_names//$'\n'/, }"
 fi
 
 find_bell
 
-# Makes the folder .share-of-tests, the test program with these modules of tests alone. It lies beside tests/, so that
-# the paths of the manifest and the lock lead to the packages from there too.
+# Makes the folder .verified-build, a project of the source $1 with the manifest and the lock of the test program. It
+# lies beside tests/, so that the paths of both lead to the packages from there too.
+make_project() {
+  rm -rf "$root/.verified-build"
+  mkdir "$root/.verified-build"
+  cp -R "$root/tests/rattlebell.json" "$root/tests/rattlebell.lock" "$root/$1" "$root/.verified-build"
+}
+
+# Makes it of the test program with these modules of tests alone.
 make_share_of_tests() {
-  local share=$root/.share-of-tests names_of_share deletions
+  local names_of_share deletions
   names_of_share=$(IFS='|' && echo "$*")
   # A command of sed for each line, such as 12d.
   deletions=$(list_lines_of_test_modules | grep -vE ":($names_of_share)\$" | sed 's/:.*/d/')
-  rm -rf "$share"
-  mkdir "$share"
-  cp -R "$root/tests/rattlebell.json" "$root/tests/rattlebell.lock" "$root/tests/src" "$share"
-  sed "$deletions" "$root/tests/src/main.rt" >"$share/src/main.rt"
+  make_project tests/src
+  sed "$deletions" "$root/tests/src/main.rt" >"$root/.verified-build/src/main.rt"
 }
 
-if [ "$folder" = tests ]; then
+if [ "$kind" = tests ]; then
   echo "check-verified-build.sh: the tests of ${names[*]}"
   make_share_of_tests "${names[@]}"
-  programs=(.share-of-tests)
+  programs=(.verified-build)
 else
-  programs=("${names[@]/#/examples/}")
+  programs=("${names[@]}")
 fi
 
 # bell takes Ctrl-C itself, reports what it decided, and exits as after a failure, so the next check would start.
@@ -112,9 +122,26 @@ else
   run_measured() { "$@"; }
 fi
 
-check_program() {
-  cd "$root/$program" && "$bell" install --frozen-lockfile && run_measured "$bell" check "$@"
-}
+# Passes on what bell says of a check, and fails where bell accepts a package on trust, which it says behind the word.
+# "The verified build" in CONTRIBUTING.md names what brings such an answer here. It outlives Ctrl-C, as bell does.
+refuse_trust() (
+  trap '' INT
+  awk '
+    { print; fflush() }
+    /: accepted, / { is_on_trust = 1 }
+    END { exit is_on_trust ? 3 : 0 }
+  '
+)
+
+check_program() (
+  set -o pipefail
+  folder=$program
+  if [[ $program = packages/* ]]; then
+    folder=.verified-build
+    make_project "$program/src"
+  fi
+  cd "$root/$folder" && "$bell" install --frozen-lockfile && run_measured "$bell" check "$@" | refuse_trust
+)
 
 first_failure=0
 for program in "${programs[@]}"; do
