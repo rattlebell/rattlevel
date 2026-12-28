@@ -543,6 +543,32 @@ let ran = build_application(&config).command(&handle, &["guests:prune", "red"], 
 assert_eq!((ran.code(), ran.output()), (0, "name\nAda\n"));
 ```
 
+### The commands of every application
+
+An application has two commands by itself, beside `serve` and `help`, and names neither in its list:
+
+| Command                                      | Does                                                                  |
+| -------------------------------------------- | --------------------------------------------------------------------- |
+| `route:list [--path TEXT] [--method METHOD]` | shows each route: its methods, its path, its name, and its middleware |
+| `cache:clear [--force]`                      | empties the cache, where a single service of the application is one   |
+
+- **`route:list` looks at the application and does not run it.** `main` reads the configuration and builds the router as
+  ever. Then every check of the start runs, and the list comes before the first factory and before any hook. So it works
+  while the database or another service is away. An application with faults tells them in the place of the list.
+- `--path` takes a part of the path as the route has it, such as `/admin` or `{user}`, and `--method` a method that the
+  route answers. The routes that packages add are in the list. A fallback is not, since it has no path.
+- The middleware stand from the outside in, by the `NAME` of each. One without a name is `unnamed`, as every function
+  is. Those of `Router::global` stand once, in the line `Around every request` below the table.
+- **`cache:clear` calls `clear` of the service `Cache`.** The locks, the limits of requests, every other counter, and
+  the sessions stay, also where they lie in the same store.
+- **In production it asks first**, and clears nothing without a yes: it fails then, so that no script goes on as if the
+  cache was empty. Where nobody can answer, it takes `--force`. `Application::environment` says where the application
+  runs, such as by `.environment(config.environment)`, and one that does not say it counts as production.
+- A cache in memory belongs to one process, and the command is a process of its own. It says so then, since a server
+  that runs keeps its values until it starts anew.
+- **A command of the application goes in the place of a given one with its name**, so an application that had a
+  `cache:clear` before this package keeps its own. `serve` and `help` alone are names that no command can have.
+
 ### Commands without the application
 
 Some commands have to run where the application cannot start, such as one that makes the key which its configuration
@@ -629,6 +655,8 @@ function promises. These bind all of it:
 - A `StoreKey` is printable ASCII with none of the signs that a pattern reads but `%` and `_`, and a `KeyPrefix` ends
   after a whole part, so `clear` compares the first bytes. A prefix of a cache without one is as long as `value:`.
 - No key names the application. Where several share a database, the store keeps them apart, in `clear` too.
+- `CacheStore::is_shared` is `true` unless the store says otherwise. One in the memory of its process says `false`, by
+  which `cache:clear` tells that it reached no server that runs.
 - Its errors hold no key, no text, and no owner, since they go to the log.
 
 ## A relay between processes
