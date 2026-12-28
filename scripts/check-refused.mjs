@@ -2,10 +2,10 @@
 // that ends in `//~ <text>` is refused, by errors that all hold the text, and no other line is refused. So what a type
 // of a package keeps out stays out. Each program builds in place of src/main.rt, with the manifest and the lock of the
 // test program, in the folder .rattlebell of the root, which no commit holds. Exit 0 is a pass.
-import { spawnSync } from 'node:child_process';
-import { copyFileSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
-import { join, resolve } from 'node:path';
+import { copyFileSync, mkdirSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
 
+import { installBellProject } from './bell-project.mjs';
 import { readFiles, reportFaults, root } from './root-check.mjs';
 
 const [bellArgument] = process.argv.slice(2);
@@ -15,39 +15,18 @@ if (bellArgument === undefined)
   throw new Error('usage: node scripts/check-refused.mjs <bell>');
 }
 
-// Bell runs in the folder of the project, where a relative path of the caller would lead elsewhere.
-const bellPath = resolve(bellArgument);
-// Beside tests/, so that the paths of the manifest and the lock lead to the packages from here too.
+// Beside tests/, so that the paths of the manifest and the lock lead to the packages from here too. The project of
+// check-make.mjs lies below this folder and goes when this script empties it.
 const projectFolder = join(root, '.rattlebell');
 const programPath = join(projectFolder, 'src', 'main.rt');
 
-const runBell = (...bellArguments) =>
+const fillProject = () =>
 {
-  const run = spawnSync(bellPath, bellArguments, { cwd: projectFolder, encoding: 'utf8' });
-
-  if (run.error)
-  {
-    throw run.error;
-  }
-
-  return { hasPassed: run.status === 0, output: run.stdout + run.stderr };
-};
-
-const installProject = () =>
-{
-  rmSync(projectFolder, { recursive: true, force: true });
-  mkdirSync(join(projectFolder, 'src'), { recursive: true });
+  mkdirSync(join(projectFolder, 'src'));
 
   for (const file of ['rattlebell.json', 'rattlebell.lock'])
   {
     copyFileSync(join(root, 'tests', file), join(projectFolder, file));
-  }
-
-  const install = runBell('install', '--frozen-lockfile');
-
-  if (!install.hasPassed)
-  {
-    throw new Error(`the install failed in ${projectFolder}:\n${install.output}`);
   }
 };
 
@@ -67,7 +46,7 @@ const parseDueTexts = (program) =>
   return new Map(lines.filter(([, text]) => text !== undefined));
 };
 
-const findFaults = ({ file, text: program }) =>
+const findFaults = (runBell, { file, text: program }) =>
 {
   const dueTexts = parseDueTexts(program);
 
@@ -80,16 +59,17 @@ const findFaults = ({ file, text: program }) =>
 
   const build = runBell('build');
 
-  if (build.hasPassed)
+  if (build.status === 0)
   {
     return [`${file}: builds`];
   }
 
-  const errors = parseErrors(build.output);
+  const output = build.stdout + build.stderr;
+  const errors = parseErrors(output);
 
   if (errors.length === 0)
   {
-    return [`${file}: fails without an error in the program:\n${build.output}`];
+    return [`${file}: fails without an error in the program:\n${output}`];
   }
 
   const missing = [...dueTexts].filter(([dueLine]) => !errors.some(({ line }) => line === dueLine));
@@ -112,9 +92,13 @@ const checkRefused = () =>
 {
   const programs = readFiles('tests/refused/**/*.rt');
 
-  installProject();
-
-  const faults = programs.flatMap(findFaults);
+  const runBell = installBellProject({
+    bell: bellArgument,
+    folder: projectFolder,
+    fillFolder: fillProject,
+    installArguments: ['--frozen-lockfile'],
+  });
+  const faults = programs.flatMap((program) => findFaults(runBell, program));
 
   reportFaults(faults);
 

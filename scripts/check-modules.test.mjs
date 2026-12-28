@@ -415,4 +415,62 @@ describe('check-modules.mjs', () =>
     },
     [],
   );
+
+  const inProgram = (path) => `packages/hex/bins/dump/src/${path}`;
+
+  itJudgesFiles(
+    'check-modules.mjs',
+    'refuses a circle in a program of a package',
+    {
+      [inProgram('main.rt')]: `${dialectLine}mod x;\nmod y;\n`,
+      [inProgram('x.rt')]: `${dialectLine}use crate::y::Y;\n`,
+      [inProgram('y.rt')]: `${dialectLine}use crate::x::X;\n`,
+    },
+    [`${['x.rt', 'y.rt', 'x.rt'].map(inProgram).join(' uses ')}, a circle, which rule 10 forbids`],
+  );
+
+  for (const path of ['main.rt', 'a.rt'])
+  {
+    itJudgesFiles(
+      'check-modules.mjs',
+      `refuses a module of a program that does not start with the line of the dialect, for ${path}`,
+      {
+        [inProgram('main.rt')]: `${dialectLine}mod a;\n`,
+        [inProgram('a.rt')]: dialectLine,
+        [inProgram(path)]: 'mod b;\n',
+        [inProgram('b.rt')]: dialectLine,
+        [inProgram('a/b.rt')]: dialectLine,
+      },
+      [
+        `${inProgram(path)}: does not start with #![dialect(Rust)], ` +
+          'which rule 1 asks of every module but src/lib.rt',
+      ],
+    );
+  }
+
+  // Taken as one crate, the two would use each other in a circle.
+  itJudgesFiles(
+    'check-modules.mjs',
+    'keeps a program and the library of its package apart, whose modules share their names',
+    {
+      [inSource('lib.rt')]: 'mod a;\nmod b;\n',
+      [inSource('a.rt')]: `${dialectLine}use crate::b::B;\n`,
+      [inSource('b.rt')]: dialectLine,
+      [inProgram('main.rt')]: `${dialectLine}mod a;\nmod b;\n`,
+      [inProgram('a.rt')]: dialectLine,
+      [inProgram('b.rt')]: `${dialectLine}use crate::a::A;\n`,
+    },
+    [],
+  );
+
+  itJudgesFiles(
+    'check-modules.mjs',
+    'refuses a path in a program to a module that the library of its package alone has',
+    {
+      [inSource('lib.rt')]: 'mod a;\n',
+      [inSource('a.rt')]: dialectLine,
+      [inProgram('main.rt')]: `${dialectLine}use crate::a::A;\n`,
+    },
+    [`${inProgram('main.rt')}: names crate::a::A, where rule 10 asks for the path of a module`],
+  );
 });

@@ -19,10 +19,14 @@ const declaredItemPattern =
 // A macro that its module puts at the root of the crate, with the attributes and comments between.
 const exportedMacroPattern = /^#\[macro_export\]\s+(?:(?:#\[[^\]]*\]|\/\/.*)\s+)*macro_rules! (\w+)/gmu;
 
-// The folder of the sources of the package that a module file belongs to, such as packages/hex/src.
-const getSourceFolder = (file) => file.split('/').slice(0, 3).join('/');
+// The file belongs to a program of its package, such as packages/hex/bins/dump/src/main.rt, and not to its library.
+const isProgramFile = (file) => file.split('/')[2] === 'bins';
 
-// The module file that declares each exported macro, by the source folder of its package and its name.
+// The folder of the sources of the crate that a module file belongs to: packages/hex/src for the library of a package,
+// and packages/hex/bins/dump/src for a program of it, whose `crate` is another one.
+const getSourceFolder = (file) => file.split('/').slice(0, isProgramFile(file) ? 5 : 3).join('/');
+
+// The module file that declares each exported macro, by the source folder of its crate and its name.
 const findMacroFiles = (textsByFile) =>
   new Map(
     [...textsByFile].flatMap(([file, text]) =>
@@ -58,10 +62,12 @@ const judgeModuleFile = (textsByFile, macroFiles, file, text) =>
   const usedFilesOf = (path) =>
     [moduleFileOf(path), macroFiles.get(`${source}/${path}`)].filter((usedFile) => usedFile !== undefined);
   const paths = findCratePaths(text);
-  const isRootFile = file === `${source}/lib.rt`;
+  const isRootFile = file === `${source}/${isProgramFile(file) ? 'main.rt' : 'lib.rt'}`;
+  // The root of a program holds code, so it carries the line too, and that of a library does not.
+  const needsDialectLine = isProgramFile(file) || !isRootFile;
   const faults = [];
 
-  if (!isRootFile && !/^#!\[dialect\(Rust\)\]\r?(?:\n|$)/u.test(text))
+  if (needsDialectLine && !/^#!\[dialect\(Rust\)\]\r?(?:\n|$)/u.test(text))
   {
     faults.push(`${file}: does not start with #![dialect(Rust)], which rule 1 asks of every module but src/lib.rt`);
   }
@@ -166,10 +172,11 @@ const findCircleFaults = (usedBy) =>
   return faults;
 };
 
-// The faults of the modules of the packages, in the order of their files, circles last.
+// The faults of the modules of the packages and of their programs, in the order of their files, circles last.
 const findModuleFaults = () =>
 {
-  const textsByFile = new Map(readFiles('packages/*/src/**/*.rt').map(({ file, text }) => [file, text]));
+  const files = readFiles(['packages/*/src/**/*.rt', 'packages/*/bins/*/src/**/*.rt']);
+  const textsByFile = new Map(files.map(({ file, text }) => [file, text]));
   const macroFiles = findMacroFiles(textsByFile);
   const judgements = [...textsByFile].map(([file, text]) => ({
     file,
