@@ -54,7 +54,17 @@ export const parts = [
     words: ['policy', 'APIKey', '--user', 'HTTPUser'],
     file: 'src/api_key_policy.rt',
     places: ['modules'],
-    dueTexts: ['use crate::acronyms::APIKey;', 'use crate::acronyms::HTTPUser;', 'pub enum APIKeyAction {'],
+    dueTexts: [
+      'use crate::standing_types::APIKey;',
+      'use crate::standing_types::HTTPUser;',
+      'pub enum APIKeyAction {',
+    ],
+  },
+  {
+    words: ['policy', 'Match', '--user', 'Repeat'],
+    file: 'src/match_policy.rt',
+    places: ['modules'],
+    dueTexts: ['use crate::standing_types::Match;', 'use crate::standing_types::Repeat;'],
   },
   { words: ['form', 'Cabin'], file: 'src/cabin.rt', places: ['modules', 'routes'] },
   { words: ['test', 'Cabin'], file: 'src/cabin_checks.rt', places: ['modules', 'checks'] },
@@ -69,11 +79,16 @@ export const parts = [
 
 export const kinds = [...new Set(parts.map(({ words }) => words[0]))];
 
-// The types with an acronym in capitals that a policy of the parts is for.
-const ACRONYMS_FILE = 'src/acronyms.rt';
-const acronymsModule = `pub struct APIKey;
+// Types of the application that a policy is for, though no new part may have such a name: two with an acronym in
+// capitals, a word of the language, and a name of the prelude.
+const STANDING_TYPES_FILE = 'src/standing_types.rt';
+const standingTypesModule = `pub struct APIKey;
 
 pub struct HTTPUser;
+
+pub struct Match;
+
+pub struct Repeat;
 `;
 
 // The text of the tour that the lines of a place go before, so that several of them keep their order.
@@ -239,7 +254,7 @@ export const placeLines = (texts, madeParts) =>
   const placedTexts = new Map([...texts, [LISTED_MIGRATIONS_FILE, LISTED_MIGRATIONS_START]]);
   const faults = [];
   const edits = [
-    buildLineEdit('modules', 'mod acronyms;'),
+    buildLineEdit('modules', 'mod standing_types;'),
     buildLineEdit('modules', 'mod made_checks;'),
     buildLineEdit('checks', 'crate::made_checks::check(&handle).await?;'),
     ...madeParts.flatMap(({ lines, isPlacedByList }) => lines.flatMap((line) => buildEdits(line, isPlacedByList))),
@@ -330,6 +345,8 @@ const refusals = [
   })),
   { words: ['model', 'A'], status: 2, saidTexts: [USAGE, '`as`'] },
   { words: ['model', 'Require'], status: 2, saidTexts: [USAGE, '`requires`'] },
+  { words: ['job', 'Match'], status: 2, saidTexts: [USAGE, 'a word of the language'] },
+  { words: ['job', 'Repeat'], status: 2, saidTexts: [USAGE, 'std brings'] },
   { words: ['command', 'Serve'], status: 2, saidTexts: [USAGE, '`serve`'] },
   { words: ['command', 'Help'], status: 2, saidTexts: [USAGE, '`help`'] },
   { words: ['job', 'CloseCabin', '--migration'], status: 2, saidTexts: [USAGE, '--migration'] },
@@ -368,7 +385,7 @@ const fillCopy = () =>
   // does not.
   copyFileSync(join(root, 'tests', 'rattlebell.lock'), join(copyFolder, 'rattlebell.lock'));
   copyFileSync(join(root, 'tests', 'made', 'made_checks.rt'), join(copyFolder, 'src', 'made_checks.rt'));
-  writeFileSync(join(copyFolder, ACRONYMS_FILE), acronymsModule);
+  writeFileSync(join(copyFolder, STANDING_TYPES_FILE), standingTypesModule);
 };
 
 // Makes each part, and gives the parts with their lines, and the faults.
