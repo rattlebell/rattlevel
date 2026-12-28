@@ -8,7 +8,7 @@ use std::signal::Signal;
 use std::sync::Arc;
 
 use beasync::{race, Either};
-use rattlebell__rattlevel_http::{add_once, AsyncFunction, Boxed, Result};
+use rattlebell__rattlevel_http::{add_once, AsyncFunction, Boxed, Dispatcher, Result};
 
 use crate::arguments::{FromWords, WordErrors, Words};
 use crate::command_line::{
@@ -50,8 +50,6 @@ struct Command {
     title: String,
     /// Without the `Console`, which each call brings.
     needs: Vec<ServiceKey>,
-    /// Whether it ends by itself once it is told to.
-    takes_stopping: bool,
     bind: Bind,
 }
 
@@ -61,17 +59,31 @@ impl AsRef<CommandSpec> for Command {
     }
 }
 
-/// Reads the words of a command, and gives what runs it with them.
-type Bind = Box<dyn Fn(&Words) -> Result<Bound, WordErrors> + Send + Sync>;
-
-type Bound = Box<dyn FnOnce(&Available<'_>) -> Result<Boxed<Result<Exit>>> + Send>;
+/// Reads the words of a command, and gives its work with them.
+type Bind = Box<dyn Fn(&Words) -> Result<Work, WordErrors> + Send + Sync>;
 
 /// A command with its words, which fit it.
 pub(crate) struct Call {
     pub manner: Manner,
-    takes_stopping: bool,
-    bound: Bound,
+    pub work: Work,
 }
+
+/// What a command does, by what it needs of the application.
+pub(crate) enum Work {
+    /// It runs with services, once these are built.
+    Run(Running),
+    /// It looks at what the router built, before any service is.
+    Look(Look),
+}
+
+/// A command that waits for its services.
+pub(crate) struct Running {
+    /// Whether it ends by itself once it is told to.
+    takes_stopping: bool,
+    start: Box<dyn FnOnce(&Available<'_>) -> Result<Boxed<Result<Exit>>> + Send>,
+}
+
+type Look = Box<dyn FnOnce(&Dispatcher, &Console) -> Result<()> + Send>;
 
 impl Commands {
     /// No commands.
@@ -87,8 +99,10 @@ impl Commands {
         T: Any + Into<Exit> + Send,
         F: AsyncFunction<Args, Output = Result<T>>,
     {
-        let bind = bind::<(), Args, T, F>(function, read_nothing, take_services::<Args>);
-        self.push(CommandSpec::of(name, about, Vec::new()), Args::needs(), bind)
+        let needs = Args::needs();
+        let bind =
+            bind::<(), Args, T, F>(function, read_nothing, take_services::<Args>, Stopping::is_among(&needs));
+        self.push(CommandSpec::of(name, about, Vec::new()), needs, bind)
     }
 
     /// Adds a command whose first argument is the struct of `arguments!` that is read from its words. Words that do not
@@ -101,8 +115,21 @@ impl Commands {
         T: Any + Into<Exit> + Send,
         F: AsyncFunction<Args, Output = Result<T>>,
     {
-        let bind = bind::<First, Args, T, F>(function, First::from_words, Args::take);
-        self.push(CommandSpec::of(name, about, First::parameters()), Args::needs(), bind)
+        let needs = Args::needs();
+        let bind = bind::<First, Args, T, F>(function, First::from_words, Args::take, Stopping::is_among(&needs));
+        self.push(CommandSpec::of(name, about, First::parameters()), needs, bind)
+    }
+
+    /// Adds a command that looks at what the router built, and takes no service. It runs behind the checks of the start
+    /// and before the first factory, so it works while a service is away.
+    #[unconfined]
+    pub(crate) fn add_look<First: FromWords>(
+        self,
+        name: &str,
+        about: &str,
+        look: fn(First, &Dispatcher, &Console) -> Result<()>,
+    ) -> Commands {
+        self.push(CommandSpec::of(name, about, First::parameters()), Vec::new(), bind_look(look))
     }
 
     /// Tells what a command calls by the `Caller`, such as the worker of a queue its jobs, so that the start finds the
@@ -125,12 +152,19 @@ impl Commands {
         self
     }
 
+    /// Puts these, which the package gives, before those of the application. One whose name the application has gives
+    /// way to that, so a command that the package gives from some version on breaks no application.
+    pub(crate) fn give_way_to(mut self, of_application: Commands) -> Commands {
+        self.list.retain(|given| of_application.list.iter().all(|command| command.spec.name != given.spec.name));
+        self.join(of_application)
+    }
+
     #[unconfined]
     fn push(mut self, spec: CommandSpec, needs: Vec<ServiceKey>, bind: Bind) -> Commands {
-        let (console, takes_stopping) = (ServiceKey::of::<Console>(), Stopping::is_among(&needs));
+        let console = ServiceKey::of::<Console>();
         let needs = needs.into_iter().filter(|need| need.id != console.id).collect();
         let title = format!("the command {}", spec.name);
-        self.list.push(Command { spec, title, needs, takes_stopping, bind });
+        self.list.push(Command { spec, title, needs, bind });
         self
     }
 
@@ -156,7 +190,7 @@ impl Commands {
     pub(crate) fn read(&self, words: Vec<String>) -> Result<Call, Instead> {
         let (command, words, manner) = read_command_line(&self.list, words)?;
         match (command.bind)(&words) {
-            Ok(bound) => Ok(Call { manner, takes_stopping: command.takes_stopping, bound }),
+            Ok(work) => Ok(Call { manner, work }),
             Err(faults) => Err(refuse_words(&command.spec, &faults)),
         }
     }
@@ -169,6 +203,7 @@ fn bind<First, Args, T, F>(
     function: F,
     read: fn(&Words) -> Result<First, WordErrors>,
     take: fn(First, &Available<'_>) -> Result<Args>,
+    takes_stopping: bool,
 ) -> Bind
 where
     First: Send + 'static,
@@ -180,7 +215,18 @@ where
     Box::new(move |words| {
         let first = read(words)?;
         let function = function.clone();
-        Ok(Box::new(move |services| Ok(end_with((*function).run_with(take(first, services)?)))))
+        Ok(Work::Run(Running {
+            takes_stopping,
+            start: Box::new(move |services| Ok(end_with((*function).run_with(take(first, services)?)))),
+        }))
+    })
+}
+
+#[unconfined]
+fn bind_look<First: FromWords>(look: fn(First, &Dispatcher, &Console) -> Result<()>) -> Bind {
+    Box::new(move |words| {
+        let first = First::from_words(words)?;
+        Ok(Work::Look(Box::new(move |dispatcher, console| look(first, dispatcher, console))))
     })
 }
 
@@ -197,7 +243,7 @@ fn end_with<T: Any + Into<Exit> + Send>(running: Boxed<Result<T>>) -> Boxed<Resu
     Box::pin(async move { Ok(running.await?.into()) })
 }
 
-impl Call {
+impl Running {
     /// Runs the command with the services of the caller, which have to be built, until its end or until `stop` gives a
     /// signal.
     #[unconfined]
@@ -208,7 +254,7 @@ impl Call {
         stopper: &Stopper,
         stop: P,
     ) -> Result<Exit> {
-        let running = caller.with(console).take_by(self.bound)?;
+        let running = caller.with(console).take_by(self.start)?;
         // The signal is asked first, so one that came while the services were built lets the command do nothing.
         match race(wait_for_signal(stop, stopper, self.takes_stopping), running).await {
             Either::First(signal) => Ok(Exit::of_signal(signal)),

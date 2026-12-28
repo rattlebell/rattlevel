@@ -491,6 +491,10 @@ bell run
 `migrate` shows each migration that ran. `migrate:status` shows where each one stands, and `migrate:rollback` takes back
 the last ones.
 
+Two commands are there without a line of yours. `bell run -- route:list` shows every address of the program with the
+middleware around it, also while the database is down. `bell run -- cache:clear` empties the cache, once the program has
+one.
+
 Where the program runs in Docker, `localhost` is the container itself. For a database on your machine write
 `host.docker.internal` in its place there, and `DATABASE_TLS=disable` on a line of its own, since the driver asks each
 host but `localhost` for TLS.

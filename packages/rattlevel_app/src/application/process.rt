@@ -17,9 +17,10 @@ use rattlebell__rattlevel_http::{Boxed, Router};
 
 use crate::application::{Application, Prepared, RunError, StartFault};
 use crate::command_line::Instead;
-use crate::commands::{Call, Commands};
+use crate::commands::{Call, Commands, Work};
 use crate::console::{Answers, Console, Outlets};
 use crate::exit::Exit;
+use crate::given_commands::given_commands;
 use crate::log::LogRecorder;
 use crate::ran::Ran;
 use crate::shutdown::Shutdown;
@@ -58,7 +59,8 @@ impl Application {
     }
 
     /// Does what the words of the process ask for: the server, as `run` serves it, for `serve` and for no word at all,
-    /// the help for `help` and `--help`, or a command of `commands`. It is the `main` of an application with commands:
+    /// the help for `help` and `--help`, a command of `commands`, or one that each application has by itself:
+    /// `route:list`, and `cache:clear` where a single service is the `Cache`. It is the `main` of an application:
     ///
     /// ```
     /// fn main() -> Result<ExitCode, Box<dyn Error>> {
@@ -71,6 +73,7 @@ impl Application {
     /// `Background` is waited for. No hook and no tick runs around it, since these belong to the server. The first
     /// signal drops it where it stands, unless it takes `Stopping`, and a second one ends the process at once. A first
     /// one that comes while the services are built counts once they stand, before the command does anything.
+    /// `route:list` needs no service, so it runs behind the checks and none is built for it.
     ///
     /// The code is that of the command, 1 for an `Err`, whose detail goes to the standard error, and 2 for words that
     /// do not fit. Where a signal dropped the command, or a second one cut the work short, it is 128 and the number of
@@ -85,13 +88,14 @@ impl Application {
     #[unconfined]
     fn obey(self, serve: impl FnOnce(Application) -> Result<(), RunError>) -> ExitCode {
         let outlets = Outlets::of_process();
+        let application = self.with_given_commands();
         let asked = match env::try_args() {
-            Ok(words) => self.commands.read(words.skip(1).collect()),
+            Ok(words) => application.commands.read(words.skip(1).collect()),
             Err(_) => Err(Instead::refusal("a word is no UTF-8".to_string())),
         };
         let outcome = match asked {
-            Ok(call) => self.drive_command(call, outlets.clone()),
-            Err(Instead::Serve) => serve(self).map(Exit::from),
+            Ok(call) => application.drive_command(call, outlets.clone()),
+            Err(Instead::Serve) => serve(application).map(Exit::from),
             Err(Instead::Say { text, exit }) => Ok(outlets.say(&text, exit)),
         };
         ExitCode::from(outcome.unwrap_or_else(|error| outlets.fail(&error, error.exit())).code())
@@ -115,8 +119,9 @@ impl Application {
             errors: Stream::to(errors.clone()),
             answers: Some(Answers::from(Cursor::new(lines.into_bytes()))),
         };
-        let exit = match self.commands.read(words.iter().map(|word| word.to_string()).collect()) {
-            Ok(call) => match self.run_command(handle, call, outlets.clone(), pending()).await {
+        let application = self.with_given_commands();
+        let exit = match application.commands.read(words.iter().map(|word| word.to_string()).collect()) {
+            Ok(call) => match application.run_command(handle, call, outlets.clone(), pending()).await {
                 Ok(exit) => exit,
                 Err(fault) => outlets.fail(fault, Exit::FAILED),
             },
@@ -124,6 +129,13 @@ impl Application {
             Err(Instead::Say { text, exit }) => outlets.say(&text, exit),
         };
         Ran { exit, output: output.text(), errors: errors.text() }
+    }
+
+    /// The application with the commands that each has by itself before its own.
+    #[unconfined]
+    fn with_given_commands(mut self) -> Application {
+        self.commands = given_commands(&self.services, self.environment).give_way_to(self.commands);
+        self
     }
 
     /// Runs the command until its end, or until `stop` gives a signal where it takes no `Stopping`.
@@ -137,11 +149,16 @@ impl Application {
     ) -> Result<Exit, StartFault> {
         let log = self.logger.log_or_to(&outlets.errors);
         let console = Console::new(handle, outlets.clone(), call.manner);
-        let Prepared { hooks, .. } = self.prepare(handle, &log).await?;
-        let exit = match call.run(&hooks.caller, console, &hooks.stopper, stop).await {
-            Ok(exit) => exit,
-            Err(error) => outlets.fail(error.log_text(), Exit::FAILED),
+        let running = match call.work {
+            Work::Run(running) => running,
+            Work::Look(look) => {
+                // No service is built for it, so its routes are listed while a service is away.
+                let Prepared { dispatcher, .. } = self.check(handle, &log)?;
+                return Ok(outlets.end(look(&dispatcher, &console).map(Exit::from)));
+            }
         };
+        let Prepared { hooks, .. } = self.prepare(handle, &log).await?;
+        let exit = outlets.end(running.run(&hooks.caller, console, &hooks.stopper, stop).await);
         hooks.background.close(&hooks.stopper).await;
         Ok(exit)
     }
