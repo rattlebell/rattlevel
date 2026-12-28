@@ -193,7 +193,7 @@ The verified build fails at forms that `bell build` takes. It calls the crate re
 or what nothing proves, undecided where Rattle names neither or calls the fault a compiler bug, and uncheckable where
 the proofs do not support a part of the language yet. The packages below that crate stay undecided then, which says
 nothing about them. Whoever raises the pin of bell or of the compiler probes the forms again. Each one below fails with
-`rattle-foundation@0.1.0-preview.3`, and in a small program, unless its entry says that a small case passes. An entry
+`rattle-foundation@0.1.0-preview.4`, and in a small program, unless its entry says that a small case passes. An entry
 quotes the compiler. bell gives of it the first fault of a package, and where the proofs do not support a part of the
 language, only the word `language-feature`.
 
@@ -286,16 +286,18 @@ language, only the word `language-feature`.
   several `async` functions, since each route proves those bounds anew. So let such a type name what it gives, as
   `SignedIn<Customer>` of `rattlevel_auth` does, and not the service that finds it. A small case passes: twenty routes
   whose handlers take an `Auth<Customers>` and a `PasswordResets<Customers>` each.
-- **`include_str!` of a file that is no `.rt`**, such as a template beside the module: it "needs a UTF-8 file inside the
-  folder of the crate's root", also where it stands there. Write the text into the module, or read the file at the start.
+- **`include_str!` of a file that is no `.rt`**, such as a template beside the module: it "needs a UTF-8 file, and
+  `include_bytes!` any file, inside the folder of the crate's root", also where it stands there. Write the text into the
+  module, or read the file at the start.
 - **A method without IO that carries a bound whose trait has an impl with IO**, such as a `filter` of a query beside a
   bound on what the query loads: "the function around this uses" the method of that impl, "which may do any IO", though
   `filter` calls none. Put such methods into an `impl` block without the bound, as the methods of `ModelQuery` in
   `rattlevel_database` that only build stand apart from those that ask.
-- **A closure handed to `transaction` inside a provided generic method of a trait**, seen in `Model` of
-  `rattlevel_database`, while a small case passes: "compiler bug: the proof generated for" the closure "doesn't check,
-  unless it needs a larger `--max-type-depth`". Let the method call a free `async fn` that takes `begin`, and then
-  `commit` or `roll_back`, as `models/model/write.rt` there does with `end_by`, which chooses between the two.
+- **A closure handed to `transaction` inside a provided method of a trait that has a type parameter of its own**, such
+  as a `create<V>`: "compiler bug: the proof generated for" the closure "doesn't check, unless it needs a larger
+  `--max-type-depth`". A free generic `async fn` that hands it one fails the same way, and a method without such a
+  parameter passes. Let the method call a free `async fn` that takes `begin`, and then `commit` or `roll_back`, as
+  `models/model/write.rt` of `rattlevel_database` does with `end_by`, which chooses between the two.
 - **An `async fn extract` in an impl over two type parameters that each name a model by an associated type**, such as
   `P: PathModel` and `C: PathModel`: the log begins "compared part by part, the two types first differ where one has
   `RattleDescriptions.Function.lasts_the_call`". Bound the parameters by the models themselves, as `P: Model` and
