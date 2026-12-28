@@ -600,7 +600,8 @@ fn main() -> Result<ExitCode, Box<dyn Error>> {
   are told together, with the exit code 1, before any of them runs.
 
 A program that has commands and no server at all, such as a tool that writes files, ends its `main` with that of the
-list. Its commands have the same services, and `help` lists them without `serve`, as no word at all does:
+list. Its commands have the same services. It has no `serve`, no `route:list`, and no `cache:clear`, and no word at all
+shows its help:
 
 ```rust
 fn main() -> ExitCode {
