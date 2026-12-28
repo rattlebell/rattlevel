@@ -41,7 +41,7 @@ fn define_routes(routes: &mut Routes) {
 }
 
 fn build_application() -> Result<Application> {
-    let vite = Vite::built("frontend/dist", "/build", &["src/main.ts"])?;
+    let vite = Vite::built("frontend/dist", "/build", &["src/site.css", "src/main.ts"])?;
     let router = Router::new().routes(define_routes).routes(|routes| serve_build(routes, &vite));
     let head = Head::new().title("Shop").title_template("{title} · Shop");
     let views = Views::builder().folder("views").names::<AppViews>().head(head).vite(vite).read()?;
@@ -124,7 +124,7 @@ the files of the running server of Vite in place of it. `Vite::of` takes the ser
 the build:
 
 ```rust
-let vite = Vite::of(config.vite.as_deref(), "frontend/dist", "/build", &["src/main.ts"])?;
+let vite = Vite::of(config.vite.as_deref(), "frontend/dist", "/build", &["src/site.css", "src/main.ts"])?;
 let router = Router::new().routes(|routes| serve_build(routes, &vite));
 ```
 
@@ -152,14 +152,14 @@ its own takes the `Nonce` as an argument.
 
 ### The configuration of Vite
 
-`vite.config.ts` names the path below which `serve_build` serves the build, asks for the manifest, and lists each entry
-that a template names. `server.origin` is the address of the server of Vite, so that an image or a font which a
-stylesheet names comes from there too:
+`vite.config.ts` names the path below which `serve_build` serves the build, asks for the manifest, and lists the same
+entries as `Vite::of`. A template loads each by its name, the stylesheet as well as the script. `server.origin` is the
+address of the server of Vite, so that an image or a font which a stylesheet names comes from there too:
 
 ```ts
 export default defineConfig({
   base: '/build/',
-  build: { manifest: true, rollupOptions: { input: ['src/main.ts', 'src/site.css'] } },
+  build: { manifest: true, rollupOptions: { input: ['src/site.css', 'src/main.ts'] } },
   plugins: [vue()],
   server: { host: '127.0.0.1', port: 5173, strictPort: true, origin: 'http://127.0.0.1:5173' },
 });
@@ -171,8 +171,9 @@ The address that `Vite::of` takes for this server is `http://127.0.0.1:5173/buil
   start with TypeScript 7, so such a frontend stays at TypeScript 6.
 - **React** needs `import '@vitejs/plugin-react/preamble'` as the first line of the entry beside its plugin, since no
   template writes the script that Vite puts into a page of its own.
-- **Tailwind** needs its plugin, `@tailwindcss/vite`. It finds the classes in the folder of the frontend by itself. The
-  templates stand outside it, so the stylesheet names their folder, by the path from its own:
+- **Tailwind** needs its plugin, `@tailwindcss/vite`, and its import in the stylesheet that a page loads. It finds the
+  classes in the folder of the frontend by itself. The templates stand outside it, so the stylesheet names their folder
+  too, by the path from its own. This is `src/site.css`:
 
   ```css
   @import "tailwindcss";
@@ -194,6 +195,7 @@ the page as data, and each later one, which the client of Inertia makes, gets th
   <head>
     <meta charset="utf-8">
     {{ head }}
+    {{ vite["src/site.css"] }}
     {{ vite["src/main.ts"] }}
   </head>
   <body>{{ inertia }}</body>
