@@ -16,8 +16,8 @@ const childPattern = /^(?:pub(?:\([^)]*\))? )?mod (\w+);/gmu;
 // An item that a module declares. It starts at column 0, since one inside an `impl` or a block is none of the module.
 const declaredItemPattern =
   /^(?:pub(?:\(.*?\))? |async |const |unsafe )*(?:fn|struct|enum|union|trait|type|const|static|macro_rules!) (\w+)/gmu;
-// A macro that its module puts at the root of the crate, with the attributes and comments between.
-const exportedMacroPattern = /^#\[macro_export\]\s+(?:(?:#\[[^\]]*\]|\/\/.*)\s+)*macro_rules! (\w+)/gmu;
+// A macro that its module puts at the root of the crate, with the attributes between.
+const exportedMacroPattern = /^#\[macro_export\]\s+(?:#\[[^\]]*\]\s+)*macro_rules! (\w+)/gmu;
 
 // The folder of the sources of the crate that a module file belongs to: that of a package, such as packages/hex/src, or
 // that of a program in it, such as packages/hex/bins/dump/src.
