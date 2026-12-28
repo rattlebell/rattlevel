@@ -22,10 +22,10 @@ const programPath = join(copyFolder, '.rattlebell/build/dependency-programs/ratt
 // The lock of the copy does not fit its manifest, and bell changes no lock by itself where the environment sets CI.
 const installArguments = ['--no-frozen-lockfile'];
 
-// A part of each kind, with the file, the places of its lines, and texts of the file that are due. The tour has a `Hut`
-// of its own, in macros.rt, beside which the policy of a second one would have two types to choose from. The form
-// `Cabin` is a second type of its name, so it comes behind the policy of the model. The handler has the same name, and
-// the routes of both have to start.
+// A part of each kind, with the file, the places of its lines, and texts of the file that are due. They are about a
+// `Cabin`, a type that the tour does not have, since a policy finds its type by the name alone and is refused where two
+// have it. The form `Cabin` is a second type of its name, so it comes behind the policy of the model. The handler has
+// the same name, and the routes of both have to start.
 export const parts = [
   { words: ['model', 'Cabin', '--migration'], file: 'src/cabins.rt', places: ['modules', 'migrations'] },
   {
