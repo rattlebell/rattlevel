@@ -29,6 +29,7 @@ const mainLines = [
 ];
 
 // The test program depends on every package by its path, and a package on another one by a path from its own folder.
+// Neither has to list the dependencies of the other one, and only a program can waive the proof of one.
 const testManifest = {
   name: 'tests',
   rattle: 'rattle@1.0.0',
@@ -37,13 +38,16 @@ const testManifest = {
     rattlebell__hex: { path: '../packages/hex' },
     rattlebell__json: '^0.1.0',
   },
+  unsafeDependencies: { rattlebell__serialize: '^0.1.0', rattlebell__url: '^0.1.0' },
 };
 const hexManifest = {
   name: 'rattlebell__hex',
   dependencies: {
     rattlebell__args: '^0.1.0',
     rattlebell__base64: { path: '../base64', version: '^0.1.0' },
+    rattlebell__serialize: '^0.1.0',
   },
+  unsafeDependencies: { rattlebell__toml: '^0.2.0' },
 };
 
 const checkoutFiles = {
@@ -141,7 +145,9 @@ describe('check-verified-build.sh', () =>
         rattlebell__args: '^0.1.0',
         rattlebell__base64: { path: '../packages/base64' },
         rattlebell__hex: { path: '../packages/hex' },
+        rattlebell__toml: '^0.2.0',
       },
+      unsafeDependencies: { rattlebell__serialize: '^0.1.0' },
     });
   });
 
