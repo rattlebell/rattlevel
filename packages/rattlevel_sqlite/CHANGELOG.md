@@ -4,7 +4,7 @@ What changed for a user of `rattlebell__rattlevel_sqlite` in each release, the n
 
 ## 0.1.1
 
-No change that a user of `rattlebell__rattlevel_sqlite` notices.
+The same package as 0.1.0. rattlebell.com refused that version, which stays refused, so take this one.
 
 ## 0.1.0
 
