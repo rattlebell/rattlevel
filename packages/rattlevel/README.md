@@ -8,11 +8,11 @@ An independent framework inspired by Laravel, not affiliated with or endorsed by
 Built without proofs so far: its functions are partial, so a `#[total]` caller cannot call them yet. Under 0.x a minor
 version may break the API.
 
-This page builds one application from the first route to the first test: a walking club that lists its walks, lets a
-member add one, and tells the others by mail. You need to know the web and a little Rust.
+This page builds one application from a new project to its test: a walking club that lists its walks, lets a user add
+one, and tells the others by mail. You need to know the web and a little Rust.
 
 1. [A new project](#a-new-project)
-2. [A project by hand](#a-project-by-hand)
+2. [What stands in it](#what-stands-in-it)
 3. [The first route](#the-first-route)
 4. [A page](#a-page)
 5. [A form with validation](#a-form-with-validation)
@@ -109,116 +109,73 @@ bell run rattlevel new club
 `bell build` fetches the compiler, which `bell run rattlevel` does not. The last line writes `club` into `start`. Move
 it out, and `start` can go.
 
-The rest of this page starts with an empty folder instead, and builds a larger application step by step, with each line
-of it explained. It writes its pages without templates and files. What `src/site.rt` does with both is in
-[`rattlevel_view`][rattlevel_view] and [`rattlevel_http`][rattlevel_http].
+## What stands in it
 
-## A project by hand
+Each section from here on adds to the project, and after each one it builds, and `bell run -- test` passes. This guide
+took SQLite, and says where another database asks for more.
 
-```sh
-mkdir -p club/src
-cd club
-bell init
-```
-
-`bell init` writes `rattlebell.json`, the manifest of a library, whose line `rattle` pins the newest compiler. Make a
-program of it by three more lines above that one, and leave the others as they are:
-
-```json
-"root": "src/main.rt",
-"private": true,
-"minimumReleaseAgeExclude": ["rattlebell__*"],
-```
+Of the lines in `rattlebell.json`, these are worth a word:
 
 - `root` is the file the program starts with. Without it bell looks for `src/lib.rt`.
 - `private` keeps the program from being published.
+- `rattle` pins the compiler.
 - `minimumReleaseAgeExclude` lifts a hold for the packages of `rattlebell`: bell takes no version that is younger than
-  72 hours, so that a bad one is noticed before it reaches you. Without this line the next command fails for that long
-  after a release, and names the time from which it works.
+  72 hours, so that a bad one is noticed before it reaches you. Without this line a `bell add` fails for that long after
+  a release, and names the time from which it works.
+- `scripts` gives commands a name, by which `bell run <name>` runs them.
 
-Then add the framework:
+If bell says that a check at the platform still runs, the version is so new that rattlebell.com has not proven it yet:
+[Using a version early][early] says what you can do.
 
-```sh
-bell add @rattlebell/rattlevel
-```
+`bell run` builds the program and starts it in the folder of `rattlebell.json`, so it finds what stands there: `.env`,
+`views/`, and `public/`. What you write behind `--` goes to the program, as in `bell run -- migrate`, and
+`bell run -- help` shows its commands. Ctrl+C ends it. In Docker, bell opens the port of the program at `127.0.0.1` of
+your machine and writes a line with the address, so the addresses of this guide are the same there.
 
-It adds `rattlebell__rattlevel` to the `dependencies` of the manifest and writes `rattlebell.lock`, which belongs into
-git as the manifest does. If it says that a check at the platform still runs, the version is so new that rattlebell.com
-has not proven it yet: [Using a version early][early] says what you can do.
-
-At the end of this page the folder holds these files:
-
-```text
-club/
-  rattlebell.json    what the program is and needs
-  rattlebell.lock    the exact versions of it
-  .env               the settings of your machine, never in git
-  .rattlebell/       what bell fetched and built, never in git
-  src/
-    main.rt          the start: settings, services, commands
-    pages.rt         two pages
-    form.rt          the form of a new walk
-    walks.rt         the table of the walks
-    members.rt       the members and their login
-    news.rt          the mail after a new walk
-    checks.rt        the test
-```
-
-With the `main.rt` of the next section in place, build and run it. The first build fetches the compiler:
-
-```sh
-bell run
-```
-
-The program starts in the folder of `rattlebell.json`, so it finds what stands there, such as `.env`. What you write
-behind `--` goes to the program, as in `bell run -- migrate` later on. Ctrl+C ends it.
-
-Where the program runs in Docker, bell opens its port at `127.0.0.1` of your machine and writes a line with the address,
-so the addresses of this guide are the same there.
-
-For a server, take the file `.rattlebell/build/club`, which `bell run` leaves. It is a program for Linux on x86-64. If
-you put it into an image, that one has to hold the certificates of the usual authorities, which the program needs once
-it sends mails, and nothing outside of the container reaches the program without `APP_ADDRESS=0.0.0.0:8000`.
+For a server, take the file `.rattlebell/build/club`, which `bell run` leaves, with `views/` and `public/` beside it. It
+is a program for Linux on x86-64. If you put it into an image, that one has to hold the certificates of the usual
+authorities, which the program needs once it sends mails, and nothing outside of the container reaches the program
+without `APP_ADDRESS=0.0.0.0:8000`.
 
 ## The first route
 
-A route says which function answers which address. That function is a **handler**: it takes what it needs out of the
-request as arguments, and what it returns is the response. This is the whole `src/main.rt`:
+The start is `src/main.rt`. Its first line, **`#![dialect(Rust)]`**, says that the program is written as Rust, and with
+it each file that `main.rt` names by `mod`. So each file you add needs its `mod` line there. Then come the settings:
 
 ```rust
-#![dialect(Rust)]
-
-//! A walking club: an application with one route.
-
-use rattlebell__rattlevel::app::{config, sockets, Application, Env, FromEnv, ServerAddress};
-use rattlebell__rattlevel::prelude::*;
-use rattlebell__rattlevel::routing::Router;
-
 sockets!(Listening, Stream);
 
 config! {
-    pub struct ClubConfig {
+    /// What the application is told from outside, by variables of the process or by the file `.env`.
+    pub struct AppConfig {
         pub address: ServerAddress,
+        pub keys: AppKeys,
+        pub database: DatabaseConfig,
+        pub site: SiteConfig,
     }
 }
+```
 
+- **`sockets!`** writes two types into your program: `Listening`, which waits for visitors, and `Stream`, a connection.
+  You never use the types but to name them.
+- **`config!`** declares the settings. `Env::load` in `main` reads the variables of the process and, below them, the
+  file `.env`. `ServerAddress` is the variable `APP_ADDRESS`, and `127.0.0.1:8000` where it is not set.
+- **Every fault of the settings comes at the start, all at once.** With `APP_ADDRESS=localhost` the program ends with
+  `APP_ADDRESS: expected an IP address with its port, such as 127.0.0.1:8000`, and with a line for each other fault.
+
+A route says which function answers which address. That function is a **handler**: it takes what it needs out of the
+request as arguments, and what it returns is the response. Write one into `src/routes.rt`:
+
+```rust
 async fn greet(Path(name): Path<String>) -> String {
     format!("Hello, {}!", name)
 }
+```
 
-fn define_routes(routes: &mut Routes) {
-    routes.get("/hello/{name}", greet);
-}
+And give it its address, by one more line in `define_routes` of that file:
 
-fn build_application() -> Application {
-    Application::new(Router::new().routes(define_routes))
-}
-
-fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let config = ClubConfig::from_env(&Env::load()?)?;
-    build_application().run::<Listening>(config.address.socket())?;
-    Ok(())
-}
+```rust
+routes.get("/hello/{name}", greet);
 ```
 
 `http://localhost:8000/hello/Ada` answers `Hello, Ada!`, and the program writes one line for each request:
@@ -227,14 +184,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 2026-12-25T09:04:28.254769205Z INFO  http: request {http.request.method=GET http.route="/hello/{name}" http.response.status_code=200 duration_ms=0.952} trace_id=… span_id=…
 ```
 
-- **`#![dialect(Rust)]`** is the first line of `main.rt`. It says that the program is written as Rust, and with it each
-  file that `main.rt` names by `mod`.
-- **`sockets!`** writes two types into your program: `Listening`, which waits for visitors, and `Stream`, a connection.
-  You choose the names, and never use the types but to name them.
-- **`config!`** declares the settings. `Env::load` reads the variables of the process and, below them, the file `.env`.
-  `ServerAddress` is the variable `APP_ADDRESS`, and `127.0.0.1:8000` where it is not set.
-- **Every fault of the settings comes at the start, all at once.** With `APP_ADDRESS=localhost` the program ends with
-  `APP_ADDRESS: expected an IP address with its port, such as 127.0.0.1:8000`.
 - Nothing finds a route by itself. The address of a handler that `define_routes` does not name is a 404.
 - Return a `Result` where something can fail, and use `?`. A panic, such as by `unwrap`, ends the whole program, with
   every other request in it.
@@ -244,132 +193,126 @@ What else a handler takes and gives is in [`rattlevel_http`][rattlevel_http], an
 
 ## A page
 
-A handler that returns `Html` answers with a page. This is `src/pages.rt`, for which `main.rt` gets the line
-`mod pages;`:
-
-```rust
-use rattlebell__rattlevel::http::Html;
-use rattlebell__rattlevel::prelude::*;
-
-/// A whole page. Both texts go into it as they are, so neither may hold what somebody typed.
-pub fn page(title: &str, content: &str) -> Html<String> {
-    Html(format!(
-        "<!doctype html>\n<html lang=\"en\">\n<meta charset=\"utf-8\">\n<title>{}</title>\n<h1>{}</h1>\n{}\n</html>\n",
-        title, title, content
-    ))
-}
-
-async fn show_home() -> Html<String> {
-    page("Walking club", "<p><a href=\"/walks\">Our walks</a> and <a href=\"/about\">who we are</a></p>")
-}
-
-async fn show_about() -> Html<String> {
-    page("Who we are", "<p>We meet each Sunday at nine, whatever the weather.</p>")
-}
-
-pub fn define_routes(routes: &mut Routes) {
-    routes.get("/", show_home);
-    routes.get("/about", show_about);
-}
-```
-
-The router takes any number of such functions, so `build_application` names this one too:
-`Router::new().routes(define_routes).routes(pages::define_routes)`.
-
-**`Html` escapes nothing.** Put a name that somebody typed into it, and they can put a script into your page. So each
-such text goes through `escape_html(&name)` first, from `rattlebell__rattlevel::http`. One forgotten call is enough for
-the script, so this way is for a page or two.
-
-For more pages add `@rattlebell/rattlevel_view`. Its templates are files, and they escape each value:
+A page is a template, a file in `views/`. Make the first one yours, `views/home.html`:
 
 ```html
-<ul>
-{% for place in places %}<li>{{ place }}</li>{% endfor %}
-</ul>
+{% extends "layout" %}
+{% block body %}
+<main>
+  <h1>Walking club</h1>
+  <p><a href="/walks">Our walks</a> and <a href="/about">who we are</a></p>
+</main>
+{% endblock %}
 ```
 
-This one is `views/places.html`, and a handler fills it in:
+It fills the block `body` of `views/layout.html`, which holds what all pages share. With `APP_ENV=local` a request reads
+the templates anew, so you see the change once you reload the page. The second page is `views/about.html`:
+
+```html
+{% extends "layout" %}
+{% block body %}
+<main>
+  <h1>Who we are</h1>
+  <p>We meet each Sunday at nine, whatever the weather, at one of these places:</p>
+  <ul>{% for place in places %}<li>{{ place }}</li>{% endfor %}</ul>
+</main>
+{% endblock %}
+```
+
+`view_names!` in `src/pages.rt` lists the templates, each as a type. This one is a line behind that of `HomePage`:
 
 ```rust
-use rattlebell__rattlevel::prelude::*;
-use rattlebell__rattlevel_view::{view_names, View, Views};
-
-view_names! {
-    pub views ClubViews {
-        PlacesPage = "places";
-    }
-}
-
-pub async fn read_views() -> Result<Views> {
-    Ok(Views::builder().folder("views").names::<ClubViews>().read()?)
-}
-
-async fn show_places(views: Views) -> View {
-    views.view(PlacesPage).with("places", &vec!["The old mill", "The lake"])
-}
+AboutPage = "about";
 ```
 
-Its address is one more line of `pages::define_routes`, `routes.get("/places", show_places);`. The application reads the
-templates once, at the start, by a line in the chain of `build_application`, for which `main.rt` takes `Services` from
-`rattlebell__rattlevel::app`. The next but one section says what such a service is:
+The handler stands in the same file, and fills the template in:
 
 ```rust
-.services(Services::new().single(pages::read_views))
+pub async fn show_about(views: Views) -> View {
+    let places = vec!["The old mill", "The lake"];
+    views.view(AboutPage).with("places", &places).head(Head::new().title("Who we are"))
+}
 ```
 
-A template that a page names and the folder lacks fails that start, not the visit. The same package hands pages to
-React or Vue, by Inertia: see [`rattlevel_view`][rattlevel_view].
+In `src/routes.rt` it gets its address, and its name in the `use` line of `show_home`:
+
+```rust
+use crate::pages::{show_about, show_home};
+```
+
+```rust
+routes.get("/about", show_about);
+```
+
+- **A template escapes each value by its place.** So a name that somebody typed cannot put a script into your page.
+- **`Head`** is what the layout writes as `{{ head }}`: the title, a description, and links.
+- **A template that `view_names!` names and the folder lacks fails the start**, not the visit, with
+  `the name "about" has no template`.
+- A handler can return `Html` too, a text that goes out as it is and **escapes nothing**. There each value goes through
+  `escape_html(&name)` first, both from `rattlebell__rattlevel::http`. One forgotten call is enough for a script.
+
+`src/site.rt` reads the templates at the start and serves `public/`. The layouts and components of a template, and pages
+in React or Vue by Inertia, are in [`rattlevel_view`][rattlevel_view].
 
 ## A form with validation
 
 What a browser sends can be anything. `input!` declares which fields you take and the rules for each, and a handler gets
-the values only where all of them hold. This is `src/form.rt`:
+the values only where all of them hold. This is `src/form.rt`, which takes `WalkFormPage` from your `pages.rt`:
 
 ```rust
-use rattlebell__rattlevel::http::Html;
 use rattlebell__rattlevel::prelude::*;
-use rattlebell__rattlevel::validation::FieldErrors;
+use rattlebell__rattlevel_view::{Head, View, Views};
+```
 
-use crate::pages::page;
-
+```rust
 input! {
     pub struct NewWalk by Anyone {
         pub title: String = [required => "Give the walk a name.", max_length(80)],
         pub kilometres: i32 = [min(1), max(60)],
     }
 }
+```
 
-const WALK_FORM: &str = r#"<form method="post" action="/walks">
-<p><label>Name <input name="title"></label></p>
-<p><label>Kilometres <input name="kilometres" type="number"></label></p>
-<p><button>Add the walk</button></p>
-</form>"#;
-
-/// What was wrong with the last form. The texts are those of the rules, so none holds what somebody typed.
-pub fn list_errors(errors: &FieldErrors) -> String {
-    errors.texts().map(|text| format!("<p>{}</p>\n", text)).collect()
-}
-
-pub async fn show_walk_form(errors: FieldErrors) -> Html<String> {
-    page("A new walk", &format!("{}{}", list_errors(&errors), WALK_FORM))
-}
-
-async fn take_walk(log: Log, Valid(_walk): Valid<NewWalk>) -> Result<Redirect> {
-    log.info("a walk came in");
-    Ok(Redirect::to("/")?)
-}
-
-pub fn define_routes(routes: &mut Routes) {
-    routes.get("/walks/new", show_walk_form);
-    routes.post("/walks", take_walk);
+```rust
+pub async fn show_walk_form(views: Views) -> View {
+    views.view(WalkFormPage).head(Head::new().title("A new walk"))
 }
 ```
 
-`main.rt` gets two lines for it: `mod form;`, and `.routes(form::define_routes)` behind the other two in
-`build_application`. Each file from here on needs its `mod` line in `main.rt` too.
+```rust
+pub async fn take_walk(log: Log, Valid(_walk): Valid<NewWalk>) -> Result<Redirect> {
+    log.info("a walk came in");
+    Ok(Redirect::to("/")?)
+}
+```
+
+`WalkFormPage = "walk-form";` is its line in `view_names!`, and this is `views/walk-form.html`:
+
+```html
+{% extends "layout" %}
+{% block body %}
+<main>
+  <h1>A new walk</h1>
+  <form method="post" action="/walks">
+    <p><label>Name <input name="title" value="{{ flash.old_input.title ?? "" }}"></label> {{ errors.title ?? "" }}</p>
+    <p>
+      <label>Kilometres <input name="kilometres" type="number" value="{{ flash.old_input.kilometres ?? "" }}"></label>
+      {{ errors.kilometres ?? "" }}
+    </p>
+    <p><button>Add the walk</button></p>
+  </form>
+</main>
+{% endblock %}
+```
+
+`main.rt` gets `mod form;`. In `routes.rt` the two handlers get their lines,
+`routes.get("/walks/new", show_walk_form);` and `routes.post("/walks", take_walk);`, and a `use` line of `crate::form`.
 
 - **`by Anyone`** says who may send this input. Leave it out and the input does not compile, so nobody forgets the
   question.
+- **A form that is refused leads back to its page.** There `errors` holds the first text for each field, and
+  `flash.old_input` what the visitor had typed, both for this one time. The sessions of your project do that, by the
+  first line of `define_routes`. `?? ""` stands for a value that is not there.
 - **A redirect follows the form.** A page as the answer to a `POST` is sent again when the visitor reloads it, and the
   walk with it.
 - **Only the fields of the struct reach you.** A request that adds `is_admin=true` adds nothing.
@@ -388,46 +331,49 @@ A program that asks for JSON gets a wrong field as a 422:
 }
 ```
 
-A browser gets the same as a page that lists the faults. From the section [A login](#a-login) on, the application has
-sessions, and then the browser is led back to the form instead, and `errors` holds the texts. Until then `errors` is
-always empty.
+What goes wrong the first time:
+
+- **The form comes back empty, without a word of what was wrong.** The browser sends the cookie of a session over HTTPS
+  or to `localhost` alone. Open `http://localhost:8000`, not the address of your machine in the network. For another
+  address without HTTPS, `rattlevel_auth` has a policy of its own.
+- **A form gives a 403 from `curl` or a test.** `Csrf`, in the same line as the sessions, refuses a form that a page of
+  another site sent. It reads the header `sec-fetch-site`, which every browser sends and they do not. Send
+  `sec-fetch-site: same-origin` with it.
 
 The rules, and how to write one, are in [`rattlevel_http`][rattlevel_http].
 
 ## A table
 
-The walks have to outlive the program, so they go into a database. Each kind of database has a **driver**, a package of
-its own: there is one for PostgreSQL, one for MySQL and MariaDB, and one for SQLite, which needs no server. This club
-takes PostgreSQL:
-
-```sh
-bell add @rattlebell/rattlevel_postgres
-```
+The walks have to outlive the program, so they go into the database.
 
 ### The change of the schema
 
 A **migration** is one change of the tables, written as code. Each database remembers which ones it has had, so the same
-command brings yours, that of a colleague, and that of the server to the same tables. This begins `src/walks.rt`:
+command brings yours, that of a colleague, and that of the server to the same tables. The project has one already, for
+the users. This is `src/migrations/create_walks.rt`:
 
 ```rust
 use rattlebell__rattlevel::database::migrations::{Migration, Steps};
-use rattlebell__rattlevel::http::Json;
-use rattlebell__rattlevel::prelude::*;
 use rattlebell__rattlevel::query::schema::{create, drop, id, integer, string};
 
-use crate::form::{show_walk_form, NewWalk};
-
-fn create_walks(steps: &mut Steps) {
+fn up(steps: &mut Steps) {
     steps.change(create("walks").add(id("id")).add(string("title", 80)).add(integer("kilometres")));
 }
 
-fn drop_walks(steps: &mut Steps) {
+fn down(steps: &mut Steps) {
     steps.change(drop("walks"));
 }
 
-pub fn migrations() -> Vec<Migration> {
-    vec![Migration::new("2026_12_25_create_walks", create_walks, drop_walks)]
+pub fn migration() -> Migration {
+    Migration::new("0002_create_walks", up, down)
 }
+```
+
+`src/migrations.rt` lists the migrations in the order in which they run. It gets `mod create_walks;`, and one more line
+in its list:
+
+```rust
+create_walks::migration(),
 ```
 
 A migration that ran anywhere is never changed: its name is remembered, so a change of its code does nothing there.
@@ -436,10 +382,16 @@ Write a new one, at the end of the list.
 ### The model
 
 A **model** is a struct for the rows of a table. The derive writes a function for each column, such as `Walk::title()`,
-so a column you misspell does not compile:
+so a column you misspell does not compile. This is `src/walks.rt`, which takes `form::NewWalk` and `pages::WalksPage`
+from your own files:
 
 ```rust
-#[derive(Debug, Clone, Model)]
+use rattlebell__rattlevel::prelude::*;
+use rattlebell__rattlevel_view::{Head, View, Views};
+```
+
+```rust
+#[derive(Debug, Clone, Model, Serialize)]
 #[database(table = "walks")]
 pub struct Walk {
     #[database(key)]
@@ -448,117 +400,75 @@ pub struct Walk {
     pub kilometres: i32,
 }
 
-/// A walk as a client sees it.
-#[derive(Serialize)]
-struct ShownWalk {
-    title: String,
-    kilometres: i32,
-}
-
-pub async fn list_walks(Service(database): Service<Database>) -> Result<Json<Vec<ShownWalk>>> {
+pub async fn list_walks(views: Views, Service(database): Service<Database>) -> Result<View> {
     let walks = Walk::query().order_by(Walk::title()).limit(100).all(&database).await?;
-    Ok(Json(walks.into_iter().map(|walk| ShownWalk { title: walk.title, kilometres: walk.kilometres }).collect()))
+    Ok(views.view(WalksPage).with("walks", &walks).head(Head::new().title("Our walks")))
 }
+```
 
+```rust
 pub async fn add_walk(Service(database): Service<Database>, Valid(walk): Valid<NewWalk>) -> Result<Redirect> {
     Walk::create(&database, [Walk::title().set(walk.title), Walk::kilometres().set(walk.kilometres)]).await?;
     Ok(Redirect::to("/walks")?)
 }
-
-pub fn define_routes(routes: &mut Routes) {
-    routes.get("/walks", list_walks);
-    routes.get("/walks/new", show_walk_form);
-    routes.post("/walks", add_walk);
-}
 ```
 
-- The list goes out as JSON, since the titles are what somebody typed. A template shows them as a page.
-- `ShownWalk` is a struct of its own, so a column you add later, such as a phone number, is not public by accident.
-- In `main.rt`, `.routes(walks::define_routes)` takes the place of `.routes(form::define_routes)`. Name both and the
-  start fails with `the routes "/walks" and "/walks" answer the same requests`. `take_walk` and `define_routes` of
-  `form.rt` have done their work, so take them out.
+`WalksPage = "walks";` is its line in `view_names!`, and this is `views/walks.html`:
+
+```html
+{% extends "layout" %}
+{% block body %}
+<main>
+  <h1>Our walks</h1>
+  <ul>
+    {% for walk in walks %}<li>{{ walk.title }}, {{ walk.kilometres }} km</li>{% else %}<li>None yet.</li>{% endfor %}
+  </ul>
+  <p><a href="/walks/new">Add a walk</a></p>
+</main>
+{% endblock %}
+```
+
+- `main.rt` gets `mod walks;`. In `routes.rt` the list gets the line `routes.get("/walks", list_walks);`, and `add_walk`
+  takes the place of `take_walk`, which has done its work: take it out of `form.rt`.
+- A template shows what it names and nothing else. Where a list goes out as JSON, give it a struct of its own, so a
+  column you add later, such as a phone number, is not public by accident.
+- Two lines for one address fail the start: `the routes "/walks" and "/walks" answer the same requests`.
 
 ### The connections as a service
 
 A connection takes time to open, so the application keeps a few and lends them out. Such a thing, which is made once
 and used by many handlers, is a **service**. You say how it is made, and whoever needs it asks for it by its type: a
-function that makes a service as an argument, a handler by `Service<…>`.
-
-In `main.rt` the driver needs a connector, which opens connections as `Listening` waits for them:
+function that makes a service as an argument, a handler by `Service<…>`. `src/database.rt` makes this one:
 
 ```rust
-sockets!(Listening, Stream);
-connector!(Connecting, Stream);
-```
-
-`ClubConfig` gets one more line, which reads the variable `DATABASE_URL`:
-
-```rust
-pub database: PostgresConfig,
-```
-
-Then come the function that opens the connections, and the list of the migrations:
-
-```rust
-async fn open_databases(config: PostgresConfig, handle: Handle, log: Log) -> Result<Databases> {
-    Ok(Databases::open(&handle, &log, DatabaseSettings::new(config.connection(&handle, Connecting)))?)
-}
-
-fn migrations() -> Vec<Migration> {
-    walks::migrations()
+pub async fn open_databases(config: DatabaseConfig, handle: Handle, log: Log) -> Result<Databases> {
+    Ok(Databases::open(&handle, &log, DatabaseSettings::new(config.connection(&handle)))?)
 }
 ```
 
-`build_application` takes `config: &ClubConfig` now, and three more lines at the end of its chain:
+`DatabaseConfig` reads the variable `DATABASE_URL`. Each kind of database has a **driver**, a package of its own, whose
+type this is. That of a server needs a connector too, which opens connections as `Listening` waits for them, and which
+`connector!` or `mysql_connector!` declares in this file.
+
+`build_application` in `main.rt` lists the services:
 
 ```rust
-.services(Services::new().value(config.database.clone()).single(open_databases).scoped(Database::for_request))
-.commands(migrations::commands(migrations, Vec::new))
-.on_stop(Databases::close)
+let services = Services::new()
+    .value(config.keys.clone())
+    .value(config.database.clone())
+    .single(open_databases)
+    .scoped(Database::for_request)
+    .value(Records::in_memory());
 ```
 
 - `value` hands over what is there already, `single` makes a service once, and `scoped` makes one for each request.
-- `migrations::commands` of the framework gives the program the command `migrate` and those beside it. It takes your
-  function `migrations`, and a second one that lists the **seeders**, which fill tables with rows to begin with. The
-  club has none, and `Vec::new` gives the empty list.
+- `schema::commands(migrations::migrations, Vec::new)` below it gives the program the command `migrate` and those beside
+  it. It takes the list of the migrations, and a second function that lists the **seeders**, which fill tables with rows
+  to begin with. The club has none, and `Vec::new` gives the empty list.
 - `on_stop` names what runs when the program stops. `Databases::close` waits for what still runs, and closes the
   connections.
 
-The program has two things to do now, serve and migrate, so `main` calls `main` of the application in the place of
-`run`. It looks at the first word after the name of the program:
-
-```rust
-fn main() -> Result<ExitCode, Box<dyn std::error::Error>> {
-    let config = ClubConfig::from_env(&Env::load()?)?;
-    Ok(build_application(&config).main::<Listening>(config.address.socket()))
-}
-```
-
-What these blocks name comes from here:
-
-```rust
-use std::process::ExitCode;
-
-use rattlebell__rattlevel::app::{
-    config, connector, sockets, Application, Env, FromEnv, Handle, ServerAddress, Services,
-};
-```
-
-```rust
-use rattlebell__rattlevel::database::migrations::{self, Migration};
-use rattlebell__rattlevel::database::{DatabaseSettings, Databases};
-```
-
-```rust
-use rattlebell__rattlevel_postgres::PostgresConfig;
-```
-
-Put the address of the database into `.env`, with your password in the place of the `…`, then run the command and the
-server:
-
-```text
-DATABASE_URL=postgresql://club:…@localhost/club
-```
+Now make the table, and start the server:
 
 ```sh
 bell run -- migrate
@@ -568,330 +478,276 @@ bell run
 `migrate` shows each migration that ran. `migrate:status` shows where each one stands, and `migrate:rollback` takes back
 the last ones.
 
-Two commands are there without a line of yours. `bell run -- route:list` shows every address of the program with the
-middleware around it, also while the database is down. `bell run -- cache:clear` empties the cache, once the program has
-one.
-
-Where the program runs in Docker, `localhost` is the container itself. For a database on your machine write
-`host.docker.internal` in its place there, and `DATABASE_TLS=disable` on a line of its own, since the driver asks each
-host but `localhost` for TLS.
+Two more commands are there without a line in `main.rt`. `bell run -- route:list` shows every address of the program with
+the middleware around it, also while the database is down. `bell run -- cache:clear` empties the cache, once the program
+has one.
 
 What goes wrong the first time:
 
 | You see                                                                                  | Because                                                                              |
 | ---------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------ |
-| `DATABASE_URL: not set`                                                                  | no line of `.env` names it, or that file does not stand beside `rattlebell.json`     |
+| `DATABASE_URL: not set`                                                                  | there is no `.env` beside `rattlebell.json`, as in a new clone: copy `.env.example`  |
 | `the application has faults:`, and below it a line with `nobody registered`              | a service is asked for, and no line of `.services` makes it                          |
-| the server starts, and `/walks` is a 500 whose line in the log says `gave no connection` | the database is down: the first query connects, not the start                        |
-| a 500 whose line in the log names `42P01`, the code of a missing table                   | `migrate` did not run on this database: `migrate:status` shows what is still pending |
+| the server starts, and `/walks` is a 500 whose line in the log says `gave no connection` | the first query connects, not the start: the server of the database is down          |
+| a 500 whose line in the log says `a name in it is wrong`, or `42P01` with PostgreSQL     | `migrate` did not run on this database: `migrate:status` shows what is still pending |
 
-The visitor of a 500 sees `Internal Server Error` alone. The cause stands in the log.
+A file of SQLite gives no connection where its folder is not there. The visitor of a 500 sees `Internal Server Error`
+alone. The cause stands in the log.
 
 Queries, relations between models, and transactions are in [`rattlevel_database`][rattlevel_database].
 
 ## A login
 
 HTTP forgets a visitor after each request. A **session** remembers them: the browser keeps a cookie with a random text,
-and the server knows whose it is. Here everybody sees the walks, and members alone add one.
+and the server knows whose it is. Here everybody sees the walks, and whoever joined the club as a user adds one.
 
-### The members
+### The users
 
-The framework brings no table of users, so you write one, and say by which column somebody signs in. This begins
-`src/members.rt`:
+The project has the table `users` already, by its first migration. You write the model, and say by which column somebody
+signs in. This begins `src/users.rt`, which takes `JoinPage` and `SignInPage` from your `pages.rt`:
 
 ```rust
 use rattlebell__rattlevel::app::{Secret, Services};
-use rattlebell__rattlevel::auth::{sign_in_name, users, AppKeys, Auth, Credentials, Passwords, Records, SignedIn};
+use rattlebell__rattlevel::auth::{sign_in_name, users, Auth, Credentials, Passwords, SignedIn};
 use rattlebell__rattlevel::cache::RateLimiter;
-use rattlebell__rattlevel::database::migrations::{Migration, Steps};
 use rattlebell__rattlevel::database::rules::{refuse_taken, unique};
-use rattlebell__rattlevel::http::Html;
 use rattlebell__rattlevel::prelude::*;
-use rattlebell__rattlevel::query::schema::{create, drop, id, string, text, unique as unique_index};
-use rattlebell__rattlevel::validation::FieldErrors;
+use rattlebell__rattlevel_view::{Head, View, Views};
 ```
 
-From your own files it takes `form::list_errors` and `pages::page`.
-
 ```rust
-fn create_members(steps: &mut Steps) {
-    let members = create("members")
-        .add(id("id"))
-        .add(string("email", 254))
-        .add(text("password_hash").nullable())
-        .add(string("stamp", 80))
-        .add(unique_index("email"));
-    steps.change(members);
-}
-
-fn drop_members(steps: &mut Steps) {
-    steps.change(drop("members"));
-}
-
-pub fn migrations() -> Vec<Migration> {
-    vec![Migration::new("2026_12_25_create_members", create_members, drop_members)]
-}
-
 #[derive(Clone, Model)]
-#[database(table = "members")]
-pub struct Member {
+#[database(table = "users")]
+pub struct User {
     #[database(key)]
     pub id: i64,
+    pub name: String,
     pub email: String,
     pub password_hash: Option<String>,
     pub stamp: String,
 }
 
-users! { pub struct Members of Member by email; }
+users! { pub struct Users of User by email; }
+
+pub fn services() -> Services {
+    Services::new().single(Passwords::start).single(RateLimiter::in_memory).single(Users::open)
+}
 ```
 
-- **`users!`** writes the service `Members`, which finds a member by the key or, for the sign in, by the `email`. The
+- **`users!`** writes the service `Users`, which finds a user by the key or, for the sign in, by the `email`. The
   struct needs the fields `password_hash` and `stamp` under these names, or the program does not compile.
 - The name that somebody types at the sign in is looked up by its `sign_in_name`: in small letters, and without the
   blanks around it. So the column behind `by` holds that form too, which `join_club` below writes. A name that is
   stored as it was typed may never be found again.
 - The table holds a **hash** of the password, from which nobody gets the password back.
 - The **stamp** is a random text beside it. Each session remembers the stamp it began with, so a new one signs the
-  member out everywhere. A new password brings a new stamp.
+  user out everywhere. A new password brings a new stamp.
 - Of two changes of a password at once, one is written and the other is not, so neither undoes half of the other.
-- A member whose row is gone is signed out with the next request.
+- A user whose row is gone is signed out with the next request.
+- The `RateLimiter` slows down whoever tries passwords. It counts in the program.
 
-### The services and the key
+### The key and the sessions
 
-```rust
-pub fn services(keys: &AppKeys) -> Services {
-    Services::new()
-        .value(keys.clone())
-        .value(Records::in_memory())
-        .single(Passwords::start)
-        .single(RateLimiter::in_memory)
-        .single(Members::open)
-}
-```
-
-- `Records::in_memory()` keeps the sessions in the program, so a restart signs everybody out. Several programs side by
-  side need one place for them: [`rattlevel_redis`][rattlevel_redis] has it.
-- The `RateLimiter` slows down whoever tries passwords. This one counts in the program too.
-- The **key of the application** protects what the application hands to a browser. Whoever has it can forge that, so it
-  stands in `.env` and never in git.
-
-`ClubConfig` reads it from the variable `APP_KEY`, by a type that `main.rt` takes from `rattlebell__rattlevel::auth`:
-
-```rust
-pub keys: AppKeys,
-```
-
-`auth::commands` gives the command `make-key`, which makes the key. It cannot need the key, so `main` asks for it before
-it reads the settings:
-
-```rust
-fn lone_commands() -> Commands {
-    auth::commands().add("test", "Checks the application.", checks::check)
-}
-
-fn main() -> Result<ExitCode, Box<dyn Error>> {
-    if let Some(code) = lone_commands().run_alone() {
-        return Ok(code);
-    }
-    let config = ClubConfig::from_env(&Env::load()?)?;
-    Ok(build_application(&config).main::<Listening>(config.address.socket()))
-}
-```
-
-Leave the `.add(…)` of `test` out until [A test](#a-test). `Error` is `std::error::Error` here, in the place of the one
-of the prelude, by the line `use std::error::Error;`, and `Commands` comes from `rattlebell__rattlevel::console`. Once
-the routes below stand too, make the key:
+`new` drew the **key of the application** and wrote it into `.env`, as `APP_KEY`. It protects what the application hands
+to a browser. Whoever has it can forge that, so it stands in `.env` and never in git, and each machine has its own. This
+command makes another one, for a server or a new clone:
 
 ```sh
 bell run -- make-key
 ```
 
-Put the line that begins with `APP_KEY=` into `.env`, on a line of its own. Without it every other command ends with
-`APP_KEY: not set`. Make it once: another key signs everybody out, unless the old one goes into `APP_PREVIOUS_KEYS`.
+It cannot need the key, so `main` asks for such commands before it reads the settings:
+
+```rust
+fn main() -> Result<ExitCode, Box<dyn Error>> {
+    if let Some(code) = lone_commands().run_alone() {
+        return Ok(code);
+    }
+    let config = AppConfig::from_env(&Env::load()?)?;
+    Ok(build_application(&config)?.main::<Listening>(config.address.socket()))
+}
+```
+
+- Without a key every command but these ends with `APP_KEY: not set`. Keep the one you have: another key signs everybody
+  out, unless the old one goes into `APP_PREVIOUS_KEYS`.
+- `Records::in_memory()` among the services keeps the sessions in the program, so a restart signs everybody out. Several
+  programs side by side need one place for them: [`rattlevel_redis`][rattlevel_redis] has it.
+- `every` in `build_application` runs a function again and again beside the server. The one there forgets the sessions
+  that are over.
 
 ### The forms and the routes
 
+The rest of `src/users.rt` are the two forms and their handlers:
+
 ```rust
 input! {
-    struct Joining by Anyone {
-        email: String = [required, email, max_length(254)] then [unique(Member::email())],
+    pub struct Joining by Anyone {
+        name: String = [required, max_length(100)],
+        email: String = [required, email, max_length(254)] then [unique(User::email())],
         password: Secret<String> = [required, min_length(12)],
     }
 }
 
 input! {
-    struct SigningIn by Anyone {
+    pub struct SigningIn by Anyone {
         email: String = [required],
         password: Secret<String> = [required],
     }
 }
 
-/// The form for both, which goes to the address of its page.
-const LOGIN_FORM: &str = r#"<form method="post">
-<p><label>Email <input name="email" type="email"></label></p>
-<p><label>Password <input name="password" type="password"></label></p>
-<p><button>Go on</button></p>
-</form>"#;
-
-async fn show_joining(errors: FieldErrors) -> Html<String> {
-    page("Join the club", &format!("{}{}", list_errors(&errors), LOGIN_FORM))
+pub async fn show_joining(views: Views) -> View {
+    views.view(JoinPage).head(Head::new().title("Join the club"))
 }
 
-async fn show_signing_in(errors: FieldErrors) -> Html<String> {
-    page("Sign in", &format!("{}{}", list_errors(&errors), LOGIN_FORM))
+pub async fn show_signing_in(views: Views) -> View {
+    views.view(SignInPage).head(Head::new().title("Sign in"))
 }
 
-async fn join_club(
-    auth: Auth<Members>,
+pub async fn join_club(
+    auth: Auth<Users>,
     Service(database): Service<Database>,
     Service(passwords): Service<Passwords>,
     Valid(form): Valid<Joining>,
 ) -> Result<Redirect> {
     let credentials = Credentials::begin(Some(passwords.hash(form.password.expose()).await?))?;
     let row = [
-        Member::email().set(sign_in_name(&form.email)),
-        Member::password_hash().set(credentials.stored_hash()),
-        Member::stamp().set(credentials.stamp().as_str()),
+        User::name().set(form.name),
+        User::email().set(sign_in_name(&form.email)),
+        User::password_hash().set(credentials.stored_hash()),
+        User::stamp().set(credentials.stamp().as_str()),
     ];
-    let created = Member::create(&database, row).await;
-    let member = created.map_err(|error| refuse_taken(error, "members_email_unique", "email"))?;
-    auth.sign_in(&member).await?;
+    let created = User::create(&database, row).await;
+    let user = created.map_err(|error| refuse_taken(error, "users_email_unique", "email"))?;
+    auth.sign_in(&user).await?;
     auth.intended_or("/walks/new")
 }
 
-async fn sign_in(auth: Auth<Members>, Valid(form): Valid<SigningIn>) -> Result<Redirect> {
-    auth.attempt(&form.email, form.password.expose()).await?;
+pub async fn sign_in(auth: Auth<Users>, Valid(form): Valid<SigningIn>) -> Result<Redirect> {
+    let attempt = auth.attempt(&form.email, form.password.expose()).await;
+    attempt.map_err(|failure| failure.beside("email"))?;
     auth.intended_or("/walks/new")
 }
 
-async fn sign_out(auth: Auth<Members>) -> Result<Redirect> {
+pub async fn sign_out(auth: Auth<Users>) -> Result<Redirect> {
     auth.sign_out().await?;
     Ok(Redirect::to("/")?)
 }
 
-async fn show_me(SignedIn(member): SignedIn<Member>) -> String {
-    format!("You are signed in as {}.", member.email)
-}
-
-pub fn define_routes(routes: &mut Routes) {
-    routes.get("/join", show_joining);
-    routes.post("/join", join_club);
-    routes.get("/sign-in", show_signing_in);
-    routes.post("/sign-in", sign_in);
-    routes.post("/sign-out", sign_out);
-    routes.get("/me", show_me);
+pub async fn show_me(SignedIn(user): SignedIn<User>) -> String {
+    format!("You are signed in as {}.", user.name)
 }
 ```
 
 - The rules behind `then` run once the others hold. `unique` asks the table whether somebody has the address already.
 - `refuse_taken` stands beside `unique` because the rule may miss an address that is taken: two who join with it at
   once both pass, and so may somebody who types it with capitals, since the rule compares the text as it was typed. The
-  index of the table, whose name is `members_email_unique`, then refuses the second one, who gets the answer of the
+  index of the table, whose name is `users_email_unique`, then refuses the second one, who gets the answer of the
   rule and no 500.
-- `Secret` keeps the password out of the log, and `expose` hands it over.
+- `Secret` keeps the password out of the log and out of `flash.old_input`, and `expose` hands it over.
+- `beside` shows a failed sign in beside the field `email`. It does not say whether the name or the password was wrong,
+  since that would tell who has an account.
 - `intended_or` leads back to the page that asked for the sign in, and else to its argument.
-- `SignedIn<Member>` as an argument is the member. A guest gets a 401 there.
+- `SignedIn<User>` as an argument is the user. A guest gets a 401 there.
 
-These are the pages of the account alone. `main.rt` puts them together with the walks:
+`JoinPage = "join";` and `SignInPage = "sign-in";` are the lines in `view_names!`. This is `views/join.html`:
+
+```html
+{% extends "layout" %}
+{% block body %}
+<main>
+  <h1>Join the club</h1>
+  <form method="post">
+    <p><label>Name <input name="name" value="{{ flash.old_input.name ?? "" }}"></label> {{ errors.name ?? "" }}</p>
+    <p>
+      <label>Email <input name="email" type="email" value="{{ flash.old_input.email ?? "" }}"></label>
+      {{ errors.email ?? "" }}
+    </p>
+    <p><label>Password <input name="password" type="password"></label> {{ errors.password ?? "" }}</p>
+    <p><button>Join</button></p>
+  </form>
+</main>
+{% endblock %}
+```
+
+`views/sign-in.html` is the same with the heading and the button `Sign in`, without the field `name`, and with a link to
+`/join` below the form.
+
+In `routes.rt`, `Guard` stands behind the two middleware that are there, and the pages of the account get their lines.
+Those of `/walks/new` and of `add_walk` move into the group:
 
 ```rust
-fn define_club(routes: &mut Routes) {
-    routes.middleware(Sessions::in_records()).middleware(Csrf::new()).middleware(<Guard<Members>>::by_session());
-    members::define_routes(routes);
-    routes.get("/walks", list_walks);
-    routes.group(|signed_in| {
-        signed_in.middleware(Authorize::signed_in_or_to("/sign-in"));
-        signed_in.get("/walks/new", show_walk_form);
-        signed_in.post("/walks", add_walk);
-    });
-}
+routes.middleware(<Guard<Users>>::by_session());
+```
+
+```rust
+routes.get("/join", show_joining);
+routes.post("/join", join_club);
+routes.get("/sign-in", show_signing_in);
+routes.post("/sign-in", sign_in);
+routes.post("/sign-out", sign_out);
+routes.get("/me", show_me);
+routes.group(|routes| {
+    routes.middleware(Authorize::signed_in_or_to("/sign-in"));
+    routes.get("/walks/new", show_walk_form);
+    routes.post("/walks", add_walk);
+});
+```
+
+They come from here, the first line in the place of the one with `Csrf`:
+
+```rust
+use rattlebell__rattlevel::auth::{Authorize, Csrf, Guard, Sessions};
+```
+
+```rust
+use crate::users::{join_club, show_joining, show_me, show_signing_in, sign_in, sign_out, Users};
 ```
 
 - A **middleware** runs before the handlers of its routes. `Sessions` finds the session, `Csrf` refuses a form that a
-  page of another site sent, and `Guard` finds the member. They stand in this order, since each needs the one before.
+  page of another site sent, and `Guard` finds the user. They stand in this order, since each needs the one before.
 - The **group** has a middleware of its own, which leads a guest to `/sign-in`.
-- These routes stand in `main.rt` because a module that others use names nothing of theirs: `news.rt` will use
-  `members.rt`, and so none of the two files needs the other in turn.
 
-`main.rt` takes `Members` from your `members.rt`, `show_walk_form` from `form.rt`, and `add_walk` and `list_walks` from
-`walks.rt`. The rest comes from here:
+`main.rt` gets `mod users;`, and one more line in the chain of `build_application`:
 
 ```rust
-use std::time::Duration;
+.services(users::services())
 ```
 
-```rust
-use rattlebell__rattlevel::auth::{self, remove_ended_records, AppKeys, Authorize, Csrf, Guard, Sessions};
-```
-
-`define_club` takes the place of `walks::define_routes`, which names the same addresses, so take that one out, and
-`show_walk_form` out of the `use` line of `walks.rt`. The greeting of the first section goes too, with its
-`define_routes`:
-
-```rust
-Application::new(Router::new().routes(pages::define_routes).routes(define_club))
-```
-
-Two more lines go to the end of the chain:
-
-```rust
-.services(members::services(&config.keys))
-.every("ended records", Duration::from_secs(600), remove_ended_records)
-```
-
-`every` runs a function again and again beside the server. This one forgets the sessions that are over.
-
-And the list of the migrations grows by those of the members. The function `migrations` begins with these two lines now,
-and gives the list by a last line, `migrations`:
-
-```rust
-let mut migrations = walks::migrations();
-migrations.extend(members::migrations());
-```
-
-Then make the key as above, and run `migrate` again.
-
-What goes wrong the first time:
-
-- **You sign in and are a guest again.** The browser sends the cookie of a session over HTTPS or to `localhost` alone.
-  Open `http://localhost:8000`, not the address of your machine in the network. For another address without HTTPS,
-  `rattlevel_auth` has a policy of its own.
-- **A form gives a 403 from `curl` or a test.** `Csrf` reads the header `sec-fetch-site`, which every browser sends and
-  they do not. Send `sec-fetch-site: same-origin` with it.
+**You sign in and are a guest again?** Then the browser kept no cookie, as [above](#a-form-with-validation) for a form
+that comes back empty.
 
 New passwords by mail, tokens for programs, and rights are in [`rattlevel_auth`][rattlevel_auth].
 
 ## A job
 
-A mail takes a second, and a club has many members. Nobody should wait for that behind a form. A **job** is work for
+A mail takes a second, and a club has many users. Nobody should wait for that behind a form. A **job** is work for
 later: the handler writes down what is to be done, and a **worker** does it.
 
 ```sh
 bell add @rattlebell/rattlevel_mail
 ```
 
-This is `src/news.rt`. From your own files it takes `form::NewWalk`, `members::Member`, and `walks::Walk`:
+This is `src/news.rt`. From your own files it takes `form::NewWalk`, `users::User`, `walks::Walk`, and the `Stream` of
+`main.rt`, by `use crate::Stream;`:
 
 ```rust
-use rattlebell__rattlevel::app::Services;
+use rattlebell__rattlevel::app::{connector, Handle, Services};
 use rattlebell__rattlevel::database::Databases;
 use rattlebell__rattlevel::prelude::*;
 use rattlebell__rattlevel::queue::{DatabaseQueue, Dispatch, Job, Jobs, Queue, QueueSettings, Worker, WorkerSettings};
-```
-
-```rust
-use rattlebell__rattlevel_mail::{Address, MailTemplates, Mailable, Mailer, Message};
+use rattlebell__rattlevel_mail::rattlebell__http_client_async::{Client, Settings};
+use rattlebell__rattlevel_mail::{Address, MailConfig, MailTemplates, Mailable, Mailer, Message};
 ```
 
 ```rust
 #[derive(Serialize, Deserialize)]
-pub struct TellMember {
+pub struct TellUser {
     pub walk: i64,
-    pub member: i64,
+    pub user: i64,
 }
 
-impl Job for TellMember {
-    const NAME: &'static str = "tell-member";
+impl Job for TellUser {
+    const NAME: &'static str = "tell-user";
 }
 
 pub struct WalkMail {
@@ -907,29 +763,39 @@ impl Mailable for WalkMail {
     }
 }
 
-async fn tell_member(job: TellMember, databases: Databases, mailer: Mailer) -> Result<()> {
+async fn tell_user(job: TellUser, databases: Databases, mailer: Mailer) -> Result<()> {
     let database = databases.database();
     let Some(walk) = Walk::find(&database, job.walk).await? else { return Ok(()) };
-    let Some(member) = Member::find(&database, job.member).await? else { return Ok(()) };
-    let id = format!("walk-{}-{}", job.walk, job.member);
-    mailer.send(&WalkMail { id, to: Address::parse(&member.email)?, title: walk.title }).await?;
+    let Some(user) = User::find(&database, job.user).await? else { return Ok(()) };
+    let id = format!("walk-{}-{}", job.walk, job.user);
+    mailer.send(&WalkMail { id, to: Address::parse(&user.email)?, title: walk.title }).await?;
     Ok(())
 }
 ```
 
-That is the job and what it does. The rest of the file says who runs it, and adds a walk together with its jobs:
+That is the job and what it does. The rest of the file makes the mailer, says who runs the job, and adds a walk together
+with its jobs:
 
 ```rust
+connector!(Connecting, Stream);
+
+async fn open_mailer(config: MailConfig, handle: Handle, log: Log) -> Result<Mailer> {
+    let client = Client::new(&handle, Connecting, Settings::default())?;
+    let templates = MailTemplates::new(config.brand(), &[])?;
+    Ok(config.mailers(&client, &log, templates).build(&log)?)
+}
+
 pub fn jobs() -> Jobs {
-    Jobs::new().on(tell_member)
+    Jobs::new().on(tell_user)
 }
 
 async fn open_queue(databases: Databases) -> Result<Queue> {
     Ok(Queue::open(QueueSettings::new(DatabaseQueue::new(databases)))?)
 }
 
-pub fn services() -> Services {
-    Services::new().value(jobs()).value(WorkerSettings::new()).single(open_queue).single(Worker::open)
+pub fn services(mail: &MailConfig) -> Services {
+    let mails = Services::new().value(mail.clone()).single(open_mailer);
+    mails.value(jobs()).value(WorkerSettings::new()).single(open_queue).single(Worker::open)
 }
 
 pub async fn add_walk(
@@ -941,8 +807,8 @@ pub async fn add_walk(
         .transaction(|database| async move {
             let row = [Walk::title().set(walk.title), Walk::kilometres().set(walk.kilometres)];
             let walk = Walk::create(&database, row).await?.id;
-            let members = Member::query().column(&database, Member::id()).await?;
-            let jobs = members.into_iter().map(|member| Dispatch::of(TellMember { walk, member })).collect();
+            let users = User::query().column(&database, User::id()).await?;
+            let jobs = users.into_iter().map(|user| Dispatch::of(TellUser { walk, user })).collect();
             queue.with(&database).dispatch_all(jobs).await
         })
         .await?;
@@ -955,60 +821,60 @@ pub async fn add_walk(
   nothing the second time.
 - **A job holds ids, not rows.** It runs later, and by then the walk may have another name or be gone. A walk that is
   gone needs no mail, so that is an `Ok`. An `Err` would bring the job back again and again.
-- **One job for each mail.** One job for all of them would begin from the first member again when the tenth mail fails.
+- **One job for each mail.** One job for all of them would begin from the first user again when the tenth mail fails.
 - **`transaction`** makes the walk and its jobs one step: both stand in the database, or neither does.
 
-`main.rt` takes `add_walk` from `news.rt` from now on, which is a change of its `use` line, and the one of `walks.rt`
-can go. The mailer is a service too, whose settings are one more line of `ClubConfig`:
+`routes.rt` takes `add_walk` from `news.rt` from now on, and the one of `walks.rt` can go, with its `use` line. In
+`main.rt` the settings of the mails are one more line of `AppConfig`, whose type comes from
+`rattlebell__rattlevel_mail`. Beside `mod news;` and the line `use rattlebell__rattlevel::queue;` it gets two more in
+the chain of `build_application`:
 
 ```rust
 pub mail: MailConfig,
 ```
 
 ```rust
-async fn open_mailer(config: MailConfig, handle: Handle, log: Log) -> Result<Mailer> {
-    let client = Client::new(&handle, Connecting, Settings::default())?;
-    let templates = MailTemplates::new(config.brand(), &[])?;
-    Ok(config.mailers(&client, &log, templates).build(&log)?)
-}
+.services(news::services(&config.mail))
 ```
 
-`main.rt` names these, of which it has the `Router` already:
-
 ```rust
-use rattlebell__rattlevel::queue;
-use rattlebell__rattlevel::routing::Router;
-use rattlebell__rattlevel_mail::rattlebell__http_client_async::{Client, Settings};
-use rattlebell__rattlevel_mail::{MailConfig, MailTemplates, Mailer};
-```
-
-And three more lines go to the end of the chain:
-
-```rust
-.services(Services::new().value(config.mail.clone()).single(open_mailer))
-.services(news::services())
 .commands(queue::commands(&news::jobs()))
 ```
 
-The jobs wait in tables of the database, which bring their own migrations. So `migrations` gets a last line before it
-gives the list, and `migrate` has to run again:
+The jobs wait in tables of the database, which bring their own migrations. `src/migrations.rt` takes `queue` too, and
+puts them behind yours:
 
 ```rust
-migrations.extend(queue::migrations());
+pub fn migrations() -> Vec<Migration> {
+    let mut migrations = vec![
+        create_users::migration(),
+        create_walks::migration(),
+    ];
+    migrations.extend(queue::migrations());
+    migrations
+}
 ```
 
-Two more variables go into `.env`. With `APP_ENV=local` a mail goes into the log and to nobody:
+The mails need a sender. It is one more line in `.env`, and in `.env.example` for the others:
 
 ```text
-APP_ENV=local
 MAIL_FROM=Walking club <club@example.com>
 ```
 
-The worker is a command of the same program, in a second terminal beside the server:
+The test names its own settings and reads no `.env`, so a setting without a default needs a line there too. In
+`src/checks.rt` it goes in front of the one with `let config`:
+
+```rust
+settings.push(("MAIL_FROM", "club@example.com"));
+```
+
+Run `migrate` again, and start the server. The worker is a command of the same program, in a second terminal beside it:
 
 ```sh
 bell run -- queue:work
 ```
+
+With `APP_ENV=local`, which `.env` holds, a mail goes into the log and to nobody.
 
 - **No mail comes, and nothing fails?** Then no worker runs. The jobs wait until one does.
 - To have one program do both, add `.on_start(queue::work_beside_server)` to the chain of `build_application`.
@@ -1021,12 +887,20 @@ workflows are in [`rattlevel_queue`][rattlevel_queue].
 ## A test
 
 A test asks the application as a browser would, without a server, a database, or a provider of mail. bell runs no
-`#[test]` functions, so the test is a command of the program, which ends at the first assertion that does not hold. This
-is `src/checks.rt`:
+`#[test]` functions, so the test is a command of the program, which ends at the first assertion that does not hold. It
+is `src/checks.rt`, and asks for the first page so far:
 
 ```rust
-use std::io::sink;
+async fn check_home(client: &Client) -> Result<()> {
+    let home = client.get("/").await?;
+    assert_eq!(home.status(), Status::OK);
+    assert!(home.text()?.contains("<title>club</title>"));
+    Ok(())
+}
 ```
+
+The list and the mail need a database, for which something else answers. These lines take the place of the three that
+name `log`, `prelude`, and `testing`, and `news::{TellUser, WalkMail}` comes from your own files:
 
 ```rust
 use rattlebell__rattlevel::database::driver::Answer;
@@ -1039,60 +913,49 @@ use rattlebell__rattlevel::testing::{Client, FakeDriver};
 use rattlebell__rattlevel_mail::{Address, Mailers, Outbox};
 ```
 
-It also takes `Application`, `Env`, `FromEnv`, and `Handle` from `rattlebell__rattlevel::app`, and from your own files
-`news::{TellMember, WalkMail}`, `build_application`, and `ClubConfig`.
-
 ```rust
-pub async fn check(handle: Handle) -> Result<()> {
-    check_list(&handle).await?;
-    check_mail(&handle).await
-}
-
-/// The application of the club, whose database is the driver.
-fn build_with(handle: &Handle, driver: &FakeDriver) -> Result<Application> {
-    let variables = [
-        ("APP_ENV", "testing"),
-        ("APP_KEY", "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"),
-        ("DATABASE_URL", "postgresql://club@localhost/club"),
-        ("MAIL_FROM", "club@example.com"),
-    ];
-    let config = ClubConfig::from_env(&Env::of(variables))?;
+/// A database that the driver answers for.
+fn open_fake(handle: &Handle, driver: &FakeDriver) -> Result<Databases> {
     let settings = DatabaseSettings::new(ConnectionSettings::new(driver.clone()));
-    let databases = Databases::open(handle, &Logger::to(sink()).log(), settings)?;
-    Ok(build_application(&config).replace(databases))
+    Ok(Databases::open(handle, &Logger::to(std::io::sink()).log(), settings)?)
 }
 
 fn answer_walk() -> Result<Answer> {
     let row = vec![Value::BigInt(7), Value::Text("Round the lake".to_string()), Value::Int(12)];
     Ok(Answer::of_rows(&["id", "title", "kilometres"], vec![row])?)
 }
+```
 
-async fn check_list(handle: &Handle) -> Result<()> {
-    let driver = FakeDriver::new(Dialect::Postgres);
+```rust
+async fn check_list(handle: &Handle, config: &AppConfig) -> Result<()> {
+    let driver = FakeDriver::new(Dialect::Sqlite);
     driver.reply(Ok(answer_walk()?));
-    let started = build_with(handle, &driver)?.start(handle).await?;
+    let application = build_application(config)?.replace(open_fake(handle, &driver)?);
+    let started = application.log(Logger::to(std::io::sink())).start(handle).await?;
     let client = Client::new(started.dispatcher().clone());
 
-    let reply = client.get("/walks").await?;
-    assert_eq!(reply.status(), Status::OK);
-    assert!(reply.text()?.contains("Round the lake"));
+    let walks = client.get("/walks").await?;
+    assert_eq!(walks.status(), Status::OK);
+    assert!(walks.text()?.contains("Round the lake"));
     Ok(started.stop().await?)
 }
+```
 
-async fn check_mail(handle: &Handle) -> Result<()> {
+```rust
+async fn check_mail(handle: &Handle, config: &AppConfig) -> Result<()> {
     let queue = Queue::open(QueueSettings::new(MemoryQueue::new()))?;
-    queue.dispatch(TellMember { walk: 7, member: 1 }).await?;
+    queue.dispatch(TellUser { walk: 7, user: 1 }).await?;
     let outbox = Outbox::new();
     let mailers = Mailers::new("test").with("test", outbox.clone()).from(Address::parse("club@example.com")?);
-    let mailer = mailers.build(&Logger::to(sink()).log())?;
+    let mailer = mailers.build(&Logger::to(std::io::sink()).log())?;
 
-    let driver = FakeDriver::new(Dialect::Postgres);
+    let driver = FakeDriver::new(Dialect::Sqlite);
     driver.reply(Ok(answer_walk()?));
-    let texts = ["ada@example.com", "a hash", "a stamp"].map(|text| Value::Text(text.to_string()));
-    let member = [vec![Value::BigInt(1)], texts.to_vec()].concat();
-    driver.reply(Ok(Answer::of_rows(&["id", "email", "password_hash", "stamp"], vec![member])?));
+    let texts = ["Ada", "ada@example.com", "a hash", "a stamp"].map(|text| Value::Text(text.to_string()));
+    let user = [vec![Value::BigInt(1)], texts.to_vec()].concat();
+    driver.reply(Ok(Answer::of_rows(&["id", "name", "email", "password_hash", "stamp"], vec![user])?));
 
-    let application = build_with(handle, &driver)?.replace(queue).replace(mailer);
+    let application = build_application(config)?.replace(open_fake(handle, &driver)?).replace(queue).replace(mailer);
     let ran = application.command(handle, &["queue:work", "--until-empty"], &[]).await;
     assert_eq!((ran.code(), ran.output()), (0, "1 done, 0 to come again, 0 failed\n"));
     assert_eq!(outbox.sent().of::<WalkMail>().to("ada@example.com").with_text("Round the lake").count(), 1);
@@ -1100,7 +963,8 @@ async fn check_mail(handle: &Handle) -> Result<()> {
 }
 ```
 
-`main.rt` gets `mod checks;`, and `lone_commands` its `.add(…)` of `test`. Then run the test:
+`check` calls both behind `started.stop().await?;`, by `check_list(&handle, &config).await?;` and
+`check_mail(&handle, &config).await?;`. Then run the test:
 
 ```sh
 bell run -- test
@@ -1108,17 +972,17 @@ bell run -- test
 
 - **`Client`** hands a request to the application and gets the response. No port is opened.
 - **`FakeDriver`** is a database that answers what you told it, in this order. A query it has no answer for is an error,
-  so tell it one for each. It does not read the SQL: whether PostgreSQL takes a query shows on PostgreSQL alone.
+  so tell it one for each. It writes the SQL of the `Dialect` you name, `Dialect::Postgres` for PostgreSQL, and does not
+  read it: whether a database takes a query shows on that database alone.
 - **`replace`** puts a service of the test in the place of the real one. All others stay, so the test runs what the
   server runs.
 - **`MemoryQueue`** and **`Outbox`** hold the jobs and the mails, for the test to look at.
-- `run_alone` in `main` runs `test` before it reads the settings, so the test needs no `.env`. It names its own, and has
-  to name each that has no default: a new line in `ClubConfig` may need one here.
+- `run_alone` in `main` runs `test` before it reads the settings, so the test needs no `.env`.
 - **A job that "is to come again"** failed in the test. A reply that lacks a column of the model is the usual cause.
 
 A row of a fake answer has the columns of the model, all of them. A test that signs in asks through a `Browser`, which
 `Browser::new(&client)` gives: it keeps the cookies, and sends the header that `Csrf` reads. [`examples/tour`][tour]
-does so for every page and form of this club.
+does so for every page and form of this club, over a database of SQLite in memory.
 
 ## What comes from where
 
@@ -1154,7 +1018,8 @@ What only some applications need is a package beside this one:
 | [`rattlevel_view`][rattlevel_view]           | templates, the assets of Vite, and pages in React or Vue by Inertia     |
 | [`rattlevel_broadcast`][rattlevel_broadcast] | messages from the server to open pages                                  |
 
-You add each of them in the same steps, as the club did with PostgreSQL and mail:
+A new project has the driver of its database and `rattlevel_view`. You add each other one in the same steps, as the club
+did with the mails:
 
 1. `bell add @rattlebell/<name>` puts it into the manifest.
 2. `use rattlebell__<name>::…` names its types. They are not in the modules above.
@@ -1204,8 +1069,9 @@ prelude is no hindrance in a file that uses both.
   they were found with. A newer one can accept more. The proof of a whole application takes memory, some 10 GB for
   [`examples/toolshed`][toolshed] with `rattle-foundation@0.1.0-preview.4`.
 
-[`examples/tour`][tour] is this club as a program, a file for each section, with its test. `examples/toolshed` is a
-whole application, with a frontend in React, mails, uploads, and changes that reach open pages.
+[`examples/tour`][tour] is this club as a program: the new project, a file for each section, and its test. Its job
+writes into the log, where that of this guide sends a mail. `examples/toolshed` is a whole application, with a frontend
+in React, mails, uploads, and changes that reach open pages.
 
 ## License
 
