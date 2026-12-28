@@ -1,5 +1,5 @@
-import { existsSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
-import { basename, join, relative } from 'node:path';
+import { readdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { join, relative } from 'node:path';
 
 import { reportFaults, root } from './root-check.mjs';
 
@@ -10,7 +10,6 @@ import { reportFaults, root } from './root-check.mjs';
 // With --check it writes nothing, and names each module that is behind its source.
 
 const program = 'packages/rattlevel/bins/rattlevel';
-const modulesFolder = `${program}/src/new/starters`;
 // What a new project can depend on.
 const packageNames = ['rattlevel', 'rattlevel_mysql', 'rattlevel_postgres', 'rattlevel_sqlite', 'rattlevel_view'];
 
@@ -36,10 +35,9 @@ const listLayerFiles = (layer) =>
     .sort();
 };
 
-const buildLayerModule = (layer) =>
+const buildLayer = (layer) =>
 {
-  const files = listLayerFiles(layer);
-  const entries = files.map(
+  const entries = listLayerFiles(layer).map(
     (file) => `    File {
         path: "${file}",
         text: ${toLiteral(read(`${program}/starters/${layer}/${file}`))},
@@ -47,16 +45,25 @@ const buildLayerModule = (layer) =>
 `,
   );
 
-  return `#![dialect(Rust)]
-
-//! The files of \`starters/${layer}/\`, written by \`scripts/write-starters.mjs\`.
-
-use crate::new::starters::File;
-
-pub const FILES: [File; ${files.length}] = [
+  return `
+pub const ${layer.toUpperCase()}: Layer = &[
 ${entries.join('')}];
 `;
 };
+
+const buildStartersModule = () => `#![dialect(Rust)]
+
+//! The layers of a new project, written by \`scripts/write-starters.mjs\` from the files of \`starters/<layer>/\`.
+//! \`starters/README.md\` says what a layer gives.
+
+pub type Layer = &'static [File];
+
+pub struct File {
+    /// Below the folder of the project.
+    pub path: &'static str,
+    pub text: &'static str,
+}
+${listLayers().map(buildLayer).join('')}`;
 
 // The range of the versions that hold the API of this one: under 0.x a minor version may break it.
 const toRange = (version) => `^${version.split('.').slice(0, 2).join('.')}.0`;
@@ -84,39 +91,21 @@ pub const COMPILER: &str = "${JSON.parse(read('tests/rattlebell.json')).rattle}"
 ${packages.join('')}`;
 };
 
-const buildModules = () =>
-  new Map([
-    [`${program}/src/new/versions.rt`, buildVersionsModule()],
-    ...listLayers().map((layer) => [`${modulesFolder}/${layer}.rt`, buildLayerModule(layer)]),
-  ]);
-
-// The modules of layers that are gone.
-const listLeftModules = (modules) =>
-  (existsSync(join(root, modulesFolder)) ? readdirSync(join(root, modulesFolder)) : [])
-    .map((name) => `${modulesFolder}/${basename(name)}`)
-    .filter((file) => !modules.has(file));
-
-const modules = buildModules();
-const behindFiles = [...modules]
-  .filter(([file, text]) => !existsSync(join(root, file)) || read(file) !== text)
-  .map(([file]) => file);
-const leftFiles = listLeftModules(modules);
+const modules = [
+  { file: `${program}/src/new/starters.rt`, text: buildStartersModule() },
+  { file: `${program}/src/new/versions.rt`, text: buildVersionsModule() },
+];
 
 if (process.argv[2] === '--check')
 {
-  reportFaults(
-    [...behindFiles, ...leftFiles].map((file) => `${file}: is behind its source, so run node scripts/write-starters.mjs`),
-  );
+  const behind = modules.filter(({ file, text }) => read(file) !== text);
+
+  reportFaults(behind.map(({ file }) => `${file}: is behind its source, so run node scripts/write-starters.mjs`));
 }
 else
 {
-  for (const file of behindFiles)
+  for (const { file, text } of modules)
   {
-    writeFileSync(join(root, file), modules.get(file));
-  }
-
-  for (const file of leftFiles)
-  {
-    rmSync(join(root, file));
+    writeFileSync(join(root, file), text);
   }
 }

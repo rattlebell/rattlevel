@@ -61,7 +61,7 @@ run_at_once() {
 }
 
 # Runs the test program on the server in the container $1, which waits for the server and makes the databases it needs,
-# and then the example and the new project, whose name is that of its database.
+# and then the example and the new project, whose name is that of the driver.
 check_server() {
   container=$1
   image=$(read_image "$container")

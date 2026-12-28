@@ -58,9 +58,15 @@ bell run -- migrate
 bell run
 ```
 
-Then it answers at `http://localhost:8000/`, and `bell run -- test` runs its test. With PostgreSQL or MySQL, the line
-`DATABASE_URL` in `.env` names a database that has to be there before `migrate`. `bell install` writes
-`rattlebell.lock` with the exact version of each package, which belongs into git. The folder holds beside it:
+Then it answers at `http://localhost:8000/`, and `bell run -- test` runs its test.
+
+With PostgreSQL or MySQL, the line `DATABASE_URL` in `.env` names a database that has to be there before `migrate`.
+Where the program runs in Docker, `127.0.0.1` is the container itself, and a server on your machine is
+`host.docker.internal` there. `.env` holds the lines for that behind a `#`: take them in place of the one above. MySQL
+needs its public key there too, as "TLS" in [`rattlevel_mysql`][rattlevel_mysql] says.
+
+`bell install` writes `rattlebell.lock` with the exact version of each package, which belongs into git. The folder holds
+beside it:
 
 ```text
 club/
@@ -82,10 +88,30 @@ club/
 
 **Where `bell x` does not run the program:** it serves the machines that [Where a program runs][programs] names, and
 takes a version once it is 72 hours old. On another machine, and before that, a project that depends on this package
-runs it too. Follow the next section up to `bell add`, in a folder of another name, and then call
-`bell run rattlevel new club` there, which writes `club` into that folder.
+runs it too. An empty one is enough:
 
-The rest of this page starts with an empty folder instead, and explains each line that such a project holds.
+```sh
+mkdir -p start/src
+cd start
+touch src/lib.rt
+bell init
+```
+
+Put the line `"minimumReleaseAgeExclude": ["rattlebell__*"],` above the line `rattle` of its `rattlebell.json`, which
+lifts the 72 hours for the packages of `rattlebell`, and go on:
+
+```sh
+bell add @rattlebell/rattlevel
+bell build
+bell run rattlevel new club
+```
+
+`bell build` fetches the compiler, which `bell run rattlevel` does not. The last line writes `club` into `start`. Move
+it out, and `start` can go.
+
+The rest of this page starts with an empty folder instead, and builds a larger application step by step, with each line
+of it explained. It writes its pages without templates and files. What `src/site.rt` does with both is in
+[`rattlevel_view`][rattlevel_view] and [`rattlevel_http`][rattlevel_http].
 
 ## A project by hand
 

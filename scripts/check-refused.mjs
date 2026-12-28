@@ -4,26 +4,18 @@
 // an installed project that scripts/check.sh makes and no commit holds. Exit 0 is a pass.
 import { spawnSync } from 'node:child_process';
 import { writeFileSync } from 'node:fs';
-import { join, resolve } from 'node:path';
+import { join } from 'node:path';
 
-import { readFiles, reportFaults, root } from './root-check.mjs';
+import { readFiles, readPathArguments, reportFaults, root } from './root-check.mjs';
 
-const [bellArgument] = process.argv.slice(2);
-
-if (bellArgument === undefined)
-{
-  throw new Error('usage: node scripts/check-refused.mjs <bell>');
-}
-
-// Bell runs in the folder of the project, where a relative path of the caller would lead elsewhere.
-const bellPath = resolve(bellArgument);
+const [bell] = readPathArguments('bell');
 const projectFolder = join(root, '.rattlebell');
 
 const buildProgram = (program) =>
 {
   writeFileSync(join(projectFolder, 'src', 'main.rt'), program);
 
-  const run = spawnSync(bellPath, ['build'], { cwd: projectFolder, encoding: 'utf8' });
+  const run = spawnSync(bell,['build'], { cwd: projectFolder, encoding: 'utf8' });
 
   if (run.error)
   {

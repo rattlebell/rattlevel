@@ -2,49 +2,77 @@
 // choice into .new-projects of the root, which no commit holds, points it at the packages beside it, since a published
 // one has no change of this checkout, builds it, runs its test, and asks its first page. Exit 0 is a pass.
 import { execFileSync } from 'node:child_process';
-import { mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
-import { join, resolve } from 'node:path';
+import { mkdirSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { isDeepStrictEqual } from 'node:util';
 
 import { checkCases, endAfterPage, endByItself } from './programs.mjs';
-import { reportFaults, root } from './root-check.mjs';
+import { readPathArguments, reportFaults, root } from './root-check.mjs';
 
-const [rattlevelArgument] = process.argv.slice(2);
-
-if (rattlevelArgument === undefined)
-{
-  throw new Error('usage: node scripts/check-new-projects.mjs <rattlevel>');
-}
-
-const rattlevel = resolve(rattlevelArgument);
+const [rattlevel] = readPathArguments('rattlevel');
 const projectsFolder = join(root, '.new-projects');
-// Each choice has a project that has its name.
+// Each choice has a project that has its name. Its settings name these variables behind a `#`, for a program in Docker
+// and a database beside it on the machine.
 const choices = [
-  { name: 'sqlite', options: ['--database', 'sqlite'] },
-  { name: 'postgres', options: ['--database', 'postgres'] },
-  { name: 'mysql', options: ['--database', 'mysql'] },
+  { name: 'sqlite', options: ['--database', 'sqlite'], dockerVariables: [] },
+  { name: 'postgres', options: ['--database', 'postgres'], dockerVariables: ['DATABASE_URL', 'DATABASE_TLS'] },
+  {
+    name: 'mysql',
+    options: ['--database', 'mysql'],
+    dockerVariables: ['DATABASE_URL', 'DATABASE_TLS', 'DATABASE_SERVER_KEY'],
+  },
 ];
 
+const readManifest = (projectFolder) => JSON.parse(readFileSync(join(projectFolder, 'rattlebell.json'), 'utf8'));
+
+// What the manifest of every project says, beside what bell itself holds it to.
+const dueManifest = {
+  rattle: readManifest(join(root, 'tests')).rattle,
+  minimumReleaseAgeExclude: ['rattlebell__*'],
+  scripts: { make: 'bell run rattlevel make' },
+};
+
 const run = (path, programArguments) => execFileSync(path, programArguments, { cwd: projectsFolder, stdio: 'inherit' });
+
+const findProjectFaults = ({ name, dockerVariables }) =>
+{
+  const manifest = readManifest(join(projectsFolder, name));
+  const settings = readFileSync(join(projectsFolder, name, '.env.example'), 'utf8');
+  const parts = [
+    ...Object.entries(dueManifest).map(([key, due]) =>
+      ({ part: `${key} of rattlebell.json`, value: manifest[key], due })),
+    {
+      part: 'what .env.example holds ready for Docker',
+      value: [...settings.matchAll(/^# (DATABASE_\w+)=/gmu)].map(([, variable]) => variable),
+      due: dockerVariables,
+    },
+  ];
+
+  return parts
+    .filter(({ value, due }) => !isDeepStrictEqual(value, due))
+    .map(({ part, value, due }) =>
+      `the project ${name}: ${part} is ${JSON.stringify(value)}, and due is ${JSON.stringify(due)}`);
+};
 
 // The ranges stay beside the paths, so bell holds the packages here to them.
 const pointAtPackages = (projectFolder) =>
 {
-  const path = join(projectFolder, 'rattlebell.json');
-  const manifest = JSON.parse(readFileSync(path, 'utf8'));
+  const manifest = readManifest(projectFolder);
   const toDependency = ([name, range]) => [
     name,
     { path: `../../packages/${name.replace('rattlebell__', '')}`, version: range },
   ];
 
   manifest.dependencies = Object.fromEntries(Object.entries(manifest.dependencies).map(toDependency));
-  writeFileSync(path, JSON.stringify(manifest));
+  writeFileSync(join(projectFolder, 'rattlebell.json'), JSON.stringify(manifest));
 };
 
-const makeProject = ({ name, options }) =>
+const makeProject = (choice) =>
 {
-  run(rattlevel, ['new', name, ...options]);
-  pointAtPackages(join(projectsFolder, name));
-  run(join(root, 'scripts', 'run-program.sh'), [`.new-projects/${name}`, 'test']);
+  run(rattlevel, ['new', choice.name, ...choice.options]);
+  reportFaults(findProjectFaults(choice));
+  pointAtPackages(join(projectsFolder, choice.name));
+  run(join(root, 'scripts', 'run-program.sh'), [`.new-projects/${choice.name}`, 'test']);
 };
 
 const buildProjectCase = (name, programArguments, judge) => ({
@@ -63,32 +91,57 @@ const buildNewCase = (programArguments, judge) => ({
   judge,
 });
 
-// What stands in the folder of the projects before the program writes one: an empty folder, which it takes, and what a
-// call that was killed leaves.
+// What stands in the folder of the projects before the program writes one: an empty folder, which it takes, what a call
+// that was killed leaves, and two links, one to an empty folder and one to nothing.
 const EMPTY_FOLDER = 'empty';
+const EMPTY_FOLDER_MODE = 0o700;
 const LEFT_DRAFT = '.left.new';
+const links = { linked: LEFT_DRAFT, dangling: 'nothing' };
+
+// The project has the permissions of the folder it takes, so it shows nobody more than its owner did.
+const endInEmptyFolder = async (program) =>
+{
+  await endByItself(0, /^Which database\? \[sqlite\] \(nobody is asked\)$/mu)(program);
+
+  const mode = statSync(join(projectsFolder, EMPTY_FOLDER)).mode & 0o777;
+
+  if (mode !== EMPTY_FOLDER_MODE)
+  {
+    throw new Error(`its folder has the mode ${mode.toString(8)}, not ${EMPTY_FOLDER_MODE.toString(8)}`);
+  }
+};
+
+// The whole output, so nothing was asked before.
+const endAtTaken = (name) =>
+  endByItself(1, new RegExp(`^error: ${name} is there already and is no empty folder, so nothing was written\n$`, 'u'));
 
 rmSync(projectsFolder, { recursive: true, force: true });
+mkdirSync(projectsFolder);
+mkdirSync(join(projectsFolder, EMPTY_FOLDER), { mode: EMPTY_FOLDER_MODE });
+mkdirSync(join(projectsFolder, LEFT_DRAFT));
 
-for (const name of [EMPTY_FOLDER, LEFT_DRAFT])
+for (const [name, target] of Object.entries(links))
 {
-  mkdirSync(join(projectsFolder, name), { recursive: true });
+  symlinkSync(target, join(projectsFolder, name));
 }
 
 choices.forEach(makeProject);
 
+const words = choices.map(({ name }) => name);
+const unknownWordPattern = new RegExp(`expected one of ${words.join(', ')}$`, 'mu');
+
 await checkCases('check-new-projects.mjs', () => [
-  ...choices.map(({ name }) => buildProjectCase(name, [], endAfterPage(new RegExp(`<title>${name}</title>`, 'u')))),
+  ...words.map((name) => buildProjectCase(name, [], endAfterPage(new RegExp(`<title>${name}</title>`, 'u')))),
   buildProjectCase('sqlite', ['migrate'], endByItself(0, /0001_create_users/u)),
-  buildNewCase([EMPTY_FOLDER], endByItself(0, /^Which database\? \[sqlite\] \(nobody is asked\)$/mu)),
-  buildNewCase(['sqlite'], endByItself(1, /^error: sqlite is there already and is no empty folder/u)),
+  buildNewCase([EMPTY_FOLDER], endInEmptyFolder),
+  ...['sqlite', ...Object.keys(links)].map((name) => buildNewCase([name], endAtTaken(name))),
   buildNewCase(['left'], endByItself(1, /\.left\.new is there already, from a call that still runs/u)),
   buildNewCase(['Club'], endByItself(2, /^NAME: expected lower-case letters and digits/u)),
   buildNewCase(['beasync'], endByItself(2, /^NAME: this name is taken by Rattle or by the framework/u)),
-  buildNewCase(['club', '--database', 'oracle'], endByItself(2, /expected one of sqlite, postgres, mysql/u)),
+  buildNewCase(['club', '--database', 'oracle'], endByItself(2, unknownWordPattern)),
 ]);
 
-const dueNames = [LEFT_DRAFT, EMPTY_FOLDER, ...choices.map(({ name }) => name)].sort();
+const dueNames = [LEFT_DRAFT, EMPTY_FOLDER, ...Object.keys(links), ...words].sort();
 const names = readdirSync(projectsFolder).sort();
 
 if (names.join() !== dueNames.join())

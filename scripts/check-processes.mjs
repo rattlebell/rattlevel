@@ -1,5 +1,5 @@
 import { mkdirSync } from 'node:fs';
-import { join, resolve } from 'node:path';
+import { join } from 'node:path';
 
 import { drivePusher } from './drive-pusher.mjs';
 import {
@@ -18,6 +18,7 @@ import {
   waitForConnection,
   waitForOutput,
 } from './programs.mjs';
+import { readPathArguments } from './root-check.mjs';
 
 // How a process starts and ends: the example hello, the applications that the test program is with an argument, and the
 // program rattlevel. Beside them, two processes at once on the files of SQLite. It needs the program script of
@@ -338,13 +339,7 @@ const buildSqliteCases = (tests, folder) =>
     };
   });
 
-if (process.argv.length !== 5)
-{
-  throw new Error('usage: node scripts/check-processes.mjs <hello> <rattlevel_tests> <rattlevel>');
-}
-
-// Absolute, since each program runs in its own folder.
-const [hello, tests, rattlevel] = process.argv.slice(2).map((path) => resolve(path));
+const [hello, tests, rattlevel] = readPathArguments('hello', 'rattlevel_tests', 'rattlevel');
 
 await checkCases('check-processes.mjs', (folder) => [
   ...buildCases(hello, tests, rattlevel),

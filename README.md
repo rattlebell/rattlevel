@@ -106,12 +106,12 @@ hold applies to it here. What a package takes from the registry is held, which r
 | `scripts/check-given-on.mjs`      | the check that `rattlevel` gives on what the core packages show, with its test         |
 | `scripts/check-readme-code.mjs`   | the check that a source holds the Rust code in the README of `rattlevel`, with its test |
 | `scripts/check-growing-enums.mjs` | the check that a public enum can get a case or is closed on purpose, with its test     |
-| `scripts/root-check.mjs`          | what the `.mjs` checks share: the root, its files, the code in them, and the faults    |
+| `scripts/root-check.mjs`          | what the `.mjs` checks share: arguments, the root, its files, their code, and the faults |
 | `scripts/check-processes.mjs`     | the check of a process: its start, its end by a signal, and two at once on a file of SQLite |
 | `scripts/drive-pusher.mjs`        | the part of that check which visits an application with the published Pusher clients   |
 | `scripts/check-new-projects.mjs`  | the check of `rattlevel new`: a project of each choice, built, tested, and asked       |
-| `scripts/programs.mjs`            | how these two start a program, answer it, and judge its end                            |
-| `scripts/write-starters.mjs`      | writes the starters of `rattlevel new` and the versions it names into its program      |
+| `scripts/programs.mjs`            | how the checks of processes and of new projects start a program and judge its end      |
+| `scripts/write-starters.mjs`      | writes the starters of `rattlevel new` and the versions it names into its program, with its test |
 | `scripts/shared.sh`               | what the shell scripts share, such as how one fails and how it finds the pinned bell   |
 | `scripts/release`                 | the changelog and the title check of a pull request, with their tests                  |
 | `package.json`                    | pins the bell that builds, proves, and publishes, and the clients of the broadcasts    |

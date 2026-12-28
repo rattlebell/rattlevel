@@ -1,9 +1,25 @@
-// What the scripts share that judge the files of the checkout they stand in: its root, how they read its files, the code
-// of a module, and the paths in it, and how they tell the faults.
+// What the scripts share that judge the files of the checkout they stand in: its root, how they read their arguments,
+// its files, the code of a module, and the paths in it, and how they tell the faults.
 import { globSync, readFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { basename, join, resolve } from 'node:path';
 
 export const root = join(import.meta.dirname, '..');
+
+// The arguments of the script, a path for each of these names. A program runs in a folder of its own, where a relative
+// path of the caller would lead elsewhere, so each is absolute.
+export const readPathArguments = (...names) =>
+{
+  const paths = process.argv.slice(2);
+
+  if (paths.length !== names.length)
+  {
+    const usage = [basename(process.argv[1]), ...names.map((name) => `<${name}>`)].join(' ');
+
+    throw new Error(`usage: node scripts/${usage}`);
+  }
+
+  return paths.map((path) => resolve(path));
+};
 
 // A path below `crate`. A `$crate::` path of a macro is left out: it is read where the macro is expanded, which no scan
 // here follows.

@@ -90,4 +90,12 @@ describe('check-refused.mjs', () =>
       stderr: 'tests/refused/hex/program.rt: names no error\n',
     });
   });
+
+  it('says how to call it where the path of bell is missing', async () =>
+  {
+    const { status, stderr } = await withTestScript({}, [process.execPath, 'scripts/check-refused.mjs']);
+
+    assert.equal(status, 1);
+    assert.match(stderr, /^Error: usage: node scripts\/check-refused\.mjs <bell>$/mu);
+  });
 });
