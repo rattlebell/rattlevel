@@ -134,13 +134,17 @@ refuse_trust() (
 )
 
 check_program() (
-  set -o pipefail
   folder=$program
   if [[ $program = packages/* ]]; then
     folder=.verified-build
     make_project "$program/src"
   fi
-  cd "$root/$folder" && "$bell" install --frozen-lockfile && run_measured "$bell" check "$@" | refuse_trust
+  cd "$root/$folder" && "$bell" install --frozen-lockfile || exit
+  run_measured "$bell" check "$@" | refuse_trust
+  statuses=("${PIPESTATUS[@]}")
+  # A check that fails says more than an answer on trust beside it.
+  [ "${statuses[0]}" -eq 0 ] || exit "${statuses[0]}"
+  exit "${statuses[1]}"
 )
 
 first_failure=0

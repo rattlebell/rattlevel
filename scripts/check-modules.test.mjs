@@ -436,6 +436,17 @@ describe('check-modules.mjs', () =>
 
   itJudgesFiles(
     'check-modules.mjs',
+    'passes the code that a program of a package holds as a text',
+    {
+      [inProgram('main.rt')]: `${dialectLine}mod starter;\n`,
+      [inProgram('starter.rt')]:
+        `${dialectLine}pub const PAGES: &str = "mod checks;\nuse crate::pages::{home, about::About};\nuse super::Site;\n";\n`,
+    },
+    [],
+  );
+
+  itJudgesFiles(
+    'check-modules.mjs',
     'refuses a program of a package whose main.rt does not start with the line of the dialect',
     { [inProgram('main.rt')]: 'mod b;\n', [inProgram('b.rt')]: dialectLine },
     [

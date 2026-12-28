@@ -352,8 +352,9 @@ rest. Beside them, the verified build has to accept the package: see "The verifi
 - A program in `tests/refused/<name>/` where the package promises that something does not compile, as rule 7 says.
 - A program that the package brings, which `bell run <program>` starts in each project that depends on it, in
   `packages/<name>/bins/<program>/`: `src/main.rt`, a dialect module, and `proofs/Lib.antt`. It has no manifest of its
-  own, uses the dependencies of the package, and names the library by its crate name. The verified build of the package
-  proves it with the library.
+  own, uses the dependencies of the package, and names the library by its crate name.
+  `scripts/check-verified-build.sh programs packages/<name>/bins/<program>` proves it, and its shares in CI take it in by
+  themselves.
 - In `README.md`, a link to the README of the package in its row under "The packages", which says that it stands.
 - The section of that version in `CHANGELOG.md`, which comes with the pull request that adds the package, once its number
   is known, so that the package stands on `main` ready for its release tag.
