@@ -415,4 +415,32 @@ describe('check-modules.mjs', () =>
     },
     [],
   );
+
+  const inProgram = (path) => `packages/hex/bins/dump/src/${path}`;
+
+  itJudgesFiles(
+    'check-modules.mjs',
+    'judges a program of a package as a crate of its own',
+    {
+      [inSource('lib.rt')]: 'mod a;\n',
+      [inSource('a.rt')]: dialectLine,
+      [inProgram('main.rt')]: `${dialectLine}mod b;\nmod c;\n`,
+      [inProgram('b.rt')]: `${dialectLine}use crate::c::C;\n`,
+      [inProgram('c.rt')]: `${dialectLine}use crate::b::B;\nuse crate::a::A;\n`,
+    },
+    [
+      `${inProgram('c.rt')}: names crate::a::A, where rule 10 asks for the path of a module`,
+      `${['b.rt', 'c.rt', 'b.rt'].map(inProgram).join(' uses ')}, a circle, which rule 10 forbids`,
+    ],
+  );
+
+  itJudgesFiles(
+    'check-modules.mjs',
+    'refuses a program of a package whose main.rt does not start with the line of the dialect',
+    { [inProgram('main.rt')]: 'mod b;\n', [inProgram('b.rt')]: dialectLine },
+    [
+      `${inProgram('main.rt')}: does not start with #![dialect(Rust)], ` +
+        'which rule 1 asks of every module but src/lib.rt',
+    ],
+  );
 });
