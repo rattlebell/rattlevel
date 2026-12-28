@@ -7,7 +7,7 @@ import { withTestScript } from './release/test-repository.mjs';
 
 // A bell that packs all of a folder but the notes, with versions in place of paths, and whose install finds a version
 // of a package from the registry only where registry.json, beside the packages, gives it no fault. It writes what it
-// took into the lock.
+// took into the lock, but where CI is set only when asked to.
 const bell = `#!/usr/bin/env node
 const { execFileSync } = require('node:child_process');
 const { existsSync, readFileSync, writeFileSync } = require('node:fs');
@@ -20,11 +20,11 @@ const answer = (value) =>
 };
 const refuse = (code, message) => answer({ ok: false, error: { code, message } });
 
-const command = process.argv.slice(2).join(' ');
+const [command, ...options] = process.argv.slice(2);
 const manifestText = readFileSync('rattlebell.json', 'utf8');
 const manifest = JSON.parse(manifestText);
 
-if (command === 'pack --overwrite --json')
+if (command === 'pack' && options.join(' ') === '--overwrite --json')
 {
   const filePath = join(process.cwd(), manifest.name + '.tgz');
   const entries = Object.entries(manifest.dependencies).map(([name, source]) => [name, source.version ?? source]);
@@ -34,15 +34,26 @@ if (command === 'pack --overwrite --json')
     refuse('license-missing', 'the package has no license');
   }
 
+  if (existsSync('fatal'))
+  {
+    console.error('bell needs another Node.js');
+    process.exit(1);
+  }
+
   writeFileSync('rattlebell.json', JSON.stringify({ ...manifest, dependencies: Object.fromEntries(entries) }));
   execFileSync('tar', ['-czf', filePath, 'rattlebell.json', 'src']);
   writeFileSync('rattlebell.json', manifestText);
   answer({ ok: true, result: { filePath } });
 }
 
-if (command === 'install --json')
+if (command === 'install' && options.includes('--json'))
 {
   const faults = JSON.parse(readFileSync('../registry.json', 'utf8'));
+
+  if (process.env.CI === 'true' && !options.includes('--no-frozen-lockfile'))
+  {
+    refuse('lockfile-frozen', 'the project has no lock to install from');
+  }
 
   for (const [name, source] of Object.entries(manifest.dependencies))
   {
@@ -101,8 +112,8 @@ const pathDependencies = {
   rattlebell__http: { path: '../packages/http' },
 };
 
-// Lays out the package app, whose folder holds a note that bell does not pack, and returns the run with the text of
-// each file in .packed-app by its path, and that of its lock, undefined for none.
+// Lays out the package app as a job of CI does. Its folder holds a note that bell does not pack. Returns the run with
+// the text of each file in .packed-app by its path, and that of its lock, undefined for none.
 const layOutPackage = ({ faults = {}, files = {}, refType = 'branch' } = {}) =>
 {
   const checkoutFiles = {
@@ -116,22 +127,22 @@ const layOutPackage = ({ faults = {}, files = {}, refType = 'branch' } = {}) =>
     'tests/rattlebell.json': JSON.stringify(testManifest),
     ...files,
   };
-  const command = [process.execPath, 'scripts/lay-out-package.mjs', 'bin/bell', 'app'];
-  const environment = { GITHUB_REF_TYPE: refType };
+  const command = [process.execPath, 'scripts/lay-out-package.mjs', 'bin/bell', 'app', '.packed-app'];
+  const environment = { CI: 'true', GITHUB_REF_TYPE: refType };
 
   return withTestScript(checkoutFiles, command, environment, async ({ waitForExit, repositoryFolder }) =>
   {
     const run = await waitForExit();
     const packedFolder = join(repositoryFolder, '.packed-app');
-    const packedFiles = globSync('**/*.*', { cwd: packedFolder }).map((path) => [
-      path,
-      readFileSync(join(packedFolder, path), 'utf8'),
-    ]);
+    const packedPaths = globSync('**/*.*', { cwd: packedFolder });
+    const packedFiles = Object.fromEntries(
+      packedPaths.map((path) => [path, readFileSync(join(packedFolder, path), 'utf8')]),
+    );
 
     return {
       ...run,
-      packedFiles: Object.fromEntries(packedFiles),
-      lock: Object.fromEntries(packedFiles)['rattlebell.lock'],
+      packedFiles: packedFiles,
+      lock: packedFiles['rattlebell.lock'],
       hasLeftTarball: existsSync(join(repositoryFolder, 'packages', 'app', 'rattlebell__app.tgz')),
     };
   });
@@ -157,7 +168,7 @@ describe('lay-out-package.mjs', () =>
     assert.deepEqual(JSON.parse(lock), registryDependencies);
   });
 
-  for (const code of ['not-found', 'version-unsatisfied', 'version-not-accepted'])
+  for (const code of ['not-found', 'version-unsatisfied', 'version-yanked', 'version-not-accepted'])
   {
     const faults = { rattlebell__http: code };
 
@@ -179,19 +190,16 @@ describe('lay-out-package.mjs', () =>
     });
   }
 
-  it('keeps nothing of the folder of a call before', async () =>
-  {
-    const { status, packedFiles } = await layOutPackage({ files: { '.packed-app/src/old.rt': 'pub fn old() {}\n' } });
-
-    assert.equal(status, 0);
-    assert.equal(packedFiles['src/old.rt'], undefined);
-  });
-
   const failedCases = [
     {
       name: 'a package bell does not pack',
       files: { 'packages/app/unpackable': '' },
       text: /bell pack: the package has no license/u,
+    },
+    {
+      name: 'a bell that ends without an answer',
+      files: { 'packages/app/fatal': '' },
+      text: /bell pack --overwrite ended without an answer: bell needs another Node\.js/u,
     },
     {
       name: 'a version from elsewhere that no path stands in for',

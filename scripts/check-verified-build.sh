@@ -11,11 +11,9 @@
 # no commit holds and each call makes anew, so one call at a time. examples checks each example of its share, or those
 # with these names, in its own folder.
 #
-# packages proves each package of its share, or those with these names, the way the platform proves a published version:
-# as bell packs it, below no program of this repository, and with the versions of the registry that are newest today.
-# scripts/lay-out-package.mjs makes the folder .packed-<name> of the root for it, and says when it has to take packages
-# of this repository by path. The platform runs on another machine and on another day, so a pass here is no promise that
-# it accepts.
+# packages proves each package of its share, or those with these names, the way the platform proves a published version,
+# in the folder .packed-<name> of the root, which no commit holds and scripts/lay-out-package.mjs makes. The platform
+# runs on another machine and on another day, so a pass here is no promise that it accepts.
 #
 # The shares of one total hold each name once. The largest name goes first, by the size of its source, each to the share
 # that holds the least so far.
@@ -62,7 +60,7 @@ list_share() {
 
 folder=${1:-}
 [[ $folder = tests || $folder = examples || $folder = packages ]] ||
-  fail "usage: scripts/check-verified-build.sh tests|examples|packages <n>/<total>|<name>... [<argument of bell check>...]"
+  fail "usage: scripts/check-verified-build.sh tests|examples|packages <n>/<total>|<name>... [<bell check argument>...]"
 shift
 
 names=()
@@ -120,7 +118,8 @@ fi
 
 check_program() {
   if [ "$folder" = packages ]; then
-    node "$root/scripts/lay-out-package.mjs" "$bell" "${program#.packed-}" || return
+    rm -rf "${root:?}/$program"
+    node "$root/scripts/lay-out-package.mjs" "$bell" "${program#.packed-}" "$root/$program" || return
   fi
   cd "$root/$program" && "$bell" install --frozen-lockfile && run_measured "$bell" check "$@"
 }

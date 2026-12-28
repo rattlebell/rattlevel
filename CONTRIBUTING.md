@@ -188,15 +188,13 @@ compiler sees that bound and starts less at a time below it. The check to wait f
 once every job did.
 
 **Differs:** CI also proves a package the way rattlebell.com proves a published version, which is another proof than the
-one below the test program: the packed package is the root, and each dependency is the newest version of the registry. A
-pull request and the run on `main` do so for each package they change whose version is not published yet, and take the
-packages of this repository by path where the registry has no version for them. The run of a release tag does so for its
-package, from the registry alone, before it publishes. rattlebell.com refused `rattlevel_sqlite` 0.1.0 after CI had
-proved the same versions below the test program alone.
+one below the test program. The platform refused `rattlevel_sqlite` 0.1.0 while CI had made the second alone. The header
+of `scripts/lay-out-package.mjs` says what the form of that proof is, and the one of
+`scripts/list-packages-to-prove.mjs` which packages a run takes.
 
-A proof writes tens of gigabytes, and on a full disk it can end as if the package were at fault: the compiler names the
-error "no part of module … can be written: … No space left on device" and exits as it does for a refused crate. So look
-at the disk before you look for a fault in the package.
+A proof writes up to 30 GB, and on a full disk it can end as if the package were at fault: the compiler names the error
+"no part of module … can be written: … No space left on device" and exits as it does for a refused crate. So look at the
+disk before you look for a fault in the package.
 
 A library that is accepted can still fail each program that uses it, since the build follows a program into every
 function it can reach. So a new form counts as accepted only once a program that calls it is.
