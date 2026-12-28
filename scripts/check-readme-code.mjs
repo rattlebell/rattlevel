@@ -5,6 +5,10 @@ import { readFiles, reportFaults, root } from './root-check.mjs';
 
 const readmeFile = 'packages/rattlevel/README.md';
 const sourcePatterns = ['examples/tour/src/**/*.rt', 'tests/src/rattlevel.rt', 'tests/src/rattlevel/**/*.rt'];
+// The files of a new project, in which the guide has its own name in the place of the placeholder.
+const starterPattern = 'packages/rattlevel/bins/rattlevel/starters/**/*.rt';
+const placeholder = 'app_name';
+const guideProject = 'club';
 
 // A block of the language rust, with the spaces before its fence, as one within a list has them.
 const blockPattern = /^( *)```rust\n([\s\S]*?)^\1```$/gmu;
@@ -38,15 +42,16 @@ const standsIn = (blockLines, sourceLines) =>
 
 const findReadmeFaults = () =>
 {
-  const sources = readFiles(sourcePatterns).map(({ text }) => text.split('\n'));
+  const starters = readFiles(starterPattern).map(({ text }) => text.replaceAll(placeholder, guideProject));
+  const sources = [...readFiles(sourcePatterns).map(({ text }) => text), ...starters].map((text) => text.split('\n'));
   const blocks = readBlocks(readFileSync(join(root, readmeFile), 'utf8'));
 
   return blocks
     .filter(({ lines }) => !sources.some((sourceLines) => standsIn(lines, sourceLines)))
     .map(
       ({ line }) =>
-        `${readmeFile}:${line}: this code stands in no source of examples/tour/src or tests/src/rattlevel, ` +
-        'so nothing compiles it',
+        `${readmeFile}:${line}: this code stands in no source of examples/tour/src, tests/src/rattlevel, or the ` +
+        'starters of a new project, so nothing compiles it',
     );
 };
 

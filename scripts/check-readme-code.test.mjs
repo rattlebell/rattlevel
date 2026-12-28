@@ -12,8 +12,8 @@ const itJudges = (name, readme, sources, blockLines) =>
 {
   const faultLines = blockLines.map(
     (line) =>
-      `${readmeFile}:${line}: this code stands in no source of examples/tour/src or tests/src/rattlevel, ` +
-      'so nothing compiles it',
+      `${readmeFile}:${line}: this code stands in no source of examples/tour/src, tests/src/rattlevel, or the ` +
+      'starters of a new project, so nothing compiles it',
   );
 
   itJudgesFiles('check-readme-code.mjs', name, { [readmeFile]: readme, ...sources }, faultLines);
@@ -30,6 +30,15 @@ describe('check-readme-code.mjs', () =>
       'tests/src/rattlevel/mail.rt': 'let c = 3;\n',
     },
     [],
+  );
+
+  itJudges(
+    'accepts a block of a starter under the name of the project of the guide, and refuses the placeholder',
+    `${blockOf('println!("club: passed");\n')}\n${blockOf('println!("app_name: passed");\n')}`,
+    {
+      'packages/rattlevel/bins/rattlevel/starters/common/src/checks.rt': 'println!("app_name: passed");\n',
+    },
+    [6],
   );
 
   itJudges(
