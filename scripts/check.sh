@@ -119,14 +119,20 @@ done
 step="build and run the test program"
 "$root/scripts/run-program.sh" tests
 
+step="build the program rattlevel in a project that depends on its package"
+(cd "$root/examples/tour" && "$bell" run rattlevel help)
+
 step="start and end the programs as processes"
 if runs_programs; then
   node "$root/scripts/check-processes.mjs" "$root/examples/hello/.rattlebell/build/hello" \
-    "$root/tests/.rattlebell/build/rattlevel_tests"
+    "$root/tests/.rattlebell/build/rattlevel_tests" \
+    "$root/examples/tour/.rattlebell/build/dependency-programs/rattlebell__rattlevel/rattlevel"
 else
   echo "check.sh: left out scripts/check-processes.mjs, which needs x86-64 Linux: CI runs it"
 fi
 
 step="hold the refused programs to their errors"
+make_project .rattlebell
+(cd "$root/.rattlebell" && "$bell" install --frozen-lockfile)
 node "$root/scripts/check-refused.mjs" "$bell"
 echo "check.sh: every package passed"

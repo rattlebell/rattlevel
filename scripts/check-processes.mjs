@@ -9,8 +9,8 @@ import { setTimeout as sleep } from 'node:timers/promises';
 import { drivePusher } from './drive-pusher.mjs';
 import { reportFaults } from './root-check.mjs';
 
-// How a process with an application starts and ends: the example hello, and the applications that the test program is
-// with an argument. Beside them, two processes at once on the files of SQLite. No program of Rattle can hold it, since
+// How a process starts and ends: the example hello, the applications that the test program is with an argument, and the
+// program rattlevel. Beside them, two processes at once on the files of SQLite. No program of Rattle can hold it, since
 // none can start a process, send a signal, or open a terminal. It needs Linux, for /proc, and the program script of
 // util-linux, for the terminal.
 
@@ -358,7 +358,7 @@ trap '' XFSZ
 ulimit -S -f 4
 "$0" full-output >&3 && cat <&4`;
 
-const buildCases = (hello, tests) => [
+const buildCases = (hello, tests, rattlevel) => [
   { name: 'hello ends at a signal', path: hello, judge: stopHello },
   { name: 'hello with a request under way', path: hello, judge: cutRequestOfHello },
   {
@@ -533,6 +533,12 @@ const buildCases = (hello, tests) => [
     ),
   },
   { name: 'the clients of the broadcasts', path: tests, programArguments: ['broadcast'], judge: visitWithPusher },
+  {
+    name: 'the program rattlevel without a word',
+    path: rattlevel,
+    programArguments: [],
+    judge: endByItself(0, /^Usage: .*\n\nCommands:\n {2}help .*\n(?: {2}.*\n)*\n.*\n$/u),
+  },
 ];
 
 const buildSqliteCases = (tests, folder) =>
@@ -590,21 +596,21 @@ const runCase = async ({ name, path, programArguments = [], judge }, port, folde
 
 const checkProcesses = async () =>
 {
-  if (process.argv.length !== 4)
+  if (process.argv.length !== 5)
   {
-    console.error('check-processes.mjs: usage: node scripts/check-processes.mjs <hello> <rattlevel_tests>');
+    console.error('check-processes.mjs: usage: node scripts/check-processes.mjs <hello> <rattlevel_tests> <rattlevel>');
     process.exitCode = 1;
 
     return;
   }
 
   // Absolute, since each program runs in its own folder.
-  const [hello, tests] = process.argv.slice(2).map((path) => resolve(path));
+  const [hello, tests, rattlevel] = process.argv.slice(2).map((path) => resolve(path));
   const folder = mkdtempSync(join(tmpdir(), 'rattlevel_processes_'));
 
   try
   {
-    const cases = [...buildCases(hello, tests), ...buildSqliteCases(tests, folder)];
+    const cases = [...buildCases(hello, tests, rattlevel), ...buildSqliteCases(tests, folder)];
     const ports = await findFreePorts(cases.length);
     const outcomes = await Promise.all(cases.map((processCase, index) => runCase(processCase, ports[index], folder)));
     const faults = outcomes.filter((outcome) => outcome !== undefined);

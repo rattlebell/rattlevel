@@ -16,13 +16,14 @@ const childPattern = /^(?:pub(?:\([^)]*\))? )?mod (\w+);/gmu;
 // An item that a module declares. It starts at column 0, since one inside an `impl` or a block is none of the module.
 const declaredItemPattern =
   /^(?:pub(?:\(.*?\))? |async |const |unsafe )*(?:fn|struct|enum|union|trait|type|const|static|macro_rules!) (\w+)/gmu;
-// A macro that its module puts at the root of the crate, with the attributes and comments between.
-const exportedMacroPattern = /^#\[macro_export\]\s+(?:(?:#\[[^\]]*\]|\/\/.*)\s+)*macro_rules! (\w+)/gmu;
+// A macro that its module puts at the root of the crate, with the attributes between.
+const exportedMacroPattern = /^#\[macro_export\]\s+(?:#\[[^\]]*\]\s+)*macro_rules! (\w+)/gmu;
 
-// The folder of the sources of the package that a module file belongs to, such as packages/hex/src.
-const getSourceFolder = (file) => file.split('/').slice(0, 3).join('/');
+// The folder of the sources of the crate that a module file belongs to: that of a package, such as packages/hex/src, or
+// that of a program in it, such as packages/hex/bins/dump/src.
+const getSourceFolder = (file) => file.slice(0, file.indexOf('/src/') + '/src'.length);
 
-// The module file that declares each exported macro, by the source folder of its package and its name.
+// The module file that declares each exported macro, by the source folder of its crate and its name.
 const findMacroFiles = (textsByFile) =>
   new Map(
     [...textsByFile].flatMap(([file, text]) =>
@@ -58,16 +59,15 @@ const judgeModuleFile = (textsByFile, macroFiles, file, text) =>
   const usedFilesOf = (path) =>
     [moduleFileOf(path), macroFiles.get(`${source}/${path}`)].filter((usedFile) => usedFile !== undefined);
   const paths = findCratePaths(text);
-  const isRootFile = file === `${source}/lib.rt`;
   const faults = [];
 
-  if (!isRootFile && !/^#!\[dialect\(Rust\)\]\r?(?:\n|$)/u.test(text))
+  if (file !== `${source}/lib.rt` && !/^#!\[dialect\(Rust\)\]\r?(?:\n|$)/u.test(text))
   {
     faults.push(`${file}: does not start with #![dialect(Rust)], which rule 1 asks of every module but src/lib.rt`);
   }
 
   // The word is a keyword, so in code it stands for nothing else.
-  if (/\bunsafe\b/u.test(toBareCode(text)))
+  if (/\bunsafe\b/u.test(text))
   {
     faults.push(`${file}: holds unsafe, which rule 6 forbids`);
   }
@@ -117,10 +117,11 @@ const judgeModuleFile = (textsByFile, macroFiles, file, text) =>
     );
   }
 
-  // A module uses each child it lists, since it can give on what that child holds. The root lists no child here.
-  const listedFiles = isRootFile
-    ? []
-    : [...text.matchAll(childPattern)].map((match) => `${file.slice(0, -'.rt'.length)}/${match[1]}.rt`);
+  // A module uses each child it lists, since it can give on what that child holds. Of the root these paths name no file,
+  // since its modules stand beside it.
+  const listedFiles = [...text.matchAll(childPattern)].map(
+    (match) => `${file.slice(0, -'.rt'.length)}/${match[1]}.rt`,
+  );
 
   return { faults, usedFiles: [...paths.flatMap(usedFilesOf), ...listedFiles] };
 };
@@ -166,10 +167,12 @@ const findCircleFaults = (usedBy) =>
   return faults;
 };
 
-// The faults of the modules of the packages, in the order of their files, circles last.
+// The faults of the modules of the packages and their programs, in the order of their files, circles last.
 const findModuleFaults = () =>
 {
-  const textsByFile = new Map(readFiles('packages/*/src/**/*.rt').map(({ file, text }) => [file, text]));
+  const files = readFiles(['packages/*/src/**/*.rt', 'packages/*/bins/*/src/**/*.rt']);
+  // A program that writes code holds paths and modules in its literals, which are no uses of its own.
+  const textsByFile = new Map(files.map(({ file, text }) => [file, toBareCode(text)]));
   const macroFiles = findMacroFiles(textsByFile);
   const judgements = [...textsByFile].map(([file, text]) => ({
     file,

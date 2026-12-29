@@ -3,44 +3,29 @@ import { describe, it } from 'node:test';
 
 import { withTestScript } from './release/test-repository.mjs';
 
-// A bell that refuses a manifest or a lock whose path leads to no package, an install that may change the lock, and
-// each program with the errors it holds behind `//! `.
+// A bell whose build refuses each program with the errors it holds behind `//! `.
 const bell = `#!/usr/bin/env node
-const { existsSync, readFileSync } = require('node:fs');
-const { join } = require('node:path');
+const { readFileSync } = require('node:fs');
 
-if (process.argv[2] === 'build')
+const lines = readFileSync('src/main.rt', 'utf8').split('\\n').filter((line) => line.startsWith('//! '));
+
+for (const line of lines)
 {
-  const lines = readFileSync('src/main.rt', 'utf8').split('\\n').filter((line) => line.startsWith('//! '));
+  const [place, message] = line.slice(4).split(': ');
+  const [number, code = ''] = place.split(/(?=\\[)/u);
 
-  for (const line of lines)
-  {
-    const [place, message] = line.slice(4).split(': ');
-    const [number, code = ''] = place.split(/(?=\\[)/u);
-
-    console.error(\`error\${code}: \${message}\\n   --> /project/src/main.rt:\${number}:5\\n\`);
-  }
-
-  process.exit(lines.length > 0 ? 1 : 0);
+  console.error(\`error\${code}: \${message}\\n   --> /project/src/main.rt:\${number}:5\\n\`);
 }
 
-const { dependencies } = JSON.parse(readFileSync('rattlebell.json', 'utf8'));
-const { packages } = JSON.parse(readFileSync('rattlebell.lock', 'utf8'));
-const hasPackages = [dependencies, packages].every((entries) =>
-  existsSync(join(entries.rattlebell__hex.path, 'rattlebell.json')),
-);
-
-process.exit(process.argv.includes('--frozen-lockfile') && hasPackages ? 0 : 1);
+process.exit(lines.length > 0 ? 1 : 0);
 `;
 
 const checkProgram = async (program) =>
 {
-  const packages = { rattlebell__hex: { path: '../packages/hex' } };
   const files = {
     'bin/bell': bell,
-    'packages/hex/rattlebell.json': '{}',
-    'tests/rattlebell.json': JSON.stringify({ dependencies: packages }),
-    'tests/rattlebell.lock': JSON.stringify({ packages: packages }),
+    // The program of a call before.
+    '.rattlebell/src/main.rt': '',
     'tests/refused/hex/program.rt': program,
   };
 

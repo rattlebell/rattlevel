@@ -93,13 +93,15 @@ tags on one commit, and the whole CI, which each tag runs there, takes about an 
 
    **Differs:** `scripts/check-processes.mjs`, which `scripts/check.sh` runs on x86-64 Linux, starts programs as
    processes, sends them signals, answers them on a terminal, and judges their end, since `std` can do none of the
-   first three. It starts the example `hello`, and the test program with an argument, which is then one application of
-   the `processes.rt` in the tests of a package. `scripts/drive-pusher.mjs` visits that of `rattlevel_broadcast` with
-   the published clients of its protocol, which `package.json` pins. With other arguments the test program is one of two
-   processes that migrate the same file of SQLite, or work on the jobs in it, at once.
+   first three. It starts the example `hello`, the program `rattlevel`, and the test program with an argument, which is
+   then one application of the `processes.rt` in the tests of a package. `scripts/drive-pusher.mjs` visits that of
+   `rattlevel_broadcast` with the published clients of its protocol, which `package.json` pins. With other arguments the
+   test program is one of two processes that migrate the same file of SQLite, or work on the jobs in it, at once.
 8. **`proofs/Lib.antt` and nothing else of proofs.** Safe code that calls the kernel or awaits a future leaves goals, so
    each package carries this one file, a copy of `proofs/Lib.antt` at the root, which has the default tactic of Rattle
-   try them. No function states a contract yet, as "State" in the README says, so no manifest has a `proof` key.
+   try them. bell takes it for the package alone, and not for a program in it, which gets a copy of its own once its
+   proof leaves a goal: none does yet. No function states a contract yet, as "State" in the README says, so no manifest
+   has a `proof` key.
 9. **No `minimumReleaseAgeExclude` in the manifest of a package.** bell reads it only in the root project of an install,
    so in a package it does nothing. The README shows the line a project of a user adds.
 
@@ -171,21 +173,21 @@ These have no counterpart in `rattlebell/io`, whose packages stand alone. Here o
 
 ## The verified build
 
-CI holds every package, the tests of each package, and each example to `bell check`, the verified build of bell.
-"Checking it on your machine" in the README says how to run it, and the doc of `tests/src/main.rt` what it asks of the
-test program.
+CI holds every package, the tests of each package, each program of a package, and each example to `bell check`, the
+verified build of bell. "Checking it on your machine" in the README says how to run it, and the doc of
+`tests/src/main.rt` what it asks of the test program.
 
 It proves a program as one, in a number of steps that nothing raises and in memory that grows with the program, behind a
 proof of every package below it. Nothing of a proof is kept for the next one.
 
 **Differs:** the tests here are one program, and too much for the step limit and for the 13 GB that CI gives a proof. So
 `scripts/check-verified-build.sh` deals the modules of tests out to shares, and CI proves each share in a job of its
-own, where `rattlebell/io` has several test programs, each proved whole. A new module of tests or a new example joins by
-itself. Add a share in `.github/workflows/ci.yml` once a proof ends with "stopped at the step limit" or "crashed
-(signal: 9, SIGKILL)", and where the tests of one package are too much alone, split them as rule 7 says. The log of a job
-names what each check took, as in `at most 9437184 KB in one process`. A number near 13 GB is no fault, since the
-compiler sees that bound and starts less at a time below it. The check to wait for is `verified-build`, which passes
-once every job did.
+own, where `rattlebell/io` has several test programs, each proved whole. A new module of tests, a new program of a
+package, or a new example joins by itself. Add a share in `.github/workflows/ci.yml` once a proof ends with "stopped at
+the step limit" or "crashed (signal: 9, SIGKILL)", and where the tests of one package are too much alone, split them as
+rule 7 says. The log of a job names what each check took, as in `at most 9437184 KB in one process`. A number near 13 GB
+is no fault, since the compiler sees that bound and starts less at a time below it. The check to wait for is
+`verified-build`, which passes once every job did.
 
 **Differs:** CI also proves a package the way rattlebell.com proves a published version, which is another proof than the
 one below the test program. The header of `scripts/lay-out-package.mjs` says what the form of that proof is, and the one
@@ -200,6 +202,12 @@ with 25 GB its proof ends at the crate the platform named. The answer keeps only
 
 A library that is accepted can still fail each program that uses it, since the build follows a program into every
 function it can reach. So a new form counts as accepted only once a program that calls it is.
+
+The verified build also searches the source for files and for code of another language that it does not follow, and does
+not stop at a string: a literal with `mod walk;`, `extern {`, or `include!` in it counts as such a place. bell then
+accepts every package of that proof "perhaps on trust", those that hold no such literal too, with the exit code 0 all
+the same, so `scripts/check-verified-build.sh` fails at such an answer. Search what you changed for one, and escape a
+character of the text, as in `"pub mod\x20walk;"`.
 
 The verified build fails at forms that `bell build` takes. It calls the crate refused where Rattle names a place in it,
 or what nothing proves, undecided where Rattle names neither or calls the fault a compiler bug, and uncheckable where
@@ -356,6 +364,11 @@ rest. Beside them, the verified build has to accept the package: see "The verifi
 - In `tests/src/main.rt`, the line `mod <name>;` and, in `main`, the call `<name>::run();` on a line of its own, and
   the module `tests/src/<name>.rt`.
 - A program in `tests/refused/<name>/` where the package promises that something does not compile, as rule 7 says.
+- A program that the package brings, which `bell run <program>` starts in each project that depends on it, in
+  `packages/<name>/bins/<program>/`, with `src/main.rt`, a dialect module. It has no manifest of its own, uses the
+  dependencies of the package, and names the library by its crate name.
+  `scripts/check-verified-build.sh programs packages/<name>/bins/<program>` proves it, and its shares in CI take it in by
+  themselves.
 - In `README.md`, a link to the README of the package in its row under "The packages", which says that it stands.
 - The section of that version in `CHANGELOG.md`, which comes with the pull request that adds the package, once its number
   is known, so that the package stands on `main` ready for its release tag.

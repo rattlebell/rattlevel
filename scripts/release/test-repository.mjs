@@ -149,6 +149,14 @@ export const withTestScript = (
   return testRun({ repositoryFolder: repositoryFolder, ...startTestScript(repositoryFolder, command, environment) });
 });
 
+// The files of a checkout that pins this bell and holds it as pnpm installs it, which find_bell of scripts/shared.sh
+// reads.
+export const buildInstalledBell = (bell, modulesFolder = 'node_modules') => ({
+  'package.json': '{ "devDependencies": { "rattlebell": "1.1.0" } }\n',
+  [`${modulesFolder}/.bin/bell`]: bell,
+  [`${modulesFolder}/rattlebell/package.json`]: '{ "version": "1.1.0" }\n',
+});
+
 // Hands the test a repository whose main, and origin/main with it, holds one commit: the scripts, and these files.
 export const withTestFiles = (files, testRepository) => withTestRepository(async (repositoryFolder) =>
 {

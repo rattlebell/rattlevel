@@ -54,6 +54,14 @@ list_lines_of_test_modules() {
   sed 's@//.*@@' "$root/tests/src/main.rt" | grep -nowFf <(list_test_modules) | sort -u
 }
 
+# Makes the folder $1 of the root anew: a project with the manifest and the lock of the test program, and an empty src.
+# It lies beside tests/, so that the paths of both lead to the packages from there too.
+make_project() {
+  rm -rf "${root:?}/$1"
+  mkdir -p "$root/$1/src"
+  cp "$root/tests/rattlebell.json" "$root/tests/rattlebell.lock" "$root/$1"
+}
+
 # Sets bell to the bell that package.json pins, and fails unless node_modules holds exactly that version.
 find_bell() {
   bell="$root/node_modules/.bin/bell"

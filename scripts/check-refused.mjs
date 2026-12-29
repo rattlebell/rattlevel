@@ -1,8 +1,8 @@
 // Holds each program in tests/refused to the errors its comments name, with the path of bell as its argument: a line
 // that ends in `//~ <text>` is refused, by errors that all hold the text, and no other line is refused. So what a type
-// of a package keeps out stays out. Each program builds in place of src/main.rt, with the manifest and the lock of the
-// test program, in the folder .rattlebell of the root, which no commit holds. Exit 0 is a pass.
-import { copyFileSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
+// of a package keeps out stays out. Each program builds in place of src/main.rt in the folder .rattlebell of the root,
+// an installed project that scripts/check.sh makes and no commit holds. Exit 0 is a pass.
+import { writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 
 import { readFiles, reportFaults, root, runBell } from './root-check.mjs';
@@ -14,27 +14,7 @@ if (bellPath === undefined)
   throw new Error('usage: node scripts/check-refused.mjs <bell>');
 }
 
-// Beside tests/, so that the paths of the manifest and the lock lead to the packages from here too.
 const projectFolder = join(root, '.rattlebell');
-const programPath = join(projectFolder, 'src', 'main.rt');
-
-const installProject = () =>
-{
-  rmSync(projectFolder, { recursive: true, force: true });
-  mkdirSync(join(projectFolder, 'src'), { recursive: true });
-
-  for (const file of ['rattlebell.json', 'rattlebell.lock'])
-  {
-    copyFileSync(join(root, 'tests', file), join(projectFolder, file));
-  }
-
-  const install = runBell(bellPath, projectFolder, ['install', '--frozen-lockfile']);
-
-  if (!install.hasPassed)
-  {
-    throw new Error(`the install failed in ${projectFolder}:\n${install.output}`);
-  }
-};
 
 // The compiler gives some errors a code, as in `error[missing-arm]: this match has no arm for some values`.
 const parseErrors = (output) =>
@@ -61,7 +41,7 @@ const findFaults = ({ file, text: program }) =>
     return [`${file}: names no error`];
   }
 
-  writeFileSync(programPath, program);
+  writeFileSync(join(projectFolder, 'src', 'main.rt'), program);
 
   const build = runBell(bellPath, projectFolder, ['build']);
 
@@ -96,9 +76,6 @@ const findFaults = ({ file, text: program }) =>
 const checkRefused = () =>
 {
   const programs = readFiles('tests/refused/**/*.rt');
-
-  installProject();
-
   const faults = programs.flatMap(findFaults);
 
   reportFaults(faults);

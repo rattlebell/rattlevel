@@ -26,9 +26,8 @@ member add one, and tells the others by mail. You need to know the web and a lit
 ## Install
 
 bell is the package manager of Rattle: it fetches packages and the compiler, and builds and runs the program. This guide
-needs bell 0.10.0 or later, the first version with `bell run`, and `bell --version` shows yours. bell needs Node.js in a
-version that [Install the CLI](https://rattlebell.com/docs/install-the-cli) names. What the compiler needs depends on
-the machine:
+needs bell 0.12.0 or later, and `bell --version` shows yours. bell needs Node.js in a version that
+[Install the CLI](https://rattlebell.com/docs/install-the-cli) names. What the compiler needs depends on the machine:
 
 - **Linux on x86-64** runs it directly, with Python, or in Docker where Python is missing or too old.
 - **macOS, and Linux on another processor,** run it in Docker, and your program too.
@@ -74,7 +73,6 @@ At the end of this page the folder holds these files:
 club/
   rattlebell.json    what the program is and needs
   rattlebell.lock    the exact versions of it
-  Rattle.json        the same for an editor, written by bell
   .env               the settings of your machine, never in git
   .rattlebell/       what bell fetched and built, never in git
   src/
