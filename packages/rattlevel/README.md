@@ -128,7 +128,9 @@ it out, and `start` can go.
 ## What stands in it
 
 Each section from here on adds to the project, and after each one it builds, and `bell run -- test` passes. This guide
-took SQLite, and says where another database asks for more.
+took the first answer to each question: templates, the small stylesheet, and SQLite. It says where another database asks
+for more. In React or Vue the pages are components in the place of these templates, as
+[`rattlevel_view`][rattlevel_view] explains.
 
 Of the lines in `rattlebell.json`, these are worth a word:
 
@@ -148,11 +150,12 @@ If bell says that a check at the platform still runs, the version is so new that
 `bell run -- help` shows its commands. Ctrl+C ends it. In Docker, bell opens the port of the program at `127.0.0.1` of
 your machine and writes a line with the address, so the addresses of this guide are the same there.
 
-For a server, take the file `.rattlebell/build/club`, which `bell run` leaves, and the folders `views/` and `public/`.
-It is a program for Linux on x86-64. Start it in the folder that holds the two: it looks for them, and for `.env`, where
-it is started, not where its file lies. If you put it into an image, that folder is the working directory, `WORKDIR` in
-a `Dockerfile`. The image has to hold the certificates of the usual authorities too, which the program needs once it
-sends mails, and nothing outside of the container reaches the program without `APP_ADDRESS=0.0.0.0:8000`.
+For a server, take the file `.rattlebell/build/club`, which `bell run` leaves, and the folders `views/` and `public/`,
+or with React and Vue `views/` and `frontend/dist/`. It is a program for Linux on x86-64. Start it in the folder that
+holds the two: it looks for them, and for `.env`, where it is started, not where its file lies. If you put it into an
+image, that folder is the working directory, `WORKDIR` in a `Dockerfile`. The image has to hold the certificates of the
+usual authorities too, which the program needs once it sends mails, and nothing outside of the container reaches the
+program without `APP_ADDRESS=0.0.0.0:8000`.
 
 ## The first route
 
@@ -165,6 +168,7 @@ sockets!(Listening, Stream);
 config! {
     /// What the application is told from outside, by variables of the process or by the file `.env`.
     pub struct AppConfig {
+        pub environment: Environment,
         pub address: ServerAddress,
         pub keys: AppKeys,
         pub database: DatabaseConfig,
@@ -176,7 +180,8 @@ config! {
 - **`sockets!`** writes two types into your program: `Listening`, which waits for visitors, and `Stream`, a connection.
   You never use the types but to name them.
 - **`config!`** declares the settings. `Env::load` in `main` reads the variables of the process and, below them, the
-  file `.env`. `ServerAddress` is the variable `APP_ADDRESS`, and `127.0.0.1:8000` where it is not set.
+  file `.env`. `Environment` is the variable `APP_ENV`, and `production` where it is not set. `ServerAddress` is
+  `APP_ADDRESS`, and `127.0.0.1:8000` without it.
 - **Every fault of the settings comes at the start, all at once.** With `APP_ADDRESS=localhost` the program ends with
   `APP_ADDRESS: expected an IP address with its port, such as 127.0.0.1:8000`, and with a line for each other fault.
 
@@ -336,9 +341,9 @@ call names, and what stands between `component` and `endcomponent` goes to the p
 - **`by Anyone`** says who may send this input. Leave it out and the input does not compile, so nobody forgets the
   question.
 - **A form that `input!` refuses leads back to its page.** There `errors` holds the first text for each field, and
-  `flash.old_input` what the visitor had typed, both for this one time. The sessions of your project do that, by the
-  first line of `define_routes`. `?? ""` stands for a value that is not there. What a handler refuses by itself, as
-  those of [the login](#the-forms-and-the-routes) do, brings its text and no old input.
+  `flash.old_input` what the visitor had typed, both for this one time. The sessions of your project do that, which
+  `build_application` in `main.rt` puts around `define_routes`. `?? ""` stands for a value that is not there. What a
+  handler refuses by itself, as those of [the login](#the-forms-and-the-routes) do, brings its text and no old input.
 - **A redirect follows the form.** A page as the answer to a `POST` is sent again when the visitor reloads it, and the
   walk with it.
 - **Only the fields of the struct reach you.** A request that adds `is_admin=true` adds nothing.
@@ -359,10 +364,10 @@ A program that asks for JSON gets a wrong field as a 422:
 
 What goes wrong the first time:
 
-- **The form comes back empty, without a word of what was wrong.** The browser sends the cookie of a session over HTTPS
-  or to `localhost` alone. Open `http://localhost:8000`, not the address of your machine in the network. For another
-  address without HTTPS, `rattlevel_auth` has a policy of its own.
-- **A form gives a 403 from `curl` or a test.** `Csrf`, in the same line as the sessions, refuses a form that a page of
+- **The form comes back empty, without a word of what was wrong.** Then the browser kept no cookie of the session. By
+  `CookiePolicy::in_environment` in `main.rt` it takes one over plain HTTP with `APP_ENV=local` alone, which `.env`
+  holds. Everywhere else it needs HTTPS.
+- **A form gives a 403 from `curl` or a test.** `Csrf`, beside the sessions in `main.rt`, refuses a form that a page of
   another site sent. It reads the header `sec-fetch-site`, which every browser sends and they do not. Send
   `sec-fetch-site: same-origin` with it.
 
@@ -711,8 +716,8 @@ And this is `views/sign-in.html`:
 {% endblock %}
 ```
 
-In `routes.rt`, `Guard` stands behind the two middleware that are there, and the pages of the account get their lines.
-Those of `/walks/new` and of `add_walk` move into the group:
+In `routes.rt`, `Guard` becomes the first line of `define_routes`, and the pages of the account get their lines. Those
+of `/walks/new` and of `add_walk` move into the group:
 
 ```rust
 routes.middleware(<Guard<Users>>::by_session());
@@ -732,10 +737,10 @@ routes.group(|routes| {
 });
 ```
 
-They come from here, the first line in the place of the one with `Csrf`:
+They come from here:
 
 ```rust
-use rattlebell__rattlevel::auth::{Authorize, Csrf, Guard, Sessions};
+use rattlebell__rattlevel::auth::{Authorize, Guard};
 ```
 
 ```rust
@@ -743,7 +748,8 @@ use crate::users::{join_club, show_joining, show_me, show_signing_in, sign_in, s
 ```
 
 - A **middleware** runs before the handlers of its routes. `Sessions` finds the session, `Csrf` refuses a form that a
-  page of another site sent, and `Guard` finds the user. They stand in this order, since each needs the one before.
+  page of another site sent, and `Guard` finds the user. They run in this order, since each needs the one before: the
+  first two stand in `main.rt`, around all that `define_routes` holds.
 - The **group** has a middleware of its own, which leads a guest to `/sign-in`.
 
 `main.rt` gets `mod users;`, and one more line in the chain of `build_application`:
@@ -933,7 +939,8 @@ is `src/checks.rt`, and asks for the first page so far:
 async fn check_home(client: &Client) -> Result<()> {
     let home = client.get("/").await?;
     assert_eq!(home.status(), Status::OK);
-    assert!(home.text()?.contains("<title>club</title>"));
+    // A page of Inertia has an attribute in the tag, by which its client changes the title.
+    assert!(home.text()?.contains(">club</title>"));
     Ok(())
 }
 ```

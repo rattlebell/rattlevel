@@ -7,7 +7,7 @@ import { itJudgesFiles } from './test-root-check.mjs';
 // A rattlevel that writes the files of the folder new-project as the project.
 const rattlevel = `#!/usr/bin/env bash
 set -eu
-[ "$*" = "new tour --database sqlite" ]
+[ "$*" = "new tour --frontend templates --styles plain --database sqlite" ]
 cp -R "$(dirname "$0")/../new-project" tour
 `;
 
@@ -41,8 +41,7 @@ const newFiles = {
   'src/main.rt': 'mod checks;\nmod routes;\n\nfn main() {\n}\n',
   'src/migrations.rt': 'fn migrations() {\n    vec![\n        create_users(),\n    ]\n}\n',
   'src/pages.rt': 'HomePage = "home";\n',
-  'src/routes.rt':
-    'use rattlebell__rattlevel::auth::{Csrf, Sessions};\nuse crate::pages::show_home;\n\nroutes.get("/", show_home);\n',
+  'src/routes.rt': 'use crate::pages::show_home;\n\nroutes.get("/", show_home);\n',
   'views/home.html': '<h1>tour</h1>\n',
 };
 
@@ -151,11 +150,11 @@ describe('check-tour.mjs', () =>
 
   itJudges(
     'names a replaced line that a new project has no longer',
-    { ...newFiles, 'src/routes.rt': 'use crate::pages::show_home;\n\nroutes.get("/", show_home);\n' },
-    tourFiles,
+    { ...newFiles, 'src/routes.rt': 'use crate::pages;\n\nroutes.get("/", show_home);\n' },
+    { ...tourFiles, 'src/routes.rt': 'use crate::pages;\n\nroutes.get("/", show_home);\n' },
     [
-      'examples/tour/src/routes.rt: a new project has no longer the line "use rattlebell__rattlevel::auth::{Csrf, ' +
-        `Sessions};", which scripts/check-tour.mjs names as replaced, ${followRemedy}`,
+      'examples/tour/src/routes.rt: a new project has no longer the line "use crate::pages::show_home;", which ' +
+        `scripts/check-tour.mjs names as replaced, ${followRemedy}`,
     ],
   );
 
