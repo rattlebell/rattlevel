@@ -146,20 +146,27 @@ export const withTestScript = (
 {
   await writeTestFiles(repositoryFolder, files);
 
-  return testRun(startTestScript(repositoryFolder, command, environment));
+  return testRun({ repositoryFolder: repositoryFolder, ...startTestScript(repositoryFolder, command, environment) });
 });
 
-// Hands the test a repository whose main, and origin/main with it, holds one commit: the scripts, and the package hex
-// at 0.1.0 with the changelog.
-export const withTestPackage = (changelog, testRepository) => withTestRepository(async (repositoryFolder) =>
+// Hands the test a repository whose main, and origin/main with it, holds one commit: the scripts, and these files.
+export const withTestFiles = (files, testRepository) => withTestRepository(async (repositoryFolder) =>
 {
-  await writeTestFiles(repositoryFolder, {
-    'packages/hex/rattlebell.json': '{ "name": "rattlebell__hex", "version": "0.1.0" }\n',
-    'packages/hex/CHANGELOG.md': changelog,
-  });
+  await writeTestFiles(repositoryFolder, files);
   runGit(repositoryFolder, ['add', '.']);
   runGit(repositoryFolder, ['commit', '--quiet', '--message', 'feat(hex): add the package']);
   runGit(repositoryFolder, ['update-ref', 'refs/remotes/origin/main', 'main']);
 
   return testRepository(repositoryFolder);
 });
+
+// The same with the package hex at 0.1.0 and the changelog.
+export const withTestPackage = (changelog, testRepository) =>
+{
+  const files = {
+    'packages/hex/rattlebell.json': '{ "name": "rattlebell__hex", "version": "0.1.0" }\n',
+    'packages/hex/CHANGELOG.md': changelog,
+  };
+
+  return withTestFiles(files, testRepository);
+};

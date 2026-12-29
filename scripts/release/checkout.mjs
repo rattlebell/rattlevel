@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process';
-import { readFile, writeFile } from 'node:fs/promises';
+import { readdir, readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 
 import {
@@ -62,49 +62,54 @@ export const saveChangelog = async (packageName, changelog) =>
   await writeFile(findPackageFilePath(packageName, 'CHANGELOG.md'), changelog);
 };
 
-// Judges the name before it builds a path from it, so a caller asks this before anything else of the package.
+// Judges the name before it builds a path from it, so a caller asks this before anything else of the package. A failure
+// is the text that tells it.
 export const loadManifest = async (packageName) =>
 {
   if (!/^[a-z0-9_]+$/u.test(packageName))
   {
-    return { isLoaded: false, failure: 'name-malformed' };
+    return {
+      isLoaded: false,
+      failure: `${packageName} names no package folder: <name> takes a-z, 0-9 and _ only`,
+    };
   }
 
   const manifestText = await loadOptionalText(findPackageFilePath(packageName, 'rattlebell.json'));
 
   if (manifestText === null)
   {
-    return { isLoaded: false, failure: 'manifest-missing' };
+    return { isLoaded: false, failure: `packages/${packageName}/rattlebell.json does not exist` };
   }
 
   const manifest = parseOptionalJson(manifestText);
 
   if (typeof manifest?.name !== 'string' || typeof manifest.version !== 'string')
   {
-    return { isLoaded: false, failure: 'manifest-malformed' };
+    return {
+      isLoaded: false,
+      failure: `packages/${packageName}/rattlebell.json is no JSON object with a name and a version`,
+    };
   }
 
   return { isLoaded: true, manifest: { name: manifest.name, version: manifest.version } };
 };
 
-export const formatManifestFailure = (packageName, failure) =>
-{
-  switch (failure)
-  {
-    case 'name-malformed':
-      return `${packageName} names no package folder: <name> takes a-z, 0-9 and _ only`;
-    case 'manifest-missing':
-      return `packages/${packageName}/rattlebell.json does not exist`;
-    case 'manifest-malformed':
-      return `packages/${packageName}/rattlebell.json is no JSON object with a name and a version`;
-    default:
-      throw new Error(`No text for the failure ${failure}.`);
-  }
-};
-
 const readGit = (gitArguments) =>
 {
   return execFileSync('git', gitArguments, { cwd: rootFolder, encoding: 'utf8' });
+};
+
+// The folders of the packages that differ between the revision and HEAD, by name, without one that HEAD no longer holds.
+export const loadChangedPackageNames = async (baseRevision) =>
+{
+  // Of a file that moved, git names the new path alone, unless it is told to look for no renames.
+  const diffArguments = ['diff', '--name-only', '--no-renames', '-z', baseRevision, 'HEAD', '--', 'packages'];
+  const changedPaths = readGit(diffArguments).split('\0');
+  const packageNames = await readdir(join(rootFolder, 'packages'));
+
+  return packageNames
+    .filter((packageName) => changedPaths.some((path) => path.startsWith(`packages/${packageName}/`)))
+    .sort();
 };
 
 // The pull requests merged into the revision, the newest first. git log leaves out the merges at the boundary of a
@@ -113,21 +118,15 @@ export const loadMergedPullRequests = (revision) =>
 {
   if (readGit(['rev-parse', '--is-shallow-repository']).trim() === 'true')
   {
-    return { isLoaded: false, failure: 'clone-shallow' };
+    return {
+      isLoaded: false,
+      failure:
+        'this clone is shallow, so its log lacks merged pull requests: ' +
+        'fetch the whole history with git fetch --unshallow origin',
+    };
   }
 
   return { isLoaded: true, mergedPullRequests: parseMergeLog(readGit(buildMergeLogArguments(revision))) };
-};
-
-export const formatMergedPullRequestsFailure = (failure) =>
-{
-  switch (failure)
-  {
-    case 'clone-shallow':
-      return 'this clone is shallow, so its log lacks merged pull requests: fetch the whole history with git fetch --unshallow origin';
-    default:
-      throw new Error(`No text for the failure ${failure}.`);
-  }
 };
 
 // The text of the first fault that keeps the version of the package at the commit from its release, null for none.
@@ -138,7 +137,7 @@ export const findReleaseFault = async (params) =>
 
   if (!manifestLoad.isLoaded)
   {
-    return formatManifestFailure(params.packageName, manifestLoad.failure);
+    return manifestLoad.failure;
   }
 
   const manifest = manifestLoad.manifest;
@@ -159,7 +158,7 @@ export const findReleaseFault = async (params) =>
 
   if (!pullRequestsLoad.isLoaded)
   {
-    return formatMergedPullRequestsFailure(pullRequestsLoad.failure);
+    return pullRequestsLoad.failure;
   }
 
   const unnamedNumbers = findUnnamedPullRequestNumbers({

@@ -1,17 +1,19 @@
 #!/usr/bin/env bash
-# The verified build of the packages with their tests, or of the examples: bell check with the bell package.json pins,
-# the compiler each program pins, and each rattlebell.lock as it stands. rattlebell.com proves a published version with
-# that compiler too, but below a program of its own and with the versions that are newest then: a pass here is no
-# promise that the platform accepts.
+# The verified build of the packages with their tests, of the examples, or of single packages as rattlebell.com proves
+# them: bell check with the bell package.json pins, the compiler each program pins, and its rattlebell.lock.
 #
-#   scripts/check-verified-build.sh tests|examples <n>/<total> [<argument of bell check>...]
-#   scripts/check-verified-build.sh tests|examples <name>... [<argument of bell check>...]
+#   scripts/check-verified-build.sh tests|examples|packages <n>/<total> [<argument of bell check>...]
+#   scripts/check-verified-build.sh tests|examples|packages <name>... [<argument of bell check>...]
 #
 # tests proves the test program, and every package with it. The proof of all its tests at once outgrows the memory of a
 # runner, so a call takes a share of them, such as 2/5, or modules of tests by their names, such as rattlevel_http. The
 # program is checked without the lines of its main.rt that name others, in the folder .share-of-tests of the root, which
 # no commit holds and each call makes anew, so one call at a time. examples checks each example of its share, or those
 # with these names, in its own folder.
+#
+# packages proves each package of its share, or those with these names, the way the platform proves a published version,
+# in the folder .packed-<name> of the root, which no commit holds and scripts/lay-out-package.mjs makes. The platform
+# runs on another machine and on another day, so a pass here is no promise that it accepts.
 #
 # The shares of one total hold each name once. The largest name goes first, by the size of its source, each to the share
 # that holds the least so far.
@@ -26,7 +28,7 @@ set -eu
 list_names() {
   case $1 in
     tests) list_test_modules ;;
-    examples) (cd "$root/examples" && ls -d -- */src/main.rt | cut -d/ -f1) ;;
+    examples | packages) (cd "$root/$1" && ls -d -- */rattlebell.json | cut -d/ -f1) ;;
   esac
 }
 
@@ -34,7 +36,7 @@ list_names() {
 count_source_bytes() {
   case $1 in
     tests) (cd "$root/tests/src" && find . \( -path "./$2.rt" -o -path "./$2/*.rt" \) -exec cat {} +) ;;
-    examples) (cd "$root/examples/$2/src" && find . -name '*.rt' -exec cat {} +) ;;
+    examples | packages) (cd "$root/$1/$2/src" && find . -name '*.rt' -exec cat {} +) ;;
   esac | wc -c
 }
 
@@ -57,8 +59,8 @@ list_share() {
 }
 
 folder=${1:-}
-[[ $folder = tests || $folder = examples ]] ||
-  fail "usage: scripts/check-verified-build.sh tests|examples <n>/<total>|<name>... [<argument of bell check>...]"
+[[ $folder = tests || $folder = examples || $folder = packages ]] ||
+  fail "usage: scripts/check-verified-build.sh tests|examples|packages <n>/<total>|<name>... [<bell check argument>...]"
 shift
 
 names=()
@@ -91,13 +93,15 @@ make_share_of_tests() {
   sed "$deletions" "$root/tests/src/main.rt" >"$share/src/main.rt"
 }
 
-if [ "$folder" = tests ]; then
-  echo "check-verified-build.sh: the tests of ${names[*]}"
-  make_share_of_tests "${names[@]}"
-  programs=(.share-of-tests)
-else
-  programs=("${names[@]/#/examples/}")
-fi
+case $folder in
+  tests)
+    echo "check-verified-build.sh: the tests of ${names[*]}"
+    make_share_of_tests "${names[@]}"
+    programs=(.share-of-tests)
+    ;;
+  examples) programs=("${names[@]/#/examples/}") ;;
+  packages) programs=("${names[@]/#/.packed-}") ;;
+esac
 
 # bell takes Ctrl-C itself, reports what it decided, and exits as after a failure, so the next check would start.
 trap 'exit 130' INT
@@ -113,6 +117,10 @@ else
 fi
 
 check_program() {
+  if [ "$folder" = packages ]; then
+    rm -rf "${root:?}/$program"
+    node "$root/scripts/lay-out-package.mjs" "$bell" "${program#.packed-}" "$root/$program" || return
+  fi
   cd "$root/$program" && "$bell" install --frozen-lockfile && run_measured "$bell" check "$@"
 }
 

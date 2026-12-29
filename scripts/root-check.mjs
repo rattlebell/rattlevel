@@ -1,9 +1,38 @@
-// What the scripts share that judge the files of the checkout they stand in: its root, how they read its files, the code
-// of a module, and the paths in it, and how they tell the faults.
+// What the .mjs scripts of this folder share: the root of the checkout they stand in, how they read its files, the code
+// of a module, and the paths in it, how they run bell, and how they tell the faults.
+import { spawnSync } from 'node:child_process';
 import { globSync, readFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
 
 export const root = join(import.meta.dirname, '..');
+
+// Runs bell in the folder. A relative path of bell leads from the folder of the caller.
+export const runBell = (bellPath, folder, bellArguments) =>
+{
+  const run = spawnSync(resolve(bellPath), bellArguments, { cwd: folder, encoding: 'utf8' });
+
+  if (run.error)
+  {
+    throw run.error;
+  }
+
+  return { hasPassed: run.status === 0, stdout: run.stdout, output: run.stdout + run.stderr };
+};
+
+// What bell answers in the folder: `result` behind a true `ok`, and `error`, a code and a message, behind a false one.
+export const askBell = (bellPath, folder, bellArguments) =>
+{
+  const { stdout, output } = runBell(bellPath, folder, [...bellArguments, '--json']);
+
+  try
+  {
+    return JSON.parse(stdout);
+  }
+  catch (e)
+  {
+    throw new Error(`bell ${bellArguments.join(' ')} ended without an answer: ${output}`, { cause: e });
+  }
+};
 
 // A path below `crate`. A `$crate::` path of a macro is left out: it is read where the macro is expanded, which no scan
 // here follows.
