@@ -24,7 +24,7 @@ const checkProgram = async (program) =>
 {
   const files = {
     'bin/bell': bell,
-    // The program of a call before.
+    // The project that scripts/check.sh makes, whose main.rt each program replaces.
     '.rattlebell/src/main.rt': '',
     'tests/refused/hex/program.rt': program,
   };
