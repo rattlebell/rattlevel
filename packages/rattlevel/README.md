@@ -11,19 +11,25 @@ version may break the API.
 This page builds one application from the first route to the first test: a walking club that lists its walks, lets a
 member add one, and tells the others by mail. You need to know the web and a little Rust.
 
-1. [Install](#install)
-2. [The first route](#the-first-route)
-3. [A page](#a-page)
-4. [A form with validation](#a-form-with-validation)
-5. [A table](#a-table)
-6. [A login](#a-login)
-7. [A job](#a-job)
-8. [A test](#a-test)
-9. [What comes from where](#what-comes-from-where)
-10. [The prelude](#the-prelude)
-11. [What to know](#what-to-know)
+1. [A new project](#a-new-project)
+2. [A project by hand](#a-project-by-hand)
+3. [The first route](#the-first-route)
+4. [A page](#a-page)
+5. [A form with validation](#a-form-with-validation)
+6. [A table](#a-table)
+7. [A login](#a-login)
+8. [A job](#a-job)
+9. [A test](#a-test)
+10. [What comes from where](#what-comes-from-where)
+11. [The prelude](#the-prelude)
+12. [What to know](#what-to-know)
 
-## Install
+## A new project
+
+```sh
+npm install --global rattlebell
+bell x @rattlebell/rattlevel new club
+```
 
 bell is the package manager of Rattle: it fetches packages and the compiler, and builds and runs the program. This guide
 needs bell 0.12.0 or later, and `bell --version` shows yours. bell needs Node.js in a version that
@@ -35,8 +41,81 @@ needs bell 0.12.0 or later, and `bell --version` shows yours. bell needs Node.js
 [Where the compiler runs](https://rattlebell.com/docs/building#where-the-compiler-runs) names the versions, and the
 machines that cannot build.
 
+`bell x` runs the program `rattlevel` of this package, and asks first whether you allow it. The command `new` of that
+program writes a project into the folder `club`, which must not hold anything yet. It asks for the database: SQLite,
+which needs no server, PostgreSQL, or MySQL. A script answers both questions in the call:
+
 ```sh
-npm install --global rattlebell
+bell x --yes @rattlebell/rattlevel new club --database sqlite
+```
+
+The project has a first page, the table of its users, and a test, and it runs as it is:
+
+```sh
+cd club
+bell install
+bell run -- migrate
+bell run
+```
+
+Then it answers at `http://localhost:8000/`, and `bell run -- test` runs its test.
+
+With PostgreSQL or MySQL, the line `DATABASE_URL` in `.env` names a database that has to be there before `migrate`.
+Where the program runs in Docker, `127.0.0.1` is the container itself, and a server on your machine is
+`host.docker.internal` there. `.env` holds the lines for that behind a `#`: take them in place of the one above. MySQL
+needs its public key there too, as "TLS" in [`rattlevel_mysql`][rattlevel_mysql] says.
+
+`bell install` writes `rattlebell.lock` with the exact version of each package, which belongs into git. The folder holds
+beside it:
+
+```text
+club/
+  rattlebell.json    what the program is and needs
+  .env               the settings of your machine, with the key of the application, never in git
+  .env.example       the same settings without the key, for whoever clones the project
+  .gitignore         what stays out of git
+  public/            the files that a browser gets as they are
+  src/
+    main.rt          the start: settings, services, commands
+    site.rt          what the pages need: the templates and the files of `public/`
+    routes.rt        which function answers which address
+    pages.rt         the first page
+    database.rt      the database
+    migrations.rt    the list of the migrations, each a file in `migrations/`
+    checks.rt        the test
+  views/             the templates
+```
+
+**Where `bell x` does not run the program:** it serves the machines that [Where a program runs][programs] names, and
+takes a version once it is 72 hours old. On another machine, and before that, a project that depends on this package
+runs it too. An empty one is enough:
+
+```sh
+mkdir -p start/src
+cd start
+touch src/lib.rt
+bell init
+```
+
+Put the line `"minimumReleaseAgeExclude": ["rattlebell__*"],` above the line `rattle` of its `rattlebell.json`, which
+lifts the 72 hours for the packages of `rattlebell`, and go on:
+
+```sh
+bell add @rattlebell/rattlevel
+bell build
+bell run rattlevel new club
+```
+
+`bell build` fetches the compiler, which `bell run rattlevel` does not. The last line writes `club` into `start`. Move
+it out, and `start` can go.
+
+The rest of this page starts with an empty folder instead, and builds a larger application step by step, with each line
+of it explained. It writes its pages without templates and files. What `src/site.rt` does with both is in
+[`rattlevel_view`][rattlevel_view] and [`rattlevel_http`][rattlevel_http].
+
+## A project by hand
+
+```sh
 mkdir -p club/src
 cd club
 bell init
@@ -1133,6 +1212,7 @@ whole application, with a frontend in React, mails, uploads, and changes that re
 Apache License 2.0, see [LICENSE](LICENSE).
 
 [early]: https://github.com/rattlebell/rattlevel#using-a-version-early
+[programs]: https://rattlebell.com/docs/published-programs#where-a-program-runs
 [rattlevel_app]: https://rattlebell.com/packages/rattlebell__rattlevel_app
 [rattlevel_auth]: https://rattlebell.com/packages/rattlebell__rattlevel_auth
 [rattlevel_broadcast]: https://rattlebell.com/packages/rattlebell__rattlevel_broadcast

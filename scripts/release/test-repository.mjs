@@ -149,6 +149,17 @@ export const withTestScript = (
   return testRun({ repositoryFolder: repositoryFolder, ...startTestScript(repositoryFolder, command, environment) });
 });
 
+// A uname for bin/ that tells the machine which SYSTEM and MACHINE name, as runs_programs of scripts/shared.sh asks it.
+export const uname = `#!/usr/bin/env bash
+case "$1" in
+  -s) echo "$SYSTEM" ;;
+  -m) echo "$MACHINE" ;;
+esac
+`;
+
+export const linux = { SYSTEM: 'Linux', MACHINE: 'x86_64' };
+export const mac = { SYSTEM: 'Darwin', MACHINE: 'arm64' };
+
 // The files of a checkout that pins this bell and holds it as pnpm installs it, which find_bell of scripts/shared.sh
 // reads.
 export const buildInstalledBell = (bell, modulesFolder = 'node_modules') => ({

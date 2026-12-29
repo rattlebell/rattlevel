@@ -14,7 +14,8 @@
 # two builds in one folder would run into each other.
 #
 # The test of an example finds its servers by TEST_DATABASE_URL and TEST_REDIS_URL, which the program in a container has
-# too where they are set. Of every other variable that one has none.
+# too where they are set. SERVER_DATABASE_URL names the database on the server of SERVER_CONTAINER that the program there
+# gets as its DATABASE_URL, in the place of the one in its .env. Of every other variable that one has none.
 set -eu
 . "$(dirname "$0")/shared.sh"
 
@@ -57,6 +58,7 @@ else
     ${published_port:+--publish "127.0.0.1:$published_port:$published_port"} \
     ${published_port:+--env "APP_ADDRESS=0.0.0.0:$published_port"} \
     --volume "$program_mount" --workdir /program --env TEST_DATABASE_URL --env TEST_REDIS_URL \
+    ${SERVER_DATABASE_URL:+--env "DATABASE_URL=$SERVER_DATABASE_URL"} \
     ${WRITABLE_FOLDER:+--user "$(id -u):$(id -g)"} ${other_folder:+--volume "$other_folder:$other_folder"} \
     "$runner_image" "/program/.rattlebell/build/$name" "$@"
 fi

@@ -1,15 +1,31 @@
-// What the .mjs scripts of this folder share: the root of the checkout they stand in, how they read its files, the code
-// of a module, and the paths in it, how they run bell, and how they tell the faults.
+// What the .mjs scripts of this folder share: the root of the checkout they stand in, how they read their arguments, its
+// files, the code of a module, and the paths in it, how they run bell, and how they tell the faults.
 import { spawnSync } from 'node:child_process';
 import { globSync, readFileSync } from 'node:fs';
-import { join, resolve } from 'node:path';
+import { basename, join, resolve } from 'node:path';
 
 export const root = join(import.meta.dirname, '..');
 
-// Runs bell in the folder. A relative path of bell leads from the folder of the caller.
+// The arguments of the script, a path for each of these names. A program runs in a folder of its own, where a relative
+// path of the caller would lead elsewhere, so each is absolute.
+export const readPathArguments = (...names) =>
+{
+  const paths = process.argv.slice(2);
+
+  if (paths.length !== names.length)
+  {
+    const usage = [basename(process.argv[1]), ...names.map((name) => `<${name}>`)].join(' ');
+
+    throw new Error(`usage: node scripts/${usage}`);
+  }
+
+  return paths.map((path) => resolve(path));
+};
+
+// Runs bell in the folder.
 export const runBell = (bellPath, folder, bellArguments) =>
 {
-  const run = spawnSync(resolve(bellPath), bellArguments, { cwd: folder, encoding: 'utf8' });
+  const run = spawnSync(bellPath, bellArguments, { cwd: folder, encoding: 'utf8' });
 
   if (run.error)
   {

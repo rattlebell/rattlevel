@@ -13,18 +13,19 @@ echo "bell $*"
 
 // In place of the script that lays a package out: it copies the package, and fails on one that holds a file unpackable.
 const layOutPackage = `import { cpSync, existsSync } from 'node:fs';
+import { join, relative } from 'node:path';
 
-const [bell, name, folder] = process.argv.slice(2);
+const [bell, packageFolder, folder] = process.argv.slice(2);
+const checkout = join(import.meta.dirname, '..');
 
-process.chdir(import.meta.dirname + '/..');
-console.log('lay out ' + name + ' with ' + bell.split('/').slice(-2).join('/'));
+console.log('lay out ' + relative(checkout, packageFolder) + ' with ' + relative(checkout, bell));
 
-if (existsSync('packages/' + name + '/unpackable'))
+if (existsSync(join(packageFolder, 'unpackable')))
 {
   process.exit(1);
 }
 
-cpSync('packages/' + name, folder, { recursive: true });
+cpSync(packageFolder, folder, { recursive: true });
 `;
 
 // Four modules of tests, and support, which they share.
@@ -107,7 +108,7 @@ const describePackage = (name, checkArguments) =>
 {
   const [programLine, ...checkLines] = describeProgram(`packages/${name}`, checkArguments);
 
-  return [programLine, `lay out ${name} with .bin/bell`, ...checkLines];
+  return [programLine, `lay out packages/${name} with node_modules/.bin/bell`, ...checkLines];
 };
 
 const describeTests = (names, checkArguments) =>

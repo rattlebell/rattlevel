@@ -5,15 +5,9 @@
 import { writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 
-import { readFiles, reportFaults, root, runBell } from './root-check.mjs';
+import { readFiles, readPathArguments, reportFaults, root, runBell } from './root-check.mjs';
 
-const [bellPath] = process.argv.slice(2);
-
-if (bellPath === undefined)
-{
-  throw new Error('usage: node scripts/check-refused.mjs <bell>');
-}
-
+const [bellPath] = readPathArguments('bell');
 const projectFolder = join(root, '.rattlebell');
 
 // The compiler gives some errors a code, as in `error[missing-arm]: this match has no arm for some values`.

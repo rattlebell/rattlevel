@@ -1,24 +1,29 @@
-import { spawn } from 'node:child_process';
-import { once } from 'node:events';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
-import { connect, createServer } from 'node:net';
-import { tmpdir } from 'node:os';
-import { dirname, join, resolve } from 'node:path';
-import { setTimeout as sleep } from 'node:timers/promises';
+import { mkdirSync } from 'node:fs';
+import { join } from 'node:path';
 
 import { drivePusher } from './drive-pusher.mjs';
-import { reportFaults } from './root-check.mjs';
+import {
+  answerEach,
+  checkCases,
+  endAfter,
+  endAfterPage,
+  endByItself,
+  expectEnd,
+  readUntil,
+  sendSignal,
+  sendTwoSignals,
+  SIGNALLED_EXIT_CODE,
+  startProgram,
+  typeLine,
+  waitForConnection,
+  waitForOutput,
+} from './programs.mjs';
+import { readPathArguments } from './root-check.mjs';
 
 // How a process starts and ends: the example hello, the applications that the test program is with an argument, and the
-// program rattlevel. Beside them, two processes at once on the files of SQLite. No program of Rattle can hold it, since
-// none can start a process, send a signal, or open a terminal. It needs Linux, for /proc, and the program script of
-// util-linux, for the terminal.
+// program rattlevel. Beside them, two processes at once on the files of SQLite. It needs the program script of
+// util-linux, for the terminal, and what programs.mjs needs.
 
-const CASE_DEADLINE_MS = 10_000;
-const POLL_PAUSE_MS = 5;
-const SIGTERM_NUMBER = 15;
-// 128 and the number of the signal, as a shell tells it.
-const SIGNALLED_EXIT_CODE = 128 + SIGTERM_NUMBER;
 // What RunError::Cut shows, so that a program which fails for another reason does not pass.
 const cutPattern = /a second signal cut the stop short/u;
 const failedStartPattern = /on_start hook 2 failed at the start: the disk is full/u;
@@ -35,228 +40,6 @@ const pairs = [
     ['heir', 0],
   ],
 ];
-
-const waitUntil = async (isReached, abortSignal) =>
-{
-  while (!(await isReached()))
-  {
-    await sleep(POLL_PAUSE_MS, undefined, { signal: abortSignal });
-  }
-};
-
-// All are held until the last is known, so that no two programs get the same one.
-const findFreePorts = async (count) =>
-{
-  const servers = Array.from({ length: count }, () => createServer().listen(0, '127.0.0.1'));
-
-  await Promise.all(servers.map((server) => once(server, 'listening')));
-
-  const ports = servers.map((server) => server.address().port);
-
-  await Promise.all(servers.map((server) => once(server.close(), 'close')));
-
-  return ports;
-};
-
-const startProgram = (path, programArguments, variables, options = {}) =>
-{
-  const program = {
-    output: '',
-    // Starts it once more, after it ended, and its output goes on.
-    start: () =>
-    {
-      const child = spawn(path, programArguments, {
-        ...options,
-        cwd: dirname(path),
-        env: variables,
-      });
-
-      program.child = child;
-      program.ending = once(child, 'close');
-      // The case awaits it later, or never where it fails before.
-      program.ending.catch(() => {});
-      // A program may end before it reads what is typed.
-      child.stdin.on('error', () => {});
-
-      for (const stream of [child.stdout, child.stderr])
-      {
-        stream.setEncoding('utf8').on('data', (text) =>
-        {
-          program.output += text;
-        });
-      }
-    },
-  };
-
-  program.start();
-
-  return program;
-};
-
-const isRunning = ({ child }) => child.exitCode === null && child.signalCode === null;
-
-const expectRunning = (program) =>
-{
-  if (!isRunning(program))
-  {
-    throw new Error('it ended too early');
-  }
-};
-
-const waitForOutput = (program, text, abortSignal) =>
-  waitUntil(() =>
-  {
-    expectRunning(program);
-
-    return program.output.includes(text);
-  }, abortSignal);
-
-const isSignalPending = ({ child }) =>
-{
-  const pendingMask = readFileSync(`/proc/${child.pid}/status`, 'utf8').match(/^ShdPnd:\s*([0-9a-f]+)$/mu)[1];
-
-  return ((BigInt(`0x${pendingMask}`) >> BigInt(SIGTERM_NUMBER - 1)) & 1n) === 1n;
-};
-
-const sendSignal = async (program, abortSignal) =>
-{
-  program.child.kill('SIGTERM');
-  await waitUntil(() => !isRunning(program) || !isSignalPending(program), abortSignal);
-};
-
-// Two signals that are pending at one time are one, so the second waits until the program took the first.
-const sendTwoSignals = async (program, abortSignal) =>
-{
-  await sendSignal(program, abortSignal);
-  program.child.kill('SIGTERM');
-};
-
-const typeLine = (line) => (program) =>
-{
-  program.child.stdin.write(`${line}\n`);
-};
-
-// Types the line behind each prompt, as soon as it stands there.
-const answerEach = (prompt, line) => (program) =>
-{
-  let answeredCount = 0;
-  const answerPrompts = () =>
-  {
-    const promptCount = program.output.split(prompt).length - 1;
-
-    for (; answeredCount < promptCount; answeredCount += 1)
-    {
-      typeLine(line)(program);
-    }
-  };
-
-  answerPrompts();
-  program.child.stdout.on('data', answerPrompts);
-};
-
-const expectEnd = async (program, expectedCode, ...patterns) =>
-{
-  const [exitCode, signalName] = await program.ending;
-
-  if (exitCode !== expectedCode)
-  {
-    throw new Error(`it ended with ${signalName ?? exitCode}, not with ${expectedCode}`);
-  }
-
-  for (const pattern of patterns)
-  {
-    if (!pattern.test(program.output))
-    {
-      throw new Error(`what it wrote does not match ${pattern}`);
-    }
-  }
-};
-
-// The judges of most cases: the program ends by itself, or after what is done to it once it wrote a text.
-const endByItself =
-  (exitCode, ...patterns) =>
-  (program) =>
-    expectEnd(program, exitCode, ...patterns);
-
-const endAfter =
-  (text, act, exitCode, ...patterns) =>
-  async (program, _port, abortSignal) =>
-  {
-    await waitForOutput(program, text, abortSignal);
-    await act(program, abortSignal);
-    await expectEnd(program, exitCode, ...patterns);
-  };
-
-const openConnection = async (port, abortSignal) =>
-{
-  const socket = connect({ host: '127.0.0.1', port, signal: abortSignal });
-
-  try
-  {
-    await once(socket, 'connect', { signal: abortSignal });
-    // A program that is cut resets its connections, and the end of a case aborts them.
-    socket.on('error', () => {});
-
-    return socket;
-  }
-  catch (error)
-  {
-    socket.destroy();
-
-    if (error.code === 'ECONNREFUSED')
-    {
-      return undefined;
-    }
-
-    throw error;
-  }
-};
-
-const waitForConnection = async (program, port, abortSignal) =>
-{
-  let socket;
-
-  await waitUntil(async () =>
-  {
-    expectRunning(program);
-    socket = await openConnection(port, abortSignal);
-
-    return socket !== undefined;
-  }, abortSignal);
-
-  return socket.setEncoding('utf8');
-};
-
-const readUntil = async (socket, text, abortSignal) =>
-{
-  let received = '';
-
-  while (!received.includes(text))
-  {
-    const [chunk] = await once(socket, 'data', { signal: abortSignal });
-
-    received += chunk;
-  }
-
-  return received;
-};
-
-const stopHello = async (program, port, abortSignal) =>
-{
-  const socket = await waitForConnection(program, port, abortSignal);
-
-  socket.write('GET / HTTP/1.1\r\nhost: localhost\r\n\r\n');
-
-  const answer = await readUntil(socket, '</html>', abortSignal);
-
-  if (!answer.startsWith('HTTP/1.1 200 '))
-  {
-    throw new Error('it did not answer the page with a 200');
-  }
-
-  program.child.kill('SIGTERM');
-  await expectEnd(program, 0);
-};
 
 const cutRequestOfHello = async (program, port, abortSignal) =>
 {
@@ -359,7 +142,7 @@ ulimit -S -f 4
 "$0" full-output >&3 && cat <&4`;
 
 const buildCases = (hello, tests, rattlevel) => [
-  { name: 'hello ends at a signal', path: hello, judge: stopHello },
+  { name: 'hello ends at a signal', path: hello, judge: endAfterPage(/<h1>Guest book<\/h1>/u) },
   { name: 'hello with a request under way', path: hello, judge: cutRequestOfHello },
   {
     name: 'a word that is no UTF-8',
@@ -556,76 +339,9 @@ const buildSqliteCases = (tests, folder) =>
     };
   });
 
-const runCase = async ({ name, path, programArguments = [], judge }, port, folder) =>
-{
-  // The folder of a test stays behind where its process ends by a failure.
-  const program = startProgram(path, programArguments, { APP_PORT: String(port), TMPDIR: folder });
-  const abortController = new AbortController();
-  const deadline = sleep(CASE_DEADLINE_MS, undefined, { signal: abortController.signal }).then(() =>
-  {
-    throw new Error(`it did not end within ${CASE_DEADLINE_MS} ms`);
-  });
+const [hello, tests, rattlevel] = readPathArguments('hello', 'rattlevel_tests', 'rattlevel');
 
-  // The abort below ends it where the case ended first.
-  deadline.catch(() => {});
-
-  const judging = judge(program, port, abortController.signal);
-
-  judging.catch(() => {});
-
-  try
-  {
-    await Promise.race([judging, deadline]);
-
-    return undefined;
-  }
-  catch (error)
-  {
-    return `${name}: ${error.message}\n${program.output}`;
-  }
-  finally
-  {
-    abortController.abort();
-
-    if (isRunning(program))
-    {
-      program.child.kill('SIGKILL');
-    }
-  }
-};
-
-const checkProcesses = async () =>
-{
-  if (process.argv.length !== 5)
-  {
-    console.error('check-processes.mjs: usage: node scripts/check-processes.mjs <hello> <rattlevel_tests> <rattlevel>');
-    process.exitCode = 1;
-
-    return;
-  }
-
-  // Absolute, since each program runs in its own folder.
-  const [hello, tests, rattlevel] = process.argv.slice(2).map((path) => resolve(path));
-  const folder = mkdtempSync(join(tmpdir(), 'rattlevel_processes_'));
-
-  try
-  {
-    const cases = [...buildCases(hello, tests, rattlevel), ...buildSqliteCases(tests, folder)];
-    const ports = await findFreePorts(cases.length);
-    const outcomes = await Promise.all(cases.map((processCase, index) => runCase(processCase, ports[index], folder)));
-    const faults = outcomes.filter((outcome) => outcome !== undefined);
-
-    reportFaults(faults.map((fault) => `check-processes.mjs: ${fault}`));
-
-    if (faults.length === 0)
-    {
-      console.log(`check-processes.mjs: ${cases.length} cases passed`);
-    }
-  }
-  finally
-  {
-    rmSync(folder, { recursive: true, force: true });
-  }
-};
-
-await checkProcesses();
+await checkCases('check-processes.mjs', (folder) => [
+  ...buildCases(hello, tests, rattlevel),
+  ...buildSqliteCases(tests, folder),
+]);

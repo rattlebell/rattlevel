@@ -4,14 +4,9 @@
 // They are those the merge at HEAD changes, on main or for a pull request, whose version the registry does not hold
 // yet, since no other version can still go out.
 import { loadChangedPackageNames, loadManifest } from './release/checkout.mjs';
-import { askBell, root } from './root-check.mjs';
+import { askBell, readPathArguments, root } from './root-check.mjs';
 
-const [bellPath] = process.argv.slice(2);
-
-if (bellPath === undefined)
-{
-  throw new Error('usage: node scripts/list-packages-to-prove.mjs <bell>');
-}
+const [bellPath] = readPathArguments('bell');
 
 const loadPublishedVersions = (crateName) =>
 {

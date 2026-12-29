@@ -7,7 +7,8 @@
 #
 # On a server the test program runs them itself, over the driver of rattlevel_postgres or rattlevel_mysql, and behind
 # them the models of rattlevel_database and the tests of that driver. Then two processes of it at a time migrate one
-# database, and two at a time share the jobs of one queue. At last examples/toolshed runs its checks there.
+# database, and two at a time share the jobs of one queue. At last examples/toolshed runs its checks there, and a project
+# that `rattlevel new` wrote for this database migrates it.
 #
 # The driver of rattlevel_sqlite needs no server, so scripts/check.sh runs its tests. It stands on a port of SQLite, so
 # here the test program writes the cases as a script too, and sqlite3 answers it with the same due rows.
@@ -60,7 +61,7 @@ run_at_once() {
 }
 
 # Runs the test program on the server in the container $1, which waits for the server and makes the databases it needs,
-# and then the example.
+# and then the example and the new project, whose name is that of the driver.
 check_server() {
   container=$1
   image=$(read_image "$container")
@@ -81,18 +82,29 @@ check_server() {
     run_at_once "$task" twin 0 twin 0
     run_at_once "$task" dying 3 heir 0
   done
-  url=$(make_database "$container")
+  url=$(make_database "$container" toolshed)
   TEST_DATABASE_URL="$url" run_program examples/toolshed test
+  if runs_programs; then
+    url=$(make_database "$container" club)
+    SERVER_DATABASE_URL="$url" run_program ".new-projects/$driver" migrate
+  fi
 }
 
 require_tools sqlite3
+find_bell
 sqlite_version=$(sqlite3 -version | cut -d ' ' -f 1)
 [ "$(printf '3.45\n%s\n' "$sqlite_version" | sort -V | head -n 1)" = 3.45 ] ||
   fail "sqlite3 is $sqlite_version, and the package starts at 3.45"
 
-# Both runs build their program too, which the servers then run at the same time.
+# Each run builds its program too, which the servers then run at the same time.
 WRITABLE_FOLDER="$work" "$root/scripts/run-program.sh" tests database-scripts "$work"
 "$root/scripts/run-program.sh" examples/toolshed test
+if runs_programs; then
+  build_rattlevel
+  node "$root/scripts/check-new-projects.mjs" "$bell" "$rattlevel"
+else
+  echo "check-databases.sh: left out the new projects, which need x86-64 Linux: CI runs them"
+fi
 
 failed=0
 check_sqlite || failed=1

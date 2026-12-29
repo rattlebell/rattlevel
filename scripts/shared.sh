@@ -72,3 +72,10 @@ find_bell() {
   [ "$installed" = "$pinned" ] ||
     fail "bell $installed is installed, but package.json pins $pinned: run pnpm install --frozen-lockfile"
 }
+
+# Builds the program rattlevel with the bell of find_bell, in a project that depends on its package as one of a user
+# does, and sets rattlevel to its path.
+build_rattlevel() {
+  (cd "$root/examples/tour" && "$bell" install && "$bell" run rattlevel help)
+  rattlevel="$root/examples/tour/.rattlebell/build/dependency-programs/rattlebell__rattlevel/rattlevel"
+}
