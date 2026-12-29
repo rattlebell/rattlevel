@@ -3,7 +3,6 @@ import '@vitejs/plugin-react/preamble';
 
 import { createInertiaApp } from '@inertiajs/react';
 import type { ComponentType } from 'react';
-import { createRoot } from 'react-dom/client';
 
 const pages = import.meta.glob<{ default: ComponentType }>('./pages/*.tsx');
 
@@ -19,7 +18,4 @@ createInertiaApp({
   },
   // The program writes the title and the rest of the head, on each visit.
   serverHead: true,
-  setup({ App, el, props }) {
-    createRoot(el).render(<App {...props} />);
-  },
 });
