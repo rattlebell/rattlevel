@@ -107,7 +107,7 @@ describe('check-tour.mjs', () =>
     'names an untouched file that holds more than the new one',
     newFiles,
     { ...tourFiles, 'public/site.css': `${newFiles['public/site.css']}body {}\n` },
-    [`examples/tour/public/site.css: lacks an empty line of a new project at line 4, ${writeRemedy}`],
+    [`examples/tour/public/site.css: goes on behind line 3, where a new project ends, ${writeRemedy}`],
   );
 
   itJudges(

@@ -84,22 +84,22 @@ const manifestRequest = 'so the tour has to follow by hand';
 
 const quoteLine = (line) => (line === '' ? 'an empty line' : `the line "${line}"`);
 
-const findUntouchedFaults = (file, newText, tourText) =>
+const describeDifference = (newText, tourText) =>
 {
-  if (tourText === newText)
+  if (tourText.startsWith(newText))
   {
-    return [];
+    return `goes on behind line ${newText.replace(/\n$/u, '').split('\n').length}, where a new project ends`;
   }
 
   const newLines = newText.split('\n');
   const tourLines = tourText.split('\n');
   const index = newLines.findIndex((line, lineIndex) => line !== tourLines[lineIndex]);
-  const difference = index === -1
-    ? `goes on behind line ${newLines.length}, where a new project ends`
-    : `lacks ${quoteLine(newLines[index])} of a new project at line ${index + 1}`;
 
-  return [`${tour}/${file}: ${difference}, ${writeCommand}`];
+  return `lacks ${quoteLine(newLines[index])} of a new project at line ${index + 1}`;
 };
+
+const findUntouchedFaults = (file, newText, tourText) =>
+  tourText === newText ? [] : [`${tour}/${file}: ${describeDifference(newText, tourText)}, ${writeCommand}`];
 
 // The lines without the first one that equals each of the replaced.
 const removeReplacedLines = (lines, replaced) =>
