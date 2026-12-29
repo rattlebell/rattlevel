@@ -123,7 +123,7 @@ export const findNamedUrls = (stylesheet, stylesheetUrl) =>
     .filter((address) => !/^(?:data:|#)/u.test(address))
     .map((address) => new URL(address, stylesheetUrl).href);
 
-// Sends the form without a name, as the client of Inertia does in a browser, and follows the way back to it.
+// Sends the form without a name, as the client of Inertia does in a browser, and follows the redirect back to it.
 const sendEmptyForm = async (site, abortSignal) =>
 {
   const formUrl = `${site}/greeting`;
@@ -141,11 +141,12 @@ const sendEmptyForm = async (site, abortSignal) =>
     body: JSON.stringify({ name: '' }),
     signal: abortSignal,
   });
+  const address = answer.headers.get('location');
   const cookies = answer.headers.getSetCookie();
 
-  if (cookies.length === 0)
+  if (address === null || cookies.length === 0)
   {
-    throw new Error(`the form without a name is answered with ${answer.status} and no session cookie`);
+    throw new Error(`the form without a name is answered with ${answer.status}, and no redirect with a session cookie`);
   }
 
   // Safari drops such a cookie at http://127.0.0.1, and the error of the form with it.
@@ -155,7 +156,7 @@ const sendEmptyForm = async (site, abortSignal) =>
   }
 
   const cookieHeader = cookies.map((cookie) => cookie.split(';')[0]).join('; ');
-  const form = await fetchText(formUrl, abortSignal, { accept: PAGE_TYPES, cookie: cookieHeader });
+  const form = await fetchText(new URL(address, formUrl), abortSignal, { accept: PAGE_TYPES, cookie: cookieHeader });
 
   if (!form.includes('Tell us your name.'))
   {
