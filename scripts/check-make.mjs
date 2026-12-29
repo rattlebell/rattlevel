@@ -3,7 +3,7 @@
 // arguments are the path of bell, and how the built program starts: `directly`, or `by-bell` where this machine does
 // not run it. The copy is left in .rattlebell/made of the root, which no commit holds, for the caller to build and to
 // run with the argument test, by which tests/made/made_checks.rt runs what was made. Exit 0 is a pass.
-import { copyFileSync, cpSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { copyFileSync, cpSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { delimiter, dirname, join, resolve } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 
@@ -11,45 +11,56 @@ import { readFiles, reportFaults, root, runProgram } from './root-check.mjs';
 
 const MANIFEST_FILE = 'rattlebell.json';
 const MAIN_FILE = 'src/main.rt';
-const CHECKS_FILE = 'src/checks.rt';
-// The module that takes a whole function as the program prints it, and what stands there before.
-const LISTED_MIGRATIONS_FILE = 'src/listed_migrations.rt';
-const LISTED_MIGRATIONS_START = '// The function comes here.';
+const ROUTES_FILE = 'src/routes.rt';
+const MIGRATIONS_FILE = 'src/migrations.rt';
+const MIGRATIONS_FOLDER = 'src/migrations';
+const SEEDERS_FILE = 'src/seeders.rt';
 // The examples lie as deep as the copy, so the paths of the manifest lead to the packages from there too.
 const copyFolder = join(root, '.rattlebell', 'made');
 const programPath = join(copyFolder, '.rattlebell/build/dependency-programs/rattlebell__rattlevel/rattlevel');
+const starterMigrationsPath = join(root, 'packages/rattlevel/bins/rattlevel/starters/common', MIGRATIONS_FILE);
 
-// A part of each kind, with the file, the places of its lines, and texts of the file that are due. They are about a
-// `Cabin`, a type that the tour does not have, since a policy finds its type by the name alone and is refused where two
-// have it. The form `Cabin` is a second type of its name, so it comes behind the policy of the model. The handler has
-// the same name, and the routes of both have to start.
+// A part of each kind, with the files, the places of its lines, and texts that are due in each of the files. They are
+// about a `Cabin`, a type that the tour does not have, since a policy finds its type by the name alone and is refused
+// where two have it. The form `Cabin` is a second type of its name, so it comes behind the policy of the model. The
+// handler has the same name, and the routes of both have to start. The tour lists its migrations and has no seeder, so
+// the first seeder brings the list along. The second one is called as a module that no part right below src/ can be.
 export const parts = [
-  { words: ['model', 'Cabin', '--migration'], file: 'src/cabins.rt', places: ['modules', 'migrations'] },
+  {
+    words: ['model', 'Cabin', '--migration'],
+    files: ['src/cabins.rt', 'src/migrations/create_cabins.rt'],
+    places: ['modules', 'migration-modules', 'migrations'],
+  },
   {
     words: ['migration', 'add_beds_to_cabins'],
-    file: 'src/add_beds_to_cabins.rt',
-    places: ['modules', 'migrations'],
+    files: ['src/migrations/add_beds_to_cabins.rt'],
+    places: ['migration-modules', 'migrations'],
   },
   {
     words: ['migration', 'clean_cabins'],
-    file: 'src/clean_cabins.rt',
-    places: ['modules', 'migrations'],
-    isPlacedByList: true,
+    files: ['src/migrations/clean_cabins.rt'],
+    places: ['migration-modules', 'migrations'],
   },
-  { words: ['handler', 'Cabin'], file: 'src/cabin_handlers.rt', places: ['modules', 'routes'] },
-  { words: ['job', 'OpenCabin'], file: 'src/open_cabin.rt', places: ['modules', 'jobs'] },
-  { words: ['mail', 'CabinMail'], file: 'src/cabin_mail.rt', places: ['modules', 'packages'] },
-  { words: ['command', 'CountCabins'], file: 'src/count_cabins.rt', places: ['modules', 'commands'] },
-  { words: ['event', 'CabinOpened'], file: 'src/cabin_opened.rt', places: ['modules', 'listeners'] },
   {
-    words: ['policy', 'Cabin', '--user', 'Member'],
-    file: 'src/cabin_policy.rt',
+    words: ['seeder', 'Cabin'],
+    files: ['src/seeders/cabin.rt', SEEDERS_FILE],
+    places: ['modules', 'seeder-list'],
+  },
+  { words: ['seeder', 'Queue'], files: ['src/seeders/queue.rt'], places: ['seeder-modules', 'seeders'] },
+  { words: ['handler', 'Cabin'], files: ['src/cabin_handlers.rt'], places: ['modules', 'routes'] },
+  { words: ['job', 'OpenCabin'], files: ['src/open_cabin.rt'], places: ['modules', 'jobs'] },
+  { words: ['mail', 'CabinMail'], files: ['src/cabin_mail.rt'], places: ['modules', 'packages'] },
+  { words: ['command', 'CountCabins'], files: ['src/count_cabins.rt'], places: ['modules', 'commands'] },
+  { words: ['event', 'CabinOpened'], files: ['src/cabin_opened.rt'], places: ['modules', 'listeners'] },
+  {
+    words: ['policy', 'Cabin', '--user', 'User'],
+    files: ['src/cabin_policy.rt'],
     places: ['modules'],
-    dueTexts: ['use crate::cabins::Cabin;', 'use crate::members::Member;'],
+    dueTexts: ['use crate::cabins::Cabin;', 'use crate::users::User;'],
   },
   {
     words: ['policy', 'APIKey', '--user', 'HTTPUser'],
-    file: 'src/api_key_policy.rt',
+    files: ['src/api_key_policy.rt'],
     places: ['modules'],
     dueTexts: [
       'use crate::standing_types::APIKey;',
@@ -59,19 +70,13 @@ export const parts = [
   },
   {
     words: ['policy', 'Match', '--user', 'Repeat'],
-    file: 'src/match_policy.rt',
+    files: ['src/match_policy.rt'],
     places: ['modules'],
     dueTexts: ['use crate::standing_types::Match;', 'use crate::standing_types::Repeat;'],
   },
-  { words: ['form', 'Cabin'], file: 'src/cabin.rt', places: ['modules', 'routes'] },
-  { words: ['test', 'Cabin'], file: 'src/cabin_checks.rt', places: ['modules', 'checks'] },
-  { words: ['middleware', 'CheckKey'], file: 'src/check_key.rt', places: ['modules', 'middleware'] },
-  {
-    words: ['seeder', 'Cabin'],
-    file: 'src/cabin_seeder.rt',
-    places: ['modules', 'seeders'],
-    isPlacedByList: true,
-  },
+  { words: ['form', 'Cabin'], files: ['src/cabin.rt'], places: ['modules', 'routes'] },
+  { words: ['test', 'Cabin'], files: ['src/cabin_checks.rt'], places: ['modules', 'checks'] },
+  { words: ['middleware', 'CheckKey'], files: ['src/check_key.rt'], places: ['modules', 'middleware'] },
 ];
 
 export const kinds = [...new Set(parts.map(({ words }) => words[0]))];
@@ -88,21 +93,29 @@ pub struct Match;
 pub struct Repeat;
 `;
 
-// The text of the tour that the lines of a place go before, so that several of them keep their order.
+// The text of the copy that the lines of a place go before, so that several of them keep their order, or whose place
+// the line takes. The file of the seeders is a made one.
 const anchors = {
-  modules: { file: MAIN_FILE, text: 'mod first_route;' },
-  routes: { file: MAIN_FILE, text: '.routes(define_club)' },
-  middleware: { file: MAIN_FILE, text: 'routes.middleware(Sessions::in_records())' },
-  migrations: { file: MAIN_FILE, text: '    migrations\n}' },
-  seeders: { file: MAIN_FILE, text: 'fn lone_commands()' },
-  jobs: { file: 'src/news.rt', text: '.on(tell_member)' },
+  modules: { file: MAIN_FILE, text: 'mod checks;' },
+  routes: { file: ROUTES_FILE, text: 'routes.get("/", show_home);' },
+  middleware: { file: ROUTES_FILE, text: 'routes.middleware(<Guard<Users>>::by_session());' },
+  'migration-modules': { file: MIGRATIONS_FILE, text: 'mod create_users;' },
+  migrations: { file: MIGRATIONS_FILE, text: '    ];' },
+  'migration-list': {
+    file: MAIN_FILE,
+    text: '.commands(schema::commands(migrations::migrations, Vec::new))',
+    isReplaced: true,
+  },
+  'seeder-modules': { file: SEEDERS_FILE, text: 'mod cabin;' },
+  seeders: { file: SEEDERS_FILE, text: '    ]\n}' },
+  'seeder-list': { file: MAIN_FILE, text: 'Vec::new', isReplaced: true },
+  jobs: { file: 'src/news.rt', text: '.on(tell_user)' },
   listeners: { file: MAIN_FILE, text: '.on_stop(Databases::close)' },
   commands: { file: MAIN_FILE, text: '.commands(lone_commands())' },
-  checks: { file: CHECKS_FILE, text: 'println!("tour: every check passed");' },
+  checks: { file: 'src/checks.rt', text: 'check_home(&client).await?;' },
 };
 
-// The places whose line stands in a function of the application, which the program gives whole beside the line.
-const listPlaces = ['migrations', 'seeders'];
+export const editedFiles = [...new Set([MANIFEST_FILE, ...Object.values(anchors).map(({ file }) => file)])];
 
 const describeCall = (words) => ['make', ...words].join(' ');
 
@@ -144,7 +157,7 @@ const isGuide = (guide) =>
 };
 
 // What the program said of a part it made, as `{ lines, faults }`. There are no lines where there is a fault.
-export const readAnswer = ({ words, file, places }, run) =>
+export const readAnswer = ({ words, files, places }, run) =>
 {
   const call = describeCall(words);
   const answer = run.status === 0 ? parseJson(run.stdout) : undefined;
@@ -157,22 +170,19 @@ export const readAnswer = ({ words, file, places }, run) =>
   const faults = [];
   const saidPlaces = answer.lines.map(({ place }) => place);
 
-  if (answer.file !== file)
+  if (!isDeepStrictEqual(answer.files, files))
   {
-    faults.push(`${call}: names the file ${answer.file}, and due is ${file}`);
+    faults.push(`${call}: names the files ${JSON.stringify(answer.files)}, and due are ${JSON.stringify(files)}`);
   }
 
-  if (!isDeepStrictEqual(saidPlaces.toSorted(), places.toSorted()))
+  if (!isDeepStrictEqual(saidPlaces, places))
   {
     faults.push(`${call}: gives lines for ${saidPlaces.join(', ')}, and due are ${places.join(', ')}`);
   }
 
-  for (const { place, line, list } of answer.lines)
+  if (answer.lines.some(({ line }) => typeof line !== 'string'))
   {
-    if (typeof line !== 'string' || (listPlaces.includes(place) ? typeof list !== 'string' : list !== null))
-    {
-      faults.push(`${call}: gives for ${place} the line ${JSON.stringify(line)} and the list ${JSON.stringify(list)}`);
-    }
+    faults.push(`${call}: gives a line that is no text, in ${JSON.stringify(answer.lines)}`);
   }
 
   if (!isGuide(answer.guide))
@@ -184,80 +194,35 @@ export const readAnswer = ({ words, file, places }, run) =>
 };
 
 // The faults of the text of a made file: a placeholder that is left, and a due text that is missing.
-export const findTextFaults = ({ file, dueTexts = [] }, text) => [
+export const findTextFaults = (file, text, dueTexts = []) => [
   ...[...text.matchAll(/\$\w+/gu)].map(([placeholder]) => `${file}: still holds the placeholder ${placeholder}`),
   ...dueTexts.filter((dueText) => !text.includes(dueText)).map((dueText) => `${file}: does not hold "${dueText}"`),
 ];
 
-const buildLineEdit = (place, line) =>
-{
-  const { file, text } = anchors[place];
-
-  return { place, file, text, replacement: `${line}\n${text}` };
-};
-
-const buildDependencyEdit = (line) =>
-{
-  const name = line.match(/^bell add @rattlebell\/(\w+)$/u)?.[1];
-  const text = '"dependencies": {';
-
-  return {
-    place: 'packages',
-    file: MANIFEST_FILE,
-    text,
-    // A line of another form gives a name that no package has, which the install then says.
-    replacement: `${text}\n"rattlebell__${name ?? line}": { "path": "../../packages/${name ?? line}" },`,
-  };
-};
-
-// Both forms the program prints have to compile: the line, for an application that has the function of the place, and
-// the whole function, for one that has none. The tour has a function of its migrations and none of its seeders, so the
-// function of the seeders goes in as it stands, and that of one migration into a module of its own, whose migrations
-// the function of the tour takes in.
-const buildListEdits = (place, list) =>
-{
-  if (place === 'seeders')
-  {
-    const text = 'migrations::commands(migrations, Vec::new)';
-
-    return [
-      buildLineEdit(place, list),
-      { place, file: MAIN_FILE, text, replacement: 'migrations::commands(migrations, seeders)' },
-    ];
-  }
-
-  return [
-    { place, file: LISTED_MIGRATIONS_FILE, text: LISTED_MIGRATIONS_START, replacement: `pub ${list}\n` },
-    buildLineEdit('modules', 'mod listed_migrations;'),
-    buildLineEdit(place, 'migrations.extend(crate::listed_migrations::migrations());'),
-  ];
-};
-
-// The edits of the copy that a line asks for, each as the text of a file and what stands in its place.
-const buildEdits = ({ place, line, list }, isPlacedByList) =>
+// What a line changes in the copy: a text of a file, and what stands in its place.
+const buildEdit = ({ place, line }) =>
 {
   if (place === 'packages')
   {
-    return [buildDependencyEdit(line)];
+    // The tour depends on the package of the mail already, so the line that adds it leaves the manifest as it is.
+    const text = `"rattlebell__${line.match(/^bell add @rattlebell\/(\w+)$/u)?.[1] ?? line}"`;
+
+    return { place, file: MANIFEST_FILE, text, replacement: text };
   }
 
-  return isPlacedByList && listPlaces.includes(place) ? buildListEdits(place, list) : [buildLineEdit(place, line)];
+  const { file, text, isReplaced = false } = anchors[place];
+
+  return { place, file, text, replacement: isReplaced ? line : `${line}\n${text}` };
 };
 
-// Puts the lines of the made parts into the texts of the copy, by their files. Gives the new texts, and a fault for
-// each text of the tour that is not there exactly once.
-export const placeLines = (texts, madeParts) =>
+// Puts the lines, each with its place, into the texts of the copy, by their files. Gives the new texts, and a fault for
+// each text of the copy that is not there exactly once.
+export const placeLines = (texts, lines) =>
 {
-  const placedTexts = new Map([...texts, [LISTED_MIGRATIONS_FILE, LISTED_MIGRATIONS_START]]);
+  const placedTexts = new Map(texts);
   const faults = [];
-  const edits = [
-    buildLineEdit('modules', 'mod standing_types;'),
-    buildLineEdit('modules', 'mod made_checks;'),
-    buildLineEdit('checks', 'crate::made_checks::check(&handle).await?;'),
-    ...madeParts.flatMap(({ lines, isPlacedByList }) => lines.flatMap((line) => buildEdits(line, isPlacedByList))),
-  ];
 
-  for (const { place, file, text, replacement } of edits)
+  for (const { place, file, text, replacement } of lines.map(buildEdit))
   {
     const pieces = placedTexts.get(file).split(text);
 
@@ -344,81 +309,70 @@ const refusals = [
   { words: ['model', 'Require'], status: 2, saidTexts: [USAGE, '`requires`'] },
   { words: ['job', 'Match'], status: 2, saidTexts: [USAGE, 'a word of the language'] },
   { words: ['job', 'Repeat'], status: 2, saidTexts: [USAGE, 'std brings'] },
+  { words: ['job', 'Schema'], status: 2, saidTexts: [USAGE, '`schema`'] },
   { words: ['command', 'Serve'], status: 2, saidTexts: [USAGE, '`serve`'] },
   { words: ['command', 'Help'], status: 2, saidTexts: [USAGE, '`help`'] },
   { words: ['job', 'CloseCabin', '--migration'], status: 2, saidTexts: [USAGE, '--migration'] },
-  { words: ['model', 'Tent', '--user', 'Member'], status: 2, saidTexts: [USAGE, '--user'] },
+  { words: ['model', 'Tent', '--user', 'User'], status: 2, saidTexts: [USAGE, '--user'] },
   { words: ['policy', 'Cabin'], status: 2, saidTexts: [USAGE, '--user'] },
-  { words: ['policy', 'Tent', '--user', 'Member'], status: 1, saidTexts: ['Tent'] },
+  { words: ['policy', 'Tent', '--user', 'User'], status: 1, saidTexts: ['Tent'] },
+  // The file names both of these types for its own use.
+  { words: ['event', 'Listeners'], status: 1, saidTexts: ['`Listeners`'] },
+  { words: ['job', 'Job'], status: 1, saidTexts: ['`Job`'] },
   { words: ['model', 'Cabin'], status: 1, saidTexts: ['src/cabins.rt'] },
+  { words: ['migration', 'create_walks'], status: 1, saidTexts: ['src/migrations/create_walks.rt'] },
 ];
 
 const LATER_MIGRATION = '2999_12_31_close_cabins';
-const laterModule = `use rattlebell__rattlevel::database::migrations::{Migration, Steps};
-
-fn close_cabins(_steps: &mut Steps) {}
-
-fn open_cabins(_steps: &mut Steps) {}
-
-pub fn migrations() -> Vec<Migration> {
-    vec![Migration::new("${LATER_MIGRATION}", close_cabins, open_cabins)]
+const laterModule = `pub fn migration() -> Migration {
+    Migration::new("${LATER_MIGRATION}", up, down)
 }
 `;
 
 const readCopyFile = (file) => readFileSync(join(copyFolder, file), 'utf8');
 
+const removeCopyFile = (file) => rmSync(join(copyFolder, file), { force: true });
+
 const readSources = () => readFiles('.rattlebell/made/src/**/*.rt');
 
-// Makes the copy anew, with a lock that the first install brings up to its manifest.
 const makeCopy = () =>
 {
   rmSync(copyFolder, { recursive: true, force: true });
   mkdirSync(copyFolder, { recursive: true });
 
-  const tourFolder = join(root, 'examples', 'tour');
-  const manifest = JSON.parse(readFileSync(join(tourFolder, MANIFEST_FILE), 'utf8'));
-  // The script that `rattlevel new` writes into the manifest of an application.
-  const copyManifest = { ...manifest, scripts: { make: 'bell run rattlevel make' } };
+  for (const name of [MANIFEST_FILE, 'rattlebell.lock', 'src', 'views', 'public'])
+  {
+    cpSync(join(root, 'examples', 'tour', name), join(copyFolder, name), { recursive: true });
+  }
 
-  cpSync(join(tourFolder, 'src'), join(copyFolder, 'src'), { recursive: true });
-  writeFileSync(join(copyFolder, MANIFEST_FILE), `${JSON.stringify(copyManifest, undefined, 2)}\n`);
-  // This lock holds every package of the registry that the copy needs, that of the mail too, and the one of the tour
-  // does not.
-  copyFileSync(join(root, 'tests', 'rattlebell.lock'), join(copyFolder, 'rattlebell.lock'));
   copyFileSync(join(root, 'tests', 'made', 'made_checks.rt'), join(copyFolder, 'src', 'made_checks.rt'));
   writeFileSync(join(copyFolder, STANDING_TYPES_FILE), standingTypesModule);
 };
 
-// The faults of an install in the copy. Where the environment sets CI, bell changes no lock without the flag.
-const installCopy = (runBell) =>
-{
-  const install = runBell('install', '--no-frozen-lockfile');
-
-  return install.status === 0 ? [] : [`${copyFolder}: the install fails: ${describeRun(install)}`];
-};
-
-// Makes each part, and gives the parts with their lines, and the faults.
+// Makes each part, and gives the lines of them all, and the faults.
 const makeParts = (runBell, runMake) =>
 {
-  const madeParts = parts.map((part, index) =>
+  const answers = parts.map((part, index) =>
   {
     // The first call goes the way of a user, and builds the program that the calls after it start.
     const run = index === 0 ? runBell('run', 'make', ...part.words, '--json') : runMake([...part.words, '--json']);
     const { lines, faults } = readAnswer(part, run);
 
     return {
-      ...part,
       lines,
-      faults: faults.length > 0 ? faults : findTextFaults(part, readCopyFile(part.file)),
+      faults:
+        faults.length > 0
+          ? faults
+          : part.files.flatMap((file) => findTextFaults(file, readCopyFile(file), part.dueTexts)),
     };
   });
 
-  return { madeParts, faults: madeParts.flatMap(({ faults }) => faults) };
+  return { lines: answers.flatMap(({ lines }) => lines), faults: answers.flatMap(({ faults }) => faults) };
 };
 
 // The faults of each refused call, which has to leave every source as it was.
-const checkRefusals = (runMake) =>
-  refusals.flatMap((refusal) =>
+const checkRefusals = (runMake, refusedCalls) =>
+  refusedCalls.flatMap((refusal) =>
   {
     const sources = readSources();
     const faults = findRefusalFaults(refusal, runMake(refusal.words));
@@ -430,18 +384,63 @@ const checkRefusals = (runMake) =>
 
 const checkOrder = (runMake) =>
 {
-  const part = { words: ['migration', 'paint_cabins'], file: 'src/paint_cabins.rt', places: ['modules', 'migrations'] };
-  const laterPath = join(copyFolder, 'src', 'close_cabins.rt');
+  const file = 'src/migrations/paint_cabins.rt';
+  const laterFile = 'src/migrations/close_cabins.rt';
+  const part = { words: ['migration', 'paint_cabins'], files: [file], places: ['migration-modules', 'migrations'] };
 
-  writeFileSync(laterPath, laterModule);
+  writeFileSync(join(copyFolder, laterFile), laterModule);
 
   const { faults } = readAnswer(part, runMake([...part.words, '--json']));
-  const orderFaults = faults.length > 0 ? faults : findOrderFaults(part.file, readCopyFile(part.file), LATER_MIGRATION);
+  const orderFaults = faults.length > 0 ? faults : findOrderFaults(file, readCopyFile(file), LATER_MIGRATION);
 
-  rmSync(laterPath);
-  rmSync(join(copyFolder, part.file), { force: true });
+  removeCopyFile(laterFile);
+  removeCopyFile(file);
 
   return orderFaults;
+};
+
+// Makes a migration while the copy has no list of them. The list that comes with it has to be the one of a new project,
+// which scripts/check-new-projects.mjs builds. Gives the line by which the application takes that list, for the copy to
+// compile in the place of its own, and the faults.
+const checkFirstMigration = (runMake) =>
+{
+  const file = 'src/migrations/create_users.rt';
+  const part = {
+    words: ['migration', 'create_users'],
+    files: [file, MIGRATIONS_FILE],
+    places: ['modules', 'migration-list'],
+  };
+  const folderPath = join(copyFolder, MIGRATIONS_FOLDER);
+  const listPath = join(copyFolder, MIGRATIONS_FILE);
+  const heldFolderPath = join(copyFolder, 'held-migrations');
+  const heldListPath = join(copyFolder, 'held-migrations.rt');
+
+  renameSync(folderPath, heldFolderPath);
+  renameSync(listPath, heldListPath);
+
+  // A file in the place of the folder fails the second of the two files that this call writes, behind the model.
+  writeFileSync(folderPath, '');
+
+  const blockedCall = { words: ['model', 'Tent', '--migration'], status: 1, saidTexts: [MIGRATIONS_FOLDER] };
+  const blockedFaults = checkRefusals(runMake, [blockedCall]);
+
+  rmSync(folderPath);
+
+  const { lines, faults } = readAnswer(part, runMake([...part.words, '--json']));
+  const listFaults =
+    faults.length > 0 || readCopyFile(MIGRATIONS_FILE) === readFileSync(starterMigrationsPath, 'utf8')
+      ? []
+      : [`${MIGRATIONS_FILE}: a new one is not that of ${starterMigrationsPath}`];
+
+  rmSync(folderPath, { recursive: true, force: true });
+  rmSync(listPath, { force: true });
+  renameSync(heldFolderPath, folderPath);
+  renameSync(heldListPath, listPath);
+
+  return {
+    lines: lines.filter(({ place }) => place === 'migration-list'),
+    faults: [...blockedFaults, ...faults, ...listFaults],
+  };
 };
 
 const checkMake = (bell, isStartedDirectly) =>
@@ -453,18 +452,18 @@ const checkMake = (bell, isStartedDirectly) =>
 
   makeCopy();
 
-  const copyFaults = installCopy(runBell);
+  const install = runBell('install', '--frozen-lockfile');
 
-  if (copyFaults.length > 0)
+  if (install.status !== 0)
   {
-    return copyFaults;
+    return [`${copyFolder}: the install fails: ${describeRun(install)}`];
   }
 
   const makeDirectly = (words, folder) => runProgram(programPath, folder, ['make', ...words]);
   // Where bell starts the program, it does so in a container, which takes longer for each call.
   const runMake = (words) =>
     isStartedDirectly ? makeDirectly(words, copyFolder) : runBell('run', 'rattlevel', 'make', ...words);
-  const { madeParts, faults: makeFaults } = makeParts(runBell, runMake);
+  const { lines: madeLines, faults: makeFaults } = makeParts(runBell, runMake);
 
   // What follows rests on the made parts, so it would only repeat their faults.
   if (makeFaults.length > 0)
@@ -477,25 +476,30 @@ const checkMake = (bell, isStartedDirectly) =>
   const outsideFaults = isStartedDirectly
     ? findRefusalFaults(outsideCall, makeDirectly(outsideCall.words, join(copyFolder, 'src')))
     : [];
+  const { lines: firstLines, faults: firstFaults } = checkFirstMigration(runMake);
   const callFaults = [
     ...findListFaults(runMake([])),
     ...findKindFaults(runMake(['--json'])),
-    ...checkRefusals(runMake),
+    ...checkRefusals(runMake, refusals),
     ...outsideFaults,
     ...checkOrder(runMake),
+    ...firstFaults,
   ];
 
-  const editedFiles = [MANIFEST_FILE, ...Object.values(anchors).map(({ file }) => file)];
-  const texts = new Map(editedFiles.map((file) => [file, readCopyFile(file)]));
-  const { texts: placedTexts, faults: placeFaults } = placeLines(texts, madeParts);
+  const { texts, faults: placeFaults } = placeLines(new Map(editedFiles.map((file) => [file, readCopyFile(file)])), [
+    { place: 'modules', line: 'mod standing_types;' },
+    { place: 'modules', line: 'mod made_checks;' },
+    { place: 'checks', line: 'crate::made_checks::check(&handle, &config).await?;' },
+    ...firstLines,
+    ...madeLines,
+  ]);
 
-  for (const [file, text] of placedTexts)
+  for (const [file, text] of texts)
   {
     writeFileSync(join(copyFolder, file), text);
   }
 
-  // The lines of the made parts add a package.
-  return [...callFaults, ...placeFaults, ...installCopy(runBell)];
+  return [...callFaults, ...placeFaults];
 };
 
 if (import.meta.main)

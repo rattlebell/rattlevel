@@ -191,7 +191,8 @@ These have no counterpart in `rattlebell/io`, whose packages stand alone. Here o
    of an application, in `packages/rattlevel/bins/rattlevel/src/make/kinds/`. `scripts/check-make.mjs`, which
    `scripts/check.sh` runs, makes one part of each kind in a copy of `examples/tour` and puts in the lines that the
    command prints. The copy then has to build and to pass its test, with `tests/made/made_checks.rt` beside it. So a
-   change of the framework that breaks a form fails there: change the text of the kind with it.
+   change of the framework that breaks a form fails there: change the text of the kind with it. The script finds the
+   places of the lines by texts of the tour, and names the text that is gone or there twice.
 
 ## The verified build
 

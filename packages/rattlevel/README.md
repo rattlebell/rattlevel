@@ -1015,11 +1015,11 @@ does so for every page and form of this club, over a database of SQLite in memor
 
 ## Make a part
 
-The parts of this guide have forms that come back in each application. The command `make` of this package writes the
-file of one, which compiles as it stands:
+The parts of this guide have forms that come back in each application. The command `make` writes the file of one, which
+compiles as it stands:
 
 ```sh
-bell run rattlevel make handler Walk
+bell run make handler Walk
 ```
 
 ```text
@@ -1030,44 +1030,46 @@ Nothing is found by itself, so add these lines:
 In src/main.rt, beside the other `mod` lines:
     mod walk_handlers;
 
-On the router, beside its other `.routes(…)`:
-    .routes(crate::walk_handlers::define_routes)
+In the function that defines the routes, such as that of src/routes.rt, below its middleware:
+    routes.group(crate::walk_handlers::define_routes);
 
 Read on: https://rattlebell.com/packages/rattlebell__rattlevel#user-content-the-first-route
 ```
 
-With this entry in `rattlebell.json` the call is `bell run make handler Walk`:
+**It changes no file that stands.** Your lists stand where you put them, and who may reach a route is for you to say. So
+`make` prints each line with its place, and you put it there. Until then the new file does nothing.
 
-```json
-"scripts": { "make": "bell run rattlevel make" }
-```
-
-**It writes one new file, and changes none that stands.** Your lists stand where you put them, and who may reach a
-route is for you to say. So `make` prints each line with its place, and you put it there. Until then the new file does
-nothing.
-
-| Kind         | Such as              | Writes                                                                         |
-| ------------ | -------------------- | ------------------------------------------------------------------------------ |
-| `model`      | `Walk`               | `src/walks.rt`, a struct for the rows of a table; `--migration` adds the table |
-| `migration`  | `add_level_to_walks` | `src/add_level_to_walks.rt`, a change of the schema with its way back          |
-| `seeder`     | `Walk`               | `src/walk_seeder.rt`, rows to begin with                                       |
-| `handler`    | `Walk`               | `src/walk_handlers.rt`, a page with its route                                  |
-| `form`       | `NewWalk`            | `src/new_walk.rt`, an input with its rules, its page, and its routes           |
-| `middleware` | `RequireToken`       | `src/require_token.rt`, what runs around the handlers of its routes            |
-| `policy`     | `Walk --user Member` | `src/walk_policy.rt`, who may do what with a model: nobody, until you say so   |
-| `job`        | `TellMember`         | `src/tell_member.rt`, work for later, and what does it                         |
-| `event`      | `WalkAdded`          | `src/walk_added.rt`, what happened, with a function that hears of it           |
-| `mail`       | `WalkMail`           | `src/walk_mail.rt`, a mail, for which you add `@rattlebell/rattlevel_mail`     |
-| `command`    | `SendReminders`      | `src/send_reminders.rt`, a command of the program with its options             |
-| `test`       | `Walk`               | `src/walk_checks.rt`, a test that asks the application                         |
+| Kind         | Such as              | Writes                                                                                 |
+| ------------ | -------------------- | -------------------------------------------------------------------------------------- |
+| `model`      | `Walk`               | `src/walks.rt`, a struct for the rows of a table; `--migration` adds the table         |
+| `migration`  | `add_level_to_walks` | `src/migrations/add_level_to_walks.rt`, a change of the schema with its way back       |
+| `seeder`     | `Walk`               | `src/seeders/walk.rt`, rows to begin with                                              |
+| `handler`    | `Walk`               | `src/walk_handlers.rt`, a page with its route                                          |
+| `form`       | `NewWalk`            | `src/new_walk.rt`, an input with its rules, its page, and its routes                   |
+| `middleware` | `RequireToken`       | `src/require_token.rt`, what runs around the handlers of its routes                    |
+| `policy`     | `Walk --user User`   | `src/walk_policy.rt`, who may do what with a model: nobody, until you say so           |
+| `job`        | `RemindUser`         | `src/remind_user.rt`, work for later, and what does it                                 |
+| `event`      | `WalkAdded`          | `src/walk_added.rt`, what happened, with a function that hears of it                   |
+| `mail`       | `ReminderMail`       | `src/reminder_mail.rt`, a mail, for which you add `@rattlebell/rattlevel_mail`         |
+| `command`    | `SendReminders`      | `src/send_reminders.rt`, a command of the program with its options                     |
+| `test`       | `Walk`               | `src/walk_checks.rt`, a test that asks the application by the `client` of `checks.rt` |
 
 - `bell run make` alone lists the kinds.
 - A name is `NewWalk` or `new_walk`, whichever you like: the type and the file follow from it.
 - **A migration sorts behind those that stand.** Its name begins with the time, as in
   `2026_12_25_090428_create_walks`, or with a later one where a migration below `src/` has that already.
   `create_<table>` and `add_<column>_to_<table>` get their steps written. With any other name you write them.
+- **The first seeder brings its list along.** Migrations and seeders are listed in `src/migrations.rt` and
+  `src/seeders.rt`. Where the application has no such file yet, `make` writes it too, with the new part in it.
 - **A file that stands stays as it is.** `make` ends with an error that names it, and writes nothing.
-- `--json` prints the file and the lines as JSON, for a tool.
+- `--json` prints the files and the lines as JSON, for a tool.
+
+`bell run make` is a script of `rattlebell.json`, which `rattlevel new` writes. In a project without it, add the line, or
+call `bell run rattlevel make`, which does the same:
+
+```json
+"scripts": { "make": "bell run rattlevel make" }
+```
 
 ## What comes from where
 
