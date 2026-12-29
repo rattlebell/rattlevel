@@ -3,7 +3,6 @@ import '@vitejs/plugin-react/preamble';
 
 import { createInertiaApp } from '@inertiajs/react';
 import type { ComponentType } from 'react';
-import { createRoot } from 'react-dom/client';
 
 const pages = import.meta.glob<{ default: ComponentType }>('./pages/**/*.tsx');
 
@@ -21,7 +20,4 @@ createInertiaApp({
   serverHead: true,
   // The policy of the page takes no style without it, and the bar of the progress brings its own.
   nonce: document.querySelector<HTMLScriptElement>('script[nonce]')?.nonce,
-  setup({ App, el, props }) {
-    createRoot(el).render(<App {...props} />);
-  },
 });
