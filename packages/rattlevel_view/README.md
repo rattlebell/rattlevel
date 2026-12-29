@@ -180,6 +180,9 @@ The address that `Vite::of` takes for this server is `http://127.0.0.1:5173/buil
   @source "../../views";
   ```
 
+  While the server of Vite runs, the classes of a file that is new since its start do not come. The
+  [starters][starters] bring them by a small plugin beside that of Tailwind, in
+  `inertia_tailwind/frontend/vite.tailwind.ts`.
 - The server of Vite gives its files to a page from any port of `localhost` and `127.0.0.1`. Where a developer opens the
   application under another host, `server.cors` names its origin.
 
