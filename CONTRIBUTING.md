@@ -12,11 +12,12 @@ repository. Mend a fault of one there too.
 **Differs:** `scripts/run-program.sh`, `scripts/check-refused.mjs`, `scripts/check-databases.sh`,
 `scripts/check-redis.sh`, `scripts/servers.sh`, `scripts/check-modules.mjs`, `scripts/check-given-on.mjs`,
 `scripts/check-readme-code.mjs`, `scripts/check-growing-enums.mjs`, `scripts/list-packages-to-prove.mjs`,
-`scripts/lay-out-package.mjs`, `scripts/root-check.mjs`, `scripts/check-new-projects.mjs`, `scripts/write-starters.mjs`,
-`scripts/programs.mjs`, and the tests beside them have no counterpart there: only here does a package promise what does
-not compile, write text that a database reads, hold the stores on a server to the promises of those in memory, have so
-many modules that their order needs a check, let its enums get cases, give on what others hold, with a README that
-builds a whole application, prove what it publishes before its release, and write a new project.
+`scripts/lay-out-package.mjs`, `scripts/root-check.mjs`, `scripts/check-new-projects.mjs`, `scripts/check-tour.mjs`,
+`scripts/write-starters.mjs`, `scripts/programs.mjs`, and the tests beside them have no counterpart there: only here
+does a package promise what does not compile, write text that a database reads, hold the stores on a server to the
+promises of those in memory, have so many modules that their order needs a check, let its enums get cases, give on what
+others hold, with a README that builds a whole application, prove what it publishes before its release, and write a new
+project.
 
 **Differs:** a release tag takes the verdict of the run of CI on `main` for its commit, which
 `scripts/has-passed-on-main.mjs` finds for `.github/workflows/publish.yml`. A release here gives many packages their
@@ -169,10 +170,20 @@ These have no counterpart in `rattlebell/io`, whose packages stand alone. Here o
    what was read.
 6. **`rattlevel` gives on every public name of the core packages.** An application lists that package alone, so a name
    it lacks is out of reach. A new one goes into the module of its task there. A macro is called in `examples/tour` too,
-   which lists `rattlevel` and one driver, and never another core package, so what a macro of the core writes still
-   reaches everything through its own crate. And a Rust block of the README of `rattlevel` stands word for word in
-   `examples/tour/src` or, where it needs a package that the tour does not list, in `tests/src/rattlevel`, so change
-   both. `scripts/check-given-on.mjs` and `scripts/check-readme-code.mjs`, which `scripts/check.sh` runs, hold this.
+   which lists `rattlevel`, one driver, and the packages that the README adds, such as `rattlevel_view` and
+   `rattlevel_mail`, and never another core package, so what a macro of the core writes still reaches everything through
+   its own crate. And a Rust or an HTML block of the README of `rattlevel` stands word for word in `examples/tour`, so
+   change both. A Rust block that shows a file as `rattlevel new` writes it stands in the starters, and one that a later
+   section replaces in `tests/src/rattlevel.rt`. `scripts/check-given-on.mjs` and `scripts/check-readme-code.mjs`, which
+   `scripts/check.sh` runs, hold this.
+
+   The README goes on from a new project, so the tour is the project that `rattlevel new` writes, with what the README
+   adds. `scripts/check-tour.mjs`, which `scripts/check.sh` runs on x86-64 Linux, holds it to that, and writes the files
+   that the README leaves alone with `--write`. It takes the path of the program, which `bell run rattlevel help` in
+   `examples/tour` builds to
+   `examples/tour/.rattlebell/build/dependency-programs/rattlebell__rattlevel/rattlevel`. Where a starter changes a file
+   that the README adds to, the tour and the block follow by hand, and where the manifest of a new project changes, that
+   of the tour does.
 
 ## The verified build
 

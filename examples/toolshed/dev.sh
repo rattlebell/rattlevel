@@ -21,11 +21,6 @@ mysql_login=root:$password
 require_tools docker node pnpm
 [ "$#" -eq 0 ] || require_build "$here/.rattlebell/build/toolshed"
 
-# 32 random bytes, as the command make-key of the program draws them.
-draw_secret() {
-  node -p 'require("node:crypto").randomBytes(32).toString("base64url")'
-}
-
 [ -e "$settings" ] || cat >"$settings" <<END
 # The settings of this machine, which dev.sh wrote. The README says what each is.
 APP_ENV=local

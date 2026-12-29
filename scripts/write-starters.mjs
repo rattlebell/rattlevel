@@ -1,7 +1,7 @@
 import { readdirSync, readFileSync, writeFileSync } from 'node:fs';
-import { join, relative } from 'node:path';
+import { join } from 'node:path';
 
-import { reportFaults, root } from './root-check.mjs';
+import { listFiles, readArguments, reportFaults, root } from './root-check.mjs';
 
 // Writes the modules of the program rattlevel that hold the layers of a new project and the versions it depends on:
 //
@@ -9,6 +9,7 @@ import { reportFaults, root } from './root-check.mjs';
 //
 // With --check it writes nothing, and names each module that is behind its source.
 
+const checkOption = '--check';
 const program = 'packages/rattlevel/bins/rattlevel';
 // What a new project can depend on.
 const packageNames = ['rattlevel', 'rattlevel_mysql', 'rattlevel_postgres', 'rattlevel_sqlite', 'rattlevel_view'];
@@ -25,19 +26,9 @@ const listLayers = () =>
     .map((entry) => entry.name)
     .sort();
 
-const listLayerFiles = (layer) =>
-{
-  const folder = join(root, program, 'starters', layer);
-
-  return readdirSync(folder, { recursive: true, withFileTypes: true })
-    .filter((entry) => entry.isFile())
-    .map((entry) => relative(folder, join(entry.parentPath, entry.name)))
-    .sort();
-};
-
 const buildLayer = (layer) =>
 {
-  const entries = listLayerFiles(layer).map(
+  const entries = listFiles(join(root, program, 'starters', layer)).map(
     (file) => `    File {
         path: "${file}",
         text: ${toLiteral(read(`${program}/starters/${layer}/${file}`))},
@@ -91,12 +82,13 @@ pub const COMPILER: &str = "${JSON.parse(read('tests/rattlebell.json')).rattle}"
 ${packages.join('')}`;
 };
 
+const { givenOptions } = readArguments([], [checkOption]);
 const modules = [
   { file: `${program}/src/new/starters.rt`, text: buildStartersModule() },
   { file: `${program}/src/new/versions.rt`, text: buildVersionsModule() },
 ];
 
-if (process.argv[2] === '--check')
+if (givenOptions.includes(checkOption))
 {
   const behind = modules.filter(({ file, text }) => read(file) !== text);
 

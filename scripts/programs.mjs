@@ -239,7 +239,8 @@ export const endAfterPage =
 
 const runCase = async ({ name, path, programArguments = [], projectFolder = dirname(path), judge }, port, folder) =>
 {
-  // The folder of a test stays behind where its process ends by a failure.
+  // A new project listens where APP_ADDRESS says, and an example at the port of APP_PORT. The folder of a test stays
+  // behind where its process ends by a failure.
   const variables = { APP_ADDRESS: `127.0.0.1:${port}`, APP_PORT: String(port), TMPDIR: folder };
   const program = startProgram(path, programArguments, variables, { cwd: projectFolder });
   const abortController = new AbortController();

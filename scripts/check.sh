@@ -132,9 +132,12 @@ if runs_programs; then
     "$root/tests/.rattlebell/build/rattlevel_tests" "$rattlevel"
   step="make a new project of each choice, build it, and ask its first page"
   node "$root/scripts/check-new-projects.mjs" "$bell" "$rattlevel"
+  step="hold examples/tour to a new project"
+  node "$root/scripts/check-tour.mjs" "$rattlevel" ||
+    fail "examples/tour is the project that rattlevel new writes, and what the README of rattlevel adds to it"
 else
-  echo "check.sh: left out scripts/check-processes.mjs and scripts/check-new-projects.mjs, which need x86-64 Linux: CI" \
-    "runs them"
+  echo "check.sh: left out scripts/check-processes.mjs, scripts/check-new-projects.mjs, and scripts/check-tour.mjs," \
+    "which need x86-64 Linux: CI runs them"
 fi
 
 step="hold the refused programs to their errors"

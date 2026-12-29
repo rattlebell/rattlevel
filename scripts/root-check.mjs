@@ -1,26 +1,37 @@
 // What the .mjs scripts of this folder share: the root of the checkout they stand in, how they read their arguments, its
 // files, the code of a module, and the paths in it, how they run bell, and how they tell the faults.
 import { spawnSync } from 'node:child_process';
-import { globSync, readFileSync } from 'node:fs';
-import { basename, join, resolve } from 'node:path';
+import { globSync, readdirSync, readFileSync } from 'node:fs';
+import { basename, join, relative, resolve } from 'node:path';
 
 export const root = join(import.meta.dirname, '..');
 
-// The arguments of the script, a path for each of these names. A program runs in a folder of its own, where a relative
-// path of the caller would lead elsewhere, so each is absolute.
-export const readPathArguments = (...names) =>
+// The arguments of the script: a path for each of these names, and which of the options the caller gives, such as
+// `--write`. A program runs in a folder of its own, where a relative path of the caller would lead elsewhere, so each
+// path is absolute.
+export const readArguments = (names, options) =>
 {
-  const paths = process.argv.slice(2);
+  const words = process.argv.slice(2);
+  const paths = words.filter((word) => !options.includes(word));
 
-  if (paths.length !== names.length)
+  if (paths.length !== names.length || paths.some((path) => path.startsWith('--')))
   {
-    const usage = [basename(process.argv[1]), ...names.map((name) => `<${name}>`)].join(' ');
+    const usage = [
+      basename(process.argv[1]),
+      ...names.map((name) => `<${name}>`),
+      ...options.map((option) => `[${option}]`),
+    ].join(' ');
 
     throw new Error(`usage: node scripts/${usage}`);
   }
 
-  return paths.map((path) => resolve(path));
+  return {
+    paths: paths.map((path) => resolve(path)),
+    givenOptions: options.filter((option) => words.includes(option)),
+  };
 };
+
+export const readPathArguments = (...names) => readArguments(names, []).paths;
 
 // Runs bell in the folder.
 export const runBell = (bellPath, folder, bellArguments) =>
@@ -79,6 +90,13 @@ export const readFiles = (patterns) =>
   globSync(patterns, { cwd: root })
     .sort()
     .map((file) => ({ file, text: readFileSync(join(root, file), 'utf8') }));
+
+// The path of each file at any depth of the folder, below it and in order, also of one whose name starts with a dot.
+export const listFiles = (folder) =>
+  readdirSync(folder, { recursive: true, withFileTypes: true })
+    .filter((entry) => entry.isFile())
+    .map((entry) => relative(folder, join(entry.parentPath, entry.name)))
+    .sort();
 
 // Prints each fault on the standard error. The process then ends with 1 where there is one, and else with 0.
 export const reportFaults = (faults) =>

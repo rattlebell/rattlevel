@@ -1,18 +1,9 @@
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { describe, it } from 'node:test';
 
-import {
-  buildInstalledBell,
-  linux,
-  mac,
-  runGit,
-  uname,
-  withTestRepository,
-  withTestScript,
-} from './release/test-repository.mjs';
+import { buildInstalledBell, linux, mac, uname, withTestScript } from './release/test-repository.mjs';
 
 const readRepositoryFile = (path) => readFileSync(join(import.meta.dirname, '..', path), 'utf8');
 
@@ -43,6 +34,8 @@ echo "bell $*" >>"$COMMAND_LOG"
 [ "$1" != build ] || { mkdir -p .rattlebell/build && cp program .rattlebell/build/tour; }
 `;
 
+const settingsExample = 'APP_ENV=local\nAPP_KEY=\nDATABASE_URL=sqlite:tour.db\n';
+
 const cloneFiles = {
   'bin/uname': uname,
   'bin/docker': docker,
@@ -50,6 +43,7 @@ const cloneFiles = {
   'examples/tour/dev.sh': readRepositoryFile('examples/tour/dev.sh'),
   'examples/tour/rattlebell.json': '{ "name": "tour" }\n',
   'examples/tour/program': program,
+  'examples/tour/.env.example': settingsExample,
   ...buildInstalledBell(bell, 'to-install'),
 };
 
@@ -76,14 +70,20 @@ const startCommands = [
   'bell build',
 ];
 
+// A command in a container, which reaches no network and writes into the folder of the tour.
+const lonePrefix = 'docker run --rm --platform linux/amd64 --network none --volume ROOT/examples/tour:/program ' +
+  `${testServers} ${user} ${runnerCommand}`;
+
 const cases = [
   {
-    name: 'installs, builds, and serves in a container that this machine alone reaches, on a fresh clone on a Mac',
+    name: 'migrates and then serves in a container that this machine alone reaches, on a fresh clone on a Mac',
     files: cloneFiles,
     command: ['examples/tour/dev.sh'],
-    environment: mac,
+    // One of the caller does not count.
+    environment: { ...mac, PUBLISHED_PORT: '9000' },
     commands: [
       ...startCommands,
+      `${lonePrefix} migrate`,
       'docker run --rm --platform linux/amd64 --network bridge --publish 127.0.0.1:8000:8000 ' +
         `--env APP_ADDRESS=0.0.0.0:8000 --volume ROOT/examples/tour:/program ${testServers} ${user} ` +
         `${runnerCommand} serve`,
@@ -95,17 +95,14 @@ const cases = [
     command: ['examples/tour/dev.sh', 'queue:work', '--until-empty'],
     // One of the caller does not count.
     environment: { ...mac, PUBLISHED_PORT: '8000' },
-    commands: [
-      'docker run --rm --platform linux/amd64 --network none --volume ROOT/examples/tour:/program ' +
-        `${testServers} ${user} ${runnerCommand} queue:work --until-empty`,
-    ],
+    commands: [`${lonePrefix} queue:work --until-empty`],
   },
   {
-    name: 'installs, builds, and serves without a container on x86-64 Linux',
+    name: 'migrates and then serves without a container on x86-64 Linux',
     files: cloneFiles,
     command: ['examples/tour/dev.sh'],
     environment: linux,
-    commands: [...startCommands, 'program serve in tour'],
+    commands: [...startCommands, 'program migrate in tour', 'program serve in tour'],
   },
   {
     name: 'runs a command without a container and without a build on x86-64 Linux',
@@ -156,12 +153,51 @@ const assertCommands = (files, command, environment, commands) =>
   });
 };
 
+// Starts the tour, and shows its settings with who may read them.
+const startAndShowSettings = (files) =>
+{
+  const show = 'cd examples/tour; ls -l .env | cut -c1-10; cat .env';
+
+  return withTestScript(files, ['bash', '-ec', `examples/tour/dev.sh; ${show}`], linux);
+};
+
 describe('dev.sh of the tour', () =>
 {
   for (const { name, files, command, environment, commands } of cases)
   {
     it(name, () => assertCommands(files, command, environment, commands));
   }
+
+  it('writes the settings with a new key for their owner alone, and shows no key', async () =>
+  {
+    const { status, stdout, stderr } = await startAndShowSettings(cloneFiles);
+    // 32 bytes as base64url.
+    const shown = stdout.replace(/^APP_KEY=[\w-]{43}$/mu, 'APP_KEY=<key>');
+
+    assert.deepEqual({ status, shown, stderr }, {
+      status: 0,
+      shown: `-rw-------\n${settingsExample.replace('APP_KEY=', 'APP_KEY=<key>')}`,
+      stderr: '',
+    });
+  });
+
+  it('leaves the settings that are there as they are', async () =>
+  {
+    const ownSettings = 'APP_KEY=of-somebody\n';
+    const { status, stdout } = await startAndShowSettings({ ...cloneFiles, 'examples/tour/.env': ownSettings });
+
+    assert.equal(status, 0);
+    assert.ok(stdout.endsWith(`\n${ownSettings}`), stdout);
+  });
+
+  it('writes no settings and serves nothing where node draws no key', async () =>
+  {
+    const failingFiles = { ...cloneFiles, 'bin/node': '#!/usr/bin/env bash\nexit 7\n' };
+    const command = 'examples/tour/dev.sh; echo "status $?"; [ -e examples/tour/.env ] || echo "no settings"';
+    const { stdout } = await withTestScript(failingFiles, ['bash', '-c', command], linux);
+
+    assert.equal(stdout, 'status 7\nno settings\n');
+  });
 
   it('refuses a command before the first build, and says what to do', async () =>
   {
@@ -182,18 +218,17 @@ describe('dev.sh of the tour', () =>
 
   it('writes nothing that git takes', async () =>
   {
-    await withTestRepository(async (repositoryFolder) =>
-    {
-      const names = ['tour.db', 'tour.db-journal', 'tour.db-wal', 'tour.db-migration-lock'];
-      const folders = ['examples/tour', 'examples/tour/data'];
-      const paths = folders.flatMap((folder) => names.map((name) => `${folder}/${name}`));
+    const names = ['tour.db', 'tour.db-journal', 'tour.db-wal', 'tour.db-migration-lock'];
+    const folders = ['examples/tour', 'examples/tour/data'];
+    const databasePaths = folders.flatMap((folder) => names.map((name) => `${folder}/${name}`));
+    const paths = ['examples/tour/.env', ...databasePaths];
+    const ignoreFiles = ['.gitignore', 'examples/tour/.gitignore'];
+    const { stdout } = await withTestScript(
+      Object.fromEntries(ignoreFiles.map((path) => [path, readRepositoryFile(path)])),
+      ['git', 'check-ignore', '--no-index', ...paths],
+    );
 
-      await writeFile(join(repositoryFolder, '.gitignore'), readRepositoryFile('.gitignore'));
-
-      const ignored = runGit(repositoryFolder, ['check-ignore', '--no-index', '--stdin'], paths.join('\n'));
-
-      assert.deepEqual(ignored.trimEnd().split('\n'), paths);
-    });
+    assert.deepEqual(stdout.trimEnd().split('\n'), paths);
   });
 });
 
