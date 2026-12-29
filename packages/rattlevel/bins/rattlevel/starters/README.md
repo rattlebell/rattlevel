@@ -58,8 +58,9 @@ and in no other, so no file holds a condition.
   one. A `package.json` with Tailwind is the plain one with the packages of Tailwind. After a change, run
   `pnpm install --lockfile-only` in its folder.
 
-`scripts/check-new-projects.mjs` holds the last rule, and builds and visits a project of each frontend. The other two
-are yours to hold. Its projects stay in `.new-projects/` at the root of the repository, to be looked at in a browser.
+`scripts/check-new-projects.mjs` holds the last rule, builds and visits a project of each frontend, and adds files to
+those with Tailwind while `pnpm dev` runs. The other two rules are yours to hold. Its projects stay in `.new-projects/`
+at the root of the repository, to be looked at in a browser.
 
 ## How the program takes them in
 

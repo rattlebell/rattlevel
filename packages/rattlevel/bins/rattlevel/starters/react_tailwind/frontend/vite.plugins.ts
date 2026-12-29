@@ -1,4 +1,5 @@
-import tailwindcss from '@tailwindcss/vite';
 import react from '@vitejs/plugin-react';
 
-export const plugins = [react(), tailwindcss()];
+import { tailwind } from './vite.tailwind.ts';
+
+export const plugins = [react(), tailwind];

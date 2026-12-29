@@ -16,7 +16,7 @@ const SIGTERM_NUMBER = 15;
 // 128 and the number of the signal, as a shell tells it.
 export const SIGNALLED_EXIT_CODE = 128 + SIGTERM_NUMBER;
 
-const waitUntil = async (isReached, abortSignal) =>
+export const waitUntil = async (isReached, abortSignal) =>
 {
   while (!(await isReached()))
   {
@@ -237,16 +237,38 @@ export const endAfterPage =
     await expectEnd(program, 0);
   };
 
-const runCase = async ({ name, path, programArguments = [], projectFolder = dirname(path), judge }, port, folder) =>
+// Ends every process of the group that the program leads, where one is left.
+const killGroup = ({ child }) =>
 {
-  // A new project listens where APP_ADDRESS says, and an example at the port of APP_PORT. The folder of a test stays
-  // behind where its process ends by a failure.
-  const variables = { APP_ADDRESS: `127.0.0.1:${port}`, APP_PORT: String(port), TMPDIR: folder };
-  const program = startProgram(path, programArguments, variables, { cwd: projectFolder });
-  const abortController = new AbortController();
-  const deadline = sleep(CASE_DEADLINE_MS, undefined, { signal: abortController.signal }).then(() =>
+  try
   {
-    throw new Error(`it did not end within ${CASE_DEADLINE_MS} ms`);
+    process.kill(-child.pid, 'SIGKILL');
+  }
+  catch (error)
+  {
+    if (error.code !== 'ESRCH')
+    {
+      throw error;
+    }
+  }
+};
+
+const runCase = async (programCase, port, folder) =>
+{
+  const { name, path, programArguments = [], projectFolder = dirname(path), judge } = programCase;
+  const { variables = {}, leadsGroup = false, deadlineMs = CASE_DEADLINE_MS } = programCase;
+  const program = startProgram(
+    path,
+    programArguments,
+    // A new project listens where APP_ADDRESS says, and an example at the port of APP_PORT. The folder of a test stays
+    // behind where its process ends by a failure.
+    { ...variables, APP_ADDRESS: `127.0.0.1:${port}`, APP_PORT: String(port), TMPDIR: folder },
+    { cwd: projectFolder, detached: leadsGroup },
+  );
+  const abortController = new AbortController();
+  const deadline = sleep(deadlineMs, undefined, { signal: abortController.signal }).then(() =>
+  {
+    throw new Error(`it did not end within ${deadlineMs} ms`);
   });
 
   // The abort below ends it where the case ended first.
@@ -270,7 +292,13 @@ const runCase = async ({ name, path, programArguments = [], projectFolder = dirn
   {
     abortController.abort();
 
-    if (isRunning(program))
+    if (leadsGroup)
+    {
+      killGroup(program);
+      // It closes once no process of the group holds its output any more.
+      await program.ending;
+    }
+    else if (isRunning(program))
     {
       program.child.kill('SIGKILL');
     }
@@ -278,7 +306,8 @@ const runCase = async ({ name, path, programArguments = [], projectFolder = dirn
 };
 
 // Runs the cases that buildCases gives for a folder which is there until the last one ends, all at once, and reports
-// under the name of the script. A program runs in the folder it lies in, unless its case has a projectFolder.
+// under the name of the script. A program runs in the folder it lies in, unless its case has a projectFolder. One that
+// starts others has leadsGroup in its case, so that they end with it.
 export const checkCases = async (scriptName, buildCases) =>
 {
   const folder = mkdtempSync(join(tmpdir(), 'rattlevel_cases_'));

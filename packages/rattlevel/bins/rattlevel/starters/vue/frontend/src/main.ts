@@ -1,6 +1,5 @@
 import { createInertiaApp } from '@inertiajs/vue3';
 import type { DefineComponent } from 'vue';
-import { createApp, h } from 'vue';
 
 import Layout from './Layout.vue';
 
@@ -19,9 +18,4 @@ createInertiaApp({
   layout: () => Layout,
   // The program writes the title and the rest of the head, on each visit.
   serverHead: true,
-  setup({ App, el, props, plugin }) {
-    createApp({ render: () => h(App, props) })
-      .use(plugin)
-      .mount(el);
-  },
 });

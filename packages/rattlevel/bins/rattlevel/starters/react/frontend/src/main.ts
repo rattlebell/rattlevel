@@ -3,8 +3,6 @@ import '@vitejs/plugin-react/preamble';
 
 import { createInertiaApp } from '@inertiajs/react';
 import type { ComponentType } from 'react';
-import { createElement } from 'react';
-import { createRoot } from 'react-dom/client';
 
 import { Layout } from './Layout';
 
@@ -23,7 +21,4 @@ createInertiaApp({
   layout: () => Layout,
   // The program writes the title and the rest of the head, on each visit.
   serverHead: true,
-  setup({ App, el, props }) {
-    createRoot(el).render(createElement(App, props));
-  },
 });

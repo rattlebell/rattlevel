@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 
-import { findManifestFaults } from './new-frontends.mjs';
+import { findManifestFaults, findNamedUrls } from './new-frontends.mjs';
 
 const tailwind = { '@tailwindcss/vite': '4.0.0', tailwindcss: '4.0.0' };
 
@@ -74,6 +74,22 @@ describe('findManifestFaults', () =>
     assert.deepEqual(judge({ vue: newerVite, vue_tailwind: withTailwind(newerVite) }), [
       'vite takes one version in every project, not 8.0.0 in templates_tailwind, 8.0.0 in react, ' +
         '8.0.0 in react_tailwind, 8.1.0 in vue, 8.1.0 in vue_tailwind',
+    ]);
+  });
+});
+
+describe('findNamedUrls', () =>
+{
+  it('gives each address from where the stylesheet stands, but for what it holds itself', () =>
+  {
+    const stylesheet =
+      'a{background:url(/public/a.png)}b{background:url("b.png")}' +
+      "c{background:url( 'c d.png' )}d{background:url(data:image/png;base64,AA==)}e{filter:url(#blur)}";
+
+    assert.deepEqual(findNamedUrls(stylesheet, 'http://127.0.0.1/public/site.css'), [
+      'http://127.0.0.1/public/a.png',
+      'http://127.0.0.1/public/b.png',
+      'http://127.0.0.1/public/c%20d.png',
     ]);
   });
 });
