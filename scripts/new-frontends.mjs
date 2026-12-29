@@ -252,7 +252,8 @@ const followTemplates = (projectFolder) => async (program, _port, abortSignal) =
 
 const followClient = (projectFolder) => async (program, port, abortSignal) =>
 {
-  (await waitForConnection(program, port, abortSignal)).destroy();
+  // A connection tells nothing here: Vite opens the port and closes it again to see that it is free, before it serves.
+  await waitForOutput(program, 'ready in', abortSignal);
 
   const url = `http://127.0.0.1:${port}/build/src/site.css`;
   const readStylesheet = () => fetchText(url, abortSignal, { accept: 'text/css' });
