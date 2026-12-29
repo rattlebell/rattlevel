@@ -54,7 +54,7 @@ const bell = `#!/usr/bin/env bash
 echo "bell $* in \${PWD##*/}" >>"$COMMAND_LOG"
 `;
 
-const checkNewProjects = `
+const makeDatabaseProjects = `
 import { appendFileSync } from 'node:fs';
 import { relative } from 'node:path';
 
@@ -74,7 +74,7 @@ const buildCheck = (environment) => ({
     'bin/sqlite3': sqlite,
     'bin/uname': uname,
     'examples/tour/rattlebell.json': '{ "name": "tour" }\n',
-    'scripts/check-new-projects.mjs': checkNewProjects,
+    'scripts/make-database-projects.mjs': makeDatabaseProjects,
     'scripts/run-program.sh': runProgram,
     ...buildInstalledBell(bell),
   },

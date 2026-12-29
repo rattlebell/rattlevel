@@ -1,6 +1,6 @@
 import { defineConfig } from 'vite';
 
-import { plugins } from './vite.plugins';
+import { plugins } from './vite.plugins.ts';
 
 export default defineConfig({
   // Below this path the program serves the build.
