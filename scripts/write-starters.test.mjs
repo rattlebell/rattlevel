@@ -23,6 +23,9 @@ const files = {
   [`${program}/starters/templates_plain/views/home.html`]: '<p class="lead">\\</p>\n',
   [`${program}/starters/common/src/main.rt`]: 'mod routes;\nmod inner {}\n',
   [`${program}/starters/common/.gitignore`]: '/.env\n',
+  // What a developer leaves there, who worked in the layer.
+  '.gitignore': 'node_modules/\n',
+  [`${program}/starters/common/node_modules/left.js`]: 'left\n',
   [startersFile]: '',
   [versionsFile]: '',
 };
@@ -37,7 +40,7 @@ const tellBehind = (...behindFiles) => ({
 
 describe('write-starters.mjs', () =>
 {
-  it('writes each layer as a constant, with no text that the verified build takes for a module', async () =>
+  it('writes each layer as a function, with no text that the verified build takes for a module', async () =>
   {
     const run = await runWithFiles(`node scripts/write-starters.mjs; cat ${startersFile}`);
 
@@ -48,7 +51,8 @@ describe('write-starters.mjs', () =>
 //! The layers of a new project, written by \`scripts/write-starters.mjs\` from the files of \`starters/<layer>/\`.
 //! \`starters/README.md\` says what a layer gives.
 
-pub type Layer = &'static [File];
+/// It is a function, since the verified build takes no constant with a text as long as that of a lockfile.
+pub type Layer = fn() -> Vec<File>;
 
 pub struct File {
     /// Below the folder of the project.
@@ -56,27 +60,31 @@ pub struct File {
     pub text: &'static str,
 }
 
-pub const COMMON: Layer = &[
-    File {
-        path: ".gitignore",
-        text: "/.env
+pub fn common() -> Vec<File> {
+    Vec::from([
+        File {
+            path: ".gitignore",
+            text: "/.env
 ",
-    },
-    File {
-        path: "src/main.rt",
-        text: "mod\\x20routes;
+        },
+        File {
+            path: "src/main.rt",
+            text: "mod\\x20routes;
 mod inner {}
 ",
-    },
-];
+        },
+    ])
+}
 
-pub const TEMPLATES_PLAIN: Layer = &[
-    File {
-        path: "views/home.html",
-        text: "<p class=\\"lead\\">\\\\</p>
+pub fn templates_plain() -> Vec<File> {
+    Vec::from([
+        File {
+            path: "views/home.html",
+            text: "<p class=\\"lead\\">\\\\</p>
 ",
-    },
-];
+        },
+    ])
+}
 `,
       stderr: '',
     });

@@ -1,7 +1,8 @@
-import { readdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { execFileSync } from 'node:child_process';
+import { existsSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 
-import { listFiles, readArguments, reportFaults, root } from './root-check.mjs';
+import { readArguments, reportFaults, root } from './root-check.mjs';
 
 // Writes the modules of the program rattlevel that hold the layers of a new project and the versions it depends on:
 //
@@ -17,7 +18,8 @@ const packageNames = ['rattlevel', 'rattlevel_mysql', 'rattlevel_postgres', 'rat
 const read = (file) => readFileSync(join(root, file), 'utf8');
 
 // The text as a literal of Rattle. `mod name;` in a literal counts as a module that the verified build did not follow,
-// as "The verified build" in CONTRIBUTING.md says, so the space of it is escaped.
+// as "The verified build" in CONTRIBUTING.md says, so the space of it is escaped. In the call of a macro even that
+// counts, so the layers are built without `vec!`.
 const toLiteral = (text) => `"${text.replace(/[\\"]/gu, String.raw`\$&`).replace(/\bmod (?=\w+;)/gu, String.raw`mod\x20`)}"`;
 
 const listLayers = () =>
@@ -26,19 +28,39 @@ const listLayers = () =>
     .map((entry) => entry.name)
     .sort();
 
+// The files that git holds of the layer, or would add. What pnpm and Vite leave in one that somebody worked in is none.
+const listLayerFiles = (layer) =>
+{
+  const folder = join(root, program, 'starters', layer);
+  const output = execFileSync('git', ['ls-files', '-z', '--cached', '--others', '--exclude-standard'], {
+    cwd: folder,
+    encoding: 'utf8',
+  });
+
+  return (
+    output
+      .split('\0')
+      // The index holds a deleted file until the deletion is staged. Behind the last path stands an empty one.
+      .filter((path) => path !== '' && existsSync(join(folder, path)))
+      .sort()
+  );
+};
+
 const buildLayer = (layer) =>
 {
-  const entries = listFiles(join(root, program, 'starters', layer)).map(
-    (file) => `    File {
-        path: "${file}",
-        text: ${toLiteral(read(`${program}/starters/${layer}/${file}`))},
-    },
+  const entries = listLayerFiles(layer).map(
+    (file) => `        File {
+            path: "${file}",
+            text: ${toLiteral(read(`${program}/starters/${layer}/${file}`))},
+        },
 `,
   );
 
   return `
-pub const ${layer.toUpperCase()}: Layer = &[
-${entries.join('')}];
+pub fn ${layer}() -> Vec<File> {
+    Vec::from([
+${entries.join('')}    ])
+}
 `;
 };
 
@@ -47,7 +69,8 @@ const buildStartersModule = () => `#![dialect(Rust)]
 //! The layers of a new project, written by \`scripts/write-starters.mjs\` from the files of \`starters/<layer>/\`.
 //! \`starters/README.md\` says what a layer gives.
 
-pub type Layer = &'static [File];
+/// It is a function, since the verified build takes no constant with a text as long as that of a lockfile.
+pub type Layer = fn() -> Vec<File>;
 
 pub struct File {
     /// Below the folder of the project.

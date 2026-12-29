@@ -2,11 +2,12 @@
 // project of each choice into .new-projects of the root, which no commit holds, points it at the packages beside it,
 // since a published one has no change of this checkout, builds it, runs its test, and asks its first page. Exit 0 is a
 // pass.
-import { execFileSync } from 'node:child_process';
+import { execFile } from 'node:child_process';
 import { mkdirSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { isDeepStrictEqual } from 'node:util';
+import { isDeepStrictEqual, promisify } from 'node:util';
 
+import { addClasses, findManifestFaults, visitFrontend } from './new-frontends.mjs';
 import { checkCases, endAfterPage, endByItself } from './programs.mjs';
 import { readPathArguments, reportFaults, root } from './root-check.mjs';
 
@@ -14,7 +15,7 @@ const [bellPath, rattlevel] = readPathArguments('bell', 'rattlevel');
 const projectsFolder = join(root, '.new-projects');
 // Each choice has a project that has its name. Its settings name these variables behind a `#`, for a program in Docker
 // and a database beside it on the machine.
-const choices = [
+const databases = [
   { name: 'sqlite', options: ['--database', 'sqlite'], dockerVariables: [] },
   { name: 'postgres', options: ['--database', 'postgres'], dockerVariables: ['DATABASE_URL', 'DATABASE_TLS'] },
   {
@@ -23,8 +24,23 @@ const choices = [
     dockerVariables: ['DATABASE_URL', 'DATABASE_TLS', 'DATABASE_SERVER_KEY'],
   },
 ];
+// Those of the databases have the frontend that nobody has to choose, the templates with plain styles.
+const frontends = [
+  { name: 'templates_tailwind', frontend: 'templates', styles: 'tailwind' },
+  { name: 'react', frontend: 'react', styles: 'plain' },
+  { name: 'react_tailwind', frontend: 'react', styles: 'tailwind' },
+  { name: 'vue', frontend: 'vue', styles: 'plain' },
+  { name: 'vue_tailwind', frontend: 'vue', styles: 'tailwind' },
+].map((choice) => ({
+  ...choice,
+  options: ['--frontend', choice.frontend, '--styles', choice.styles],
+  dockerVariables: [],
+}));
+const choices = [...databases, ...frontends];
 
-const readManifest = (projectFolder) => JSON.parse(readFileSync(join(projectFolder, 'rattlebell.json'), 'utf8'));
+const readJson = (...path) => JSON.parse(readFileSync(join(...path), 'utf8'));
+
+const readManifest = (projectFolder) => readJson(projectFolder, 'rattlebell.json');
 
 // What the manifest of every project says, beside what bell itself holds it to.
 const dueManifest = {
@@ -33,8 +49,20 @@ const dueManifest = {
   scripts: { make: 'bell run rattlevel make' },
 };
 
-const run = (path, programArguments, folder = projectsFolder) =>
-  execFileSync(path, programArguments, { cwd: folder, stdio: 'inherit' });
+const execute = promisify(execFile);
+
+// The projects are made side by side, so each run keeps its output for itself, and shows it where it fails.
+const run = async (path, programArguments, folder = projectsFolder) =>
+{
+  try
+  {
+    await execute(path, programArguments, { cwd: folder, maxBuffer: Number.POSITIVE_INFINITY });
+  }
+  catch (error)
+  {
+    throw new Error(`${[path, ...programArguments].join(' ')} failed in ${folder}:\n${error.stdout}${error.stderr}`);
+  }
+};
 
 const findProjectFaults = ({ name, dockerVariables }) =>
 {
@@ -69,16 +97,24 @@ const pointAtPackages = (projectFolder) =>
   writeFileSync(join(projectFolder, 'rattlebell.json'), JSON.stringify(manifest));
 };
 
-const makeProject = (choice) =>
+const makeProject = async (choice) =>
 {
   const projectFolder = join(projectsFolder, choice.name);
 
-  run(rattlevel, ['new', choice.name, ...choice.options]);
+  await run(rattlevel, ['new', choice.name, ...choice.options]);
   reportFaults(findProjectFaults(choice));
   pointAtPackages(projectFolder);
   // A new project has no lock yet, and in CI bell writes one only when it is told to.
-  run(bellPath, ['install', '--no-frozen-lockfile'], projectFolder);
-  run(join(root, 'scripts', 'run-program.sh'), [`.new-projects/${choice.name}`, 'test']);
+  await run(bellPath, ['install', '--no-frozen-lockfile'], projectFolder);
+
+  if (choice.frontend !== undefined)
+  {
+    addClasses(projectFolder);
+    await run('pnpm', ['install', '--frozen-lockfile'], join(projectFolder, 'frontend'));
+    await run('pnpm', ['build'], join(projectFolder, 'frontend'));
+  }
+
+  await run(join(root, 'scripts', 'run-program.sh'), [`.new-projects/${choice.name}`, 'test']);
 };
 
 const buildProjectCase = (name, programArguments, judge) => ({
@@ -131,13 +167,22 @@ for (const [name, target] of Object.entries(links))
   symlinkSync(target, join(projectsFolder, name));
 }
 
-choices.forEach(makeProject);
+await Promise.all(choices.map(makeProject));
+reportFaults(
+  findManifestFaults(
+    frontends.map((choice) => ({
+      ...choice,
+      manifest: readJson(projectsFolder, choice.name, 'frontend', 'package.json'),
+    })),
+  ),
+);
 
-const words = choices.map(({ name }) => name);
+const words = databases.map(({ name }) => name);
 const unknownWordPattern = new RegExp(`expected one of ${words.join(', ')}$`, 'mu');
 
 await checkCases('check-new-projects.mjs', () => [
-  ...words.map((name) => buildProjectCase(name, [], endAfterPage(new RegExp(`<title>${name}</title>`, 'u')))),
+  ...words.map((name) => buildProjectCase(name, [], endAfterPage(new RegExp(`>${name}</title>`, 'u')))),
+  ...frontends.map((choice) => buildProjectCase(choice.name, [], visitFrontend(choice))),
   buildProjectCase('sqlite', ['migrate'], endByItself(0, /0001_create_users/u)),
   buildNewCase([EMPTY_FOLDER], endInEmptyFolder),
   ...['sqlite', ...Object.keys(links)].map((name) => buildNewCase([name], endAtTaken(name))),
@@ -147,7 +192,7 @@ await checkCases('check-new-projects.mjs', () => [
   buildNewCase(['club', '--database', 'oracle'], endByItself(2, unknownWordPattern)),
 ]);
 
-const dueNames = [LEFT_DRAFT, EMPTY_FOLDER, ...Object.keys(links), ...words].sort();
+const dueNames = [LEFT_DRAFT, EMPTY_FOLDER, ...Object.keys(links), ...choices.map(({ name }) => name)].sort();
 const names = readdirSync(projectsFolder).sort();
 
 if (names.join() !== dueNames.join())
