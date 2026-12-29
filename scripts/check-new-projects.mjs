@@ -1,6 +1,7 @@
-// Holds what `rattlevel new` writes, with the path of the program rattlevel as its argument. It writes a project of each
-// choice into .new-projects of the root, which no commit holds, points it at the packages beside it, since a published
-// one has no change of this checkout, builds it, runs its test, and asks its first page. Exit 0 is a pass.
+// Holds what `rattlevel new` writes, with the paths of bell and of the program rattlevel as its arguments. It writes a
+// project of each choice into .new-projects of the root, which no commit holds, points it at the packages beside it,
+// since a published one has no change of this checkout, builds it, runs its test, and asks its first page. Exit 0 is a
+// pass.
 import { execFileSync } from 'node:child_process';
 import { mkdirSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
@@ -9,7 +10,7 @@ import { isDeepStrictEqual } from 'node:util';
 import { checkCases, endAfterPage, endByItself } from './programs.mjs';
 import { readPathArguments, reportFaults, root } from './root-check.mjs';
 
-const [rattlevel] = readPathArguments('rattlevel');
+const [bellPath, rattlevel] = readPathArguments('bell', 'rattlevel');
 const projectsFolder = join(root, '.new-projects');
 // Each choice has a project that has its name. Its settings name these variables behind a `#`, for a program in Docker
 // and a database beside it on the machine.
@@ -32,7 +33,8 @@ const dueManifest = {
   scripts: { make: 'bell run rattlevel make' },
 };
 
-const run = (path, programArguments) => execFileSync(path, programArguments, { cwd: projectsFolder, stdio: 'inherit' });
+const run = (path, programArguments, folder = projectsFolder) =>
+  execFileSync(path, programArguments, { cwd: folder, stdio: 'inherit' });
 
 const findProjectFaults = ({ name, dockerVariables }) =>
 {
@@ -69,9 +71,13 @@ const pointAtPackages = (projectFolder) =>
 
 const makeProject = (choice) =>
 {
+  const projectFolder = join(projectsFolder, choice.name);
+
   run(rattlevel, ['new', choice.name, ...choice.options]);
   reportFaults(findProjectFaults(choice));
-  pointAtPackages(join(projectsFolder, choice.name));
+  pointAtPackages(projectFolder);
+  // A new project has no lock yet, and in CI bell writes one only when it is told to.
+  run(bellPath, ['install', '--no-frozen-lockfile'], projectFolder);
   run(join(root, 'scripts', 'run-program.sh'), [`.new-projects/${choice.name}`, 'test']);
 };
 

@@ -131,7 +131,7 @@ if runs_programs; then
   node "$root/scripts/check-processes.mjs" "$root/examples/hello/.rattlebell/build/hello" \
     "$root/tests/.rattlebell/build/rattlevel_tests" "$rattlevel"
   step="make a new project of each choice, build it, and ask its first page"
-  node "$root/scripts/check-new-projects.mjs" "$rattlevel"
+  node "$root/scripts/check-new-projects.mjs" "$bell" "$rattlevel"
 else
   echo "check.sh: left out scripts/check-processes.mjs and scripts/check-new-projects.mjs, which need x86-64 Linux: CI" \
     "runs them"

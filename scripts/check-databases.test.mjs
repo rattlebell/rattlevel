@@ -58,7 +58,9 @@ const checkNewProjects = `
 import { appendFileSync } from 'node:fs';
 import { relative } from 'node:path';
 
-appendFileSync(process.env.COMMAND_LOG, \`new-projects \${relative(process.cwd(), process.argv[2])}\\n\`);
+const paths = process.argv.slice(2).map((path) => relative(process.cwd(), path));
+
+appendFileSync(process.env.COMMAND_LOG, \`new-projects \${paths.join(' ')}\\n\`);
 `;
 
 // What the pairs of processes on one database do.
@@ -122,7 +124,8 @@ describe('check-databases.sh', () =>
       assert.deepEqual(readCommands('bell', 'new-projects'), [
         'bell install in tour',
         'bell run rattlevel help in tour',
-        'new-projects examples/tour/.rattlebell/build/dependency-programs/rattlebell__rattlevel/rattlevel',
+        'new-projects node_modules/.bin/bell ' +
+          'examples/tour/.rattlebell/build/dependency-programs/rattlebell__rattlevel/rattlevel',
       ]);
       assert.deepEqual(readCommands('project').sort(), [
         'project mysql mysql 127.0.0.1/club of mysql-9, built: true',
