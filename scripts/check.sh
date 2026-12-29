@@ -122,11 +122,11 @@ done
 
 # Before the refused programs, whose project empties the folder .rattlebell that holds the copy.
 step="make a part of each kind in a copy of the tour"
-program_start=by-bell
 if runs_programs; then
-  program_start=directly
+  node "$root/scripts/check-make.mjs" "$bell"
+else
+  node "$root/scripts/check-make.mjs" "$bell" --by-bell
 fi
-node "$root/scripts/check-make.mjs" "$bell" "$program_start"
 step="build the copy of the tour and run it with the argument test"
 "$root/scripts/run-program.sh" .rattlebell/made test
 

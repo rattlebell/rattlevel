@@ -1,13 +1,15 @@
 // Holds what the program `rattlevel make` writes to the framework: it makes one part of each kind in a copy of
 // examples/tour, puts the lines that the program prints where they belong, and holds the calls that it refuses. Its
-// arguments are the path of bell, and how the built program starts: `directly`, or `by-bell` where this machine does
-// not run it. The copy is left in .rattlebell/made of the root, which no commit holds, for the caller to build and to
-// run with the argument test, by which tests/made/made_checks.rt runs what was made. Exit 0 is a pass.
+// argument is the path of bell. With `--by-bell` it has bell start the built program, for a machine that does not run
+// it. The copy is left in .rattlebell/made of the root, which no commit holds, for the caller to build and to run with
+// the argument test, by which tests/made/made_checks.rt runs what was made. Exit 0 is a pass.
 import { copyFileSync, cpSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
-import { delimiter, dirname, join, resolve } from 'node:path';
+import { delimiter, dirname, join } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 
-import { readFiles, reportFaults, root, runProgram } from './root-check.mjs';
+import { readArguments, readFiles, reportFaults, root, runProgram } from './root-check.mjs';
+
+const byBellOption = '--by-bell';
 
 const MANIFEST_FILE = 'rattlebell.json';
 const MAIN_FILE = 'src/main.rt';
@@ -74,6 +76,12 @@ export const parts = [
     places: ['modules'],
     dueTexts: ['use crate::standing_types::Match;', 'use crate::standing_types::Repeat;'],
   },
+  {
+    words: ['policy', 'Change', '--user', 'Action'],
+    files: ['src/change_policy.rt'],
+    places: ['modules'],
+    dueTexts: ['use crate::standing_types::Change;', 'use crate::standing_types::Action;'],
+  },
   { words: ['form', 'Cabin'], files: ['src/cabin.rt'], places: ['modules', 'routes'] },
   { words: ['test', 'Cabin'], files: ['src/cabin_checks.rt'], places: ['modules', 'checks'] },
   { words: ['middleware', 'CheckKey'], files: ['src/check_key.rt'], places: ['modules', 'middleware'] },
@@ -82,16 +90,11 @@ export const parts = [
 export const kinds = [...new Set(parts.map(({ words }) => words[0]))];
 
 // Types of the application that a policy is for, though no new part may have such a name: two with an acronym in
-// capitals, a word of the language, and a name of the prelude.
+// capitals, a word of the language, a name of the prelude, and two that the file of a policy has behind a path. The last
+// one is refused, since the file brings in another type of this name.
 const STANDING_TYPES_FILE = 'src/standing_types.rt';
-const standingTypesModule = `pub struct APIKey;
-
-pub struct HTTPUser;
-
-pub struct Match;
-
-pub struct Repeat;
-`;
+const standingTypes = ['APIKey', 'HTTPUser', 'Match', 'Repeat', 'Change', 'Action', 'Access'];
+const standingTypesModule = standingTypes.map((name) => `pub struct ${name};\n`).join('\n');
 
 // The text of the copy that the lines of a place go before, so that several of them keep their order, or whose place
 // the line takes. The file of the seeders is a made one.
@@ -312,13 +315,15 @@ const refusals = [
   { words: ['job', 'Schema'], status: 2, saidTexts: [USAGE, '`schema`'] },
   { words: ['command', 'Serve'], status: 2, saidTexts: [USAGE, '`serve`'] },
   { words: ['command', 'Help'], status: 2, saidTexts: [USAGE, '`help`'] },
+  { words: ['command', 'Test'], status: 2, saidTexts: [USAGE, '`test`'] },
   { words: ['job', 'CloseCabin', '--migration'], status: 2, saidTexts: [USAGE, '--migration'] },
   { words: ['model', 'Tent', '--user', 'User'], status: 2, saidTexts: [USAGE, '--user'] },
   { words: ['policy', 'Cabin'], status: 2, saidTexts: [USAGE, '--user'] },
   { words: ['policy', 'Tent', '--user', 'User'], status: 1, saidTexts: ['Tent'] },
-  // The file names both of these types for its own use.
+  // The file names each of these types for its own use, `Log` by way of the prelude.
   { words: ['event', 'Listeners'], status: 1, saidTexts: ['`Listeners`'] },
-  { words: ['job', 'Job'], status: 1, saidTexts: ['`Job`'] },
+  { words: ['job', 'Log'], status: 1, saidTexts: ['`Log`'] },
+  { words: ['policy', 'Access', '--user', 'User'], status: 1, saidTexts: ['`Access`'] },
   { words: ['model', 'Cabin'], status: 1, saidTexts: ['src/cabins.rt'] },
   { words: ['migration', 'create_walks'], status: 1, saidTexts: ['src/migrations/create_walks.rt'] },
 ];
@@ -504,15 +509,8 @@ const checkMake = (bell, isStartedDirectly) =>
 
 if (import.meta.main)
 {
-  const [bellArgument, startArgument] = process.argv.slice(2);
-
-  if (bellArgument === undefined || !['directly', 'by-bell'].includes(startArgument))
-  {
-    throw new Error('usage: node scripts/check-make.mjs <bell> directly|by-bell');
-  }
-
-  // Every call runs in another folder, where a relative path of the caller would lead elsewhere.
-  const faults = checkMake(resolve(bellArgument), startArgument === 'directly');
+  const { paths: [bell], givenOptions } = readArguments(['bell'], [byBellOption]);
+  const faults = checkMake(bell, !givenOptions.includes(byBellOption));
 
   reportFaults(faults);
 
