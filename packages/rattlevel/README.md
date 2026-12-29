@@ -42,23 +42,38 @@ needs bell 0.12.0 or later, and `bell --version` shows yours. bell needs Node.js
 machines that cannot build.
 
 `bell x` runs the program `rattlevel` of this package, and asks first whether you allow it. The command `new` of that
-program writes a project into the folder `club`, which must not hold anything yet. It asks for the database: SQLite,
-which needs no server, PostgreSQL, or MySQL. A script answers both questions in the call:
+program writes a project into the folder `club`, which must not hold anything yet. It asks three questions, and the
+first answer of each needs nothing beside bell:
+
+| Option       | Answers                                                                                            |
+| ------------ | -------------------------------------------------------------------------------------------------- |
+| `--frontend` | `templates`, which the program fills in, or `react` or `vue`, whose pages Inertia connects to it   |
+| `--styles`   | `plain`, a small stylesheet, or `tailwind`                                                         |
+| `--database` | `sqlite`, which needs no server, `postgres`, or `mysql`                                            |
+
+A script answers every question in the call, that of `bell x` too:
 
 ```sh
-bell x --yes @rattlebell/rattlevel new club --database sqlite
+bell x --yes @rattlebell/rattlevel new club --frontend react --styles tailwind --database sqlite
 ```
 
-The project has a first page, the table of its users, and a test, and it runs as it is:
+The project has a first page, the table of its users, and a test. The command prints what starts it:
 
 ```sh
 cd club
+pnpm --dir frontend install
+pnpm --dir frontend build
 bell install
 bell run -- migrate
 bell run
 ```
 
-Then it answers at `http://localhost:8000/`, and `bell run -- test` runs its test.
+The two lines of [pnpm](https://pnpm.io/installation), which you need beside Node.js then, are for React, Vue, and
+Tailwind alone: Vite builds their folder `frontend/` before the program starts. Then the project answers at
+`http://localhost:8000/`, and `bell run -- test` runs its test.
+
+While you work on the frontend, `pnpm --dir frontend dev` follows your changes. With React and Vue it is the server of
+Vite, which the program takes in place of the build once you lift the `#` before `APP_VITE` in `.env`.
 
 With PostgreSQL or MySQL, the line `DATABASE_URL` in `.env` names a database that has to be there before `migrate`.
 Where the program runs in Docker, `127.0.0.1` is the container itself, and a server on your machine is
@@ -74,16 +89,17 @@ club/
   .env               the settings of your machine, with the key of the application, never in git
   .env.example       the same settings without the key, for whoever clones the project
   .gitignore         what stays out of git
-  public/            the files that a browser gets as they are
+  frontend/          with React, Vue, or Tailwind: what Vite builds
+  public/            with templates: the files that a browser gets as they are
   src/
     main.rt          the start: settings, services, commands
-    site.rt          what the pages need: the templates and the files of `public/`
+    site.rt          what the pages need: the templates, and the files of `public/` or the build of `frontend/`
     routes.rt        which function answers which address
-    pages.rt         the first page
+    pages.rt         the functions that answer with a page
     database.rt      the database
     migrations.rt    the list of the migrations, each a file in `migrations/`
     checks.rt        the test
-  views/             the templates
+  views/             the templates, with React and Vue the one around every page
 ```
 
 **Where `bell x` does not run the program:** it serves the machines that [Where a program runs][programs] names, and

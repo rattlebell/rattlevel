@@ -114,6 +114,7 @@ build, which rule 9 of [CONTRIBUTING.md](CONTRIBUTING.md) answers.
 | `scripts/check-processes.mjs`     | the check of a process: its start, its end by a signal, and two at once on a file of SQLite |
 | `scripts/drive-pusher.mjs`        | the part of that check which visits an application with the published Pusher clients   |
 | `scripts/check-new-projects.mjs`  | the check of `rattlevel new`: a project of each choice, built, tested, and asked       |
+| `scripts/new-frontends.mjs`       | the part of that check which holds the frontend of such a project, with its test       |
 | `scripts/check-tour.mjs`          | the check that `examples/tour` is a new project and what the README of `rattlevel` adds, with its test |
 | `scripts/programs.mjs`            | how the checks of processes and of new projects start a program and judge its end      |
 | `scripts/write-starters.mjs`      | writes the starters of `rattlevel new` and the versions it names into its program, with its test |
