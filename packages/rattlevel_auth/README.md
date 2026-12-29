@@ -114,7 +114,8 @@ of another. The cipher is ChaCha20-Poly1305, with a key and a nonce of their own
 
 `CookiePolicy` says whom a browser gives a cookie. The default gives it to the own host over HTTPS alone, under the
 prefix `__Host-`. A browser takes `http://localhost` for secure too; for another address without TLS there is
-`CookiePolicy::for_plain_http`.
+`CookiePolicy::for_plain_http`. `CookiePolicy::in_environment` takes that one on the machine of a developer, where
+`APP_ENV` is `local`, and the default everywhere else.
 
 ## Sessions
 
