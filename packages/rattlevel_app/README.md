@@ -599,6 +599,16 @@ fn main() -> Result<ExitCode, Box<dyn Error>> {
 - Its exit code, its signals, and its faults are those of `main`. What a command of the list lacks and two of one name
   are told together, with the exit code 1, before any of them runs.
 
+A program that has commands and no server at all, such as a tool that writes files, ends its `main` with that of the
+list. Its commands have the same services. It has no `serve`, no `route:list`, and no `cache:clear`, and no word at all
+shows its help:
+
+```rust
+fn main() -> ExitCode {
+    Commands::new().add_with("guests:export", "Writes the guests into a file.", export_guests).main()
+}
+```
+
 ### Commands of other packages
 
 A package gives its commands as `Commands`, such as `queue:work` and `migrate`, and an application adds them by `join`:
@@ -738,9 +748,9 @@ let application = build_application(&config).replace(mailer);
 - **A panic ends the process**, with every request in it. `rattlevel_http` says what that means for a handler, and it
   holds for every function and every future that the application hands to this package.
 - A handler that blocks its thread holds up every request of that thread. Give such work to `handle.spawn_blocking`.
-- `Application::run`, `Application::main`, and a `Commands::run_alone` that gives a code are the last call of a program:
-  they take the signals before they start a thread, and fail where the program has started one before. The application
-  runs and is dropped on threads of its own, never on that of the program's `main`.
+- `Application::run`, `Application::main`, `Commands::main`, and a `Commands::run_alone` that gives a code are the last
+  call of a program: they take the signals before they start a thread, and fail where the program has started one before.
+  The application runs and is dropped on threads of its own, never on that of the program's `main`.
 - `sockets!(Listening, Stream)` stands once in the program, since the verified build of bell refuses a library that
   names a socket of `beasync`.
 - The line of a request is written when its handler has answered. A body that streams and breaks later cuts the
