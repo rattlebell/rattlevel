@@ -617,8 +617,8 @@ for each connect, each read, and each write.
   value. A constraint such as `int` names a class of texts, and of two classes that share a text, one lies within the
   other. So each text has one narrowest class, by which the table of the routes looks up the next step. The narrower
   class has the lower rank and wins, but for that of a `{path*}`, which comes last. The lookup of a path is `#[total]`.
-- **No value of a header ends the process.** What judges the text of an `accept`, a `content-type`, an `origin`, or an
-  `x-forwarded-…`, and what holds a `host` against the trusted ones, never panics, whatever a client wrote. Each of these
+- **The readers of these headers never panic**, whatever a client wrote: what judges the text of an `accept`, a
+  `content-type`, an `origin`, or an `x-forwarded-…`, and what holds a `host` against the trusted ones. Each of these
   functions, `name_media_type` among them, is `#[total]` too, but for those that parse an address of IP out of the text.
   `Network::contains` and `Network::of_client`, which take an address that is parsed, are `#[total]`, and so are
   `media_type_of`, `is_parameter_name`, and `Scheme::as_str`.
