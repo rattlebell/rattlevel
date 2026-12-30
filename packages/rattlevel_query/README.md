@@ -274,9 +274,9 @@ never does by accident.
 A mark in the text that the database would read as a parameter is `BuildError::ParameterMark`, since it would shift
 each value behind it: `$1` on PostgreSQL, `?` on the other three, and `:name`, `@name`, `#name`, and `$name` on
 SQLite. The check does not read the SQL, so it also counts a mark in a quoted literal, such as the one in `'12:30'`
-on SQLite. Bind such a literal: `{"12:30"}`.
+on SQLite. Bind such a literal: `{"12:30"}`. Texts right beside each other count as one, also those of two `Raw`.
 
-Where a text and what stands beside it would make another parameter together, a blank comes between them:
+Where a value and a text beside it would make another parameter together, or a name, a blank comes between them:
 `sql!({1} "0")` is `$1 0` on PostgreSQL and not the tenth parameter, and `sql!("limit" {1})` is `limit $1` there and not
 the name `limit$1`.
 
