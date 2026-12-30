@@ -631,6 +631,19 @@ always ends and never panics:
 - **Where there is no room for all that waits for the next pages, the newest stay**, as many as fit together. The errors
   of a form that is refused come last, so they are the newest: the first of what may stay of them that has room by
   itself.
+- **`AppKeys::decrypt` gives back what a key of the application sealed for that purpose, and refuses every other text.**
+  It tries the current key before the older ones, gives the bytes that the first of them sealed into the text, and says
+  whether that was the current one. What the current key sealed opens to the same bytes, always. How a key seals follows
+  HKDF of RFC 5869 and ChaCha20-Poly1305 of RFC 8439.
+- **No two purposes are derived alike.** The text that a derivation is bound to differs wherever two purposes or two
+  seeds do, for names of less than 2^64 bytes, as every one in a real machine has. So a purpose of an application is
+  never one of this package, and the cookies, the signed URLs, and the counted tries have uses of their own.
+- **The text of a protected cookie counts for its whole name alone.** It gives back exactly the bytes that a key of the
+  application encrypted or signed for this name, and none where no key did. Its value is taken only before its end.
+- **A token against forged forms** is taken exactly where its 64 bytes are any 32 and, hidden under these, the
+  HMAC-SHA-256 that the session has. So each token that the package makes is taken, whatever its random bytes are.
+- **What stands for an account in the store of the counted tries** is a key in hexadecimal digits, which HKDF derives
+  from the current key for that account.
 
 Of the following it proves what comes out, and not that each function behind them always ends:
 
@@ -650,14 +663,19 @@ Of the following it proves what comes out, and not that each function behind the
   and nothing else. What it took is gone for the next one, and what another request left in the meantime stays in its
   order.
 
-`lemmas/Laws.antt` lists the laws. They speak of types that are private to the package and can change with these, so
-they are no promise to the proofs of a caller.
+`lemmas/Laws.antt` lists the laws. Those of a sealed text hold for each answer of `AppKeys::decrypt`. The others speak
+of types that are private to the package and can change with these, so they are no promise to the proofs of a caller.
 
 What it does not show:
 
 - That the words in `specs/` say what the URL standard and the RFCs say. They follow their sections, and the tests hold
   examples.
 - That nobody guesses a secret, or finds two texts with one digest. That rests on the kernel, on SHA-256, and on HMAC.
+- That nobody makes a text that opens, or a signature, without a key, and that no two keys fit one text. That rests on
+  ChaCha20-Poly1305, on HMAC, and on HKDF.
+- That `AppKeys::encrypt`, `ProtectedCookie::write`, and `CsrfToken` draw good random bytes, and what JSON makes of a
+  value. The proofs hold what is made of the bytes once they are there, and the tests that a value comes back.
+- What the `UrlSigner` of `rattlevel_http` does with its keys.
 - That the id of a record is the SHA-256 of its kind and the secret that opens it. The function that makes it states no
   contract.
 - What `Redirect::to` of `rattlevel_http` takes for a path of this site. It judges a text by a rule of its own, and a
@@ -677,8 +695,7 @@ What it does not show:
 - What a handler does with a value that it read itself. It can put one of the first user back for the next one.
 - Which of two that are the same a page took. Where two requests leave the same for one page in the same millisecond,
   whoever takes the one takes both.
-- That the size of what waits is the one it takes in the session, and whether the browser has a good cookie of the
-  token already.
+- That the size of what waits is the one it takes in the session.
 - Anything that does not stand in the two lists above.
 
 ## Not here
