@@ -359,8 +359,8 @@ async fn add_tea(Service(teas): Service<Teas>, session: Session, Valid(tea): Val
   nothing else. The first one that fails is the error of the page, and a partial reload alone passes over one that is
   `rescued`.
 - **What a header of the client says.** Its value is read as UTF-8 where it is that, and else each byte is a character
-  of Latin-1. A list of names is cut at its commas, each name without the space around it and an empty one left out. It
-  holds at most 256 names, and exactly one that holds more is no list, for which the request is a 400. A partial reload
+  of Latin-1. A list of names is cut at its commas, each name without the space around it and an empty one left out. A
+  header with more than 256 names, and only such a one, gives no list, for which the request is a 400. A partial reload
   counts for a page of the component that it names alone.
 - **How the client follows a redirect.** It leaves for a target that is not of the own site, and makes the visit to one
   with a fragment itself, but for a prefetch. Of the others a 302 becomes a 303 exactly after a method that is none of
@@ -370,10 +370,11 @@ async fn add_tea(Service(teas): Service<Teas>, session: Session, Valid(tea): Val
 - **Which page the client loads anew.** The check of its assets has it do so exactly for a `GET` whose version is
   another one. The address of that page starts with one `/` and no second one.
 
-The functions behind this always end and never panic, but for seven of which that is not proven: `Prop::of` and
+Each function with a contract always ends and never panics, but for seven of which that is not proven: `Prop::of` and
 `Prop::lazy`, the one that takes the address of a page out of its request, the one that sorts the props, the one that
 adds the errors and the head to them, and the two that write the page. Each of the last four may drop a future or an
-error of the application, and no contract says what such a drop does.
+error of the application, and no contract says what such a drop does. The functions around these that take the headers
+out of a request and write an answer have no contract, and nothing is proven of them.
 
 **The part on a partial reload speaks of a value that is a JSON text of at most 128 levels.** Each value of a prop is
 one, since it was read from such a text, but no contract says so.
