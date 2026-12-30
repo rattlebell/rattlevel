@@ -19,7 +19,7 @@ use crate::body::{Body, BodyWriter};
 use crate::error::{Error, Result};
 use crate::faults::{impl_display, impl_fault};
 use crate::files::keeping::{remove_file, write_new};
-use crate::files::name::{admit_name, admit_path};
+use crate::files::name::AdmittedPath;
 use crate::media_type::media_type_of;
 use crate::response::{append_known, typed_response, Response};
 use crate::upload::Upload;
@@ -107,14 +107,14 @@ impl Files {
     /// in the name of the site.
     #[unconfined]
     pub async fn send(&self, name: &str) -> Result<Response> {
-        self.send_admitted(admit_name(name, self.is_showing_hidden)).await
+        self.send_admitted(AdmittedPath::of_name(name, self.is_showing_hidden)).await
     }
 
     /// The same for a path below the folder, with a `/` between its parts, as a parameter `{path*}` gives it. The
     /// router lets no `%2F` into one, so each `/` in it is one that the client wrote as such.
     #[unconfined]
     pub async fn send_path(&self, path: &str) -> Result<Response> {
-        self.send_admitted(admit_path(path, self.is_showing_hidden)).await
+        self.send_admitted(AdmittedPath::of_path(path, self.is_showing_hidden)).await
     }
 
     /// Keeps the upload right in the folder and gives the name of its file, by which `send` finds it and `remove`
@@ -141,8 +141,11 @@ impl Files {
         };
         let token = hex_token(NAME_BITS).map_err(|fault| Error::internal(&format!("no name for a file: {}", fault)))?;
         let name = [&token, ".", kind.extension()].concat();
-        let (folder, file_name, upload) = (self.folder.clone(), name.clone(), upload.clone());
-        let writing = self.handle.spawn_blocking(move || write_new(&folder, &file_name, upload.bytes()));
+        let Some(path) = AdmittedPath::of_name(&name, false) else {
+            return Err(Error::internal("a file cannot be kept under the name made for it"));
+        };
+        let (folder, upload) = (self.folder.clone(), upload.clone());
+        let writing = self.handle.spawn_blocking(move || write_new(&folder, &path, upload.bytes()));
         let written = writing.await?;
         let new_file = written.map_err(|fault| Error::internal(&format!("a file cannot be kept: {}", fault.kind())))?;
         // Nothing waits behind this, so whoever gets no name leaves no file.
@@ -159,10 +162,10 @@ impl Files {
     /// A link by which `send` finds a file is no fault either. It stays, and so does the file.
     #[unconfined]
     pub async fn remove(&self, name: &str) -> Result<()> {
-        let Some(name) = admit_name(name, self.is_showing_hidden) else {
+        let Some(path) = AdmittedPath::of_name(name, self.is_showing_hidden) else {
             return Err(Error::of(Status::NOT_FOUND));
         };
-        let (folder, path) = (self.folder.clone(), PathBuf::from(name));
+        let folder = self.folder.clone();
         let removed = self.handle.spawn_blocking(move || remove_below(&folder, &path)).await?;
         match removed {
             Ok(true) => Ok(()),
@@ -173,19 +176,19 @@ impl Files {
 
     /// The response of the file at the path below the folder, or a 404 where there is none.
     #[unconfined]
-    async fn send_admitted(&self, path: Option<&str>) -> Result<Response> {
+    async fn send_admitted(&self, path: Option<AdmittedPath>) -> Result<Response> {
         let Some(path) = path else {
             return Err(Error::of(Status::NOT_FOUND));
         };
+        let media_type = media_type_of(path.as_str());
         let folder = self.folder.clone();
-        let name = PathBuf::from(path);
-        let opened = self.handle.spawn_blocking(move || open_below(&folder, &name)).await?;
+        let opened = self.handle.spawn_blocking(move || open_below(&folder, &path)).await?;
         let Some((file, length)) = opened.map_err(|fault| refuse(&fault))? else {
             return Err(Error::of(Status::NOT_FOUND));
         };
         let handle = self.handle.clone();
         let body = Body::sized(length, move |writer| send_pieces(handle, file, length, writer));
-        let mut response = typed_response(media_type_of(path), body);
+        let mut response = typed_response(media_type, body);
         append_known(response.headers_mut(), "x-content-type-options", b"nosniff");
         Ok(response)
     }
@@ -194,8 +197,8 @@ impl Files {
 /// The file at `name` below the folder with its length, or `None` where a link leads out of the folder, and where it is
 /// a folder, a pipe, or a device.
 #[unconfined]
-fn open_below(folder: &Path, name: &Path) -> io::Result<Option<(File, u64)>> {
-    let path = fs::canonicalize(folder.join(name))?;
+fn open_below(folder: &Path, name: &AdmittedPath) -> io::Result<Option<(File, u64)>> {
+    let path = fs::canonicalize(name.below(folder))?;
     // The kind is asked before the open, which for a pipe waits until somebody writes.
     if !path.starts_with(folder) || !fs::metadata(&path)?.is_file() {
         return Ok(None);
@@ -208,8 +211,8 @@ fn open_below(folder: &Path, name: &Path) -> io::Result<Option<(File, u64)>> {
 /// Removes the file at `name` right in the folder, and tells whether the name is one that a file can have or `send`
 /// finds one by. What is no file stays.
 #[unconfined]
-fn remove_below(folder: &Path, name: &Path) -> io::Result<bool> {
-    if remove_file(&folder.join(name))? {
+fn remove_below(folder: &Path, name: &AdmittedPath) -> io::Result<bool> {
+    if remove_file(&name.below(folder))? {
         return Ok(true);
     }
     match open_below(folder, name) {
