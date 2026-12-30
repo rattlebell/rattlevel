@@ -50,9 +50,10 @@ added.
   `rattlevel`. It keeps its rows in a file of SQLite, so `examples/tour/dev.sh` starts it with no server beside it.
   [`examples/hello`](examples/hello/src/main.rt) is the smallest one over the core packages themselves, and
   [`examples/notes`](examples/notes/src/main.rt) one with a frontend in React.
-- **No contracts and no proofs so far.** No function states a contract, so no theorem covers what it returns, also
-  where `bell check`, the verified build of bell, accepts the package. Contracts and proofs come as later versions of
-  each package, and the README of each package says what that means for a caller today.
+- **Contracts and proofs come package by package, and function by function.** The README of a package that states
+  contracts says under "What is proven" what holds of which function. No theorem covers what any other function
+  returns, also where `bell check`, the verified build of bell, accepts the package, and the README of each package says
+  what that means for a caller today.
 - **Versions start at 0.1.0.** Under 0.x a minor version may break the API.
 
 ## Using a version early
@@ -81,15 +82,18 @@ install takes.
 
 The test program and the examples of this repository take every package by path, which names no version of the registry,
 so neither hold applies to it there. The proof of a package as it is published takes the others from the registry, where
-both holds apply, and only the one for the age is waived. Where the registry has no version of one to take yet, CI
-takes them by path there too, but for the run of a release tag. What a package takes from elsewhere is held in every
-build, which rule 9 of [CONTRIBUTING.md](CONTRIBUTING.md) answers.
+both holds apply, and only the one for the age is waived. The header of `scripts/lay-out-package.mjs` says when that
+proof takes them by path too. What a package takes from elsewhere is held in every build, which rule 9 of
+[CONTRIBUTING.md](CONTRIBUTING.md) answers.
 
 ## Layout
 
 | Path                              | What it holds                                                                          |
 | --------------------------------- | -------------------------------------------------------------------------------------- |
 | `packages/<name>`                 | a package: manifest, `LICENSE`, `README.md`, `CHANGELOG.md`, `src/`, `proofs/Lib.antt` |
+| `packages/<name>/specs`           | what the contracts of the package say, in a package that states any                    |
+| `packages/<name>/lemmas`          | laws of its specs, of which `Laws.antt` is for the proofs of other packages            |
+| `packages/<name>/proofs`          | the default tactic of the package, and the proofs of its contracts                     |
 | `packages/<name>/bins/<program>`  | a program that the package brings, and `bell run <program>` starts                     |
 | `tests`                           | `rattlevel_tests`, the one private test program of every package                       |
 | `tests/src/<name>.rt`             | the checks of one package, with a submodule per part of it in `tests/src/<name>/`      |
@@ -97,7 +101,7 @@ build, which rule 9 of [CONTRIBUTING.md](CONTRIBUTING.md) answers.
 | `tests/refused/<name>`            | programs the compiler has to refuse, for what the types of a package keep out          |
 | `tests/made`                      | the test of what the command `make` writes, one part of each kind                      |
 | `examples/<name>`                 | a private program that shows the packages at work, and checks itself                   |
-| `proofs/Lib.antt`                 | the default tactic of the verified build, which each package carries a copy of         |
+| `proofs/Lib.antt`                 | the default tactic of the verified build, copied into each package without contracts   |
 | `scripts/check.sh`                | the check that builds and tests, the same on a machine and in CI                       |
 | `scripts/run-program.sh`          | the part of that check which builds a program and runs it, such as each example        |
 | `scripts/check-make.mjs`          | the part of that check which makes a part of each kind in a copy of `examples/tour`    |
@@ -109,6 +113,7 @@ build, which rule 9 of [CONTRIBUTING.md](CONTRIBUTING.md) answers.
 | `scripts/lay-out-package.mjs`     | the part of that check which makes a program of a package as rattlebell.com gets it    |
 | `scripts/list-packages-to-prove.mjs` | which packages a run of CI proves so                                                |
 | `scripts/check-modules.mjs`       | the check of the dialect, of `unsafe`, and of circles in the modules, with its test    |
+| `scripts/check-proofs.mjs`        | the check of the specs, lemmas, and proofs of the packages by their text, with its test |
 | `scripts/check-given-on.mjs`      | the check that `rattlevel` gives on what the core packages show, with its test         |
 | `scripts/check-readme-code.mjs`   | the check that a source holds the Rust and the HTML in the README of `rattlevel`, with its test |
 | `scripts/check-growing-enums.mjs` | the check that a public enum can get a case or is closed on purpose, with its test     |
@@ -188,8 +193,10 @@ one package takes 40 to 60 minutes on four cores, and some 30 GB beside them whi
 memory has enough for a share of CI. Where GNU time is installed, the script prints the seconds and the memory each
 program took, as in the log of CI. The run of CI on your pull request gives the verdict on every share.
 
-`scripts/check-verified-build.sh packages rattlevel_sqlite` proves a package the way rattlebell.com proves a published
-version, which shows before a release what the platform would refuse.
+`GITHUB_REF_TYPE=tag scripts/check-verified-build.sh packages rattlevel_sqlite` proves a package the way rattlebell.com
+proves a published version, from the registry alone, which shows before a release what the platform would refuse.
+Without the variable it can take the other packages of this repository by path, as the header of
+`scripts/lay-out-package.mjs` says.
 
 ## Releasing a package
 
@@ -203,9 +210,9 @@ version, which shows before a release what the platform would refuse.
 2. Merge the branch to `main` through a pull request titled `release(<name>): <version>`. A first release that changed
    nothing needs none.
 3. Wait for the run of CI on `main` for that merge to pass. It also proves the package as it is published, in the job
-   `verified-build (package <name>)`, though with the packages of this repository by path where the registry has no
-   version of one yet. Then tag the merge, not the tip of the branch, with `<name>-v<version>`, such as
-   `rattlevel_http-v0.1.0`, and push the tag.
+   `verified-build (package <name>)`, though with the packages of this repository by path in the cases that the header
+   of `scripts/lay-out-package.mjs` names. Then tag the merge, not the tip of the branch, with `<name>-v<version>`, such
+   as `rattlevel_http-v0.1.0`, and push the tag.
 4. `.github/workflows/publish.yml` checks the tag with `scripts/check-tag.sh`, which refuses a version without its
    section in the changelog and one whose changelog leaves out a pull request of the package that the tag holds. Then it
    proves the package from the registry alone, as rattlebell.com will, which takes from a quarter of an hour to over an

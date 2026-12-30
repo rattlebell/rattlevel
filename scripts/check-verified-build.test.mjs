@@ -246,6 +246,7 @@ describe('check-verified-build.sh', () =>
   const onTrust = 'hex 0.1.0: accepted, perhaps on trust in contracts of functions of another language';
   const answerCases = [
     { answer: 'hex 0.1.0: accepted', bellStatus: 0, due: 0 },
+    { answer: 'hex 0.1.0: refused, with 1 unproved goal:', bellStatus: 2, due: 2 },
     { answer: onTrust, bellStatus: 0, due: 3 },
     { answer: onTrust, bellStatus: 2, due: 2 },
   ];

@@ -4,8 +4,8 @@ PostgreSQL for the web framework rattlevel: the driver that [`rattlevel_database
 connections with, and its configuration from the variables of an application. The connections are those of the client
 [`postgres_async`][postgres_async], which stays in reach for what only PostgreSQL can.
 
-Built without proofs so far: its functions are partial, so a `#[total]` caller cannot call them yet. Under 0.x a minor
-version may break the API.
+Its public functions state no contract so far and are partial, so a `#[total]` caller cannot call them yet. "What is
+proven" says what holds inside. Under 0.x a minor version may break the API.
 
 ## Example
 
@@ -257,6 +257,18 @@ the position in the text. The words of the server stay out, since they repeat va
 - **A connection that the server ended while it lay idle can fail one call**, within a second of its last use. After
   that second `rattlevel_database` checks each one before it lends it.
 - A `PREPARE` that a program runs by hand stays in the session, while all else that a use leaves there is given up.
+
+## What is proven
+
+`bell check`, the verified build of bell, proves this, and no proof takes an axiom:
+
+- **Which element of an array stands in quotes** in the text of "Values": exactly one that is empty, that matches `NULL`
+  in letters of either case, or that holds `"`, `\`, `{`, `}`, `,`, a space, or a byte from the tab to the carriage
+  return. The words are those of section 8.15.6 of the documentation of PostgreSQL. The function that decides it always
+  ends and never panics.
+
+**Nothing is stated of the text of the whole array**, which another function puts together around these quotes: the
+tests compare it with what a server writes. No other function here states a contract.
 
 ## Not here
 

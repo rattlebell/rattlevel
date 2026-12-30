@@ -3,19 +3,26 @@
 // arguments are the path of bell, the folder of the package, and the folder to make. That one stands nowhere yet, and
 // lies beside tests/, so that the paths of the test program lead to the packages from there too.
 //
-// The lock takes each dependency from the registry, in the newest version bell installs today, as the platform does.
-// Where no version can be taken yet, as in a release of several packages at once, the packages of this repository come
-// by path: all of them, since bell refuses a crate that one build takes by path and from the registry. The run of a
-// release tag, which GITHUB_REF_TYPE tells, takes no path, so nothing goes out on a proof the platform does not make.
+// The lock takes each dependency from the registry, in the newest version bell installs today, as the platform does. In
+// two cases the packages of this repository come by path, and then all of them, since bell refuses a crate that one
+// build takes by path and from the registry:
+//
+// - Where no version can be taken yet, as in a release of several packages at once.
+// - Where the version of the package is out and it has specs, lemmas, or proofs of its own. What it holds now goes out
+//   with a later version, and its proofs may rest on contracts that the others state since their last release.
+//
+// The run of a release tag, which GITHUB_REF_TYPE tells, takes no path, so nothing goes out on a proof the platform
+// does not make. Set GITHUB_REF_TYPE=tag on a machine to ask what the platform says of a version that is out.
 import { execFileSync } from 'node:child_process';
 import { mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { basename, join } from 'node:path';
 
-import { askBell, readPathArguments, root } from './root-check.mjs';
+import { askBell, hasOwnProofFiles, isPublished, readPathArguments, root } from './root-check.mjs';
 
 const [bellPath, packageFolder, packedFolder] = readPathArguments('bell', 'package', 'folder');
 const packageName = basename(packageFolder);
 const packedManifestPath = join(packedFolder, 'rattlebell.json');
+const canTakePaths = process.env.GITHUB_REF_TYPE !== 'tag';
 
 // The faults of an install that finds no version to take: no package, none in the range, none there that is not yanked,
 // and none that the platform accepted.
@@ -46,6 +53,29 @@ const installDependencies = async (manifest, dependencies) =>
   return askBell(bellPath, packedFolder, ['install', '--no-frozen-lockfile']);
 };
 
+// Installs with the packages of this repository from the registry or by path, as the header says, and tells which.
+const installFromRegistryOrPaths = async (manifest, dependencies, paths) =>
+{
+  const installByPath = async (reason) => ({
+    install: await installDependencies(manifest, { ...dependencies, ...paths }),
+    source: `the packages of this repository by path, which the platform does not do: ${reason}`,
+  });
+
+  if (canTakePaths && hasOwnProofFiles(packageName) && isPublished(bellPath, manifest))
+  {
+    return await installByPath(`${manifest.version} is out, and the registry can lack what they state since`);
+  }
+
+  const install = await installDependencies(manifest, dependencies);
+
+  if (canTakePaths && !install.ok && missingVersionCodes.includes(install.error.code))
+  {
+    return await installByPath(install.error.message);
+  }
+
+  return { install: install, source: 'every dependency from the registry, as on the platform' };
+};
+
 const layOutPackage = async () =>
 {
   await unpackPackage();
@@ -60,14 +90,7 @@ const layOutPackage = async () =>
   const paths = Object.fromEntries(
     Object.entries(testManifest.dependencies).filter(([name, { path }]) => name in dependencies && path !== undefined),
   );
-  let install = await installDependencies(manifest, dependencies);
-  let source = 'every dependency from the registry, as on the platform';
-
-  if (!install.ok && missingVersionCodes.includes(install.error.code) && process.env.GITHUB_REF_TYPE !== 'tag')
-  {
-    source = `the packages of this repository by path, which the platform does not do: ${install.error.message}`;
-    install = await installDependencies(manifest, { ...dependencies, ...paths });
-  }
+  const { install, source } = await installFromRegistryOrPaths(manifest, dependencies, paths);
 
   if (!install.ok)
   {

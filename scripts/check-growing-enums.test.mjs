@@ -1,7 +1,7 @@
 import { describe } from 'node:test';
 
 import { closedEnums } from './check-growing-enums.mjs';
-import { itJudgesFiles } from './test-root-check.mjs';
+import { buildJudge } from './test-root-check.mjs';
 
 const listFile = 'scripts/check-growing-enums.mjs';
 
@@ -17,10 +17,7 @@ const completeFiles = Object.fromEntries(
   ]),
 );
 
-// One test: the check of the complete checkout with these files in place of its own prints these fault lines and no
-// other, and accepts it when there is none.
-const itJudges = (name, files, faultLines) =>
-  itJudgesFiles('check-growing-enums.mjs', name, { ...completeFiles, ...files }, faultLines);
+const itJudges = buildJudge('check-growing-enums.mjs', completeFiles);
 
 const faultModule = 'rattlevel_new/deep/fault';
 const faultFile = 'packages/rattlevel_new/src/deep/fault.rt';
@@ -76,6 +73,12 @@ describe('check-growing-enums.mjs', () =>
         'enum First {}\npub(crate) enum Second {}\n/// pub enum Third {}\nconst CODE: &str = "pub enum Fourth {}";\n',
     },
     [],
+  );
+
+  itJudges(
+    'leaves out an enum in a comment that holds another one, and reads the one behind it',
+    { [faultFile]: '/* old /* older */ pub enum Gone { A } */\npub enum First {}\n' },
+    [unlistedFault(`${faultModule}::First`)],
   );
 
   const [closedEnum] = closedEnums;

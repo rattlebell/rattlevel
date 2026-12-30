@@ -1,31 +1,17 @@
 // Prints the packages that this run of CI proves with scripts/check-verified-build.sh the way rattlebell.com will, by
 // the names of their folders, as one line of JSON such as ["rattlevel_sqlite"]. Its argument is the path of bell.
 //
-// They are those the merge at HEAD changes, on main or for a pull request, whose version the registry does not hold
-// yet, since no other version can still go out.
+// They are those the merge at HEAD changes, on main or for a pull request, and that one of these holds for:
+//
+// - The registry does not hold their version yet. No other version can still go out.
+// - They have specs, lemmas, or proofs of their own. Whether bell packs all that a contract rests on shows in this form
+//   alone, so each change of such a package is proved in it, and not only the one that releases it.
 import { loadChangedPackageNames, loadManifest } from './release/checkout.mjs';
-import { askBell, readPathArguments, root } from './root-check.mjs';
+import { hasOwnProofFiles, isPublished, readPathArguments } from './root-check.mjs';
 
 const [bellPath] = readPathArguments('bell');
 
-const loadPublishedVersions = (crateName) =>
-{
-  const answer = askBell(bellPath, root, ['info', crateName]);
-
-  if (answer.ok)
-  {
-    return answer.result.document.versions.map(({ version }) => version);
-  }
-
-  if (answer.error.code === 'not-found')
-  {
-    return [];
-  }
-
-  throw new Error(`bell info ${crateName}: ${answer.error.message}`);
-};
-
-const isPublished = async (packageName) =>
+const hasUnpublishedVersion = async (packageName) =>
 {
   const manifestLoad = await loadManifest(packageName);
 
@@ -34,9 +20,7 @@ const isPublished = async (packageName) =>
     throw new Error(manifestLoad.failure);
   }
 
-  const { name, version } = manifestLoad.manifest;
-
-  return loadPublishedVersions(name).includes(version);
+  return !isPublished(bellPath, manifestLoad.manifest);
 };
 
 const listPackagesToProve = async () =>
@@ -47,7 +31,7 @@ const listPackagesToProve = async () =>
 
   for (const packageName of changedPackageNames)
   {
-    if (!(await isPublished(packageName)))
+    if (hasOwnProofFiles(packageName) || (await hasUnpublishedVersion(packageName)))
     {
       packageNames.push(packageName);
     }
