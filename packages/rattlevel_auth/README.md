@@ -632,7 +632,7 @@ always ends and never panics:
   of a form that is refused come last, so they are the newest: the first of what may stay of them that has room by
   itself.
 
-Of these it proves what comes out, and not that each of the functions always ends:
+Of the following it proves what comes out, and not that each function behind them always ends:
 
 - **Nothing of one user reaches another one within a request.** Whatever a request does with its session, and in
   whichever order: once another user is signed in, or nobody, nothing in the session depends on the values and the flash
