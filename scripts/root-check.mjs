@@ -198,7 +198,7 @@ export const readProofFiles = (packageName) =>
   readFiles(['specs', 'lemmas', 'proofs'].map((folder) => `packages/${packageName}/${folder}/**/*.antt`));
 
 // Whether the package has such a file of its own. One without holds proofs/Lib.antt alone, the copy of the root.
-export const hasOwnProofFiles =(packageName) =>
+export const hasOwnProofFiles = (packageName) =>
   readProofFiles(packageName).some(({ file }) => file !== `packages/${packageName}/proofs/Lib.antt`);
 
 // The path of each file at any depth of the folder, below it and in order, also of one whose name starts with a dot.
