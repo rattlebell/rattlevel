@@ -20,11 +20,6 @@ use crate::secret::SecretBytes;
 /// The contracts below state the number itself, so that `bell check` refuses another one here alone.
 pub(crate) const KEY_LEN: usize = 32;
 
-/// What the keys of the signed URLs are derived for.
-///
-/// `specs/Keys.antt` states it itself, so that `bell check` refuses another one here alone.
-const SIGNED_URLS: &str = "signed urls";
-
 /// A key of an application: 32 random bytes, from which every other key is derived.
 ///
 /// An application makes one by the command `make-key` of `commands` and keeps it in its environment.
@@ -79,28 +74,23 @@ impl AppKey {
         self.secret.to_text()
     }
 
-    /// A key for the purpose, another one for each `seed`: the first bytes of what `derive` gives.
+    /// A key for the purpose, another one for each `seed`: the first bytes of what `derive` gives. It stands beside
+    /// `derive` since a key of this length cannot fail, so its callers have no such case.
     #[total]
     pub(crate) fn derive_key(&self, purpose: Purpose<'_>, seed: &[u8]) -> [u8; KEY_LEN]
         ensures { result ≡ specs.keys.derived self.now.secret.bytes purpose seed.now 32 }
     {
-        self.derivation().derive_key(&purpose.describe(seed))
+        <Hkdf<Sha256>>::from_pseudorandom_key(self.secret.as_bytes()).derive_key(&purpose.describe(seed))
     }
 
-    /// `N` bytes for the purpose, other ones for each `seed`.
+    /// `N` bytes for the purpose, other ones for each `seed`. The `None` never comes.
     #[total]
-    pub(crate) fn derive<const N: usize>(&self, purpose: Purpose<'_>, seed: &[u8]) -> [u8; N]
+    pub(crate) fn derive<const N: usize>(&self, purpose: Purpose<'_>, seed: &[u8]) -> Option<[u8; N]>
         requires { specs.keys.IsLength 32 N }
-        ensures { result ≡ specs.keys.derived self.now.secret.bytes purpose seed.now N }
+        ensures { result ≡ Some (specs.keys.derived self.now.secret.bytes purpose seed.now N) }
     {
-        self.derivation().expand(&purpose.describe(seed), N).ok().unwrap().try_into().ok().unwrap()
-    }
-
-    #[total]
-    fn derivation(&self) -> Hkdf<Sha256>
-        ensures { specs.keys.DerivesFrom self.now.secret.bytes result }
-    {
-        <Hkdf<Sha256>>::from_pseudorandom_key(self.secret.as_bytes())
+        let state = <Hkdf<Sha256>>::from_pseudorandom_key(self.secret.as_bytes());
+        state.expand(&purpose.describe(seed), N).ok()?.try_into().ok()
     }
 }
 
@@ -115,12 +105,17 @@ impl FromStr for AppKey {
 // It is never written, since whoever reads it has every key.
 impl_text_form!(read AppKey);
 
-/// What a key is derived for. The two domains never meet, so what the package encrypted opens for no purpose of an
-/// application.
+/// What a key is derived for. `describe` binds each to a domain and a name of its own, so what the package encrypted
+/// opens for no purpose of an application.
 #[derive(Clone, Copy)]
 pub(crate) enum Purpose<'a> {
-    /// One of this package, by a name that is written out in it.
-    Package(&'a str),
+    /// The encrypted cookie of that whole name.
+    Cookie(&'a str),
+    /// All signed cookies. A signature is bound to the name of its cookie by itself.
+    SignedCookies,
+    SignedUrls,
+    /// The account of a try at a password.
+    Account,
     /// One that an application named.
     Application(&'a str),
 }
@@ -128,16 +123,22 @@ pub(crate) enum Purpose<'a> {
 impl Purpose<'_> {
     /// The text that a derivation is bound to. The length of the name stands before it, so that no name and seed read
     /// as another name with another seed.
+    ///
+    /// What is out in the world opens only while the names stay as they are. `specs/Keys.antt` states them itself, so
+    /// that `bell check` refuses another one here alone.
     #[total]
     fn describe(&self, seed: &[u8]) -> Vec<u8>
         ensures { result ≡ specs.keys.described self.now seed.now }
     {
         let (domain, name) = match self {
-            Purpose::Package(name) => (0, name.as_bytes()),
-            Purpose::Application(name) => (1, name.as_bytes()),
+            Purpose::Cookie(name) => (0, ["cookie ", name].concat()),
+            Purpose::SignedCookies => (0, "signed cookies".to_string()),
+            Purpose::SignedUrls => (0, "signed urls".to_string()),
+            Purpose::Account => (0, "account of a try".to_string()),
+            Purpose::Application(name) => (1, name.to_string()),
         };
         let length = name.len() as u64;
-        [[domain].as_slice(), length.to_be_bytes().as_slice(), name, seed].concat()
+        [[domain].as_slice(), length.to_be_bytes().as_slice(), name.as_bytes(), seed].concat()
     }
 }
 
@@ -187,20 +188,19 @@ impl AppKeys {
     pub fn url_signer(&self) -> Result<UrlSigner, UrlSignerFault>
         ensures { elim result [ Ok _ ↦ ⊤ | Err _ ↦ ⊥ ] }
     {
-        Ok(UrlSigner::new(self.signer(SIGNED_URLS)))
+        self.signer(Purpose::SignedUrls).map(UrlSigner::new).map_err(|error| UrlSignerFault { error })
     }
 
-    /// A signer under keys that are derived for the one use, whose name is written out in this package.
+    /// A signer under keys that are derived for the purpose. The `Err` never comes, as in `url_signer`.
     #[total]
-    pub(crate) fn signer(&self, name: &'static str) -> Signer
-        ensures { specs.keys.SignsFor name.now self.now result }
+    pub(crate) fn signer(&self, purpose: Purpose<'_>) -> Result<Signer, KeyTooShort>
+        ensures { elim result [ Ok signer ↦ specs.keys.SignsFor purpose self.now signer | Err _ ↦ ⊥ ] }
     {
-        let purpose = Purpose::Package(name);
-        let mut signer = Signer::new(&self.current.derive_key(purpose, b"")).ok().unwrap();
+        let mut signer = Signer::new(&self.current.derive_key(purpose, b""))?;
         for key in &self.retired {
-            signer = signer.with_retired_key(&key.derive_key(purpose, b"")).ok().unwrap();
+            signer = signer.with_retired_key(&key.derive_key(purpose, b""))?;
         }
-        signer
+        Ok(signer)
     }
 
     /// The key that writes. It reads before every other one.
