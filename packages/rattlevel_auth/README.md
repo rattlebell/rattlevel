@@ -206,7 +206,9 @@ async fn show_form(errors: FieldErrors, flash: Flash) -> Result<Html<String>> {
   belongs to the next session.
 - **It takes at most half of the session**, so that a form nobody comes back to leaves room for the values of the
   application, and less where these take more than the other half. Where there is no room for all of it, what came
-  first goes. Flash data that have no room by themselves are dropped, and the log warns.
+  first goes. Flash data that have no room by themselves are dropped, and the log warns. The same holds where another
+  request took the room in the meantime: the other changes of the request stay, and a form that is refused gets its
+  answer in place of the redirect where its errors have no room any more.
 
 `Sessions` can stand around a middleware that makes another answer of a redirect, such as `HandleInertia` of
 `rattlevel_view`, or behind it. Where it stands around one, it learns the target from the `Redirect` in the extensions
