@@ -7,8 +7,8 @@ its place.
 
 An independent implementation of the Inertia protocol, not affiliated with or endorsed by Inertia or Laravel.
 
-Built without proofs so far: its functions are partial, so a `#[total]` caller cannot call them yet. Under 0.x a minor
-version may break the API.
+Its public functions state no contract so far and are partial, so a `#[total]` caller cannot call them yet. "What is
+proven" says what holds inside. Under 0.x a minor version may break the API.
 
 ## Example
 
@@ -333,6 +333,19 @@ async fn add_tea(Service(teas): Service<Teas>, session: Session, Valid(tea): Val
   the members, which is another one in a document than in JSON. The types that hold templates, closures, or futures,
   such as `Views`, `View`, `Prop`, `SharedData`, `Inertia`, and `InertiaApp`, are no values, so they have neither a
   comparison nor a `Debug`.
+
+## What is proven
+
+`bell check`, the verified build of bell, proves this, and no proof takes an axiom:
+
+- **What a partial reload leaves of a prop.** Of an object each member stays that is asked for, unchanged and in its
+  order, and so at each depth. A member that a path of `X-Inertia-Partial-Except` leads to is gone, whatever
+  `X-Inertia-Partial-Data` says, and where that header is missing, a member that no path leads to is whole. A value
+  without members is whole, and nothing nests deeper than before. The functions that decide it always end and never
+  panic.
+
+**It speaks of a value that is a JSON text of at most 128 levels.** Each value of a prop is one, since it was read from
+such a text, but no contract says so. Nothing is stated of the headers themselves: the tests send what a client sends.
 
 ## Not here
 
