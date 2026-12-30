@@ -1485,7 +1485,8 @@ is one connection for several calls: that of a transaction, one of `hold`, or th
 - **What a dropped transaction leaves**: those further out as they were, and one rollback that is owed, that of the
   transaction right above them. A commit or a begin above them that was under way does not count as done.
 - **What a commit is on its way**: the transaction is over before the server is asked, and its rollback is owed until
-  the server has answered. So one that fails leaves nothing else to do.
+  the server has answered. So one that fails leaves nothing else to do, and one of the server that goes through stands,
+  even where the session ended meanwhile.
 - **Of which kind a step is**: a begin, a commit, and a rollback go to the transaction of the server at depth 1 outside
   of a test, and to the savepoint of their depth everywhere else. Outside of a test the commit of an outermost
   transaction is that of the server, and no other is.
