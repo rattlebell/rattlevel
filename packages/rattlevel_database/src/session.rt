@@ -9,6 +9,7 @@
 //! What a session decides stands in its `Ledger`, which knows no connection. Here are the turns, the lock, and the
 //! steps on the server.
 
+mod failure;
 mod ledger;
 
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -21,13 +22,26 @@ use crate::caller::Caller;
 use crate::driver::{Answer, DriverError, FailureKind};
 use crate::error::DatabaseError;
 use crate::loan::Loan;
-use crate::session::ledger::{Ledger, Open};
+use crate::session::failure::LastFailure;
+use crate::session::ledger::{Ledger, Open, TransactionId};
 use crate::step::{fails_whole, Layer, TransactionOptions, TransactionStep};
-
-pub(crate) use ledger::TransactionId;
 
 /// Work that runs once a transaction is committed.
 pub(crate) type Work = Boxed<HttpResult<()>>;
+
+/// A transaction of a session, also once it has ended.
+#[derive(Clone)]
+pub(crate) struct TransactionHandle {
+    id: TransactionId,
+    failure: LastFailure,
+}
+
+impl TransactionHandle {
+    /// Why the last statement in it failed, where it did. A savepoint shares it with the one around it.
+    pub(crate) fn failure(&self) -> Option<FailureKind> {
+        self.failure.kind()
+    }
+}
 
 /// One connection for several calls, which take turns on it.
 pub(crate) struct Session {
@@ -71,24 +85,26 @@ impl Session {
     #[unconfined]
     pub(crate) async fn visit(
         self: &Arc<Session>,
-        transaction: Option<TransactionId>,
+        transaction: Option<&TransactionHandle>,
         caller: &Caller,
     ) -> Result<Visit, DatabaseError> {
-        self.state().ledger.check_free(transaction)?;
-        self.visit_in_turn(transaction, caller).await
+        let id = transaction.map(|transaction| transaction.id);
+        self.state().ledger.check_free(id)?;
+        Ok(self.visit_in_turn(id, caller).await?.noting(transaction))
     }
 
     /// The connection for a use of several calls, which no other call waits for.
     #[unconfined]
     pub(crate) async fn occupy(
         self: &Arc<Session>,
-        transaction: Option<TransactionId>,
+        transaction: Option<&TransactionHandle>,
         caller: &Caller,
     ) -> Result<(Visit, Occupied), DatabaseError> {
+        let id = transaction.map(|transaction| transaction.id);
         // Before the wait, so that no call queues behind it.
-        self.state().ledger.occupy(transaction)?;
+        self.state().ledger.occupy(id)?;
         let occupied = Occupied { session: self.clone() };
-        let visit = self.visit_in_turn(transaction, caller).await?;
+        let visit = self.visit_in_turn(id, caller).await?.noting(transaction);
         Ok((visit, occupied))
     }
 
@@ -105,7 +121,7 @@ impl Session {
         };
         let is_ground = is_test && transaction.is_none();
         let home = Some(Home { session: self.clone(), is_ground, _seat: seat });
-        let mut visit = Visit { loan, home, open_count: 0, guard: None };
+        let mut visit = Visit { loan, home, open_count: 0, guard: None, failure: None };
         // Another one can be dropped while a rollback runs, so what is open is looked at anew behind each.
         loop {
             let owed = {
@@ -130,10 +146,10 @@ impl Session {
     #[unconfined]
     pub(crate) async fn begin(
         self: &Arc<Session>,
-        parent: Option<TransactionId>,
+        parent: Option<&TransactionHandle>,
         options: TransactionOptions,
         caller: &Caller,
-    ) -> Result<TransactionId, DatabaseError> {
+    ) -> Result<TransactionHandle, DatabaseError> {
         let mut visit = self.visit(parent, caller).await?;
         // On the ground of a test one without a parent is a savepoint too, but for the application one of its own.
         if parent.is_some() && !options.is_default() {
@@ -142,7 +158,10 @@ impl Session {
         let depth = visit.open_count + 1;
         visit.step(caller, TransactionStep::Begin(self.layer_at(depth), options)).await?;
         // The session can end meanwhile, and one further out can be dropped, whose rollback takes this one with it.
-        self.state().ledger.push(depth, parent).ok_or(DatabaseError::Ended)
+        let pushed = self.state().ledger.push(depth, parent.map(|parent| parent.id));
+        let id = pushed.ok_or(DatabaseError::Ended)?;
+        let failure = parent.map(|parent| parent.failure.clone()).unwrap_or_default();
+        Ok(TransactionHandle { id, failure })
     }
 
     /// Commits the innermost transaction, and gives the work that waited for it where others see it now. A transaction
@@ -150,7 +169,7 @@ impl Session {
     #[unconfined]
     pub(crate) async fn commit(
         self: &Arc<Session>,
-        transaction: TransactionId,
+        transaction: &TransactionHandle,
         caller: &Caller,
     ) -> Result<Vec<Work>, DatabaseError> {
         let mut visit = self.visit(Some(transaction), caller).await?;
@@ -158,60 +177,55 @@ impl Session {
         let layer = self.layer_at(visit.open_count);
         visit.step(caller, TransactionStep::Commit(layer)).await?;
         // It is gone where one further out was dropped in the meantime.
-        self.state().ledger.close(transaction).ok_or(DatabaseError::Ended)
+        self.state().ledger.close(transaction.id).ok_or(DatabaseError::Ended)
     }
 
     /// Rolls the transaction back, and those within it.
     #[unconfined]
     pub(crate) async fn roll_back(
         self: &Arc<Session>,
-        transaction: TransactionId,
+        transaction: &TransactionHandle,
         caller: &Caller,
     ) -> Result<(), DatabaseError> {
         let (abandoned, parent) = {
             let mut state = self.state();
-            let is_outermost = state.ledger.is_outermost(transaction);
-            let abandoned = state.ledger.abandon(transaction).ok_or(DatabaseError::Ended)?;
+            let is_outermost = state.ledger.is_outermost(transaction.id);
+            let abandoned = state.ledger.abandon(transaction.id).ok_or(DatabaseError::Ended)?;
             // The innermost one that is left is the one around it. On the ground of a test an outermost one has none,
             // but can stand beside others.
             (abandoned, state.ledger.innermost().filter(|_| !is_outermost))
         };
         drop(abandoned);
+        self.state().ledger.check_free(parent)?;
         // The visit pays what the transaction owes now.
-        self.visit(parent, caller).await?;
+        self.visit_in_turn(parent, caller).await?;
         Ok(())
     }
 
     /// Takes the transaction and those within it off the stack. Their rollback runs before the next statement.
     #[unconfined]
-    pub(crate) fn abandon(&self, transaction: TransactionId) {
-        let abandoned = self.state().ledger.abandon(transaction);
+    pub(crate) fn abandon(&self, transaction: &TransactionHandle) {
+        let abandoned = self.state().ledger.abandon(transaction.id);
         drop(abandoned);
     }
 
     /// Lets work wait for the commit of the transaction.
     #[unconfined]
-    pub(crate) fn add_work(&self, transaction: TransactionId, work: Work) -> Result<(), DatabaseError> {
-        let added = self.state().ledger.add_work(transaction, work);
+    pub(crate) fn add_work(&self, transaction: &TransactionHandle, work: Work) -> Result<(), DatabaseError> {
+        let added = self.state().ledger.add_work(transaction.id, work);
         added.map_err(|_| DatabaseError::Ended)
     }
 
     /// Whether the transaction has not ended yet, by a call or by the server itself.
     #[unconfined]
-    pub(crate) fn is_open(&self, transaction: TransactionId) -> bool {
-        self.state().ledger.is_open(transaction)
+    pub(crate) fn is_open(&self, transaction: &TransactionHandle) -> bool {
+        self.state().ledger.is_open(transaction.id)
     }
 
     /// Whether others see the commit of the transaction.
     #[unconfined]
-    pub(crate) fn is_outermost(&self, transaction: TransactionId) -> bool {
-        self.state().ledger.is_outermost(transaction)
-    }
-
-    /// Why the last statement failed, where it did.
-    #[unconfined]
-    pub(crate) fn failure(&self) -> Option<FailureKind> {
-        self.state().ledger.failure()
+    pub(crate) fn is_outermost(&self, transaction: &TransactionHandle) -> bool {
+        self.state().ledger.is_outermost(transaction.id)
     }
 
     /// Whether every later call on it is `DatabaseError::Ended`.
@@ -302,6 +316,8 @@ pub(crate) struct Visit {
     open_count: usize,
     /// The savepoint behind which the use stands on the ground of a test.
     guard: Option<Layer>,
+    /// Where why the last statement failed is noted, for a use in a transaction.
+    failure: Option<LastFailure>,
 }
 
 /// Where a connection of a session goes back to.
@@ -316,7 +332,13 @@ struct Home {
 impl Visit {
     /// A connection of a pool.
     pub(crate) fn of_pool(loan: Loan) -> Visit {
-        Visit { loan, home: None, open_count: 0, guard: None }
+        Visit { loan, home: None, open_count: 0, guard: None, failure: None }
+    }
+
+    /// The same, noting in the transaction what becomes of its statements, where one is named.
+    fn noting(mut self, transaction: Option<&TransactionHandle>) -> Visit {
+        self.failure = transaction.map(|transaction| transaction.failure.clone());
+        self
     }
 
     /// Runs the statements.
@@ -373,7 +395,7 @@ impl Visit {
         outcome.and_then(|value| settled.map(|()| value))
     }
 
-    /// Notes in the session what became of the calls, and takes the savepoint of `begin_use` away, or goes back to it.
+    /// Notes what became of the calls, and takes the savepoint of `begin_use` away, or goes back to it.
     ///
     /// It is an error where nobody can tell whether the transaction of the calls still stands. The session ends then.
     #[unconfined]
@@ -393,8 +415,8 @@ impl Visit {
         self.step(caller, TransactionStep::RollBack(layer)).await
     }
 
-    /// Takes a step of the transactions, and notes in the session where it fails. One that goes through leaves the
-    /// failure that is kept: the way back to a savepoint is no answer to why a statement failed.
+    /// Takes a step of the transactions, and notes where it fails. One that goes through leaves the failure that is
+    /// kept: the way back to a savepoint is no answer to why a statement failed.
     #[unconfined]
     async fn step(&mut self, caller: &Caller, step: TransactionStep) -> Result<(), DatabaseError> {
         let outcome = self.loan.step(caller, step).await;
@@ -409,15 +431,14 @@ impl Visit {
     /// with it. An `Err` says that the driver could not tell whether it did, which leaves the loan cut.
     #[unconfined]
     async fn note_end(&mut self, caller: &Caller, error: Option<&DatabaseError>) -> Result<(), DriverError> {
+        let failure = error.and_then(|error| error.kind());
+        if let Some(last) = &self.failure {
+            last.note(failure);
+        }
         let Some(home) = &self.home else {
             return Ok(());
         };
-        let failure = error.and_then(|error| error.kind());
-        let is_in_transaction = {
-            let mut state = home.session.state();
-            state.ledger.note(failure);
-            state.ledger.is_in_transaction()
-        };
+        let is_in_transaction = home.session.state().ledger.is_in_transaction();
         // A connection that was cut or lost can answer nothing.
         let is_lost = failure == Some(FailureKind::ConnectionLost);
         if !is_in_transaction || is_lost || self.loan.is_cut() {
