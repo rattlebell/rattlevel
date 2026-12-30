@@ -605,13 +605,15 @@ for each connect, each read, and each write.
 - **What lies below a prefix.** `RequestPath::starts_with` answers `true` exactly where the segments of the prefix are
   the first ones of the path, each the same byte for byte. So `/admin` covers `/admin/users` and not `/administrator`.
   The `parse` of a `PathPrefix` has one right answer for each text, its fault included. Both are `#[total]`.
-- **Which names `Files` takes.** Between two `/` of one stands a text that is not empty, is neither `.` nor `..`, holds
-  no `\` and no control character, and starts with a `.` only where the hidden files are shown. The path that the file
-  system gets has the components of the folder, then these texts, and nothing else. No other text of a client can become
-  a path below the folder, since the type that names one holds this as its invariant.
+- **Which names `Files` takes.** `send` and `remove` take one name, and `send_path` several with one `/` between them. A
+  name is not empty, is neither `.` nor `..`, and holds no `/`, no `\`, and no control character. The type of a taken
+  path holds this as its invariant, and nothing else becomes a path below the folder: that path is the folder joined
+  with the names, so its components are those of the folder, then the names, and nothing else. A name that starts with a
+  `.` is taken only where the check is told that the hidden files are shown, which the type does not remember.
 - **Laws for the proofs of a caller**, in `lemmas/Laws.antt`. Import them from
   `Rattle.rattlebell__rattlevel_http.specs.Lemmas.Laws`: `below_nothing`, `below_shorter`, and `below_each` say what
-  lies below a prefix, one segment after another.
+  lies below a prefix, one segment after another, and `below_no_server` and `below_no_refused` that nothing but
+  segments does. So a guard of `/` holds neither the `*` of `OPTIONS` nor a refused path.
 
 What it does not show:
 
@@ -620,6 +622,9 @@ What it does not show:
 - **Where a link leads.** The proof speaks of the text of a path, and only the file system knows its links. `send`,
   `send_path`, and `remove` ask it before they open a file, which tests hold and no proof does. Nor does a proof cover
   a folder that changes between that question and the open.
+- What the callers make of these functions. No contract says that a request keeps the path that was read for it, or that
+  `Files` checks a name by its own `showing_hidden` and hands the file system no path but a checked one. The tests hold
+  both.
 - That the definitions in `specs/` say what RFC 3986 says of a path. They follow it, and the tests hold their examples.
 - Anything of the other functions, which state no contract so far.
 
