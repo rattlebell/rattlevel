@@ -1,23 +1,188 @@
 -- What a session keeps of its transactions, and what each call makes of it. Only the contracts of private functions
 -- write these words, so they may change with them.
 
-from Prim.Native.Nat use ℕ
+from Prim.Native.Nat use ℕ, ◌+◌, ◌-◌, ◌^◌
 from Rattle.rattlebell__rattlevel_database.types use
-    Savepoint, Server, TransactionFailed, driver-FailureKind, session-ledger-Ledger, step-Layer
-from native.Bool use ltb
-from std.Bool use Bool, cond, ◌||◌
+    ConnectionBusy, Ended, InnerTransactionOpen, Savepoint, Server, TransactionFailed, driver-FailureKind,
+    error-DatabaseError, session-ledger-Ledger, session-ledger-Open, session-ledger-TransactionId, step-Layer
+from RattleGenerated.Prelude use Err, Ok, Result, ◌≡◌, ◌≤◌
+from native.Bool use eqb, ltb
+from native.List use drop, get_elem?, length, take
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌++◌, ◌∷◌
 from std.Option use Option, none, some
 
-abbrev pub Ledger : Type 0
-Ledger = session-ledger-Ledger
+abbrev pub Id : Type 0
+Id = session-ledger-TransactionId
 
-abbrev pub fresh : (is_test : Bool) → Ledger
-fresh is_test = record { is_test = is_test; failure = none }
+abbrev pub Open : Type 0 → Type 0
+Open W = session-ledger-Open W
+
+abbrev pub Ledger : Type 0 → Type 0
+Ledger W = session-ledger-Ledger W
+
+abbrev pub has_id : {W : Type 0} → Id → Open W → Bool
+has_id id it = eqb it.id.field-0 id.field-0
+
+-- ---- What holds of every ledger
+
+-- The numbers ascend from `least` on, and all lie below `next`.
+abbrev pub AreNumbered : {W : Type 0} → (least next : ℕ) → List (Open W) → Type 0
+AreNumbered least next [] = least ≤ next
+AreNumbered least next (first ∷ rest) = (least ≤ first.id.field-0) × AreNumbered (first.id.field-0 + 1) next rest
+
+abbrev pub AreInner : {W : Type 0} → List (Open W) → Type 0
+AreInner [] = Unit
+AreInner (first ∷ rest) = (first.is_outermost ≡ false) × AreInner rest
+
+-- The first one is an outermost one, and outside of a test no other is.
+abbrev pub AreNested : {W : Type 0} → (is_test : Bool) → List (Open W) → Type 0
+AreNested _ [] = Unit
+AreNested is_test (first ∷ rest) = (first.is_outermost ≡ true) × (is_test ≡ false → AreInner rest)
+
+abbrev pub fresh : {W : Type 0} → (is_test : Bool) → Ledger W
+fresh is_test = record {
+  is_test = is_test;
+  stack = [];
+  next_id = 0;
+  is_owing = false;
+  is_busy = false;
+  has_ended = false;
+  failure = none;
+}
+
+-- ---- What is open
+
+-- How many are open up to the transaction, or `none` where it is not open.
+abbrev pub depth_of : {W : Type 0} → Id → List (Open W) → Option ℕ
+depth_of _ [] = none
+depth_of id (first ∷ rest) =
+    cond (has_id id first) (some 1) (elim (depth_of id rest) [ none ↦ none | some depth ↦ some (depth + 1) ])
+
+abbrev pub is_open : {W : Type 0} → Id → List (Open W) → Bool
+is_open id stack = elim (depth_of id stack) [ none ↦ false | some _ ↦ true ]
+
+abbrev pub is_outermost : {W : Type 0} → Id → List (Open W) → Bool
+is_outermost _ [] = false
+is_outermost id (first ∷ rest) = (has_id id first && first.is_outermost) || is_outermost id rest
+
+abbrev pub innermost : {W : Type 0} → List (Open W) → Option Id
+innermost [] = none
+innermost (last ∷ []) = some last.id
+innermost (_ ∷ second ∷ rest) = innermost (second ∷ rest)
 
 -- A server has one transaction on a connection, and all within it are savepoints. In a test that one is the transaction
 -- of the test, so none of the session is.
 abbrev pub layer_at : (depth : ℕ) → (is_test : Bool) → step-Layer
 layer_at depth is_test = cond (is_test || ltb 1 depth) (Savepoint depth) Server
+
+-- ---- Which call passes
+
+-- A call at this depth, where so many are open.
+abbrev pub passes_at : Option ℕ → (count : ℕ) → Result Unit error-DatabaseError
+passes_at none _ = Err Ended
+passes_at (some depth) count = cond (ltb depth count) (Err InnerTransactionOpen) (Ok tt)
+
+-- One that names no transaction stands beside all of them on the ground of a test, and at depth 0 elsewhere.
+abbrev pub passes_in_turn : {W : Type 0} → Option Id → Ledger W → Result Unit error-DatabaseError
+passes_in_turn none it =
+    cond it.has_ended (Err Ended) (cond it.is_test (Ok tt) (passes_at (some 0) (length it.stack)))
+passes_in_turn (some id) it = cond it.has_ended (Err Ended) (passes_at (depth_of id it.stack) (length it.stack))
+
+abbrev pub passes : {W : Type 0} → Option Id → Ledger W → Result Unit error-DatabaseError
+passes id it = elim (passes_in_turn id it) [
+  | Err refusal ↦ Err refusal
+  | Ok _ ↦ cond it.is_busy (Err ConnectionBusy) (Ok tt)
+]
+
+abbrev pub occupied : {W : Type 0} → Option Id → Ledger W → Result Unit error-DatabaseError × Ledger W
+occupied id it = elim (passes id it) [
+  | Err refusal ↦ (Err refusal, it)
+  | Ok _ ↦ (Ok tt, record it { is_busy = true })
+]
+
+-- ---- What becomes of a transaction
+
+-- The one that is owed stands right above the open ones.
+abbrev pub with_owed_taken : {W : Type 0} → Ledger W → Option step-Layer × Ledger W
+with_owed_taken it =
+    cond it.is_owing (some (layer_at (length it.stack + 1) it.is_test), record it { is_owing = false }) (none, it)
+
+-- A transaction is an outermost one exactly where it has no parent.
+abbrev pub is_parentless : Option Id → Bool
+is_parentless none = true
+is_parentless (some _) = false
+
+-- The innermost one is new. An outermost one is a new attempt, before which nothing failed.
+abbrev pub with_new : {W : Type 0} → (is_outermost : Bool) → Ledger W → Ledger W
+with_new is_outermost it =
+    record it {
+      stack = it.stack ++ [ record {
+        id = record { field-0 = it.next_id };
+        is_outermost = is_outermost;
+        works = [];
+      } ];
+      next_id = it.next_id + 1;
+      failure = cond is_outermost none it.failure;
+    }
+
+-- One that the server has begun at this depth. Without a number left it is owed.
+abbrev pub pushed : {W : Type 0} → (depth : ℕ) → (parent : Option Id) → Ledger W → Option Id × Ledger W
+pushed depth parent it = elim (passes_in_turn parent it) [
+  | Err _ ↦ (none, it)
+  | Ok _ ↦ cond (it.is_owing || not (eqb depth (length it.stack + 1))) (none, it)
+      (cond (ltb (it.next_id + 1) (2 ^ 64))
+        (some (record { field-0 = it.next_id }), with_new (is_parentless parent) it)
+        (none, record it { is_owing = true }))
+]
+
+-- The work goes behind that of the innermost one.
+abbrev pub with_works_within : {W : Type 0} → List W → List (Open W) → List (Open W)
+with_works_within _ [] = []
+with_works_within works (last ∷ []) = [ record last { works = last.works ++ works } ]
+with_works_within works (first ∷ second ∷ rest) = first ∷ with_works_within works (second ∷ rest)
+
+-- Of the innermost one, whose server has committed it. An outermost one hands its work out, and the work of any other
+-- waits with that of the one around it.
+abbrev pub committed : {W : Type 0} → (last : Open W) → (around : List (Open W)) → List W × List (Open W)
+committed last around = cond last.is_outermost (last.works, around) ([], with_works_within last.works around)
+
+abbrev pub with_stack : {W : Type 0} → Ledger W → List W × List (Open W) → Option (List W) × Ledger W
+with_stack it (works, stack) = (some works, record it { stack = stack })
+
+abbrev pub closed : {W : Type 0} → Id → Ledger W → Option (List W) × Ledger W
+closed id it = elim (depth_of id it.stack) [
+  | none ↦ (none, it)
+  | some depth ↦ cond (it.is_owing || ltb depth (length it.stack)) (none, it)
+      (elim (get_elem? it.stack (depth - 1)) [
+        | none ↦ (none, it)
+        | some last ↦ with_stack it (committed last (take (depth - 1) it.stack))
+      ])
+]
+
+abbrev pub abandoned : {W : Type 0} → Id → Ledger W → Option (List (Open W)) × Ledger W
+abandoned id it = elim (depth_of id it.stack) [
+  | none ↦ (none, it)
+  | some depth ↦ (some (drop (depth - 1) it.stack), record it { stack = take (depth - 1) it.stack; is_owing = true })
+]
+
+-- The server has ended all of them. That of a test was the only one it had for the test.
+abbrev pub left : {W : Type 0} → Ledger W → List (Open W) × Ledger W
+left it = (it.stack, record it { stack = []; is_owing = false; has_ended = it.has_ended || it.is_test })
+
+abbrev pub ended : {W : Type 0} → Ledger W → List (Open W) × Ledger W
+ended it = (it.stack, record it { stack = []; is_owing = false; has_ended = true })
+
+abbrev pub with_work_of : {W : Type 0} → Id → W → List (Open W) → List (Open W)
+with_work_of _ _ [] = []
+with_work_of id work (first ∷ rest) =
+    cond (has_id id first) (record first { works = first.works ++ [ work ] } ∷ rest) (first ∷ with_work_of id work rest)
+
+abbrev pub with_work : {W : Type 0} → Id → W → Ledger W → Result Unit W × Ledger W
+with_work id work it =
+    cond (is_open id it.stack) (Ok tt, record it { stack = with_work_of id work it.stack }) (Err work, it)
+
+-- ---- Why the last statement failed
 
 -- One that is refused only because an earlier one failed tells nothing new.
 abbrev pub kept : (old new : Option driver-FailureKind) → Option driver-FailureKind
