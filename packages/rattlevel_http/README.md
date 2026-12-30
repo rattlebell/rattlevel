@@ -5,7 +5,7 @@ responses, and one rendering of every error. It turns a `Request` into a `Respon
 socket, starts no runtime, and holds no global. The server is that of [`@rattlebell/http_async`][http_async]; the
 package `rattlevel_app` of the same repository puts both together.
 
-Of its public functions, "What is proven" names those that state a contract. The others are partial, so a `#[total]`
+Of its public functions, "What is proven" names those that are `#[total]`. The others are partial, so a `#[total]`
 caller cannot call them yet. Under 0.x a minor version may break the API.
 
 ## Example
@@ -610,6 +610,15 @@ for each connect, each read, and each write.
 - **The forms of a text.** `is_word`, `is_atom`, `is_host_label`, and `split_email` answer exactly what they state, with
   the first rule that an address breaks as its fault. `parse_digits` gives `None` for each text with a byte that is no
   digit, and else what `parse` of the type gives. It is `#[total]` where that `parse` is, as the others always are.
+- **What a parameter of a route takes.** The match of one parameter has one right answer: as many segments as its `?` or
+  its `*` lets there be, each one that its constraint admits and that a path can hold. `Urls::path` asks it for each
+  value. A constraint such as `int` names a class of texts, and of two classes that share a text, one lies within the
+  other. So each text has one narrowest class, by which the table of the routes looks up the next step. The narrower
+  class has the lower rank and wins, but for that of a `{path*}`, which comes last. The lookup of a path is `#[total]`.
+- **No header ends the process.** What reads the value of an `accept`, a `content-type`, a `host`, an `origin`, or an
+  `x-forwarded-…` never panics, whatever a client wrote. It is `#[total]` where it reads no address of IP, as
+  `name_media_type`, `Network::contains`, and `Network::of_client` are, and so are `media_type_of`,
+  `is_parameter_name`, and `Scheme::as_str`.
 - **Laws for the proofs of a caller**, in `lemmas/Laws.antt`. Import them from
   `Rattle.rattlebell__rattlevel_http.specs.Lemmas.Laws`: `below_nothing`, `below_shorter`, and `below_each` say what
   lies below a prefix, one segment after another, and `below_no_server` and `below_no_refused` that nothing but
@@ -628,6 +637,12 @@ What it does not show:
 - What the callers make of these functions. No contract says that a request keeps the path that was read for it, or that
   `Files` checks a name by its own `showing_hidden` and hands the file system no path but a checked one. The tests hold
   both.
+- **Which of all routes wins.** `Router::build` compiles the routes into a table, sorts those that match one path, and
+  finds the collisions. No contract says that the table holds the order that "Routes" names, that it misses no route, or
+  that it tells every collision. The tests hold all three.
+- What the readers of a header make of it, such as the weight of a type or the address of a client: their results have
+  no contract. Those that read an address of IP, such as the `parse` of a `Network` or an `Origin`, are called
+  `#[never_panics]` and not `#[total]`, since `std` does not state that its parser of an address ends.
 - That the definitions in `specs/` say what the RFC each of them names says. They follow it, and the tests hold their
   examples.
 - Anything of the other functions, which state no contract so far.
