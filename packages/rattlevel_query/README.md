@@ -276,6 +276,10 @@ each value behind it: `$1` on PostgreSQL, `?` on the other three, and `:name`, `
 SQLite. The check does not read the SQL, so it also counts a mark in a quoted literal, such as the one in `'12:30'`
 on SQLite. Bind such a literal: `{"12:30"}`.
 
+Where a text and what stands beside it would make another parameter together, a blank comes between them:
+`sql!({1} "0")` is `$1 0` on PostgreSQL and not the tenth parameter, and `sql!("limit" {1})` is `limit $1` there and not
+the name `limit$1`.
+
 ## Limits
 
 A statement takes 65,535 parameters, on SQLite 32,766. More are `BuildError::TooManyParameters`.
