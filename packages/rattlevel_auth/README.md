@@ -4,8 +4,8 @@ Who a request comes from, what its user may do, and what stays between two of th
 sessions, protection against forged forms, the sign in of users and of programs, their rights, the hashing of passwords,
 and encryption under a key of the application. It builds on [`rattlevel_app`][rattlevel_app], whose services it takes.
 
-Built without proofs so far: its functions are partial, so a `#[total]` caller cannot call them yet. Under 0.x a minor
-version may break the API.
+All of its public functions but `UnixMillis::new` and `UnixMillis::as_u64` are partial, so a `#[total]` caller cannot
+call them yet. [What is proven](#what-is-proven) says what holds inside. Under 0.x a minor version may break the API.
 
 ## Example
 
@@ -604,6 +604,41 @@ match passwords.verify(&password, &hash).await? {
   nor a comparison. Nor have the arguments of a handler that hold these, such as `Auth`, and the middleware.
   `SignInFailure` has a `Debug` alone, since it holds an `Error`. The `Debug` of a `Record` leaves out its owner and its
   data.
+
+## What is proven
+
+`bell check`, the verified build of bell, proves this, and no proof takes an axiom. Each function that it speaks of
+always ends and never panics:
+
+- **What waits for a page leaves this site for no other.** A text names a page only where a browser that reads it by the
+  URL standard stays on the origin of the page it stands on, whatever the scheme of that one is, and so does the text
+  that is kept for the page. This holds for every text, with `//host`, a `\`, control characters, and percent escapes
+  among them.
+- **Two texts wait for the same page exactly where their paths and queries are the same** once the dot segments are
+  resolved, the escapes of letters, digits, and `-._~` are undone, and all others are in upper case. A fragment counts
+  for nothing.
+- **Which page follows an answer**, from its status, its target, the page of the request, and whether the client loads
+  that page anew.
+- **A remembered browser has one good token at a time.** A change makes the next token the good one. For a minute the
+  one before it still leads to that one, and after that it counts as stolen, as does every token that is neither of the
+  two, at every time.
+- **What a store gets of a secret** is the SHA-256 of its bytes or an HMAC-SHA-256 under them, as FIPS 180-4 and RFC
+  2104 state these. The text of a secret has 43 characters and gives its bytes back, and no other text reads as one.
+- **An end is never too early.** It comes less than a millisecond after the time that was asked for, unless that lies
+  beyond the last number of 64 bits, at which every later end stands.
+
+The laws for the proofs of a caller stand in `lemmas/Laws.antt`. Import them from
+`Rattle.rattlebell__rattlevel_auth.specs.Lemmas.Laws`.
+
+What it does not show:
+
+- That the words in `specs/` say what the URL standard and the RFCs say. They follow their sections, and the tests hold
+  examples.
+- That nobody guesses a secret, or finds two texts with one digest. That rests on the kernel, on SHA-256, and on HMAC.
+- What `Redirect::to` of `rattlevel_http` takes for a path of this site. It judges a text by a rule of its own, and a
+  test holds both to the same answers.
+- What a store keeps, and what two requests at once leave there. The tests cover both.
+- Anything of the functions that are not named here.
 
 ## Not here
 
