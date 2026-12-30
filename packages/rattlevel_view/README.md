@@ -343,10 +343,11 @@ async fn add_tea(Service(teas): Service<Teas>, session: Session, Valid(tea): Val
   below it changes that one thing alone, and never the value or the future that loads it. `once_for`, `once_as`, and
   `refreshed` each keep what the others said.
 - **Which props a visit gets.** Each prop goes one way: it is sent, it stays with the client that keeps it, it is
-  announced as deferred, or it is left out, as the table of props says. An `always` prop is sent on every visit, an
-  `optional` one only on a partial reload that asks for it, a deferred one never on a full visit, and a `once` prop not
-  on a full visit while the client keeps it, unless it is `refreshed`. Only what loads those that are sent goes on to be
-  loaded. The errors stand before the props of the application, as an `always` prop, and the head stands behind them.
+  announced as deferred, or it is left out, as the table of props says. An `optional` prop is sent only on a partial
+  reload that asks for it, a deferred one never on a full visit, and a `once` prop not on a full visit while the client
+  keeps it, unless it is `refreshed`. An `always` prop is sent on every visit, but for one that is a `once` prop too and
+  that the client keeps. Only what loads those that are sent goes on to be loaded. The errors stand before the props of
+  the application, as an `always` prop. The head stands behind them, and an empty one is left out of a full visit.
 - **What the client is told of them:** the paths of each merge but for those it resets, the groups of the deferred props
   in their order, and for how long it keeps a prop.
 - **What a partial reload leaves of a prop.** Of an object each member stays that is asked for, unchanged and in its
@@ -354,12 +355,14 @@ async fn add_tea(Service(teas): Service<Teas>, session: Session, Valid(tea): Val
   `X-Inertia-Partial-Data` says, and where that header is missing, a member that no path leads to is whole. A value
   without members is whole, and nothing nests deeper than before.
 - **What the page object holds.** `component`, `props`, `url`, and `version` are always there, and every other field
-  exactly where it says something. The props are those that were sent and loaded, and nothing else. The first one that
-  fails and is not `rescued` is the error of the page.
+  exactly where it says something, so never null, false, or empty. The props are those that were sent and loaded, and
+  nothing else. The first one that fails is the error of the page, and a partial reload alone passes over one that is
+  `rescued`.
 
-The functions behind this always end and never panic, but for four of which that is not proven: the one that sorts the
-props, the one that adds the errors and the head to them, and the two that write the page. Each of them may drop a future
-or an error of the application, and no contract says what such a drop does.
+The functions behind this always end and never panic, but for six of which that is not proven: `Prop::of` and
+`Prop::lazy`, the one that sorts the props, the one that adds the errors and the head to them, and the two that write
+the page. Each of the last four may drop a future or an error of the application, and no contract says what such a drop
+does.
 
 **The part on a partial reload speaks of a value that is a JSON text of at most 128 levels.** Each value of a prop is
 one, since it was read from such a text, but no contract says so. Nothing is stated of the headers themselves, nor of
