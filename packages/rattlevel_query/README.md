@@ -526,7 +526,7 @@ A public type that is a value derives `PartialEq`, `Eq`, `PartialOrd`, `Ord`, an
   name that was given, neither cut nor changed, whatever stands behind it but another such quote.
 - **A name that the database would cut or change is an `Err`.** The contract leaves one right answer for each name:
   `EmptyName`, `ZeroByteInName`, `NameTooLong`, or `UnfitName`, the first of them that applies, or the name in its
-  quotes.
+  quotes. For the alias of a selected column this counts the marks that MySQL and MariaDB cut off its front.
 - **The literal of a text is read back as that one text**, in each quoting mode of the server: with
   `standard_conforming_strings` or without on PostgreSQL, and with `NO_BACKSLASH_ESCAPES` or without on MySQL and
   MariaDB. `quote_text` returns exactly this literal, or `UnfitValue` for a text with a zero byte on PostgreSQL and
@@ -535,8 +535,8 @@ A public type that is a value derives `PartialEq`, `Eq`, `PartialOrd`, `Ord`, an
   form that `specs/Literal.antt` states.
 
 The contracts stand beside the functions in `src/`, in the words of `specs/`. How a database reads a statement stands
-in `specs/Lexer.antt`. `lemmas/Laws.antt` holds `name_reads_back` and `text_reads_back` for the proofs of a caller.
-Import them from `Rattle.rattlebell__rattlevel_query.specs.Lemmas.Laws`.
+in `specs/Lexer.antt`. `lemmas/Laws.antt` holds `name_reads_back`, `column_alias_reads_back`, and `text_reads_back` for
+the proofs of a caller. Import them from `Rattle.rattlebell__rattlevel_query.specs.Lemmas.Laws`.
 
 Not proven:
 
@@ -546,8 +546,10 @@ Not proven:
   character can be a quote or a backslash.
 - What a literal means beside another one. PostgreSQL, MySQL, and MariaDB join two that follow each other, so SQL behind
   a literal must not begin with one.
-- That a value of a query is bound and stands nowhere in its text, that the placeholders fit the parameters, and what a
-  literal of a number, a date, or a time says. Tests hold these.
+- That a value of a query is bound and stands nowhere in its text, and that the placeholders fit the parameters.
+- How the literal of a value in a definition is built, such as that of a default or a check. `quote_text` makes the
+  literal of a text, but nothing proven says that the one of a document, of bytes, of a UUID, or of a date goes through
+  it or stands in quotes. Tests hold this and the claim before.
 
 ## Left out
 
