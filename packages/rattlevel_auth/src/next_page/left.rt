@@ -31,62 +31,161 @@ pub(crate) struct Left {
 }
 
 impl Left {
-    pub(crate) fn new(page: Option<Page>, content: Content, now: UnixMillis) -> Left {
-        Left { page, ends_at: now.after(Duration::from_secs(WAIT_SECONDS)), content }
+    /// Each of the contents for the page, or for the next one where there is none.
+    pub(crate) fn each_for(page: Option<&Page>, contents: Vec<Content>, now: UnixMillis) -> Vec<Left> {
+        let ends_at = now.after(Duration::from_secs(WAIT_SECONDS));
+        contents.into_iter().map(|content| Left { page: page.cloned(), ends_at, content }).collect()
+    }
+
+    /// What a refused form may leave for its page, the better one first: the errors with the old input, and the errors
+    /// alone.
+    pub(crate) fn choice_of_form(page: &Page, refused: &InputErrors, now: UnixMillis) -> Vec<Left> {
+        let errors = Content::of_form(refused);
+        let without_old_input = errors.without_old_input();
+        Left::each_for(Some(page), vec![errors, without_old_input], now)
     }
 
     /// How many bytes the entry of the session takes where this waits alone.
-    pub(crate) fn size(&self) -> Result<usize, SessionFault> {
+    fn size(&self) -> Result<usize, SessionFault> {
         Entry::of(&vec![self.clone()], Some(self.ends_at))?.size()
     }
 
-    /// The entry of the session with this behind what waits there. What came first goes where all of it would take more
-    /// bytes than there is room, and a fault says that this one takes more by itself.
-    pub(crate) fn behind(
-        &self,
-        before: Option<&Entry>,
-        room: usize,
-        now: UnixMillis,
-    ) -> Result<Option<Entry>, SessionFault> {
-        let mut all = read(before, now);
-        all.push(self.clone());
-        let mut free = room;
-        let mut kept = Vec::new();
-        for left in all.into_iter().rev() {
-            let Some(rest) = free.checked_sub(left.size()?) else {
-                break;
-            };
-            free = rest;
-            kept.push(left);
-        }
-        if kept.is_empty() {
-            return Err(SessionFault::TooLarge { bound: room });
-        }
-        kept.reverse();
-        write(&kept)
+    /// Whether it has room by itself.
+    fn fits(&self, room: usize) -> Result<bool, SessionFault> {
+        Ok(newest_fitting(&[self.size()?], room) == 1)
     }
+}
+
+/// What a request leaves. Which of it stays is known once there is a room for it, which another request may change.
+///
+/// Its flash data are those of the request itself, and before them what the request brought and passes on, which may
+/// hold the errors and the old input of an earlier form.
+pub(crate) struct Leaving {
+    pub form: Option<LeavingForm>,
+    /// The flash data where no form was refused, or where its errors have no room.
+    pub flash: Vec<Left>,
+}
+
+/// What a form that was refused leaves for its page.
+pub(crate) struct LeavingForm {
+    /// What may stay of the errors, see `Left::choice_of_form`.
+    pub errors: Vec<Left>,
+    /// The flash data, which come along to the page where the errors have room.
+    pub flash: Vec<Left>,
+}
+
+/// What of a `Leaving` has room by itself. Where it has no room together, `behind` still drops what came first.
+pub(crate) struct Staying {
+    pub all: Vec<Left>,
+    /// Whether all of the flash data have room by themselves.
+    pub has_flash: bool,
+    /// Whether the errors of a form have it, with the old input or without it.
+    pub has_errors: bool,
+}
+
+impl Leaving {
+    /// What has room by itself. The errors come last, since what came first goes where there is no room for all.
+    pub(crate) fn staying_in(&self, room: usize) -> Result<Staying, SessionFault> {
+        let mut errors = None;
+        let mut flash = &self.flash;
+        if let Some(form) = &self.form {
+            errors = first_fitting(&form.errors, room)?;
+            if errors.is_some() {
+                flash = &form.flash;
+            }
+        }
+        let mut staying = Staying { all: Vec::new(), has_flash: true, has_errors: errors.is_some() };
+        for left in flash.iter().chain(errors).filter(|left| !left.content.is_empty()) {
+            if left.fits(room)? {
+                staying.all.push(left.clone());
+            } else {
+                staying.has_flash = false;
+            }
+        }
+        Ok(staying)
+    }
+}
+
+/// The most bytes that what waits may take in a session of `bound` bytes with that room beside its other values. Half
+/// of the session stays for the values of the application, which a form that nobody comes back to must not keep out.
+pub(crate) fn share_of(bound: usize, room: usize) -> usize {
+    room.min(bound / 2)
+}
+
+/// The first of the choice that has room by itself, or `None` where none has.
+fn first_fitting(choice: &[Left], room: usize) -> Result<Option<&Left>, SessionFault> {
+    for left in choice {
+        if left.fits(room)? {
+            return Ok(Some(left));
+        }
+    }
+    Ok(None)
+}
+
+/// The entry of the session with these behind what waits there. What came first goes where all of it would take more
+/// bytes than there is room.
+pub(crate) fn behind(
+    new: Vec<Left>,
+    before: Option<&Entry>,
+    room: usize,
+    now: UnixMillis,
+) -> Result<Option<Entry>, SessionFault> {
+    let mut all = read(before, now);
+    all.extend(new);
+    let mut sizes = Vec::with_capacity(all.len());
+    for left in &all {
+        sizes.push(left.size()?);
+    }
+    write(&all.split_off(all.len() - newest_fitting(&sizes, room)))
 }
 
 /// What waits for the page, in the order in which it came.
 pub(crate) fn waiting_for(page: Option<&Page>, entry: Option<&Entry>, now: UnixMillis) -> Vec<Left> {
-    let is_wanted = |left: &Left| left.page.is_none() || left.page.as_ref() == page;
-    read(entry, now).into_iter().filter(is_wanted).collect()
+    wanted_by(page, read(entry, now))
 }
 
 /// The entry of the session without what a page took. What another request left in the meantime stays.
 pub(crate) fn without(taken: &[Left], entry: Option<&Entry>, now: UnixMillis) -> Result<Option<Entry>, SessionFault> {
-    write(&read(entry, now).into_iter().filter(|left| !taken.contains(left)).collect())
+    write(&left_over(taken, read(entry, now)))
 }
 
 fn read(entry: Option<&Entry>, now: UnixMillis) -> Vec<Left> {
-    let all: Vec<Left> = entry.and_then(|entry| entry.read()).unwrap_or_default();
-    all.into_iter().filter(|left| left.ends_at > now).collect()
+    still_waiting(entry.and_then(|entry| entry.read()).unwrap_or_default(), now)
 }
 
 /// The entry ends with the last of what waits in it, so that nothing of it stays in the session after that.
 fn write(all: &Vec<Left>) -> Result<Option<Entry>, SessionFault> {
     let ends_at = all.iter().map(|left| left.ends_at).max();
     ends_at.map(|ends_at| Entry::of(all, Some(ends_at))).transpose()
+}
+
+/// Those that are not over.
+fn still_waiting(all: Vec<Left>, now: UnixMillis) -> Vec<Left> {
+    all.into_iter().filter(|left| left.ends_at > now).collect()
+}
+
+/// Those for the page, and those for whichever comes next.
+fn wanted_by(page: Option<&Page>, all: Vec<Left>) -> Vec<Left> {
+    all.into_iter().filter(|left| left.page.is_none() || left.page.as_ref() == page).collect()
+}
+
+/// Those that nobody took.
+fn left_over(taken: &[Left], all: Vec<Left>) -> Vec<Left> {
+    all.into_iter().filter(|left| !taken.contains(left)).collect()
+}
+
+/// How many of the newest, which stand last, have room together.
+fn newest_fitting(sizes: &[usize], room: usize) -> usize {
+    let mut free = room;
+    let mut count = 0;
+    for size in sizes.iter().rev() {
+        let Some(rest) = free.checked_sub(*size) else {
+            break;
+        };
+        free = rest;
+        count += 1;
+    }
+    count
 }
 
 /// What a page gets.
