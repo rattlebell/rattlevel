@@ -641,13 +641,13 @@ dialect of `rattlevel_query`:
 - **When a pause is over**, be it that of a dispatch, behind an error, or of a `sleep`: at the sum of the pause and the
   time it counts from, in whole microseconds, and at the last microsecond of the year 9999 where the sum lies behind it.
   So a pause never ends before it began.
-- **What becomes of a time that somebody sets**, such as that of `sleep_until`: it loses what is below a microsecond, and
-  nothing else.
+- **How a time that somebody sets is cut**, such as that of `sleep_until`: it loses what is below a microsecond, and
+  nothing else. That a job whose time is over by its dispatch is due at once is not proven.
 - **How long it is from one time to another**, by which a worker knows how long it can wait: every nanosecond between
   them, and none where the other one is not later.
 
-**Nothing is stated of the rest**: not how often a job is tried, not how a batch counts, and nothing of a store. The tests
-hold those.
+**Nothing is stated of the rest**: not how often a job is tried, not how a batch counts, nothing of a store, and nothing
+of which step of a workflow runs again. The tests hold those.
 
 ## Not here
 
