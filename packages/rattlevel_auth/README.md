@@ -641,7 +641,7 @@ What it does not show:
 - What `Redirect::to` of `rattlevel_http` takes for a path of this site. It judges a text by a rule of its own, and a
   test holds both to the same answers.
 - What a store keeps, and what two requests at once leave there. The tests cover both.
-- Anything of the functions that are not named here.
+- Anything that does not stand in the list above.
 
 ## Not here
 
