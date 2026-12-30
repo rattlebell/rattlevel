@@ -627,6 +627,22 @@ always ends and never panics:
   characters and gives its bytes back, and no other text reads as one.
 - **An end is never too early.** It comes less than a millisecond after the time that was asked for, unless that lies
   beyond the last number of 64 bits, at which every later end stands.
+- **Where there is no room for all that waits for the next pages, the newest stay**, as many as fit together. The errors
+  of a form that is refused come last, so they are the newest: with the old input where that has room by itself, and
+  else alone.
+
+Of these it proves what comes out, and not that each of the functions always ends:
+
+- **Nothing of one user reaches another one within a request.** Whatever a request does with its session, and in
+  whichever order: once another user is signed in, or nobody, nothing in the session depends on the values and the flash
+  data from before, and the session of the first user goes on for nobody else.
+- **The user of a session changes only by a sign in, a sign out, or a sign in that is good no more**, and always
+  together with the id. A new proof and a new stamp never change the user, also where a sign out came in between.
+- **A sign out has no way back.** The session that the request brought goes on under no id after it, whatever else the
+  request does. One whose sign in is good no more is left as it is, unless a sign out follows.
+- **A page gets what waits for it, once.** It gets all that is not over and is for it or for whichever page comes next,
+  and nothing else. What it took is gone for the next one, and what another request left in the meantime stays in its
+  order.
 
 `lemmas/Laws.antt` lists the laws. They speak of types that are private to the package and can change with these, so
 they are no promise to the proofs of a caller.
@@ -641,7 +657,14 @@ What it does not show:
 - What `Redirect::to` of `rattlevel_http` takes for a path of this site. It judges a text by a rule of its own, and a
   test holds both to the same answers.
 - What a store keeps, and what two requests at once leave there. The tests cover both.
-- Anything that does not stand in the list above.
+- That a value, flash data, or a cookie that a request puts beside its session changes neither the user nor the id. The
+  laws on a session take it as given.
+- What a handler does with a value that it read itself. It can put one of the first user back for the next one.
+- Which of two that are the same a page took. Where two requests leave the same for one page in the same millisecond,
+  whoever takes the one takes both.
+- That the size of what waits is the one it takes in the session, and whether the browser has a good cookie of the
+  token already.
+- Anything that does not stand in the two lists above.
 
 ## Not here
 
