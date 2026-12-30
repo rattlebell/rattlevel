@@ -6,8 +6,8 @@ workflows that go on over days. A job is a value that a store keeps until a work
 application. The store is a trait: one over the database comes with the package, and so do one in memory for tests and
 one that runs each job at once. One over Redis and Valkey is in `rattlevel_redis`.
 
-Built without proofs so far: its functions are partial, so a `#[total]` caller cannot call them yet. Under 0.x a minor
-version may break the API.
+Its public functions state no contract so far and are partial, so a `#[total]` caller cannot call them yet. "What is
+proven" says what holds inside. Under 0.x a minor version may break the API.
 
 ## Example
 
@@ -634,6 +634,21 @@ dialect of `rattlevel_query`:
   grows.
 - A row has to fit into one answer of the server, which `rattlevel_postgres` reads up to 16 MiB, so keep `max_payload`
   below that. What is larger than a mebibyte belongs into a file, whose name the job holds.
+
+## What is proven
+
+`bell check`, the verified build of bell, proves this, and no proof takes an axiom:
+
+- **When a pause is over**, be it that of a dispatch, behind an error, or of a `sleep`: at the sum of the pause and the
+  time it counts from, in whole microseconds, and at the last microsecond of the year 9999 where the sum lies behind it.
+  So a pause never ends before it began.
+- **What becomes of a time that somebody sets**, such as that of `sleep_until`: it loses what is below a microsecond, and
+  nothing else.
+- **How long it is from one time to another**, by which a worker knows how long it can wait: every nanosecond between
+  them, and none where the other one is not later.
+
+**Nothing is stated of the rest**: not how often a job is tried, not how a batch counts, and nothing of a store. The tests
+hold those.
 
 ## Not here
 
