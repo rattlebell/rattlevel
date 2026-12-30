@@ -18,18 +18,18 @@ use std::time::UNIX_EPOCH;
 use beasync::{join_all, Handle};
 use rattlebell__json::Value as JsonValue;
 use rattlebell__rattlevel_app::{Log, Service};
-use rattlebell__rattlevel_http::{read_clock, Body, Extract, Request, Response, Result, RouteFacts, Status};
+use rattlebell__rattlevel_http::{read_clock, Body, Error, Extract, Request, Response, Result, RouteFacts, Status};
 use rattlebell__serialize::Serialize;
 use rattlebell__template::{Html as TrustedHtml, Record};
 
 use crate::head::{lay_rendered, Head};
 use crate::inertia::app::Settings;
-use crate::inertia::page::{write_page, PageFacts, Rescued};
-use crate::inertia::plan::plan;
+use crate::inertia::page::{lay_own, write_page, PageFacts, Rescued};
+use crate::inertia::plan::{plan, SentProp};
 use crate::inertia::server::ServerPage;
 use crate::inertia::visit::{own_address, ReadVisit, Visit};
 use crate::markup::Piece;
-use crate::prop::Prop;
+use crate::prop::{Prop, Source};
 use crate::values::{lay_over, to_template, Named};
 use crate::views::Views;
 
@@ -169,12 +169,14 @@ impl InertiaPage {
         let own = self.props.finish()?;
         let is_shared = |name: &&String| !own.iter().any(|prop| prop.0 == **name);
         let shared_names = shared.iter().map(|prop| &prop.0).filter(is_shared).cloned().collect();
+        let head = views.write_head(self.head, true)?;
+        let bag = visit.as_ref().and_then(|visit| visit.error_bag.as_deref());
+        let props = lay_own(views.errors()?, bag, &head, partial.is_some(), lay_over(own, shared));
         let held = visit.as_ref().map(|visit| visit.once_held.as_slice()).unwrap_or_default();
         // Without a clock a prop that is kept for a time is over at once, so that the client asks for it again.
-        let now = read_clock().unwrap_or(UNIX_EPOCH);
-        let plan = plan(lay_over(own, shared), partial, held, now);
-        let values = join_all(plan.sources.into_iter().map(|source| source.load()).collect()).await;
-        let head = views.write_head(self.head, true)?;
+        let now = read_clock().and_then(|now| now.duration_since(UNIX_EPOCH).ok()).unwrap_or_default();
+        let plan = plan(props, partial, held, now);
+        let loaded = join_all(plan.sent.into_iter().map(|(prop, source)| load(prop, source)).collect()).await;
         let facts = PageFacts {
             component: &self.component,
             url: &url,
@@ -183,13 +185,9 @@ impl InertiaPage {
             is_clearing_history: self.is_clearing_history,
             shared: shared_names,
             deferred: plan.deferred,
-            errors: views.errors()?,
-            error_bag: visit.as_ref().and_then(|visit| visit.error_bag.as_deref()),
             flash: views.flash(),
-            head: &head,
-            selection: partial.map(|partial| &partial.selection),
         };
-        let (page, rescued) = write_page(plan.sent, values, plan.held, facts)?;
+        let (page, rescued) = write_page(loaded, plan.held, facts)?;
         for Rescued { name, error } in rescued {
             log.with("prop", name).with_error(&error).warn("a page goes without a prop that failed");
         }
@@ -200,6 +198,15 @@ impl InertiaPage {
         let document = write_document(settings, &views, &handle, &log, page, head).await?;
         Ok(response.with_body(document).with_header("content-type", "text/html; charset=utf-8")?)
     }
+}
+
+/// The prop with what the visit gets of its value, once that is there.
+async fn load(prop: SentProp, source: Source) -> (SentProp, Result<JsonValue>) {
+    let value = match source.load().await {
+        Ok(value) => prop.narrow(value).map_err(Error::from),
+        Err(error) => Err(error),
+    };
+    (prop, value)
 }
 
 /// The page for a browser that has none yet: the root view with the page as data, and with its component where a server
