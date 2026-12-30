@@ -281,8 +281,10 @@ on SQLite. Bind such a literal: `{"12:30"}`. Texts right beside each other count
 
 Where a value or an expression and a text beside it would be read as one, a blank comes between them. On PostgreSQL
 `sql!({1} "0")` is `$1 0` and not the tenth parameter, and `sql!("limit" {1})` is `limit $1` and not the name `limit$1`.
-On MySQL and MariaDB `sql!({1} "and")` is `? and`, since they refuse `?and`. In a definition, where a value is a
-literal, `sql!("votes < " {1} "0")` is `votes < 1 0`, which the database refuses, and not the bound 10.
+On MySQL and MariaDB `sql!({1} "and")` is `? and`, since they refuse `?and`. On each database
+`sql!("5 -" {..[-col("votes")]})` is `5 - -"votes"` with its own quotes, and not a 5 with a comment behind it. In a
+definition, where a value is a literal, `sql!("votes < " {1} "0")` is `votes < 1 0`, which the database refuses, and not
+the bound 10.
 
 ## Limits
 
@@ -538,8 +540,8 @@ A public type that is a value derives `PartialEq`, `Eq`, `PartialOrd`, `Ord`, an
   first placeholder is `$1`, the second `$2`, and so on, with the type of a time or of a local date and time behind it;
   elsewhere each is a `?`.
 - **Two pieces beside each other stay two.** A blank keeps them apart where they would be read as another parameter or
-  as none, as one word or number, or as one text or name in quotes. So a placeholder stays the one it is, whatever
-  stands beside it.
+  as none, as one word or number, as one operator or the begin of a comment, or as one text or name in quotes. So a
+  placeholder stays the one it is, whatever stands beside it.
 - **Raw SQL makes no parameter.** A mark in it is `ParameterMark`, so raw SQL shifts no value.
 - **In a definition a value is a literal**, and the statement has no parameter. For NULL, a boolean, an integer, a
   decimal, a text, a document, and bytes it is exactly the one that `specs/Literal.antt` states. A date, a time, a UUID,
@@ -573,7 +575,8 @@ the proofs of a caller. Import it from `Rattle.rattlebell__rattlevel_query.specs
 Not proven:
 
 - That `specs/Lexer.antt` and `specs/Dialect.antt` say what each database does. They follow the manuals, and the tests
-  run hostile names and texts against all four, but none that asks what a sign means beside a digit or a letter.
+  run hostile names and texts against all four. Of the pieces beside each other they run three there: a word behind a
+  value, a minus behind a minus, and a name behind `u&`. What other bytes mean beside each other no test asks.
 - That raw SQL closes each quote and each comment that it opens. Where it does not, the database reads the placeholder
   behind it as a part of that text.
 - That each method hands a value on as a value, and that a query asks what its methods say: which SQL, which name, and
