@@ -617,9 +617,9 @@ for each connect, each read, and each write.
   value. A constraint such as `int` names a class of texts, and of two classes that share a text, one lies within the
   other. So each text has one narrowest class, by which the table of the routes looks up the next step. The narrower
   class has the lower rank and wins, but for that of a `{path*}`, which comes last. The lookup of a path is `#[total]`.
-- **No value of a header ends the process.** A function of this package that judges the text of an `accept`, a
-  `content-type`, a `host`, an `origin`, or an `x-forwarded-…` never panics, whatever a client wrote. Each of them,
-  `name_media_type` among them, is `#[total]` too, but for those that parse an address of IP out of the text.
+- **No value of a header ends the process.** What judges the text of an `accept`, a `content-type`, an `origin`, or an
+  `x-forwarded-…`, and what holds a `host` against the trusted ones, never panics, whatever a client wrote. Each of these
+  functions, `name_media_type` among them, is `#[total]` too, but for those that parse an address of IP out of the text.
   `Network::contains` and `Network::of_client`, which take an address that is parsed, are `#[total]`, and so are
   `media_type_of`, `is_parameter_name`, and `Scheme::as_str`.
 - **Laws for the proofs of a caller**, in `lemmas/Laws.antt`. Import them from
@@ -648,7 +648,7 @@ What it does not show:
   `#[never_panics]` and not `#[total]`, since `std` does not state that its parser of an address ends.
 - That nothing on the way to these readers panics. `http_async` reads the head of a request, its `host` among it, and
   states no contract. Nor does the code here that takes the headers out of a request and joins the readers, such as that
-  of `TrustedProxies`.
+  of `TrustedProxies`, or that compares the host of a request, as `Origin::is_site_of` does.
 - That the definitions in `specs/` say what the RFC each of them names says. They follow it, and the tests hold their
   examples.
 - Anything of the other functions, which state no contract so far.
