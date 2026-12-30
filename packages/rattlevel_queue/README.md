@@ -642,7 +642,7 @@ dialect of `rattlevel_query`:
   time it counts from, in whole microseconds, and at the last microsecond of the year 9999 where the sum lies behind it.
   So a pause never ends before it began.
 - **How a time that somebody sets is cut**, such as that of `sleep_until`: it loses what is below a microsecond, and
-  nothing else. That a job whose time is over by its dispatch is due at once is not proven.
+  nothing else. A job whose time is over by its dispatch, or by the end it waits for, is due at once.
 - **How long it is from one time to another**, by which a worker knows how long it can wait: every nanosecond between
   them, and none where the other one is not later.
 - **How often a job is tried**, by the counts that its store hands over. Its first attempt begins, however late. A
@@ -654,13 +654,31 @@ dialect of `rattlevel_query`:
   is done, comes again, or fails, and when it comes again. A pause that a `Retry` names only ever lengthens that of the
   options.
 - **How much of an error is kept**: as much from its start as 4000 bytes hold, and no character is cut in two.
+- **What the end of a job brings**: which jobs start behind it, with what each of them carries on, what stays with a
+  failed job for its retry, and how its batch counts it. A job behind it starts with its own id, name, queue, and
+  payload, once its pause is over or its time has come, counted from that end. A job that is done although nobody can
+  read what follows it ends as a failed one, with the reason.
+- **How a batch counts its jobs.** Each one that comes in is open, and each one that ends is not: a done one takes
+  itself out, with the rest of its chain where the store has the next job already, and a failed one takes the rest of
+  its chain along. Each count is exact up to 2^63 - 1 jobs, the most a column holds, and the open and the failed ones
+  are never more than all of them. The batch has ended exactly while none is open, and a failure cancels it exactly
+  where it allows none. Where a database holds counts that do not add up, the open jobs win, and the others are made to
+  fit.
+- **What a batch starts**: `then` once all of its jobs are done and nobody cancelled it, `when_failed` with a failure,
+  and `at_end` once none is open, each of them once.
 
-Left out of an attempt are how long the pause of the options is after so many errors, which `Backoff` of
-`rattlevel_app` decides, how the text and the `Retry` are read from an `Err`, that a worker drops an attempt at its
-deadline, and that a store counts the attempt of each claim and gives the job of a dead worker to another one.
+These are the functions that decide, over values. Left out are:
 
-**Nothing is stated of the rest**: not how a batch counts, nothing of a store, and nothing of which step of a workflow
-runs again. The tests hold those.
+- how long the pause of the options is after so many errors, which `Backoff` of `rattlevel_app` decides, and how the
+  text and the `Retry` are read from an `Err`;
+- that a worker drops an attempt at its deadline;
+- the stores, those in memory and in a database, so also that they count the attempt of each claim, hand each function
+  what they hold, write what it gives, take nothing from a worker that lost its job, and give the job of a dead one to
+  another;
+- the store in Redis, whose script counts the jobs of a batch by itself;
+- which step of a workflow runs again.
+
+The tests hold those.
 
 ## Not here
 
