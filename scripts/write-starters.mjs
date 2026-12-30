@@ -79,8 +79,8 @@ pub struct File {
 }
 ${listLayers().map(buildLayer).join('')}`;
 
-// The program is a part of `rattlevel`, and what it writes may use what came with its very version. Of the others, each
-// version with the API of this one does: under 0.x a minor version may break it.
+// The program is a part of `rattlevel`, and what it writes may use what came with its very version. Of the others it
+// uses only what the first version of the range has: one that needs a later patch has to start its range there.
 const toRange = (name, version) =>
   name === 'rattlevel' ? `^${version}` : `^${version.split('.').slice(0, 2).join('.')}.0`;
 
