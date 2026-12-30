@@ -5,8 +5,8 @@ responses, and one rendering of every error. It turns a `Request` into a `Respon
 socket, starts no runtime, and holds no global. The server is that of [`@rattlebell/http_async`][http_async]; the
 package `rattlevel_app` of the same repository puts both together.
 
-Of its public functions, "What is proven" names those that are `#[total]`. The others are partial, so a `#[total]`
-caller cannot call them yet. Under 0.x a minor version may break the API.
+"What is proven" says which of its public functions are `#[total]`. All others are partial, those among them that it
+names without saying so, and a `#[total]` caller cannot call them yet. Under 0.x a minor version may break the API.
 
 ## Example
 
