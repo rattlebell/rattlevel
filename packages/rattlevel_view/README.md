@@ -345,9 +345,9 @@ async fn add_tea(Service(teas): Service<Teas>, session: Session, Valid(tea): Val
 - **Which props a visit gets.** Each prop goes one way: it is sent, it stays with the client that keeps it, it is
   announced as deferred, or it is left out, as the table of props says. An `optional` prop is sent only on a partial
   reload that asks for it, a deferred one never on a full visit, and a `once` prop not on a full visit while the client
-  keeps it, unless it is `refreshed`. An `always` prop is sent on every visit, but for one that is a `once` prop too and
-  that the client keeps. Only what loads those that are sent goes on to be loaded. The errors stand before the props of
-  the application, as an `always` prop. The head stands behind them, and an empty one is left out of a full visit.
+  keeps it, unless it is `refreshed`. An `always` prop is sent on every visit, but for a full one where it is such a
+  `once` prop too. Only what loads those that are sent goes on to be loaded. The errors stand before the props of the
+  application, as an `always` prop. The head stands behind them, and an empty one is left out of a full visit.
 - **What the client is told of them:** the paths of each merge but for those it resets, the groups of the deferred props
   in their order, and for how long it keeps a prop.
 - **What a partial reload leaves of a prop.** Of an object each member stays that is asked for, unchanged and in its
@@ -364,9 +364,11 @@ async fn add_tea(Service(teas): Service<Teas>, session: Session, Valid(tea): Val
   counts for a page of the component that it names alone.
 - **How the client follows a redirect.** It leaves for a target that is not of the own site, and makes the visit to one
   with a fragment itself, but for a prefetch. Of the others a 302 becomes a 303 exactly after a method that is none of
-  `GET`, `HEAD`, and `POST`. Only a `GET` out of a page with other assets has it load the page anew. A location that
-  names no site is merged with the page as section 5.2.3 of RFC 3986 merges paths, and a `..` in it is left to the
-  browser. The page that the client is told to load starts with one `/` and no second one, so it names no other host.
+  `GET`, `HEAD`, and `POST`. A location that names no site is merged with the page as section 5.2.3 of RFC 3986 merges
+  paths, and a `..` in it is left to the browser.
+- **Which page the client loads anew.** The check of its assets has it do so exactly for a `GET` whose version is another
+  one. The address of that page starts with one `/` and no second one: those at the start of what was sent become one,
+  and the rest stays as it is.
 
 The functions behind this always end and never panic, but for seven of which that is not proven: `Prop::of` and
 `Prop::lazy`, the one that takes the address of a page out of its request, the one that sorts the props, the one that
