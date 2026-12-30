@@ -610,23 +610,43 @@ for each connect, each read, and each write.
   path holds this as its invariant, and nothing else becomes a path below the folder: that path is the folder joined
   with the names, so its components are those of the folder, then the names, and nothing else. A name that starts with a
   `.` is taken only where the check is told that the hidden files are shown, which the type does not remember.
+- **What a signed URL is, and when it is taken.** `UrlSigner::sign` has one right answer for each key, path, and end:
+  the URL to the byte, or the fault. `verify` answers `Ok` exactly where one of its keys signed the URL for an end that
+  is not over, `Expired` where one did and the end is over, `Missing` for a URL without the parameter, and `Invalid`
+  where no key signed it for any end. Both are `#[total]`, so no text of a client ends the process there.
+- **No line of a header ends early.** Each byte of the `content-disposition` of a download is a visible character of
+  ASCII or a blank, whatever name a client gave an upload, and what the header says of the name is stated to the byte.
+  The check of a path that `Redirect::to`, `Urls::absolute`, and `sign` share takes a text of visible characters of
+  ASCII alone, without a `\`, that starts with one `/` and not with two.
+- **The forms of a text.** `is_word`, `is_atom`, `is_host_label`, and `split_email` answer exactly what they state, with
+  the first rule that an address breaks as its fault. `parse_digits` gives `None` for each text with a byte that is no
+  digit, and else what `parse` of the type gives. It is `#[total]` where that `parse` is, as the others always are.
 - **Laws for the proofs of a caller**, in `lemmas/Laws.antt`. Import them from
   `Rattle.rattlebell__rattlevel_http.specs.Lemmas.Laws`: `below_nothing`, `below_shorter`, and `below_each` say what
   lies below a prefix, one segment after another, and `below_no_server` and `below_no_refused` that nothing but
-  segments does. So a guard of `/` holds neither the `*` of `OPTIONS` nor a refused path.
+  segments does. So a guard of `/` holds neither the `*` of `OPTIONS` nor a refused path. By `signed_is_taken`, `verify`
+  takes what `sign` gave until its end, also by a key that has retired since. By `one_end`, a URL has one end at most.
 
 What it does not show:
 
 - **How the names and the texts of a request become fields**: which keys the brackets of a name hold, in which order the
   fields stand, and that the number of a key is the one its digits spell. The tests send what a client sends.
+- **That nobody can forge a signature.** This rests on HMAC-SHA-256, whose security is no theorem here. The proof shows
+  that `verify` lets nothing through but what a key signs.
+- That a response sends no other line. The text of the value is proven, and `Headers` of `http_async`, which refuses a
+  line break in any value, states no contract. The same holds for a header that the application sets itself.
 - **Where a link leads.** The proof speaks of the text of a path, and only the file system knows its links. `send`,
   `send_path`, and `remove` ask it before they open a file, which tests hold and no proof does. Nor does a proof cover
   a folder that changes between that question and the open.
 - What the callers make of these functions. No contract says that a request keeps the path that was read for it, or that
   `Files` checks a name by its own `showing_hidden` and hands the file system no path but a checked one. The tests hold
   both.
-- That the definitions in `specs/` say what RFC 3986 says of a path. They follow it, and the tests hold their examples.
+- That the definitions in `specs/` say what the RFC each of them names says. They follow it, and the tests hold their
+  examples.
 - Anything of the other functions, which state no contract so far.
+
+One proof looks into a definition of another package. That a signature holds no `&` rests on the alphabet of `base64`,
+which has no law for it, so a new version of `base64` can break that proof, though not the code.
 
 ## Not here
 
