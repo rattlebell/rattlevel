@@ -6,8 +6,9 @@ statements that make it. It runs nothing: it does no IO, knows no driver, and aw
 part of the text of a query, a name is always quoted, and what a database cannot do is an `Err`, never a statement
 that does something else.
 
-That a name and a text cannot leave their quotes is proven, as "What is proven" says. Of the public functions `quote_text`
-alone is total so far, so a `#[total]` caller cannot call the others yet.
+That a value is bound, that each placeholder reads the value of its place, and that a name and a text cannot leave their
+quotes is proven, as "What is proven" says. Of the public functions `quote_text` and those that read the text and the
+parameters of a `Statement` alone are total so far, so a `#[total]` caller cannot call the others yet.
 
 ## Example
 
@@ -524,7 +525,23 @@ A public type that is a value derives `PartialEq`, `Eq`, `PartialOrd`, `Ord`, an
 
 ## What is proven
 
-`bell check` proves of the names and the texts that this package writes in quotes, for all inputs:
+`bell check` proves of each `Statement`, for all inputs:
+
+- **A value is bound.** Where a statement defines nothing, as a query does not, its text is written of four kinds of
+  pieces: SQL in which its database reads no parameter, names in their quotes, texts in their quotes, and one
+  placeholder for each parameter. A value becomes the parameter that "Values" names, behind the others, and its
+  placeholder joins the text, or it is `UnfitValue` where the database cannot hold it.
+- **The placeholders and the parameters agree**, in number and in order, and the parameters have the form of the
+  database. On PostgreSQL the first placeholder is `$1`, the second `$2`, and so on, with the type of a time or of a
+  local date and time behind it; elsewhere each is a `?`. What stands beside a placeholder makes no other parameter and
+  no name of it: a blank keeps the two apart.
+- **Raw SQL makes no parameter.** A mark in it is `ParameterMark`, also one that begins in one text of it and ends in
+  the next, so raw SQL shifts no value.
+- **In a definition a value is a literal**, and the statement has no parameter. For NULL, a boolean, an integer, a
+  decimal, a text, a document, and bytes it is exactly the one that `specs/Literal.antt` states. A date, a time, a UUID,
+  and on PostgreSQL a float are a text in its quotes.
+
+And of the names and the texts in quotes:
 
 - **A name is read back as that one name.** Each part of a name stands between the quotes of its database, `"` on
   PostgreSQL and the backtick elsewhere, with each such quote in it written twice. The database reads this as the one
@@ -539,22 +556,34 @@ A public type that is a value derives `PartialEq`, `Eq`, `PartialOrd`, `Ord`, an
 - The literal of a text in an expression that MySQL or MariaDB keeps, and that of a text of an `enum`, have exactly the
   form that `specs/Literal.antt` states.
 
-The contracts stand beside the functions in `src/`, in the words of `specs/`. How a database reads a statement stands
-in `specs/Lexer.antt`. `lemmas/Laws.antt` holds `name_reads_back`, `column_alias_reads_back`, and `text_reads_back` for
-the proofs of a caller. Import them from `Rattle.rattlebell__rattlevel_query.specs.Lemmas.Laws`.
+The contracts stand beside the functions in `src/`, in the words of `specs/`: what a statement is made of in
+`Writer.antt`, what a value becomes in `ValueParameter.antt`, which text a database reads as a parameter in
+`Dialect.antt`, and how it reads a name and a text in quotes in `Lexer.antt`. `lemmas/Laws.antt` holds what follows for
+the proofs of a caller. Import it from `Rattle.rattlebell__rattlevel_query.specs.Lemmas.Laws`:
+
+- `placeholder_for_each` and `placeholders_in_order` of the parameters, `no_other_mark` of the SQL between them, and
+  `placeholder_apart` and `number_ends` of what stands beside a placeholder;
+- `name_reads_back`, `column_alias_reads_back`, and `text_reads_back` of what stands in quotes.
 
 Not proven:
 
-- That `specs/Lexer.antt` says what each database does. It follows their manuals, and the tests run hostile names and
-  texts against all four.
+- That `specs/Lexer.antt` and `specs/Dialect.antt` say what each database does. They follow the manuals, and the tests
+  run hostile names and texts against all four, but none that asks what a sign means beside a digit or a letter.
+- That raw SQL closes each quote and each comment that it opens. Where it does not, the database reads the placeholder
+  behind it as a part of that text.
+- That each method hands a value on as a value, and that a query asks what its methods say: which SQL, which name, and
+  which text in quotes stands at a place. The only texts in quotes that a query takes are the path into a document and
+  the language of a search.
 - That the server reads the statement as UTF-8. In another character set of the connection, such as GBK, a byte of a
   character can be a quote or a backslash.
 - What a literal means beside another one. PostgreSQL, MySQL, and MariaDB join two that follow each other, so SQL behind
   a literal must not begin with one.
-- That a value of a query is bound and stands nowhere in its text, and that the placeholders fit the parameters.
-- How the literal of a value in a definition is built, such as that of a default or a check. `quote_text` makes the
-  literal of a text, but nothing proven says that the one of a document, of bytes, of a UUID, or of a date goes through
-  it or stands in quotes. Tests hold this and the claim before.
+- What the text of a definition holds as a whole. To build a table anew on SQLite, it takes the definitions as SQLite
+  wrote them, and those stand as they are.
+- The literal of a float in a definition on MySQL, MariaDB, and SQLite, which has no quotes, since std states nothing of
+  the text of a float.
+- Which text a date, a time, or a UUID becomes, how a time is cut to microseconds, and which number a decimal becomes on
+  SQLite. Tests hold these and the literal of a float.
 
 ## Left out
 
