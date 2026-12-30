@@ -7,8 +7,8 @@ rows, and changes the schema by migrations. It opens no database and no socket: 
 this one holds the traits it implements. There are [`rattlevel_postgres`][rattlevel_postgres] for PostgreSQL,
 [`rattlevel_mysql`][rattlevel_mysql] for MySQL and MariaDB, and [`rattlevel_sqlite`][rattlevel_sqlite] for SQLite.
 
-Built without proofs so far: its functions are partial, so a `#[total]` caller cannot call them yet. Under 0.x a minor
-version may break the API.
+Its public functions state no contract so far and are partial, so a `#[total]` caller cannot call them yet. "What is
+proven" says what holds inside. Under 0.x a minor version may break the API.
 
 ## Example
 
@@ -1472,6 +1472,31 @@ Of the search, `Search` holds an engine and `MemorySearch` what it was told, so 
 comparison nor a `Debug`. A `Document` holds values of rows, so its comparison is only loose, and its `Debug` names the
 kind of each value alone. `Lookup` and `Hits` hold expressions, so they have no comparison. The `Debug` of a `Lookup`
 leaves its text out, which came from a client.
+
+## What is proven
+
+`bell check`, the verified build of bell, proves this of what a session decides, and no proof takes an axiom. A session
+is one connection for several calls: that of a transaction, one of `hold`, or that of a test.
+
+- **Which call passes**: one in the innermost open transaction, and one outside of any where none is open, or in a test
+  whatever is open. Where the session or the transaction of the call has ended it is `Ended`, where another one is open
+  within it `InnerTransactionOpen`, and beside a stream or a raw connection that is not over `ConnectionBusy`, in this
+  order.
+- **What a dropped transaction leaves**: those further out as they were, and one rollback that is owed, that of the
+  transaction right above them. While it is owed, no commit and no begin of another transaction counts as done.
+- **Of which kind a step is**: a begin, a commit, and a rollback go to the transaction of the server at depth 1 outside
+  of a test, and to the savepoint of their depth everywhere else.
+- **Where the work of `after_commit` goes**: the commit of an outermost transaction hands it out, and any other gives it
+  to the transaction around it, behind the work that waits there. None is lost, none is handed out twice, and the order
+  stays.
+- **That no transaction comes back**: one that has ended is not open again behind any later begin.
+- **Which failure stays kept**: the first one, where those behind it are refused for it alone. So a deadlock is still
+  worth another attempt.
+
+These functions always end and never panic.
+
+**Nothing is stated of the way to the server**: that a step runs before the session notes it, that calls take turns, and
+that a server does what the statement says. The tests hold the first two, and run the statements on each server.
 
 ## Not here
 
