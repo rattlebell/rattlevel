@@ -33,10 +33,17 @@ pub(crate) type Work = Boxed<HttpResult<()>>;
 #[derive(Clone)]
 pub(crate) struct TransactionHandle {
     id: TransactionId,
+    /// The one it was begun within.
+    parent: Option<TransactionId>,
     failure: LastFailure,
 }
 
 impl TransactionHandle {
+    /// Whether others see its commit.
+    pub(crate) fn is_outermost(&self) -> bool {
+        self.parent.is_none()
+    }
+
     /// Why the last statement in it failed, where it did. A savepoint shares it with the one around it.
     pub(crate) fn failure(&self) -> Option<FailureKind> {
         self.failure.kind()
@@ -156,10 +163,11 @@ impl Session {
         let depth = visit.open_count + 1;
         visit.step(caller, TransactionStep::Begin(self.layer_at(depth), options)).await?;
         // The session can end meanwhile, and one further out can be dropped, whose rollback takes this one with it.
-        let pushed = self.state().ledger.push(depth, parent.map(|parent| parent.id));
-        let id = pushed.ok_or(DatabaseError::Ended)?;
         let failure = parent.map(|parent| parent.failure.clone()).unwrap_or_default();
-        Ok(TransactionHandle { id, failure })
+        let parent = parent.map(|parent| parent.id);
+        let pushed = self.state().ledger.push(depth, parent);
+        let id = pushed.ok_or(DatabaseError::Ended)?;
+        Ok(TransactionHandle { id, parent, failure })
     }
 
     /// Commits the innermost transaction, and gives the work that waited for it where others see it now. It is over
@@ -185,18 +193,15 @@ impl Session {
         transaction: &TransactionHandle,
         caller: &Caller,
     ) -> Result<(), DatabaseError> {
-        let (abandoned, parent) = {
+        let (abandoned, checked) = {
             let mut state = self.state();
-            let is_outermost = state.ledger.is_outermost(transaction.id);
             let abandoned = state.ledger.abandon(transaction.id).ok_or(DatabaseError::Ended)?;
-            // The innermost one that is left is the one around it. On the ground of a test an outermost one has none,
-            // but can stand beside others.
-            (abandoned, state.ledger.innermost().filter(|_| !is_outermost))
+            (abandoned, state.ledger.check_free(transaction.parent))
         };
         drop(abandoned);
-        self.state().ledger.check_free(parent)?;
+        checked?;
         // The visit pays what the transaction owes now.
-        self.visit_in_turn(parent, caller).await?;
+        self.visit_in_turn(transaction.parent, caller).await?;
         Ok(())
     }
 
@@ -218,12 +223,6 @@ impl Session {
     #[unconfined]
     pub(crate) fn is_open(&self, transaction: &TransactionHandle) -> bool {
         self.state().ledger.is_open(transaction.id)
-    }
-
-    /// Whether others see the commit of the transaction.
-    #[unconfined]
-    pub(crate) fn is_outermost(&self, transaction: &TransactionHandle) -> bool {
-        self.state().ledger.is_outermost(transaction.id)
     }
 
     /// Whether every later call on it is `DatabaseError::Ended`.
