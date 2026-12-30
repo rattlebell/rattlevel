@@ -598,7 +598,8 @@ for each connect, each read, and each write.
   name is not empty, is neither `.` nor `..`, and holds no `/`, no `\`, and no control character. The type of a taken
   path holds this as its invariant, and nothing else becomes a path below the folder: that path is the folder joined
   with the names, so its components are those of the folder, then the names, and nothing else. A name that starts with a
-  `.` is taken only where the check is told that the hidden files are shown, which the type does not remember.
+  `.` is taken only where the check is told that the hidden files are shown, which the type does not remember. The proof
+  is of this check: the three methods ask it first, but read or write files too, so they state no contract themselves.
 - **What a signed URL is, and when it is taken.** `UrlSigner::sign` has one right answer for each key, path, and end:
   the URL to the byte, or the fault. `verify` answers `Ok` exactly where one of its keys signed the URL for an end that
   is not over, `Expired` where one did and the end is over, `Missing` for a URL without the parameter, and `Invalid`
@@ -609,8 +610,8 @@ for each connect, each read, and each write.
   The target that `Redirect::away` takes holds visible characters of ASCII alone, and no `\`. So does the path that
   `Redirect::to`, `Urls::absolute`, and `sign` take, which also starts with one `/` and not with two.
 - **The forms of a text.** `is_word`, `is_atom`, `is_host_label`, and `split_email` answer exactly what they state, with
-  the first rule that an address breaks as its fault. `parse_digits` gives `None` for each text with a byte that is no
-  digit, and else what `parse` of the type gives. It is `#[total]` where that `parse` is, as the others always are.
+  the first rule that an address breaks as its fault, and are `#[total]`. `parse_digits` gives `None` for each text with
+  a byte that is no digit, and else what `parse` of the type gives, and is `#[total]` where that `parse` is.
 - **What a parameter of a route takes.** The match of one parameter has one right answer: as many segments as its `?` or
   its `*` lets there be, each one that its constraint admits and that a path can hold. `Urls::path` asks it for each
   value. A constraint such as `int` names a class of texts, and of two classes that share a text, one lies within the
