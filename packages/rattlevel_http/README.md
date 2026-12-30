@@ -5,8 +5,8 @@ responses, and one rendering of every error. It turns a `Request` into a `Respon
 socket, starts no runtime, and holds no global. The server is that of [`@rattlebell/http_async`][http_async]; the
 package `rattlevel_app` of the same repository puts both together.
 
-"What is proven" says which of its public functions are `#[total]`. All others are partial, those among them that it
-names without saying so, and a `#[total]` caller cannot call them yet. Under 0.x a minor version may break the API.
+A public function is `#[total]` only where "What is proven" says so. Every other one is partial, even if that section
+names it, and a `#[total]` caller cannot call it yet. Under 0.x a minor version may break the API.
 
 ## Example
 
@@ -629,10 +629,10 @@ for each connect, each read, and each write.
   other. So each text has one narrowest class, by which the table of the routes looks up the next step. The narrower
   class has the lower rank and wins, but for that of a `{path*}`, which comes last. The lookup of a path is `#[total]`.
 - **No value of a header ends the process.** A function of this package that judges the text of an `accept`, a
-  `content-type`, a `host`, an `origin`, or an `x-forwarded-…` never panics, whatever a client wrote. It is `#[total]`
-  too, as `name_media_type` is, unless it parses an address of IP out of the text. `Network::contains` and
-  `Network::of_client`, which take an address that is parsed, are `#[total]`, and so are `media_type_of`,
-  `is_parameter_name`, and `Scheme::as_str`.
+  `content-type`, a `host`, an `origin`, or an `x-forwarded-…` never panics, whatever a client wrote. Each of them,
+  `name_media_type` among them, is `#[total]` too, but for those that parse an address of IP out of the text.
+  `Network::contains` and `Network::of_client`, which take an address that is parsed, are `#[total]`, and so are
+  `media_type_of`, `is_parameter_name`, and `Scheme::as_str`.
 - **Laws for the proofs of a caller**, in `lemmas/Laws.antt`. Import them from
   `Rattle.rattlebell__rattlevel_http.specs.Lemmas.Laws`: `below_nothing`, `below_shorter`, and `below_each` say what
   lies below a prefix, one segment after another, and `below_no_server` and `below_no_refused` that nothing but
