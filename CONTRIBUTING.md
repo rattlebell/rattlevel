@@ -2,23 +2,24 @@
 
 This repository takes its rules, its scripts, and its workflows from
 [`rattlebell/io`](https://github.com/rattlebell/io), whose packages do IO as those here do. What differs is marked
-**Differs**, with the reason. The rules exist so that every package can later take its proofs without a change of
-shape. `docs/GUIDE.md` of the Rattle repository and the README of its Rust dialect (`tests/dialect/README.md`) explain
-the terms.
+**Differs**, with the reason. The rules exist so that every package can take its proofs, one function after another,
+without a change of shape. `docs/GUIDE.md` of the Rattle repository and the README of its Rust dialect
+(`tests/dialect/README.md`) explain the terms.
 
 The scripts are copies, since bell publishes packages of Rattle alone and `rattlebell/io` offers its scripts to no other
 repository. Mend a fault of one there too.
 
 **Differs:** `scripts/run-program.sh`, `scripts/check-refused.mjs`, `scripts/check-databases.sh`,
 `scripts/check-redis.sh`, `scripts/servers.sh`, `scripts/check-modules.mjs`, `scripts/check-given-on.mjs`,
-`scripts/check-readme-code.mjs`, `scripts/check-growing-enums.mjs`, `scripts/list-packages-to-prove.mjs`,
-`scripts/lay-out-package.mjs`, `scripts/root-check.mjs`, `scripts/check-new-projects.mjs`,
-`scripts/make-database-projects.mjs`, `scripts/new-projects.mjs`, `scripts/new-frontends.mjs`, `scripts/check-tour.mjs`,
-`scripts/write-starters.mjs`, `scripts/programs.mjs`, `scripts/check-make.mjs`, and the tests beside them have no
-counterpart there: only here does a package promise what does not compile, write text that a database reads, hold the
-stores on a server to the promises of those in memory, have so many modules that their order needs a check, let its
-enums get cases, give on what others hold, with a README that builds a whole application, prove what it publishes before
-its release, and write a new project and the parts of an application.
+`scripts/check-readme-code.mjs`, `scripts/check-growing-enums.mjs`, `scripts/check-proofs.mjs`,
+`scripts/list-packages-to-prove.mjs`, `scripts/lay-out-package.mjs`, `scripts/root-check.mjs`,
+`scripts/check-new-projects.mjs`, `scripts/make-database-projects.mjs`, `scripts/new-projects.mjs`,
+`scripts/new-frontends.mjs`, `scripts/check-tour.mjs`, `scripts/write-starters.mjs`, `scripts/programs.mjs`,
+`scripts/check-make.mjs`, and the tests beside them have no counterpart there: only here does a package promise what
+does not compile, write text that a database reads, hold the stores on a server to the promises of those in memory, have
+so many modules that their order needs a check, let its enums get cases, take contracts from several pull requests at
+once, give on what others hold, with a README that builds a whole application, prove what it publishes before its
+release, and write a new project and the parts of an application.
 
 **Differs:** a release tag takes the verdict of the run of CI on `main` for its commit, which
 `scripts/has-passed-on-main.mjs` finds for `.github/workflows/publish.yml`. A release here gives many packages their
@@ -27,9 +28,14 @@ tags on one commit, and the whole CI, which each tag runs there, takes about an 
 ## The rules of a package
 
 1. **A plain Rattle root, the code in dialect modules.** `src/lib.rt` is plain Rattle and holds only the crate doc,
-   `mod` lines, and `pub use` lines. Every other module starts with `#![dialect(Rust)]`. The dialect keeps overflow,
-   index, and cast checked at run time, which leaves no proof goal. Every function is therefore partial, and the package
-   README says so in one line.
+   `mod` lines, `pub use` lines, and `#![total]` once every function of the package is proven total. Every other module
+   starts with `#![dialect(Rust)]`, also one whose functions state contracts. The dialect keeps overflow, index, and
+   cast checked at run time, which leaves no proof goal in a function that is not total.
+
+   A function is partial until it is proven total, which `#[total]` before it says: it always ends and never panics.
+   `#![total]` in the root takes the place of these marks, and only once it can stand for every function. One that does
+   IO cannot be total, so a package with IO keeps the marks. The package README says in one line which of its public
+   functions are partial.
 
    A function that does IO, or calls one that does, is marked `#[unconfined]`, and no other is. The plain root keeps the
    rest of the crate confined, so the compiler itself holds a module without the mark to no IO. Every function of
@@ -103,11 +109,15 @@ tags on one commit, and the whole CI, which each tag runs there, takes about an 
    `scripts/check-new-projects.mjs` holds what `rattlevel new` writes in the same way: it builds a project of each
    choice with its frontend, runs its test, and asks its first page. Of a project with a frontend it asks each file of
    that page too, and with React and Vue the form.
-8. **`proofs/Lib.antt` and nothing else of proofs.** Safe code that calls the kernel or awaits a future leaves goals, so
-   each package carries this one file, a copy of `proofs/Lib.antt` at the root, which has the default tactic of Rattle
-   try them. bell takes it for the package alone, and not for a program in it, which gets a copy of its own once its
-   proof leaves a goal: none does yet. No function states a contract yet, as "State" in the README says, so no manifest
-   has a `proof` key.
+8. **`proofs/Lib.antt` in every package.** Safe code that calls the kernel or awaits a future leaves goals, also where
+   no function states a contract, so each package carries this file, which has the default tactic of Rattle try them. It
+   is a copy of `proofs/Lib.antt` at the root until the package gets specs, lemmas, or proofs of its own, as "Contracts
+   and proofs" below says. bell takes it for the package alone, and not for a program in it, which gets a copy of its
+   own once its proof leaves a goal: none does yet.
+
+   No manifest has a `proof` key, also not that of a package with contracts. The key is only the word of the publisher,
+   which the registry does not verify, while the platform checks each version itself, as "Using a version early" in the
+   README says. What a package proves stands in its README.
 9. **No `minimumReleaseAgeExclude` in the manifest of a package.** bell reads it only in the root project of an install,
    so in a package it does nothing. The README shows the line a project of a user adds.
 
@@ -196,6 +206,69 @@ These have no counterpart in `rattlebell/io`, whose packages stand alone. Here o
    change of the framework that breaks a form fails there: change the text of the kind with it. The script finds the
    places of the lines by texts of the tour, and names the text that is gone or there twice.
 
+## Contracts and proofs
+
+A package may state contracts, and `bell check` then proves them. The rules are those of
+[`rattlebell/fundamentals`](https://github.com/rattlebell/fundamentals), whose packages `url`, `json`, and `postgres`
+show what a whole package looks like. "The smallest example" below is the one to start from here. Each part has its
+place, for the module `src/array.rt` of a package:
+
+- `src/array.rt`: the contract of a function stands between its signature and its body, as `requires` and `ensures`. The
+  contract of a public function is part of the public surface of the package, and so are the specs it names.
+- `specs/Array.antt`: the words the contracts of the module are written in, `specs.array.<name>` in a contract. A spec
+  stands apart from the code: it follows the RFC, the standard, or the documentation of what reads the result, such as
+  a database, and names no function and no constant of the package, since it would change along with a fault there. What
+  only the contract of a private function writes stands under a comment that says so, since it may change with that
+  function.
+- `lemmas/`: `Laws.antt` holds what follows from the specs, for the proofs of other packages to import. Any other file
+  there serves the proofs of the package alone, and a comment in `specs/Lemmas.antt`, which lists them all, says so.
+- `proofs/Array.antt`: the loop invariants of the module, the answers to the goals that the default tactic leaves open,
+  and a tactic for its goals alone, such as `pub ruleset array-default_tactic = (auto, append-nil)`. No other package
+  names these files, so they may change freely.
+
+A module below a folder, such as `src/value/parameter.rt`, has the files `ValueParameter.antt` and writes
+`specs.value_parameter.<name>`, and its tactic is `value-parameter-default_tactic`.
+
+**Several pull requests add contracts to one package without a conflict**, since each works in the files of its module.
+What they share is `Lib.antt` of `specs/` and of `proofs/`, and each of the two is a list: beside its head and comments
+it holds exports alone, each whole in one line. A module adds two lines to `specs/Lib.antt`:
+
+```
+pub mod Array
+pub use Rattle.rattlebell__rattlevel_postgres.specs.Array as array
+```
+
+And it adds two to `proofs/Lib.antt`, which also names the one default tactic, without which no contract is proven:
+
+```
+pub mod Array
+pub from Array use *
+```
+
+Where two branches add such lines in one place, git takes both in a rebase, because `.gitattributes` gives these files
+the merge driver `union`. It would do so with any other line too and say nothing, so `scripts/check-proofs.mjs` holds
+each file with that driver to be such a list. A further one, such as `specs/Lemmas.antt`, or a `lemmas/Laws.antt` that
+only gives on laws of the files beside it, joins with a line in `.gitattributes`.
+
+**A contract says what a caller needs**: what the result is, for which arguments the function fails and with which
+error, and what a mutation leaves behind. One that says next to nothing is worse than none, since it reads as a promise.
+Where a claim cannot be proven, state the weaker one that can. Before a function that does IO gets a contract, move what
+it decides into a function without IO, as rule 2 of a package says, in a change of its own.
+
+**The README of the package says under "What is proven" what is**, in words that a caller reads without the specs, and
+names what is not.
+
+**No proof takes an axiom.** `scripts/check-proofs.mjs` refuses one by the text within a second, and `bell check` in the
+verified build, as it refuses a goal that nothing proves.
+
+**Before a contract is merged, plant a fault** in the code or in the contract, and see that `bell check` answers
+`refused`, be it for a goal left open or for a written proof that the fault breaks.
+
+The proof of a whole package takes a quarter of an hour and more, since it proves every package below it too. To work on
+one module, copy it with its specs and proofs into a small package outside the repository, under the name of its package
+and with the `rattle` of `tests/rattlebell.json` in the manifest. There `bell prove` names the open goals and
+`bell check` gives its verdict, each within seconds.
+
 ## The verified build
 
 CI holds every package, the tests of each package, each program of a package, and each example to `bell check`, the
@@ -223,7 +296,8 @@ A proof writes up to 30 GB, and on a full disk it can end as if the package were
 rattlebell.com refused `rattlevel_sqlite` 0.1.0, as far as its answer tells: with enough disk the package is proved, and
 with 25 GB its proof ends at the crate the platform named. The answer keeps only the name of that crate, under
 `dependency-refused`. So where it names one that the platform accepted before, prove the package with
-`scripts/check-verified-build.sh packages <name>`, and look at the disk before you look for a fault in the package.
+`GITHUB_REF_TYPE=tag scripts/check-verified-build.sh packages <name>`, which takes every dependency from the registry as
+the platform does, and look at the disk before you look for a fault in the package.
 
 A library that is accepted can still fail each program that uses it, since the build follows a program into every
 function it can reach. So a new form counts as accepted only once a program that calls it is.
@@ -353,6 +427,9 @@ language, only the word `language-feature`.
   associated types have bounds that lead back to it", at the traits themselves. Leave the parameter without a bound in
   the traits, and hand on as a parameter of its own what the bound gave, as `models/kinds.rt` of `rattlevel_database`
   does.
+- **A contract on an `async fn` of a trait**: bell calls the package uncheckable, "since it uses what the proof system
+  does not check: language-feature". A free `async fn` may state one, and so may a method of a trait that is not
+  `async`. So state it of the function that decides what the method does.
 
 Where the verified build takes a part in no form, leave the part out and say so in the README of the package. No rule is
 loosened for it.
@@ -383,7 +460,7 @@ rest. Beside them, the verified build has to accept the package: see "The verifi
 - `packages/<name>/`, where `rattlebell__<name>` is a package name bell takes, which `scripts/check.sh` checks, with
   `rattlebell.json` (name `rattlebell__<name>`, version `0.1.0`, or that of the other core packages for one of them,
   license `Apache-2.0`, the repository, keywords), `README.md`, `src/lib.rt`, and `LICENSE` and `proofs/Lib.antt` with
-  the bytes of those at the root.
+  the bytes of those at the root. "Contracts and proofs" says what a package with contracts holds beside them.
 - In `tests/rattlebell.json`, the dependency `"rattlebell__<name>": { "path": "../packages/<name>" }`, then
   `bell install` in `tests/` to renew the lock.
 - In `tests/src/main.rt`, the line `mod <name>;` and, in `main`, the call `<name>::run();` on a line of its own, and
@@ -404,3 +481,12 @@ rest. Beside them, the verified build has to accept the package: see "The verifi
 
   **Differs:** with the argument `test` it checks itself, and `scripts/check.sh` runs it so. An example here is a whole
   application, and how to test one is a part of what it shows.
+
+## The smallest example
+
+`needs_quotes` in `packages/rattlevel_postgres/src/array.rt` is the smallest function here that is proven end to end. It
+decides whether an element of an array stands in quotes. Its contract says for which elements the answer is yes, in the
+words of `specs/Array.antt`, which follow the documentation of PostgreSQL. `proofs/Array.antt` holds the proof, a case
+for each branch of the code, and `#[total]` says that it always ends and never panics. The README of the package says
+what that proves, and what stays open. The function is private, so the package has no `lemmas/`: `hex` of
+`rattlebell/fundamentals` is a small package with laws for its callers.
