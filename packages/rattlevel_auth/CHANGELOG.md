@@ -2,6 +2,12 @@
 
 What changed for a user of `rattlebell__rattlevel_auth` in each release, the newest first.
 
+## 0.1.2
+
+### Features
+
+- choose the cookie policy by the environment (#117)
+
 ## 0.1.0
 
 ### Features

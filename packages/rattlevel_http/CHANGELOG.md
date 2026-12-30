@@ -2,6 +2,12 @@
 
 What changed for a user of `rattlebell__rattlevel_http` in each release, the newest first.
 
+## 0.1.2
+
+### Features
+
+- list the routes of a router with the middleware around them (#104)
+
 ## 0.1.0
 
 ### Features

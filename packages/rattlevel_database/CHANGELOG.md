@@ -2,6 +2,10 @@
 
 What changed for a user of `rattlebell__rattlevel_database` in each release, the newest first.
 
+## 0.1.2
+
+No change that a user of `rattlebell__rattlevel_database` notices.
+
 ## 0.1.0
 
 ### Features
