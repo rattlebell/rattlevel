@@ -4,10 +4,13 @@ use rattlebell__json as json;
 
 use crate::dialect::{Dialect, Feature};
 use crate::error::BuildError;
-use crate::literal::{quote_text, JsonPath};
+use crate::literal::{JsonPath, JsonStep};
 use crate::tree::{Hidden, Level, Tree};
 use crate::value::{json_number, Value};
 use crate::writer::Writer;
+
+/// The greatest index of an item PostgreSQL takes. No array of it is longer.
+const MAX_POSTGRES_INDEX: u32 = 2_147_483_647;
 
 /// What is asked of the value at a path of a JSON document.
 #[derive(Debug, Clone)]
@@ -66,20 +69,48 @@ impl JsonRead {
     }
 
     /// The value at the path as the JSON type of the database.
+    ///
+    /// The operator `->` of PostgreSQL reads item 0 of a text or a number as the value itself, a strict path as
+    /// nothing.
     fn write_part(&self, writer: &mut Writer) -> Result<(), BuildError> {
-        if writer.dialect() != Dialect::Postgres {
+        let dialect = writer.dialect();
+        if dialect != Dialect::Postgres {
             return self.write_call("json_extract", writer);
         }
-        let (before, after) = self.path.enclose_for_postgres()?;
-        writer.push_enclosed(&format!("({}", before), &format!("{})", after), |writer| {
-            self.document.write_at(Level::Atom, writer)
-        })
+        let steps = self.path.steps();
+        if steps.iter().any(|step| matches!(step, JsonStep::Key(key) if key.contains('\0'))) {
+            return Err(BuildError::UnfitJsonKey { dialect });
+        }
+        writer.push("(");
+        for _ in steps.iter().filter(|step| matches!(step, JsonStep::Index(0))) {
+            writer.push("jsonb_path_query_first(");
+        }
+        self.document.write_at(Level::Atom, writer)?;
+        for step in steps {
+            match step {
+                JsonStep::Index(0) => writer.push(", 'strict $[0]', '{}', true)"),
+                JsonStep::Key(key) => {
+                    writer.push(" -> ");
+                    writer.push_literal(key)?;
+                }
+                JsonStep::Index(index) => {
+                    writer.push(" -> ");
+                    writer.push_number(u64::from((*index).min(MAX_POSTGRES_INDEX)));
+                }
+            }
+        }
+        writer.push(")");
+        Ok(())
     }
 
     /// A function of the document and the path.
     fn write_call(&self, function: &str, writer: &mut Writer) -> Result<(), BuildError> {
         let paths = self.path.build_paths(writer.dialect())?;
-        writer.push(&format!("{}({}", function, "json_extract(".repeat(paths.len().saturating_sub(1))));
+        writer.push(function);
+        writer.push("(");
+        for _ in 1..paths.len() {
+            writer.push("json_extract(");
+        }
         self.document.write(writer)?;
         for path in &paths {
             writer.push_enclosed(", ", ")", |writer| writer.push_literal(path))?;
@@ -93,7 +124,8 @@ impl JsonRead {
             if index > 0 {
                 self.write_part(writer)?;
             }
-            writer.push(piece);
+            // A piece can hold a `?` that is a mark of another database alone, as the pattern of an integer does.
+            writer.push_raw(piece)?;
         }
         Ok(())
     }
@@ -114,7 +146,9 @@ impl JsonRead {
     {
         writer.push("case when ");
         self.write_type(writer)?;
-        writer.push_enclosed(&format!(" {} then ", test), " end", write_result)
+        writer.push(" ");
+        writer.push(test);
+        writer.push_enclosed(" then ", " end", write_result)
     }
 
     fn write_contains(&self, item: &json::Value, writer: &mut Writer) -> Result<(), BuildError> {
@@ -146,15 +180,16 @@ impl JsonRead {
             }
         };
         // SQLite reads the whole path at once.
-        let path = quote_text(&self.path.build_paths(Dialect::Sqlite)?.concat(), Dialect::Sqlite)?;
-        let items = format!(" as `document`) as `source`, json_each(`source`.`document`, {}) as `item`", path);
+        let path = self.path.build_paths(Dialect::Sqlite)?.concat();
         let write_test = |writer: &mut Writer| {
             self.write_type(writer)?;
             // Beside `json_each` a column of the document could be one of its own, such as `value`.
-            writer.push_enclosed(" <> 'object' and exists (select 1 from (select ", &items, |writer| {
-                self.document.write(writer)
-            })?;
-            writer.push(&format!(" where `item`.`type` {}", test));
+            writer.push(" <> 'object' and exists (select 1 from (select ");
+            self.document.write(writer)?;
+            writer.push(" as `document`) as `source`, json_each(`source`.`document`, ");
+            writer.push_literal(&path)?;
+            writer.push(") as `item` where `item`.`type` ");
+            writer.push(test);
             if let Some(value) = &value {
                 writer.push(" and `item`.`atom` = ");
                 writer.push_value(value)?;
