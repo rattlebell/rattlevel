@@ -368,8 +368,7 @@ async fn add_tea(Service(teas): Service<Teas>, session: Session, Valid(tea): Val
   paths, and a `..` in it is left to the browser. Before a target is judged, each blank and each byte beyond ASCII in it
   is escaped, and a `\` behind its path, and nothing else of it changes.
 - **Which page the client loads anew.** The check of its assets has it do so exactly for a `GET` whose version is
-  another one. The address of that page starts with one `/` and no second one: those at the start of what was sent
-  become one, and the rest stays as it is.
+  another one. The address of that page starts with one `/` and no second one.
 
 The functions behind this always end and never panic, but for seven of which that is not proven: `Prop::of` and
 `Prop::lazy`, the one that takes the address of a page out of its request, the one that sorts the props, the one that
@@ -381,8 +380,10 @@ one, since it was read from such a text, but no contract says so.
 
 **`rattlevel_http` states no contract so far**, so what stands between it and the functions above is tested and not
 proven: which header is read for what, the answer that a decision becomes, and that `Redirect::to` takes the paths of
-the own site alone, which keeps out a path with a `\`. The same holds for the few lines that load the props between the
-plan and the page. The merge of paths is stated in words of this package, and no law compares it with the package `url`.
+the own site alone. So it is tested too that a page whose path it refuses, such as one with a `\`, is loaded anew by the
+address `/`, and any other one by its own with one `/` in place of those at its start. The same holds for the few lines
+that load the props between the plan and the page. The merge of paths is stated in words of this package, and no law
+compares it with the package `url`.
 
 ## Not here
 
