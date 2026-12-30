@@ -136,6 +136,10 @@ describe('check-proofs.mjs', () =>
         '  base)',
         'five = (-- takes no axiom here',
         '  base)',
+        'six : ⦃-- takes no axiom here',
+        '  A : Type 0⦄-- takes no axiom here',
+        'seven = Type 0;-- takes no axiom here',
+        'eight = «base»-- takes no axiom here',
         '',
       ].join('\n'),
       'packages/hex/lemmas/Laws.antt': 'to_ℕ-- axiom\n',
@@ -165,8 +169,9 @@ describe('check-proofs.mjs', () =>
       'packages/hex/proofs/Digit.antt': '{- old {- older -} takes no axiom here -}\nbase = 16\n',
       'packages/hex/lemmas/Laws.antt': 'base = 16\n{- old {- older -}\naxiom pub base : ℕ\n',
       'packages/hex/lemmas/More.antt': '{- old {- older -} -}\naxiom pub base : ℕ\n',
+      'packages/hex/lemmas/Wide.antt': 'one : ⦃A : Type 0⦄-- {- wide\naxiom pub base : ℕ\n',
     },
-    [buildAxiomFault('packages/hex/lemmas/More.antt')],
+    [buildAxiomFault('packages/hex/lemmas/More.antt'), buildAxiomFault('packages/hex/lemmas/Wide.antt')],
   );
 
   itJudges(

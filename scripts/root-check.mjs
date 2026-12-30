@@ -117,7 +117,7 @@ const codeSyntax = {
 // The same of a proof. A name such as `to_ℕ--` or `]--` can end with two hyphens, so they start a comment only behind
 // what ends a name. A literal ends on its own line.
 const proofSyntax = {
-  noisePattern: /(?<comment>(?<![^\s()},"])--.*)|(?<block>\{-)|"(?:[^"\\\n]|\\.)*"/gu,
+  noisePattern: /(?<comment>(?<![^\s()}⦃⦄»,;"])--.*)|(?<block>\{-)|"(?:[^"\\\n]|\\.)*"/gu,
   blockEdgePattern: /(?<start>\{-)|-\}/gu,
 };
 
