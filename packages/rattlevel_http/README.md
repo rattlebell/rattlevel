@@ -5,8 +5,8 @@ responses, and one rendering of every error. It turns a `Request` into a `Respon
 socket, starts no runtime, and holds no global. The server is that of [`@rattlebell/http_async`][http_async]; the
 package `rattlevel_app` of the same repository puts both together.
 
-Its public functions state no contract so far and are partial, so a `#[total]` caller cannot call them yet. "What is
-proven" says what holds inside. Under 0.x a minor version may break the API.
+Of its public functions, "What is proven" names those that state a contract. The others are partial, so a `#[total]`
+caller cannot call them yet. Under 0.x a minor version may break the API.
 
 ## Example
 
@@ -599,10 +599,29 @@ for each connect, each read, and each write.
   - The parameters of a path are a list in the order of its pattern, or a map by their names, which leaves out one that
     the path does not have. A single one is a text to any other type, and null where the path does not have it.
   - A file is of no kind that a type can ask for, so a type gets another kind there, which it refuses.
+- **What the path of a request reads as.** Each path has one right reading: its segments with what each decodes to, or
+  the fault it is refused with. The first segment with a fault decides, and of its faults the first in the order of
+  `PathFault`. The reading always ends and never panics, whatever a client sent.
+- **What lies below a prefix.** `RequestPath::starts_with` answers `true` exactly where the segments of the prefix are
+  the first ones of the path, each the same byte for byte. So `/admin` covers `/admin/users` and not `/administrator`.
+  The `parse` of a `PathPrefix` has one right answer for each text, its fault included. Both are `#[total]`.
+- **Which names `Files` takes.** Between two `/` of one stands a text that is not empty, is neither `.` nor `..`, holds
+  no `\` and no control character, and starts with a `.` only where the hidden files are shown. The path that the file
+  system gets has the components of the folder, then these texts, and nothing else. No other text of a client can become
+  a path below the folder, since the type that names one holds this as its invariant.
+- **Laws for the proofs of a caller**, in `lemmas/Laws.antt`. Import them from
+  `Rattle.rattlebell__rattlevel_http.specs.Lemmas.Laws`: `below_nothing`, `below_shorter`, and `below_each` say what
+  lies below a prefix, one segment after another.
 
-**It speaks of the fields once they are taken apart.** Nothing is stated of how the names and the texts of a request
-become fields: which keys the brackets of a name hold, in which order the fields stand, and that the number of a key is
-the one its digits spell. The tests send what a client sends.
+What it does not show:
+
+- **How the names and the texts of a request become fields**: which keys the brackets of a name hold, in which order the
+  fields stand, and that the number of a key is the one its digits spell. The tests send what a client sends.
+- **Where a link leads.** The proof speaks of the text of a path, and only the file system knows its links. `send`,
+  `send_path`, and `remove` ask it before they open a file, which tests hold and no proof does. Nor does a proof cover
+  a folder that changes between that question and the open.
+- That the definitions in `specs/` say what RFC 3986 says of a path. They follow it, and the tests hold their examples.
+- Anything of the other functions, which state no contract so far.
 
 ## Not here
 
