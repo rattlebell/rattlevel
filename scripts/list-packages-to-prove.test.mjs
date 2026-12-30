@@ -3,36 +3,25 @@ import { writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { describe, it } from 'node:test';
 
-import { runGit, runTestScript, withTestFiles } from './release/test-repository.mjs';
-
-// A bell whose registry holds two packages, and has no answer for a third one.
-const bell = `#!/usr/bin/env node
-const versions = { rattlebell__hex: ['0.1.0', '0.1.1'], rattlebell__json: ['0.1.0'] };
-const [command, name, option] = process.argv.slice(2);
-
-if (command !== 'info' || option !== '--json')
-{
-  process.exit(2);
-}
-
-const [code, message] = name === 'rattlebell__down'
-  ? ['registry-unreachable', 'the registry does not answer']
-  : ['not-found', 'no such package'];
-const answer = name in versions
-  ? { ok: true, result: { document: { versions: versions[name].map((version) => ({ version })) } } }
-  : { ok: false, error: { code, message } };
-
-console.log(JSON.stringify(answer));
-process.exit(answer.ok ? 0 : 1);
-`;
+import { registryBell, runGit, runTestScript, withTestFiles } from './release/test-repository.mjs';
 
 const formatManifest = (name, version) => `${JSON.stringify({ name: `rattlebell__${name}`, version: version })}\n`;
 
-// hex stands at a published version, json at the one that comes next, and url and view have had no release.
+// hex and base64 stand at a published version, json at the one that comes next, and url and view have had no release.
+// base64 alone states contracts: each of the others has the one file of proofs that every package carries.
+const registry = {
+  versions: { rattlebell__base64: ['0.1.0'], rattlebell__hex: ['0.1.0', '0.1.1'], rattlebell__json: ['0.1.0'] },
+  faults: { rattlebell__down: 'registry-unreachable' },
+};
 const checkoutFiles = {
-  'bin/bell': bell,
+  'bin/bell': registryBell,
+  'registry.json': JSON.stringify(registry),
+  'packages/base64/rattlebell.json': formatManifest('base64', '0.1.0'),
+  'packages/base64/proofs/Lib.antt': 'the tactic\n',
+  'packages/base64/specs/Lib.antt': 'the words\n',
   'packages/down/rattlebell.json': formatManifest('down', '0.1.0'),
   'packages/hex/rattlebell.json': formatManifest('hex', '0.1.1'),
+  'packages/hex/proofs/Lib.antt': 'the tactic\n',
   'packages/json/rattlebell.json': formatManifest('json', '0.1.1'),
   'packages/json/escape.rt': 'pub fn escape() {}\n\npub fn unescape() {}\n',
   'packages/url/rattlebell.json': formatManifest('url', '0.1.0'),
@@ -76,6 +65,11 @@ describe('list-packages-to-prove.mjs', () =>
     await assertListed(listPackages(['view', 'hex', 'json']), ['json', 'view']);
     await assertListed(listPackages(['view']), ['view']);
     await assertListed(listPackages(['hex']), []);
+  });
+
+  it('lists a package with contracts that the last merge changes, also where its version is out', async () =>
+  {
+    await assertListed(listPackages(['base64', 'hex']), ['base64']);
   });
 
   it('lists both packages of a file that moves from one to the other', async () =>

@@ -73,13 +73,15 @@ for dir in "$root"/packages/*/; do
     fail "packages/$(basename "$dir") may depend on rattlebell__* and on beasync at \"0.1.0\" alone, not on $refused"
 done
 
-step="compare the files every package carries with those of the root"
+step="compare the license of every package with that of the root"
 for dir in "$root"/packages/*/; do
-  for file in LICENSE proofs/Lib.antt; do
-    cmp -s "$root/$file" "$dir/$file" ||
-      fail "packages/$(basename "$dir")/$file is missing or differs from the root $file"
-  done
+  cmp -s "$root/LICENSE" "$dir/LICENSE" ||
+    fail "packages/$(basename "$dir")/LICENSE is missing or differs from the root LICENSE"
 done
+
+step="hold the specs and the proofs of each package to their rules"
+node "$root/scripts/check-proofs.mjs" ||
+  fail "the files named above break what CONTRIBUTING.md says under \"Contracts and proofs\""
 
 step="hold each module of a package to its rules"
 node "$root/scripts/check-modules.mjs" ||

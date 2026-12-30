@@ -149,6 +149,95 @@ export const withTestScript = (
   return testRun({ repositoryFolder: repositoryFolder, ...startTestScript(repositoryFolder, command, environment) });
 });
 
+// A bell for bin/ with a registry, which the file registry.json at the root of the checkout describes: `versions` holds
+// the versions of a crate, and `faults` the code of the fault that the registry answers for one.
+//
+// Its `pack` takes all of a folder but the notes, with versions in place of paths. Its `install` takes a crate from the
+// registry unless that has a fault, and writes what it took into the lock, but where CI is set only when asked to.
+export const registryBell = `#!/usr/bin/env node
+const { execFileSync } = require('node:child_process');
+const { existsSync, readFileSync, writeFileSync } = require('node:fs');
+const { join } = require('node:path');
+
+const answer = (value) =>
+{
+  console.log(JSON.stringify(value));
+  process.exit(value.ok ? 0 : 1);
+};
+const refuse = (code, message) => answer({ ok: false, error: { code, message } });
+
+const [command, ...options] = process.argv.slice(2);
+const { versions, faults } = JSON.parse(readFileSync(join(process.env.HOME, 'registry.json'), 'utf8'));
+
+if (command === 'info' && options.length === 2 && options[1] === '--json')
+{
+  const [name] = options;
+
+  if (name in faults)
+  {
+    refuse(faults[name], 'the registry does not answer');
+  }
+
+  if (!(name in versions))
+  {
+    refuse('not-found', 'no such package');
+  }
+
+  answer({ ok: true, result: { document: { versions: versions[name].map((version) => ({ version })) } } });
+}
+
+const manifestText = readFileSync('rattlebell.json', 'utf8');
+const manifest = JSON.parse(manifestText);
+
+if (command === 'pack' && options.join(' ') === '--overwrite --json')
+{
+  const filePath = join(process.cwd(), manifest.name + '.tgz');
+  const entries = Object.entries(manifest.dependencies).map(([name, source]) => [name, source.version ?? source]);
+
+  if (existsSync('unpackable'))
+  {
+    refuse('license-missing', 'the package has no license');
+  }
+
+  if (existsSync('fatal'))
+  {
+    console.error('bell needs another Node.js');
+    process.exit(1);
+  }
+
+  writeFileSync('rattlebell.json', JSON.stringify({ ...manifest, dependencies: Object.fromEntries(entries) }));
+  execFileSync('tar', ['-czf', filePath, 'rattlebell.json', 'src']);
+  writeFileSync('rattlebell.json', manifestText);
+  answer({ ok: true, result: { filePath } });
+}
+
+if (command === 'install' && options.includes('--json'))
+{
+  if (process.env.CI === 'true' && !options.includes('--no-frozen-lockfile'))
+  {
+    refuse('lockfile-frozen', 'the project has no lock to install from');
+  }
+
+  for (const [name, source] of Object.entries(manifest.dependencies))
+  {
+    if (typeof source === 'string' && name in faults)
+    {
+      refuse(faults[name], name + ' has no version for ' + source);
+    }
+
+    if (source.path !== undefined && !existsSync(join(source.path, 'rattlebell.json')))
+    {
+      refuse('manifest-not-found', source.path + ' holds no package');
+    }
+  }
+
+  writeFileSync('rattlebell.lock', JSON.stringify(manifest.dependencies));
+  answer({ ok: true, result: {} });
+}
+
+process.exit(2);
+`;
+
 // A uname for bin/ that tells the machine which SYSTEM and MACHINE name, as runs_programs of scripts/shared.sh asks it.
 export const uname = `#!/usr/bin/env bash
 case "$1" in

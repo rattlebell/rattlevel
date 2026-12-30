@@ -62,6 +62,24 @@ export const askBell = (bellPath, folder, bellArguments) =>
   }
 };
 
+// Whether this version of the crate is out. A registry that gives no answer is an error.
+export const isPublished = (bellPath, { name, version }) =>
+{
+  const answer = askBell(bellPath, root, ['info', name]);
+
+  if (answer.ok)
+  {
+    return answer.result.document.versions.some((published) => published.version === version);
+  }
+
+  if (answer.error.code === 'not-found')
+  {
+    return false;
+  }
+
+  throw new Error(`bell info ${name}: ${answer.error.message}`);
+};
+
 // A path below `crate`. A `$crate::` path of a macro is left out: it is read where the macro is expanded, which no scan
 // here follows.
 const cratePathPattern = /(?<!\$)\bcrate::((?:\w+::)+(?:\w+|\*)?|\w+|\*)/gu;
@@ -79,18 +97,34 @@ export const findCratePaths = (text) => [...text.matchAll(cratePathPattern)].map
 
 // A comment or a literal of a text or of a character, whichever starts first, since each can hold the start of the
 // other. A lifetime such as 'a has no second quote behind its first letter, so it is none.
-const commentOrLiteralPattern =
-  /\/\/.*|\/\*[\s\S]*?\*\/|\b[bc]?r(#*)"[\s\S]*?"\1|"(?:[^"\\]|\\[\s\S])*"|'(?:[^'\\\n]|\\.[^'\n]*)'/gu;
+const codeNoisePattern =
+  /(?<comment>\/\/.*|\/\*[\s\S]*?\*\/)|\b[bc]?r(#*)"[\s\S]*?"\2|"(?:[^"\\]|\\[\s\S])*"|'(?:[^'\\\n]|\\.[^'\n]*)'/gu;
+
+// The same of a proof. A name such as `to_ℕ--` can end with two hyphens, so they start a comment only as a new word.
+const proofNoisePattern = /(?<comment>(?<!\S)--.*|\{-[\s\S]*?-\})|"(?:[^"\\]|\\[\s\S])*"/gu;
+
+const clearNoise = (text, noisePattern) =>
+  text.replaceAll(noisePattern, (...match) => (match.at(-1).comment === undefined ? '""' : ' '));
 
 // The code of a module alone: without its comments, and with each literal emptied.
-export const toBareCode = (text) =>
-  text.replaceAll(commentOrLiteralPattern, (match) => (match.startsWith('/') ? ' ' : '""'));
+export const toBareCode = (text) => clearNoise(text, codeNoisePattern);
+
+// The same of an .antt file.
+export const toBareProof = (text) => clearNoise(text, proofNoisePattern);
 
 // Each file below the root that one of the patterns names, in the order of the paths.
 export const readFiles = (patterns) =>
   globSync(patterns, { cwd: root })
     .sort()
     .map((file) => ({ file, text: readFileSync(join(root, file), 'utf8') }));
+
+// The words of the contracts of a package, the laws that follow from them, and its proofs.
+export const readProofFiles = (packageName) =>
+  readFiles(['specs', 'lemmas', 'proofs'].map((folder) => `packages/${packageName}/${folder}/**/*.antt`));
+
+// Whether the package has such a file of its own. One without holds proofs/Lib.antt alone, the copy of the root.
+export const statesContracts = (packageName) =>
+  readProofFiles(packageName).some(({ file }) => file !== `packages/${packageName}/proofs/Lib.antt`);
 
 // The path of each file at any depth of the folder, below it and in order, also of one whose name starts with a dot.
 export const listFiles = (folder) =>
