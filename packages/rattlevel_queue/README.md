@@ -656,14 +656,15 @@ dialect of `rattlevel_query`:
 - **How much of an error is kept**: as much from its start as 4000 bytes hold, and no character is cut in two.
 - **What the end of a job brings**: which jobs start behind it, with what each of them carries on, what stays with a
   failed job for its retry, and how its batch counts it. A job behind it starts with its own id, name, queue, and
-  payload, once its pause is over or its time has come, counted from that end. A job that is done although nobody can
-  read what follows it ends as a failed one, with the reason.
+  payload, once its pause is over or its time has come, counted from that end. In a cancelled batch nothing waits: the
+  next job of a chain is due at once, for a claim to drop it, and a job that would come again leaves the store. A job
+  that is done although nobody can read what follows it ends as a failed one, with the reason.
 - **How a batch counts its jobs.** Each one that comes in is open, and each one that ends is not: a done one takes
   itself out, with the rest of its chain where the store has the next job already, and a failed one takes the rest of
   its chain along. Each count is exact up to 2^63 - 1 jobs, the most a column holds, and the open and the failed ones
-  are never more than all of them. The batch has ended exactly while none is open, and a failure cancels it exactly
-  where it allows none. Where a database holds counts that do not add up, the open jobs win, and the others are made to
-  fit.
+  are never more than all of them. A batch with an open job has never ended, and a change of its counts ends it exactly
+  where that leaves none open. A failure cancels it exactly where it allows none. Where a database holds counts that do
+  not add up, the open jobs win, and the others are made to fit.
 - **What a batch starts**: `then` once all of its jobs are done and nobody cancelled it, `when_failed` with a failure,
   and `at_end` once none is open, each of them once.
 
