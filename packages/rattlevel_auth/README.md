@@ -615,8 +615,8 @@ always ends and never panics:
   that is kept for the page. This holds for every text, with `//host`, a `\`, control characters, and percent escapes
   among them.
 - **Two texts wait for the same page exactly where their paths and queries are the same** once the dot segments are
-  resolved, the escapes of letters, digits, and `-._~` are undone, and all others are in upper case. A fragment counts
-  for nothing.
+  resolved, the escapes of letters, digits, and `-._~` are undone, all others are in upper case, and each byte that a
+  browser may escape has its escape, such as the `'` and a `%` that begins none. A fragment counts for nothing.
 - **Which page follows an answer**, from its status, its target, the page of the request, and whether the client loads
   that page anew.
 - **A remembered browser has one good token at a time.** A change makes the next token the good one. For a minute the
@@ -627,8 +627,8 @@ always ends and never panics:
 - **An end is never too early.** It comes less than a millisecond after the time that was asked for, unless that lies
   beyond the last number of 64 bits, at which every later end stands.
 
-The laws for the proofs of a caller stand in `lemmas/Laws.antt`. Import them from
-`Rattle.rattlebell__rattlevel_auth.specs.Lemmas.Laws`.
+`lemmas/Laws.antt` lists the laws. They speak of types that are private to the package and can change with these, so
+they are no promise to the proofs of a caller.
 
 What it does not show:
 
