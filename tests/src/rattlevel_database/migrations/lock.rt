@@ -1,6 +1,7 @@
 //! The lock that lets one process at a time migrate a database.
 
 use std::future::pending;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use beasync::{race, Either};
@@ -27,6 +28,7 @@ pub fn run() {
         held_connection_goes_on(dialect);
         lock_that_is_not_given_back(dialect);
     }
+    dropped_in_a_commit();
     lock_of_the_record();
     file_beside_the_database();
 }
@@ -140,6 +142,36 @@ fn dropped_on_a_held_connection(dialect: Dialect) {
         assert!(matches!(race(migrator.run(RUN), reached).await, Either::Second(())));
         assert_eq!(held.run(&raw("select 1")).await.unwrap_err(), DatabaseError::Ended);
         until(&bench.handle, "the reset", || is_reset(&bench)).await;
+    });
+}
+
+/// A command that is dropped while the server commits ends the session before the answer. What was committed stands, so
+/// the work that waited for it runs.
+fn dropped_in_a_commit() {
+    static HAS_RUN: AtomicBool = AtomicBool::new(false);
+
+    async fn wait_for_commit(database: Database) -> Result<()> {
+        let work = async {
+            HAS_RUN.store(true, Ordering::SeqCst);
+            Ok(())
+        };
+        Ok(database.after_commit(work).await?)
+    }
+
+    fn up(steps: &mut Steps) {
+        steps.work("let work wait for the commit", wait_for_commit);
+    }
+
+    let mut talk = Talk::new(Dialect::Postgres);
+    talk.lock();
+    talk.present(Some(&[]));
+    talk.add_row();
+    on_bench_of(talk.driver, DatabaseSettings::new, |bench| async move {
+        let migrator = Migrator::new(bench.database(), vec![Migration::one_way("work", up)]).unwrap();
+        let held = bench.gated.hold("select 1; commit");
+        bench.cut(&held, migrator.run(RUN)).await;
+        held.release();
+        until(&bench.handle, "the work", || HAS_RUN.load(Ordering::SeqCst)).await;
     });
 }
 
