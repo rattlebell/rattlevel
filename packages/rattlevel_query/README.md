@@ -244,7 +244,9 @@ What the databases do differently and this package does not hide:
   `entries` and no raw SQL without an alias. A table of that name keeps the schema, as raw SQL does: the name is then a
   column of what the query reads, or an error of SQLite. Where another source has the alias `entries`, it is an `Err`.
   Give the source another alias to reach the changed row.
-- A name longer than the database keeps is an `Err`: 63 bytes on PostgreSQL, 64 characters on MySQL and MariaDB.
+- A name longer than the database keeps is an `Err`: 63 bytes on PostgreSQL, 64 characters on MySQL and MariaDB. So is
+  one with a character beyond U+FFFF on these two, such as an emoji: MySQL would take it with a `?` in its place, and
+  name another table or column.
 
 ### JSON
 
