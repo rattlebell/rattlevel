@@ -53,7 +53,8 @@ and in no other, so no file holds a condition.
 - **React and Vue show the same pages**, so that somebody can compare them: change a page in `react` and in `vue`.
 - **No page has a class.** `elements.css` says how each element looks, and sets every value it relies on, since the base
   of Tailwind resets those of the browser. So a project looks the same with Tailwind and without it, and no page stands
-  here twice.
+  here twice. There are two of it, each with a look of its own: `templates/public/elements.css` for templates alone, and
+  `inertia/frontend/src/elements.css` for React and Vue.
 - **A version of a package is the same in every `package.json`**, but for TypeScript, of which `vue-tsc` takes an older
   one. A `package.json` with Tailwind is the plain one with the packages of Tailwind. After a change, run
   `pnpm install --lockfile-only` in its folder.
