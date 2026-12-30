@@ -281,8 +281,8 @@ on SQLite. Bind such a literal: `{"12:30"}`. Texts right beside each other count
 
 Where a value or an expression and a text beside it would be read as one, a blank comes between them. On PostgreSQL
 `sql!({1} "0")` is `$1 0` and not the tenth parameter, and `sql!("limit" {1})` is `limit $1` and not the name `limit$1`.
-In a definition, where a value is a literal, `sql!("votes < " {1} "0")` is `votes < 1 0`, which the database refuses, and
-not the bound 10.
+On MySQL and MariaDB `sql!({1} "and")` is `? and`, since they refuse `?and`. In a definition, where a value is a
+literal, `sql!("votes < " {1} "0")` is `votes < 1 0`, which the database refuses, and not the bound 10.
 
 ## Limits
 
@@ -537,8 +537,9 @@ A public type that is a value derives `PartialEq`, `Eq`, `PartialOrd`, `Ord`, an
   the other, as the parameters do in their list, and the parameters have the form of the database. On PostgreSQL the
   first placeholder is `$1`, the second `$2`, and so on, with the type of a time or of a local date and time behind it;
   elsewhere each is a `?`.
-- **Two pieces beside each other stay two.** A blank keeps them apart where they would be read as another parameter, as
-  one word or number, or as one text or name in quotes. So nothing beside a placeholder makes another one of it.
+- **Two pieces beside each other stay two.** A blank keeps them apart where they would be read as another parameter or
+  as none, as one word or number, or as one text or name in quotes. So a placeholder stays the one it is, whatever
+  stands beside it.
 - **Raw SQL makes no parameter.** A mark in it is `ParameterMark`, so raw SQL shifts no value.
 - **In a definition a value is a literal**, and the statement has no parameter. For NULL, a boolean, an integer, a
   decimal, a text, a document, and bytes it is exactly the one that `specs/Literal.antt` states. A date, a time, a UUID,
