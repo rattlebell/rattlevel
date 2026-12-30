@@ -630,8 +630,9 @@ for each connect, each read, and each write.
   class has the lower rank and wins, but for that of a `{path*}`, which comes last. The lookup of a path is `#[total]`.
 - **No value of a header ends the process.** A function of this package that judges the text of an `accept`, a
   `content-type`, a `host`, an `origin`, or an `x-forwarded-…` never panics, whatever a client wrote. It is `#[total]`
-  where it reads no address of IP, as `name_media_type`, `Network::contains`, and `Network::of_client` are, and so are
-  `media_type_of`, `is_parameter_name`, and `Scheme::as_str`.
+  too, as `name_media_type` is, unless it parses an address of IP out of the text. `Network::contains` and
+  `Network::of_client`, which take an address that is parsed, are `#[total]`, and so are `media_type_of`,
+  `is_parameter_name`, and `Scheme::as_str`.
 - **Laws for the proofs of a caller**, in `lemmas/Laws.antt`. Import them from
   `Rattle.rattlebell__rattlevel_http.specs.Lemmas.Laws`: `below_nothing`, `below_shorter`, and `below_each` say what
   lies below a prefix, one segment after another, and `below_no_server` and `below_no_refused` that nothing but
