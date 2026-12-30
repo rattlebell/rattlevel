@@ -613,7 +613,8 @@ for each connect, each read, and each write.
 - **What a signed URL is, and when it is taken.** `UrlSigner::sign` has one right answer for each key, path, and end:
   the URL to the byte, or the fault. `verify` answers `Ok` exactly where one of its keys signed the URL for an end that
   is not over, `Expired` where one did and the end is over, `Missing` for a URL without the parameter, and `Invalid`
-  where no key signed it for any end. Both are `#[total]`, so no text of a client ends the process there.
+  where no key signed it for any end. `UrlSigner::new` and these two are `#[total]`, so no text of a client ends the
+  process there.
 - **No line of a header ends early.** Each byte of the `content-disposition` of a download is a visible character of
   ASCII or a blank, whatever name a client gave an upload, and what the header says of the name is stated to the byte.
   The target that `Redirect::away` takes holds visible characters of ASCII alone, and no `\`. So does the path that
@@ -626,10 +627,10 @@ for each connect, each read, and each write.
   value. A constraint such as `int` names a class of texts, and of two classes that share a text, one lies within the
   other. So each text has one narrowest class, by which the table of the routes looks up the next step. The narrower
   class has the lower rank and wins, but for that of a `{path*}`, which comes last. The lookup of a path is `#[total]`.
-- **No header ends the process.** What reads the value of an `accept`, a `content-type`, a `host`, an `origin`, or an
-  `x-forwarded-…` never panics, whatever a client wrote. It is `#[total]` where it reads no address of IP, as
-  `name_media_type`, `Network::contains`, and `Network::of_client` are, and so are `media_type_of`,
-  `is_parameter_name`, and `Scheme::as_str`.
+- **No value of a header ends the process.** A function of this package that judges the text of an `accept`, a
+  `content-type`, a `host`, an `origin`, or an `x-forwarded-…` never panics, whatever a client wrote. It is `#[total]`
+  where it reads no address of IP, as `name_media_type`, `Network::contains`, and `Network::of_client` are, and so are
+  `media_type_of`, `is_parameter_name`, and `Scheme::as_str`.
 - **Laws for the proofs of a caller**, in `lemmas/Laws.antt`. Import them from
   `Rattle.rattlebell__rattlevel_http.specs.Lemmas.Laws`: `below_nothing`, `below_shorter`, and `below_each` say what
   lies below a prefix, one segment after another, and `below_no_server` and `below_no_refused` that nothing but
@@ -656,6 +657,9 @@ What it does not show:
 - What the readers of a header make of it, such as the weight of a type or the address of a client: their results have
   no contract. Those that read an address of IP, such as the `parse` of a `Network` or an `Origin`, are called
   `#[never_panics]` and not `#[total]`, since `std` does not state that its parser of an address ends.
+- That nothing on the way to these readers panics. `http_async` reads the head of a request, its `host` among it, and
+  states no contract. Nor does the code here that takes the headers out of a request and joins the readers, such as that
+  of `TrustedProxies`.
 - That the definitions in `specs/` say what the RFC each of them names says. They follow it, and the tests hold their
   examples.
 - Anything of the other functions, which state no contract so far.
