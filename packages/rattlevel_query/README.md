@@ -278,9 +278,10 @@ each value behind it: `$1` on PostgreSQL, `?` on the other three, and `:name`, `
 SQLite. The check does not read the SQL, so it also counts a mark in a quoted literal, such as the one in `'12:30'`
 on SQLite. Bind such a literal: `{"12:30"}`. Texts right beside each other count as one, also those of two `Raw`.
 
-Where a value and a text beside it would make another parameter together, or a name, a blank comes between them:
-`sql!({1} "0")` is `$1 0` on PostgreSQL and not the tenth parameter, and `sql!("limit" {1})` is `limit $1` there and not
-the name `limit$1`.
+Where a value or an expression and a text beside it would be read as one, a blank comes between them. On PostgreSQL
+`sql!({1} "0")` is `$1 0` and not the tenth parameter, and `sql!("limit" {1})` is `limit $1` and not the name `limit$1`.
+In a definition, where a value is a literal, `sql!("votes < " {1} "0")` is `votes < 1 0`, which the database refuses, and
+not the bound 10.
 
 ## Limits
 
@@ -533,10 +534,10 @@ A public type that is a value derives `PartialEq`, `Eq`, `PartialOrd`, `Ord`, an
   placeholder joins the text, or it is `UnfitValue` where the database cannot hold it.
 - **The placeholders and the parameters agree**, in number and in order, and the parameters have the form of the
   database. On PostgreSQL the first placeholder is `$1`, the second `$2`, and so on, with the type of a time or of a
-  local date and time behind it; elsewhere each is a `?`. What stands beside a placeholder makes no other parameter and
-  no name of it: a blank keeps the two apart.
-- **Raw SQL makes no parameter.** A mark in it is `ParameterMark`, also one that begins in one text of it and ends in
-  the next, so raw SQL shifts no value.
+  local date and time behind it; elsewhere each is a `?`.
+- **Two pieces beside each other stay two.** A blank keeps them apart where they would be read as another parameter, as
+  one word or number, or as one text or name in quotes. So nothing beside a placeholder makes another one of it.
+- **Raw SQL makes no parameter.** A mark in it is `ParameterMark`, so raw SQL shifts no value.
 - **In a definition a value is a literal**, and the statement has no parameter. For NULL, a boolean, an integer, a
   decimal, a text, a document, and bytes it is exactly the one that `specs/Literal.antt` states. A date, a time, a UUID,
   and on PostgreSQL a float are a text in its quotes.
@@ -561,8 +562,8 @@ The contracts stand beside the functions in `src/`, in the words of `specs/`: wh
 `Dialect.antt`, and how it reads a name and a text in quotes in `Lexer.antt`. `lemmas/Laws.antt` holds what follows for
 the proofs of a caller. Import it from `Rattle.rattlebell__rattlevel_query.specs.Lemmas.Laws`:
 
-- `placeholder_for_each` and `placeholders_in_order` of the parameters, `no_other_mark` of the SQL between them, and
-  `placeholder_apart` and `number_ends` of what stands beside a placeholder;
+- `placeholder_for_each` and `placeholders_in_order` of the parameters, and `no_other_mark` of the SQL between them;
+- `behind_apart`, `placeholder_apart`, `number_ends`, and `quotes_end` of what stands beside a piece;
 - `name_reads_back`, `column_alias_reads_back`, and `text_reads_back` of what stands in quotes.
 
 Not proven:
