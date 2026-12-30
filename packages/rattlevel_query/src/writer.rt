@@ -4,6 +4,7 @@ use std::lang::rust::LoosePartialEq;
 
 use crate::dialect::{Dialect, Feature};
 use crate::error::BuildError;
+use crate::fixed::FixedSql;
 use crate::literal::{quote_constant, quote_enum_text, quote_kept_text, quote_operand, quote_text};
 use crate::name::{quote_column_alias, quote_part, Name};
 use crate::value::{Parameters, Value};
@@ -15,12 +16,11 @@ pub(crate) const NEW_ROW: &str = "new";
 const MAX_CHAIN_LENGTH: usize = 64;
 
 /// A finished statement: its text, and beside it the values of its parameters.
-#[derive(Debug, Clone, LoosePartialEq)]
+#[derive(Debug, Clone)]
 pub struct Statement {
     dialect: Dialect,
     /// The table, or another object of that name, whose definition the statement makes, changes, or drops. No database
-    /// takes a parameter there, so each value stands in the text. Two statements of one text differ where only one of
-    /// them is such a definition.
+    /// takes a parameter there, so each value stands in the text.
     defined: Option<Name>,
     text: String,
     parameters: Parameters,
@@ -101,6 +101,16 @@ impl Statement {
         ensures { result ≡ (self.text, self.parameters) }
     {
         (self.text, self.parameters)
+    }
+}
+
+/// Two statements are the same where the database gets the same of them, also where one alone was built as a definition.
+impl LoosePartialEq for Statement {
+    fn eq(&self, other: &Statement) -> bool {
+        self.dialect == other.dialect
+            && self.text == other.text
+            && self.parameters == other.parameters
+            && self.is_locking == other.is_locking
     }
 }
 
@@ -287,13 +297,22 @@ impl Writer {
         self.is_immutable
     }
 
+    /// Adds what is no placeholder. Each method for a kind of text ends here.
+    #[total]
+    fn add(&mut self, piece: &str)
+        requires { specs.writer.Fits self.old.statement piece.now }
+        ensures { self.new ≡ specs.writer.with_piece self.old piece.now }
+    {
+        append(&mut self.statement.text, piece, self.statement.dialect);
+    }
+
     /// Adds SQL of this package.
     #[total]
     pub(crate) fn push(&mut self, sql: &str)
         requires { specs.dialect.HasNoMark sql.now }
         ensures { self.new ≡ specs.writer.with_piece self.old sql.now }
     {
-        append(&mut self.statement.text, sql, self.statement.dialect);
+        self.add(sql);
     }
 
     /// Adds the lock of a query on its rows.
@@ -311,7 +330,7 @@ impl Writer {
     pub(crate) fn push_number(&mut self, number: u64)
         ensures { self.new ≡ specs.writer.with_number self.old number }
     {
-        append(&mut self.statement.text, &number.to_string(), self.statement.dialect);
+        self.add(&number.to_string());
     }
 
     /// Adds raw SQL of the application, or an error where it holds the mark of a parameter. What stands right beside
@@ -326,7 +345,7 @@ impl Writer {
         if let Some(mark) = dialect.parameter_mark(sql) {
             return Err(BuildError::ParameterMark { mark, dialect });
         }
-        append(&mut self.statement.text, sql, dialect);
+        self.add(sql);
         Ok(())
     }
 
@@ -339,7 +358,7 @@ impl Writer {
         if self.statement.defined.is_none() {
             return self.push_raw(sql);
         }
-        append(&mut self.statement.text, sql, self.statement.dialect);
+        self.add(sql);
         Ok(())
     }
 
@@ -434,8 +453,7 @@ impl Writer {
             specs.writer.Adds self.old (specs.name.quoted_name self.old.statement.dialect part.now) result self.new
         }
     {
-        let dialect = self.dialect();
-        append(&mut self.statement.text, &quote_part(part, dialect)?, dialect);
+        self.add(&quote_part(part, self.dialect())?);
         Ok(())
     }
 
@@ -457,10 +475,9 @@ impl Writer {
             ]
         }
     {
-        let dialect = self.dialect();
-        let quoted = quote_column_alias(alias, dialect)?;
+        let quoted = quote_column_alias(alias, self.dialect())?;
         self.push(" as ");
-        append(&mut self.statement.text, &quoted, dialect);
+        self.add(&quoted);
         Ok(())
     }
 
@@ -474,7 +491,7 @@ impl Writer {
             Some(_) => quote_kept_text(text, dialect)?,
             None => quote_text(text, dialect)?,
         };
-        append(&mut self.statement.text, &literal, dialect);
+        self.add(&literal);
         Ok(())
     }
 
@@ -485,8 +502,7 @@ impl Writer {
             specs.writer.Adds self.old (specs.literal.enum_text self.old.statement.dialect text.now) result self.new
         }
     {
-        let dialect = self.dialect();
-        append(&mut self.statement.text, &quote_enum_text(text, dialect)?, dialect);
+        self.add(&quote_enum_text(text, self.dialect())?);
         Ok(())
     }
 
@@ -497,7 +513,7 @@ impl Writer {
     {
         let dialect = self.dialect();
         if self.statement.defined.is_some() {
-            append(&mut self.statement.text, &quote_operand(value, dialect)?, dialect);
+            self.add(&quote_operand(value, dialect)?);
             return Ok(());
         }
         let placeholder =
@@ -514,8 +530,7 @@ impl Writer {
         if self.statement.defined.is_none() {
             return self.push_value(value);
         }
-        let dialect = self.dialect();
-        append(&mut self.statement.text, &quote_constant(value, dialect)?, dialect);
+        self.add(&quote_constant(value, self.dialect())?);
         Ok(())
     }
 
@@ -560,23 +575,17 @@ impl Writer {
 
     /// Adds each item by `write`, with `operator` between two, whose answer no grouping of the items changes. A
     /// long chain stands in groups with parentheses.
-    pub(crate) fn push_chain<T, F>(&mut self, items: &[T], operator: &str, write: &F) -> Result<(), BuildError>
+    pub(crate) fn push_chain<T, F>(&mut self, items: &[T], operator: FixedSql, write: &F) -> Result<(), BuildError>
     where
         F: Fn(&T, &mut Writer) -> Result<(), BuildError>,
-        requires { specs.dialect.HasNoMark operator.now }
     {
         if items.len() <= MAX_CHAIN_LENGTH {
-            return self.push_list(items, operator, |item, writer| write(item, writer));
+            return self.push_list(items, operator.text(), |item, writer| write(item, writer));
         }
-        for (index, group) in items.chunks(items.len().div_ceil(MAX_CHAIN_LENGTH)).enumerate() {
-            if index > 0 {
-                self.push(operator);
-            }
-            self.push("(");
-            self.push_chain(group, operator, write)?;
-            self.push(")");
-        }
-        Ok(())
+        let groups: Vec<&[T]> = items.chunks(items.len().div_ceil(MAX_CHAIN_LENGTH)).collect();
+        self.push_list(&groups, operator.text(), |group, writer| {
+            writer.push_enclosed("(", ")", |writer| writer.push_chain(group, operator, write))
+        })
     }
 
     /// An error where the database lacks `feature`.
