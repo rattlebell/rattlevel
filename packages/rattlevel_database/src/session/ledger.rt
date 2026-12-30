@@ -1,26 +1,154 @@
 #![dialect(Rust)]
 
-//! What a session decides by, without its connection.
+//! What a session decides by, without its connection: which transactions are open on it, what they owe, and which call
+//! may pass.
+
+use std::lang::rust::native::{Eq, PartialEq};
 
 use crate::driver::FailureKind;
+use crate::error::DatabaseError;
 use crate::step::Layer;
 
-/// What a session knows of its transactions.
-pub(crate) struct Ledger {
+/// Names a transaction of a session, also once it has ended.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct TransactionId(u64);
+
+/// A transaction that is open.
+pub(crate) struct Open<W> {
+    id: TransactionId,
+    /// Whether its commit is one that others see, and so hands out what waits for it.
+    is_outermost: bool,
+    works: Vec<W>,
+}
+
+/// What a session knows of its transactions, whose work it keeps as `W`.
+pub(crate) struct Ledger<W> {
     /// Whether the connection stands in the transaction of a test, which is never committed and which nothing above
     /// it takes for a transaction.
     is_test: bool,
+    /// The transactions that are open, the outermost first.
+    stack: Vec<Open<W>>,
+    /// The number of the next one. None comes twice, so no later transaction is taken for one that ended.
+    next_id: u64,
+    /// Whether the server still has the transaction right above the open ones, which was dropped and is to be rolled
+    /// back before the next statement.
+    is_owing: bool,
+    /// Whether a stream or a raw connection has the connection for itself.
+    is_busy: bool,
+    has_ended: bool,
     /// Why the last statement failed, by which an outermost transaction is worth another attempt.
     failure: Option<FailureKind>,
+    ghost are_numbered: { specs.session_ledger.AreNumbered 0 next_id stack },
+    ghost are_nested: { specs.session_ledger.AreNested is_test stack },
+    ghost is_empty_at_end: { has_ended ≡ true → (length stack ≡ 0) × (is_owing ≡ false) },
 }
 
-impl Ledger {
+impl<W> Ledger<W> {
     /// That of a session outside of a transaction, or right above the one of a test.
     #[total]
-    pub(crate) fn new(is_test: bool) -> Ledger
+    pub(crate) fn new(is_test: bool) -> Ledger<W>
         ensures { result ≡ specs.session_ledger.fresh is_test }
     {
-        Ledger { is_test, failure: None }
+        Ledger {
+            is_test,
+            stack: Vec::new(),
+            next_id: 0,
+            is_owing: false,
+            is_busy: false,
+            has_ended: false,
+            failure: None,
+        }
+    }
+
+    /// Whether the transaction is the innermost one. What runs in one further out would come and go with the inner
+    /// one, which its caller cannot see. On the ground of a test a call stands beside the open ones, as it would on a
+    /// connection of its own outside of a test.
+    #[total]
+    pub(crate) fn check_innermost(&self, transaction: Option<TransactionId>) -> Result<(), DatabaseError>
+        ensures { result ≡ specs.session_ledger.passes_in_turn transaction self.now }
+    {
+        if self.has_ended {
+            return Err(DatabaseError::Ended);
+        }
+        let depth = match transaction {
+            Some(transaction) => self.depth_of(transaction).ok_or(DatabaseError::Ended)?,
+            None if self.is_test => return Ok(()),
+            None => 0,
+        };
+        if depth < self.stack.len() { Err(DatabaseError::InnerTransactionOpen) } else { Ok(()) }
+    }
+
+    /// Whether a call within the transaction can wait for its turn.
+    #[total]
+    pub(crate) fn check_free(&self, transaction: Option<TransactionId>) -> Result<(), DatabaseError>
+        ensures { result ≡ specs.session_ledger.passes transaction self.now }
+    {
+        self.check_innermost(transaction)?;
+        if self.is_busy { Err(DatabaseError::ConnectionBusy) } else { Ok(()) }
+    }
+
+    /// Keeps every other call off the session until `free`.
+    #[total]
+    pub(crate) fn occupy(&mut self, transaction: Option<TransactionId>) -> Result<(), DatabaseError>
+        ensures { (result, self.new) ≡ specs.session_ledger.occupied transaction self.old }
+    {
+        self.check_free(transaction)?;
+        self.is_busy = true;
+        Ok(())
+    }
+
+    #[total]
+    pub(crate) fn free(&mut self)
+        ensures { self.new ≡ record self.old { is_busy = false } }
+    {
+        self.is_busy = false;
+    }
+
+    /// The number of transactions that are open up to this one.
+    #[total]
+    fn depth_of(&self, transaction: TransactionId) -> Option<usize>
+        ensures { result ≡ specs.session_ledger.depth_of transaction self.now.stack }
+    {
+        self.stack.iter().position(|open| open.id.0 == transaction.0).map(|index| index + 1)
+    }
+
+    #[total]
+    pub(crate) fn open_count(&self) -> usize
+        ensures { result ≡ length self.now.stack }
+    {
+        self.stack.len()
+    }
+
+    #[total]
+    pub(crate) fn innermost(&self) -> Option<TransactionId>
+        ensures { result ≡ specs.session_ledger.innermost self.now.stack }
+    {
+        self.stack.last().map(|open| open.id)
+    }
+
+    /// Whether the transaction has not ended yet, by a call or by the server itself.
+    #[total]
+    pub(crate) fn is_open(&self, transaction: TransactionId) -> bool
+        ensures { result ≡ specs.session_ledger.is_open transaction self.now.stack }
+    {
+        self.depth_of(transaction).is_some()
+    }
+
+    /// Whether others see the commit of the transaction.
+    #[total]
+    pub(crate) fn is_outermost(&self, transaction: TransactionId) -> bool
+        ensures { result ≡ specs.session_ledger.is_outermost transaction self.now.stack }
+    {
+        self.stack.iter().any(|open| open.id.0 == transaction.0 && open.is_outermost)
+    }
+
+    /// Whether the connection stands in a transaction of the server. One that was dropped meanwhile is one, since its
+    /// rollback is still to come.
+    #[total]
+    pub(crate) fn is_in_transaction(&self) -> bool
+        ensures { result ≡ (self.now.is_test || not (eqb (length self.now.stack) 0) || self.now.is_owing) }
+    {
+        self.is_test || !self.stack.is_empty() || self.is_owing
     }
 
     #[total]
@@ -30,6 +158,14 @@ impl Ledger {
         self.is_test
     }
 
+    /// Whether no call passes any more.
+    #[total]
+    pub(crate) fn has_ended(&self) -> bool
+        ensures { result ≡ self.now.has_ended }
+    {
+        self.has_ended
+    }
+
     /// What a transaction of this depth is to the server, the outermost one having depth 1. A test stands in the one
     /// transaction of the server already.
     #[total]
@@ -37,6 +173,102 @@ impl Ledger {
         ensures { result ≡ specs.session_ledger.layer_at depth self.now.is_test }
     {
         if self.is_test || depth > 1 { Layer::Savepoint(depth) } else { Layer::Server }
+    }
+
+    /// The rollback that is to run before the next statement, which owes it no more.
+    #[total]
+    pub(crate) fn take_owed(&mut self) -> Option<Layer>
+        ensures { (result, self.new) ≡ specs.session_ledger.with_owed_taken self.old }
+    {
+        let layer = self.layer_at(self.stack.len() + 1);
+        if std::mem::take(&mut self.is_owing) { Some(layer) } else { None }
+    }
+
+    /// Puts a transaction on the stack that the server has begun at this depth, within the parent where one is named.
+    /// `None` where it cannot stand there, since the session has ended or one further out was dropped meanwhile. Where
+    /// no number is left for it, its rollback is owed.
+    #[total]
+    pub(crate) fn push(&mut self, depth: usize, parent: Option<TransactionId>) -> Option<TransactionId>
+        ensures { (result, self.new) ≡ specs.session_ledger.pushed depth parent self.old }
+    {
+        self.check_innermost(parent).ok()?;
+        if self.is_owing || depth != self.stack.len() + 1 {
+            return None;
+        }
+        let Some(next_id) = self.next_id.checked_add(1) else {
+            self.is_owing = true;
+            return None;
+        };
+        let id = TransactionId(self.next_id);
+        self.next_id = next_id;
+        let is_outermost = parent.is_none();
+        if is_outermost {
+            self.failure = None;
+        }
+        self.stack.push(Open { id, is_outermost, works: Vec::new() });
+        Some(id)
+    }
+
+    /// Takes the innermost transaction, which is committed, off the stack, and hands out its work, or lets it wait for
+    /// the one around it. `None` where it is not the innermost one, or one further out was dropped meanwhile.
+    #[total]
+    pub(crate) fn close(&mut self, transaction: TransactionId) -> Option<Vec<W>>
+        ensures { (result, self.new) ≡ specs.session_ledger.closed transaction self.old }
+    {
+        let depth = self.depth_of(transaction)?;
+        if self.is_owing || depth != self.stack.len() {
+            return None;
+        }
+        let mut closed = self.stack.pop()?;
+        if !closed.is_outermost {
+            // The first one is an outermost one, so there is one around it.
+            self.stack.last_mut()?.works.append(&mut closed.works);
+        }
+        Some(closed.works)
+    }
+
+    /// Takes the transaction and those within it off the stack, and owes their rollback. They are to be dropped behind
+    /// the lock, since work of the application can hold anything. `None` where it is on the stack no more.
+    #[total]
+    pub(crate) fn abandon(&mut self, transaction: TransactionId) -> Option<Vec<Open<W>>>
+        ensures { (result, self.new) ≡ specs.session_ledger.abandoned transaction self.old }
+    {
+        let depth = self.depth_of(transaction)?;
+        self.is_owing = true;
+        Some(self.stack.split_off(depth - 1))
+    }
+
+    /// Takes every transaction off the stack, where the server has none any more, so none owes a rollback either. A
+    /// session that is held goes on outside of a transaction, and one of a test has ended.
+    #[total]
+    pub(crate) fn leave_transactions(&mut self) -> Vec<Open<W>>
+        ensures { (result, self.new) ≡ specs.session_ledger.left self.old }
+    {
+        self.is_owing = false;
+        let left = std::mem::take(&mut self.stack);
+        self.has_ended = self.has_ended || self.is_test;
+        left
+    }
+
+    #[total]
+    pub(crate) fn end(&mut self) -> Vec<Open<W>>
+        ensures { (result, self.new) ≡ specs.session_ledger.ended self.old }
+    {
+        let left = self.leave_transactions();
+        self.has_ended = true;
+        left
+    }
+
+    /// Lets work wait for the commit of the transaction, or gives it back where that is on the stack no more.
+    #[total]
+    pub(crate) fn add_work(&mut self, transaction: TransactionId, work: W) -> Result<(), W>
+        ensures { (result, self.new) ≡ specs.session_ledger.with_work transaction work self.old }
+    {
+        let Some(depth) = self.depth_of(transaction) else {
+            return Err(work);
+        };
+        self.stack[depth - 1].works.push(work);
+        Ok(())
     }
 
     /// Keeps why the last statement failed, where it did. One that is refused only because an earlier one failed tells
