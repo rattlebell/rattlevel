@@ -33,18 +33,19 @@ bell x @rattlebell/rattlevel new club
 ```
 
 bell is the package manager of Rattle: it fetches packages and the compiler, and builds and runs the program. This guide
-needs bell 0.12.0 or later, and `bell --version` shows yours. bell needs Node.js in a version that
-[Install the CLI](https://rattlebell.com/docs/install-the-cli) names. What the compiler needs depends on the machine:
+needs bell 0.15.0 or later, and `bell --version` shows yours. bell from npm needs Node.js in a version that
+[Install the CLI](https://rattlebell.com/docs/install-the-cli) names, beside the ways without npm. What the compiler
+needs depends on the machine:
 
 - **Linux on x86-64** runs it directly, with Python, or in Docker where Python is missing or too old.
-- **macOS, and Linux on another processor,** run it in Docker, and your program too.
+- **macOS, Linux on another processor, and Windows on x86-64** run it in Docker, and your program too.
 
 [Where the compiler runs](https://rattlebell.com/docs/building#where-the-compiler-runs) names the versions, and the
 machines that cannot build.
 
-`bell x` runs the program `rattlevel` of this package, and asks first whether you allow it. The command `new` of that
-program writes a project into the folder `club`, which must not hold anything yet. It asks three questions, and the
-first answer of each needs nothing beside bell:
+`bell x` runs the program `rattlevel` of this package, in Docker where your own would run there, and asks first whether
+you allow it. The command `new` of that program writes a project into the folder `club`, which must not hold anything
+yet. It asks three questions, and the first answer of each needs nothing beside bell:
 
 | Option       | Answers                                                                                            |
 | ------------ | -------------------------------------------------------------------------------------------------- |
@@ -103,28 +104,12 @@ club/
   views/             the templates, with React and Vue the one around every page
 ```
 
-**Where `bell x` does not run the program:** it serves the machines that [Where a program runs][programs] names, and
-takes a version once it is 72 hours old. On another machine, and before that, a project that depends on this package
-runs it too. An empty one is enough:
+**Right after a release,** `bell x` still takes an older version, since it waits until a new one is 72 hours old. With
+`--allow-young` it takes the new one at once:
 
 ```sh
-mkdir -p start/src
-cd start
-touch src/lib.rt
-bell init
+bell x --allow-young @rattlebell/rattlevel new club
 ```
-
-Put the line `"minimumReleaseAgeExclude": ["rattlebell__*"],` above the line `rattle` of its `rattlebell.json`, which
-lifts the 72 hours for the packages of `rattlebell`, and go on:
-
-```sh
-bell add @rattlebell/rattlevel
-bell build
-bell run rattlevel new club
-```
-
-`bell build` fetches the compiler, which `bell run rattlevel` does not. The last line writes `club` into `start`. Move
-it out, and `start` can go.
 
 ## What stands in it
 
@@ -510,9 +495,9 @@ bell run
 `migrate` shows each migration that ran. `migrate:status` shows where each one stands, and `migrate:rollback` takes back
 the last ones.
 
-Two more commands are there without a line in `main.rt`. `bell run -- route:list` shows every address of the program with
-the middleware around it, also while the database is down. `bell run -- cache:clear` empties the cache, once the program
-has one.
+Two more commands are there without a line of their own in `main.rt`. `bell run -- route:list` shows every address of
+the program with the middleware around it, also while the database is down. `bell run -- cache:clear` empties the cache,
+once the program has one, and asks first in production. `.environment(config.environment)` tells it where it runs.
 
 What goes wrong the first time:
 
@@ -1187,7 +1172,6 @@ prelude is no hindrance in a file that uses both.
 Apache License 2.0, see [LICENSE](LICENSE).
 
 [early]: https://github.com/rattlebell/rattlevel#using-a-version-early
-[programs]: https://rattlebell.com/docs/published-programs#where-a-program-runs
 [rattlevel_app]: https://rattlebell.com/packages/rattlebell__rattlevel_app
 [rattlevel_auth]: https://rattlebell.com/packages/rattlebell__rattlevel_auth
 [rattlevel_broadcast]: https://rattlebell.com/packages/rattlebell__rattlevel_broadcast
