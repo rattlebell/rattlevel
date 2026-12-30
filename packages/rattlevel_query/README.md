@@ -7,8 +7,9 @@ part of the text of a query, a name is always quoted, and what a database cannot
 that does something else.
 
 That a value is bound, that each placeholder reads the value of its place, and that a name and a text cannot leave their
-quotes is proven, as "What is proven" says. Of the public functions `quote_text` and those that read the text and the
-parameters of a `Statement` alone are total so far, so a `#[total]` caller cannot call the others yet.
+quotes is proven, as "What is proven" says. Of the public functions these alone are total so far: `quote_text`;
+`dialect`, `text`, `parameters`, and `into_parts` of a `Statement`; and `len` and `is_empty` of its `Parameters`. A
+`#[total]` caller cannot call the others yet.
 
 ## Example
 
@@ -532,9 +533,10 @@ A public type that is a value derives `PartialEq`, `Eq`, `PartialOrd`, `Ord`, an
   pieces: SQL in which its database reads no parameter, names in their quotes, texts in their quotes, and one
   placeholder for each parameter. A value becomes the parameter that "Values" names, behind the others, and its
   placeholder joins the text, or it is `UnfitValue` where the database cannot hold it.
-- **The placeholders and the parameters agree**, in number and in order, and the parameters have the form of the
-  database. On PostgreSQL the first placeholder is `$1`, the second `$2`, and so on, with the type of a time or of a
-  local date and time behind it; elsewhere each is a `?`.
+- **The placeholders and the parameters agree**, in number and in order: the placeholders stand in the text one behind
+  the other, as the parameters do in their list, and the parameters have the form of the database. On PostgreSQL the
+  first placeholder is `$1`, the second `$2`, and so on, with the type of a time or of a local date and time behind it;
+  elsewhere each is a `?`.
 - **Two pieces beside each other stay two.** A blank keeps them apart where they would be read as another parameter, as
   one word or number, or as one text or name in quotes. So nothing beside a placeholder makes another one of it.
 - **Raw SQL makes no parameter.** A mark in it is `ParameterMark`, so raw SQL shifts no value.
@@ -562,7 +564,8 @@ The contracts stand beside the functions in `src/`, in the words of `specs/`: wh
 `Dialect.antt`, and how it reads a name and a text in quotes in `Lexer.antt`. `lemmas/Laws.antt` holds what follows for
 the proofs of a caller. Import it from `Rattle.rattlebell__rattlevel_query.specs.Lemmas.Laws`:
 
-- `placeholder_for_each` and `placeholders_in_order` of the parameters, and `no_other_mark` of the SQL between them;
+- `placeholder_for_each`, `placeholders_in_order`, and `placeholder_stands` of the parameters, and `no_other_mark` of
+  the SQL between them;
 - `behind_apart`, `placeholder_apart`, `number_ends`, and `quotes_end` of what stands beside a piece;
 - `name_reads_back`, `column_alias_reads_back`, and `text_reads_back` of what stands in quotes.
 
@@ -580,7 +583,7 @@ Not proven:
 - What a literal means beside another one. PostgreSQL, MySQL, and MariaDB join two that follow each other, so SQL behind
   a literal must not begin with one.
 - What the text of a definition holds as a whole. To build a table anew on SQLite, it takes the definitions as SQLite
-  wrote them, and those stand as they are.
+  wrote them, and `drop_objects` the arguments of a routine as PostgreSQL wrote them. Both stand as they are.
 - The literal of a float in a definition on MySQL, MariaDB, and SQLite, which has no quotes, since std states nothing of
   the text of a float.
 - Which text a date, a time, or a UUID becomes, how a time is cut to microseconds, and which number a decimal becomes on
