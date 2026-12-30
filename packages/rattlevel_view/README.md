@@ -358,15 +358,28 @@ async fn add_tea(Service(teas): Service<Teas>, session: Session, Valid(tea): Val
   exactly where it says something, so never null, false, or empty. The props are those that were sent and loaded, and
   nothing else. The first one that fails is the error of the page, and a partial reload alone passes over one that is
   `rescued`.
+- **What a header of the client says.** Its value is read as UTF-8 where it is that, and else each byte is a character of
+  Latin-1. A list of names is cut at its commas, each name without the space around it and an empty one left out. It
+  holds at most 256 names, and exactly one that holds more is no list, for which the request is a 400. A partial reload
+  counts for a page of the component that it names alone.
+- **How the client follows a redirect.** It leaves for a target that is not of the own site, and makes the visit to one
+  with a fragment itself, but for a prefetch. Of the others a 302 becomes a 303 exactly after a method that is none of
+  `GET`, `HEAD`, and `POST`. Only a `GET` out of a page with other assets has it load the page anew. A location that
+  names no site is merged with the page as section 5.2.3 of RFC 3986 merges paths, and a `..` in it is left to the
+  browser. The page that the client is told to load starts with one `/` and no second one, so it names no other host.
 
-The functions behind this always end and never panic, but for six of which that is not proven: `Prop::of` and
-`Prop::lazy`, the one that sorts the props, the one that adds the errors and the head to them, and the two that write
-the page. Each of the last four may drop a future or an error of the application, and no contract says what such a drop
-does.
+The functions behind this always end and never panic, but for seven of which that is not proven: `Prop::of` and
+`Prop::lazy`, the one that takes the address of a page out of its request, the one that sorts the props, the one that
+adds the errors and the head to them, and the two that write the page. Each of the last four may drop a future or an
+error of the application, and no contract says what such a drop does.
 
 **The part on a partial reload speaks of a value that is a JSON text of at most 128 levels.** Each value of a prop is
-one, since it was read from such a text, but no contract says so. Nothing is stated of the headers themselves, nor of
-the few lines that load the props between the plan and the page: the tests send what a client sends.
+one, since it was read from such a text, but no contract says so.
+
+**`rattlevel_http` states no contract so far**, so what stands between it and the functions above is tested and not
+proven: which header is read for what, the answer that a decision becomes, and that `Redirect::to` takes the paths of
+the own site alone, which keeps out a path with a `\`. The same holds for the few lines that load the props between the
+plan and the page. The merge of paths is stated in words of this package, and no law compares it with the package `url`.
 
 ## Not here
 
