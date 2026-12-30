@@ -1309,9 +1309,12 @@ wrong. Their docs say what each method owes. What they rest on:
   run and `succeed` once all of them did. Its `state` is `Unsure` where only the server knows, and `settle` takes what
   that one said. Where it said that none is open, the server ended the transaction by itself, and `is_gone` tells so
   until the next one is open. So a driver that has to ask its server answers `is_transaction_gone` by it.
+- **A text tells nothing of what a server ends by itself**, such as MySQL at a change of the schema, so the driver tells
+  the watch by `doubt`. `of` reads one statement, and promises nothing for several in one text. A watch is not for
+  SQLite, where a savepoint can begin a transaction and its release can commit it.
 - **What a statement changed is 0 where it only reads.** A server such as PostgreSQL counts the rows of a query too, and
   the driver leaves that out. `split_verb` gives the first word that tells it, past brackets and the comments of the
-  dialect. It gives an empty one where none stands there, such as at a comment that MySQL runs.
+  dialect. It gives an empty one where no verb stands there, such as at a comment that MySQL runs, or at `select1`.
 - **A driver prepares and keeps statements beneath `run`**, within a bound of its own, so nothing above it asks for
   that. A driver for MySQL sends one that makes or drops a function, a procedure, or an event as a query, since the
   server prepares none of these and `MigrationCommand::Fresh` drops them.
@@ -1475,8 +1478,30 @@ leaves its text out, which came from a client.
 
 ## What is proven
 
-`bell check`, the verified build of bell, proves this of what a session decides, and no proof takes an axiom. A session
-is one connection for several calls: that of a transaction, one of `hold`, or that of a test.
+`bell check`, the verified build of bell, proves what the text of a statement tells and what a session decides, and no
+proof takes an axiom.
+
+### What the text of a statement tells
+
+The package of a driver can build on the first three, whose functions are public. What follows from their contracts
+stands in `lemmas/Laws.antt`.
+
+- **`TransactionEffect::of` answers by one table of words**, written after the grammars of the four servers. A text that
+  begins with `commit`, `end`, `rollback`, or `abort` has an effect, unless it ends a transaction that was prepared.
+- **`split_verb` passes over blanks, brackets, and what the server of the dialect takes for a comment, and over no
+  more.** The verb is of lower-case letters of ASCII or empty, and the text ends with what stands behind it.
+- **Each method of `TransactionWatch` leaves the state that its documentation names.** A transaction is gone by the word
+  of the server alone and stays so until another one is open, and behind an unclear statement the state is `Unsure`.
+- **The last statement of each step that this package writes reads back as what the step does**, at every depth, with
+  all options, and in every dialect. Two depths have two names of savepoints, and none of them needs a quote.
+
+All of these always end and never panic, but `begin` and `succeed` of the watch, which run an iterator of the caller.
+
+**Whether the servers do as their documentation says is not proven.** The tests run the steps on each of them.
+
+### What a session decides
+
+A session is one connection for several calls: that of a transaction, one of `hold`, or that of a test.
 
 - **Which call passes**: one in the innermost open transaction, and one outside of any where none is open, or in a test
   whatever is open. Where the session or the transaction of the call has ended it is `Ended`, where another one is open
