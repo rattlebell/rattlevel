@@ -6,7 +6,8 @@ statements that make it. It runs nothing: it does no IO, knows no driver, and aw
 part of the text of a query, a name is always quoted, and what a database cannot do is an `Err`, never a statement
 that does something else.
 
-Built without proofs so far: its functions are partial, so a `#[total]` caller cannot call them yet.
+That a name and a text cannot leave their quotes is proven, as "What is proven" says. Of the public functions `quote_text`
+alone is total so far, so a `#[total]` caller cannot call the others yet.
 
 ## Example
 
@@ -515,6 +516,38 @@ A public type that is a value derives `PartialEq`, `Eq`, `PartialOrd`, `Ord`, an
   no values, and neither is `schema::PresentTable`, which only a plan reads; they are `Clone` and `Debug`.
 
 `Debug` of `Value`, of a parameter, and of `Json<T>` shows the kind and not the value, since a value may be personal.
+
+## What is proven
+
+`bell check` proves of the names and the texts that this package writes in quotes, for all inputs:
+
+- **A name is read back as that one name.** Each part of a name stands between the quotes of its database, `"` on
+  PostgreSQL and the backtick elsewhere, with each such quote in it written twice. The database reads this as the one
+  name that was given, neither cut nor changed, whatever stands behind it but another such quote.
+- **A name that the database would cut or change is an `Err`.** The contract leaves one right answer for each name:
+  `EmptyName`, `ZeroByteInName`, `NameTooLong`, or `UnfitName`, the first of them that applies, or the name in its
+  quotes.
+- **The literal of a text is read back as that one text**, in each quoting mode of the server: with
+  `standard_conforming_strings` or without on PostgreSQL, and with `NO_BACKSLASH_ESCAPES` or without on MySQL and
+  MariaDB. `quote_text` returns exactly this literal, or `UnfitValue` for a text with a zero byte on PostgreSQL and
+  SQLite.
+- The literal of a text in an expression that MySQL or MariaDB keeps, and that of a text of an `enum`, have exactly the
+  form that `specs/Literal.antt` states.
+
+The contracts stand beside the functions in `src/`, in the words of `specs/`. How a database reads a statement stands
+in `specs/Lexer.antt`. `lemmas/Laws.antt` holds `name_reads_back` and `text_reads_back` for the proofs of a caller.
+Import them from `Rattle.rattlebell__rattlevel_query.specs.Lemmas.Laws`.
+
+Not proven:
+
+- That `specs/Lexer.antt` says what each database does. It follows their manuals, and the tests run hostile names and
+  texts against all four.
+- That the server reads the statement as UTF-8. In another character set of the connection, such as GBK, a byte of a
+  character can be a quote or a backslash.
+- What a literal means beside another one. PostgreSQL, MySQL, and MariaDB join two that follow each other, so SQL behind
+  a literal must not begin with one.
+- That a value of a query is bound and stands nowhere in its text, that the placeholders fit the parameters, and what a
+  literal of a number, a date, or a time says. Tests hold these.
 
 ## Left out
 
