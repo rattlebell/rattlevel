@@ -3,13 +3,11 @@
 //! What a session decides by, without its connection: which transactions are open on it, what they owe, and which call
 //! may pass.
 
-use std::lang::rust::native::{Eq, PartialEq};
-
 use crate::error::DatabaseError;
 use crate::step::Layer;
 
 /// Names a transaction of a session, also once it has ended.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy)]
 pub(crate) struct TransactionId(u64);
 
 /// A transaction that is open.
@@ -18,6 +16,28 @@ pub(crate) struct Open<W> {
     /// Whether its commit is one that others see, and so hands out what waits for it.
     is_outermost: bool,
     works: Vec<W>,
+}
+
+impl<W> Open<W> {
+    /// Hands out its work, whose commit stands, or lets that wait for the transaction around it.
+    #[total]
+    fn hand_on(self, around: &mut Vec<Open<W>>) -> Vec<W>
+        ensures { (result, around.new) ≡ specs.session_ledger.committed self around.old }
+    {
+        let Open { is_outermost, mut works, .. } = self;
+        if !is_outermost {
+            if let Some(next) = around.last_mut() {
+                next.works.append(&mut works);
+            }
+        }
+        works
+    }
+}
+
+/// A transaction that is off the stack while the server commits it.
+pub(crate) struct Commit<W> {
+    pub(crate) layer: Layer,
+    transaction: Open<W>,
 }
 
 /// What a session knows of its transactions, whose work it keeps as `W`.
@@ -35,8 +55,8 @@ pub(crate) struct Ledger<W> {
     /// Whether a stream or a raw connection has the connection for itself.
     is_busy: bool,
     has_ended: bool,
-    ghost are_numbered: { specs.session_ledger.AreNumbered 0 next_id stack },
-    ghost are_nested: { specs.session_ledger.AreNested is_test stack },
+    ghost are_numbered: { specs.session_ledger.AreNumbered 0 next_id (specs.session_ledger.marks stack) },
+    ghost are_nested: { specs.session_ledger.AreNested is_test (specs.session_ledger.marks stack) },
     ghost is_empty_at_end: { has_ended ≡ true → (length stack ≡ 0) × (is_owing ≡ false) },
 }
 
@@ -56,9 +76,17 @@ impl<W> Ledger<W> {
         }
     }
 
-    /// Whether the transaction is the innermost one. What runs in one further out would come and go with the inner
-    /// one, which its caller cannot see. On the ground of a test a call stands beside the open ones, as it would on a
-    /// connection of its own outside of a test.
+    /// Whether a call stands on the ground of a test, since it names no transaction. There it runs beside those that
+    /// are open, as it would on a connection of its own outside of a test.
+    #[total]
+    pub(crate) fn is_ground(&self, transaction: Option<TransactionId>) -> bool
+        ensures { result ≡ specs.session_ledger.is_ground transaction self.now }
+    {
+        self.is_test && transaction.is_none()
+    }
+
+    /// Whether the transaction is the innermost one, or the call on the ground. What runs in one further out would come
+    /// and go with the inner one, which its caller cannot see.
     #[total]
     pub(crate) fn check_innermost(&self, transaction: Option<TransactionId>) -> Result<(), DatabaseError>
         ensures { result ≡ specs.session_ledger.passes_in_turn transaction self.now }
@@ -66,9 +94,11 @@ impl<W> Ledger<W> {
         if self.has_ended {
             return Err(DatabaseError::Ended);
         }
+        if self.is_ground(transaction) {
+            return Ok(());
+        }
         let depth = match transaction {
             Some(transaction) => self.depth_of(transaction).ok_or(DatabaseError::Ended)?,
-            None if self.is_test => return Ok(()),
             None => 0,
         };
         if depth < self.stack.len() { Err(DatabaseError::InnerTransactionOpen) } else { Ok(()) }
@@ -103,7 +133,8 @@ impl<W> Ledger<W> {
     /// The number of transactions that are open up to this one.
     #[total]
     fn depth_of(&self, transaction: TransactionId) -> Option<usize>
-        ensures { result ≡ specs.session_ledger.depth_of transaction self.now.stack }
+        ensures value { result ≡ specs.session_ledger.depth_of transaction self.now.stack }
+        ensures is_within { specs.session_ledger.IsWithin (length self.now.stack) result }
     {
         self.stack.iter().position(|open| open.id.0 == transaction.0).map(|index| index + 1)
     }
@@ -145,13 +176,6 @@ impl<W> Ledger<W> {
         ensures { result ≡ (self.now.is_test || not (eqb (length self.now.stack) 0) || self.now.is_owing) }
     {
         self.is_test || !self.stack.is_empty() || self.is_owing
-    }
-
-    #[total]
-    pub(crate) fn is_test(&self) -> bool
-        ensures { result ≡ self.now.is_test }
-    {
-        self.is_test
     }
 
     /// Whether no call passes any more.
@@ -201,26 +225,44 @@ impl<W> Ledger<W> {
         Some(id)
     }
 
-    /// Takes the innermost transaction, which is committed, off the stack, and hands out its work, or lets it wait for
-    /// the one around it. `None` where it is not the innermost one, or one further out was dropped meanwhile.
+    /// Takes the innermost transaction off the stack, for a commit that is sent to the server now. Its rollback is owed
+    /// until `end_commit`, so where the commit fails, nothing more is to be done. `None` where the transaction is not
+    /// the innermost one, or one further out was dropped meanwhile.
     #[total]
-    pub(crate) fn close(&mut self, transaction: TransactionId) -> Option<Vec<W>>
-        ensures { (result, self.new) ≡ specs.session_ledger.closed transaction self.old }
+    pub(crate) fn start_commit(&mut self, transaction: TransactionId) -> Option<Commit<W>>
+        ensures { (result, self.new) ≡ specs.session_ledger.with_commit_started transaction self.old }
     {
         let depth = self.depth_of(transaction)?;
         if self.is_owing || depth != self.stack.len() {
             return None;
         }
-        let mut closed = self.stack.pop()?;
-        if !closed.is_outermost {
-            // The first one is an outermost one, so there is one around it.
-            self.stack.last_mut()?.works.append(&mut closed.works);
-        }
-        Some(closed.works)
+        let layer = self.layer_at(depth);
+        let transaction = self.stack.pop()?;
+        self.is_owing = true;
+        Some(Commit { layer, transaction })
     }
 
-    /// Takes the transaction and those within it off the stack, and owes their rollback. They are to be dropped behind
-    /// the lock, since work of the application can hold anything. `None` where it is on the stack no more.
+    /// Ends a commit that the server has carried out. It hands out the work that waited for it, or lets that wait for
+    /// the transaction around it. The commit is given back where one further out was dropped meanwhile or the session
+    /// ended.
+    #[total]
+    pub(crate) fn end_commit(&mut self, commit: Commit<W>) -> Result<Vec<W>, Commit<W>>
+        ensures { (result, self.new) ≡ specs.session_ledger.with_commit_ended commit self.old }
+    {
+        let depth = match commit.layer {
+            Layer::Server => 1,
+            Layer::Savepoint(depth) => depth,
+        };
+        let is_taken_along = !self.is_owing || depth != self.stack.len() + 1;
+        if is_taken_along {
+            return Err(commit);
+        }
+        self.is_owing = false;
+        Ok(commit.transaction.hand_on(&mut self.stack))
+    }
+
+    /// Takes the transaction and those within it off the stack, and owes their rollback. `None` where it is on the
+    /// stack no more.
     #[total]
     pub(crate) fn abandon(&mut self, transaction: TransactionId) -> Option<Vec<Open<W>>>
         ensures { (result, self.new) ≡ specs.session_ledger.abandoned transaction self.old }

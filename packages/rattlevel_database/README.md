@@ -1483,20 +1483,24 @@ is one connection for several calls: that of a transaction, one of `hold`, or th
   within it `InnerTransactionOpen`, and beside a stream or a raw connection that is not over `ConnectionBusy`, in this
   order.
 - **What a dropped transaction leaves**: those further out as they were, and one rollback that is owed, that of the
-  transaction right above them. While it is owed, no commit and no begin of another transaction counts as done.
+  transaction right above them. A commit or a begin above them that was under way does not count as done.
+- **What a commit is on its way**: the transaction is over before the server is asked, and its rollback is owed until
+  the server has answered. So one that fails leaves nothing else to do.
 - **Of which kind a step is**: a begin, a commit, and a rollback go to the transaction of the server at depth 1 outside
-  of a test, and to the savepoint of their depth everywhere else.
+  of a test, and to the savepoint of their depth everywhere else. Outside of a test the commit of an outermost
+  transaction is that of the server, and no other is.
 - **Where the work of `after_commit` goes**: the commit of an outermost transaction hands it out, and any other gives it
   to the transaction around it, behind the work that waits there. None is lost, none is handed out twice, and the order
   stays.
-- **That no transaction comes back**: one that has ended is not open again behind any later begin.
-- **Which failure stays kept**: the first one, where those behind it are refused for it alone. So a deadlock is still
-  worth another attempt.
+- **That no transaction comes back**: one that was dropped, that was sent to be committed, or that ended with the
+  session is not open again and starts no commit, whatever calls follow.
+- **Which failure stays kept** of a transaction: the first one, where those behind it are refused for it alone. So a
+  deadlock is still worth another attempt.
 
 These functions always end and never panic.
 
-**Nothing is stated of the way to the server**: that a step runs before the session notes it, that calls take turns, and
-that a server does what the statement says. The tests hold the first two, and run the statements on each server.
+**Nothing is stated of the way to the server**: that each step is sent where the session says so, that calls take turns,
+and that a server does what the statement says. The tests hold the first two, and run the statements on each server.
 
 ## Not here
 
