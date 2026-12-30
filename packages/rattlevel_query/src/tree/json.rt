@@ -2,10 +2,10 @@
 
 use rattlebell__json as json;
 
-use crate::dialect::{Dialect, Feature, MAX_POSTGRES_INTEGER};
+use crate::dialect::{Dialect, Feature};
 use crate::error::BuildError;
 use crate::fixed::FixedSql;
-use crate::literal::{JsonPath, JsonStep};
+use crate::tree::json_path::JsonPath;
 use crate::tree::{Hidden, Level, Tree};
 use crate::value::{json_number, Value};
 use crate::writer::Writer;
@@ -50,8 +50,8 @@ impl JsonRead {
     pub(super) fn write(&self, writer: &mut Writer) -> Result<(), BuildError> {
         match &self.question {
             JsonQuestion::Content(content) => {
-                let (test, pieces) = content.form(writer.dialect());
-                self.write_if_type(test, |writer| self.write_between(pieces, writer), writer)
+                let test = content.type_test(writer.dialect());
+                self.write_if_type(test, |writer| self.write_content(*content, writer), writer)
             }
             JsonQuestion::IsPresent => {
                 match writer.dialect() {
@@ -67,39 +67,18 @@ impl JsonRead {
     }
 
     /// The value at the path as the JSON type of the database.
-    ///
-    /// The operator `->` of PostgreSQL reads item 0 of a text or a number as the value itself, a strict path as
-    /// nothing.
     fn write_part(&self, writer: &mut Writer) -> Result<(), BuildError> {
-        let dialect = writer.dialect();
-        if dialect != Dialect::Postgres {
-            return self.write_call("json_extract", writer);
+        if writer.dialect() == Dialect::Postgres {
+            return self.path.write_operators(&self.document, writer);
         }
-        let steps = self.path.steps();
-        if steps.iter().any(|step| matches!(step, JsonStep::Key(key) if key.contains('\0'))) {
-            return Err(BuildError::UnfitJsonKey { dialect });
-        }
-        writer.push("(");
-        for _ in steps.iter().filter(|step| matches!(step, JsonStep::Index(0))) {
-            writer.push("jsonb_path_query_first(");
-        }
-        self.document.write_at(Level::Atom, writer)?;
-        for step in steps {
-            match step {
-                JsonStep::Index(0) => writer.push(", 'strict $[0]', '{}', true)"),
-                JsonStep::Key(key) => {
-                    writer.push(" -> ");
-                    writer.push_literal(key)?;
-                }
-                JsonStep::Index(index) => {
-                    writer.push(" -> ");
-                    // No array is longer.
-                    writer.push_number(u64::from((*index).min(MAX_POSTGRES_INTEGER)));
-                }
-            }
-        }
-        writer.push(")");
-        Ok(())
+        self.write_call("json_extract", writer)
+    }
+
+    /// The value at the path between `before` and `after`.
+    fn write_enclosed_part(&self, before: &str, after: &str, writer: &mut Writer) -> Result<(), BuildError>
+        requires { specs.dialect.HasNoMark before.now × specs.dialect.HasNoMark after.now }
+    {
+        writer.push_enclosed(before, after, |writer| self.write_part(writer))
     }
 
     /// A function of the document and the path.
@@ -119,23 +98,56 @@ impl JsonRead {
         Ok(())
     }
 
-    /// The value at the path between each two of `pieces`.
-    fn write_between(&self, pieces: &[&str], writer: &mut Writer) -> Result<(), BuildError> {
-        for (index, piece) in pieces.iter().enumerate() {
-            if index > 0 {
-                self.write_part(writer)?;
+    /// The value at the path as what `content` asks for, where it has the type for it.
+    fn write_content(&self, content: JsonContent, writer: &mut Writer) -> Result<(), BuildError> {
+        use Dialect::{MariaDb, MySql, Postgres, Sqlite};
+        let (before, after) = match (content, writer.dialect()) {
+            (JsonContent::Text, Postgres) => ("", " #>> '{}'"),
+            (JsonContent::Text, MySql | MariaDb) => ("json_unquote(", ")"),
+            (JsonContent::Integer, _) => return self.write_integer(writer),
+            (JsonContent::Number, Postgres) => ("cast(", " as numeric)"),
+            (JsonContent::Number, MySql | MariaDb) => ("cast(", " as double)"),
+            (JsonContent::Bool, Postgres) => ("cast(", " as boolean)"),
+            (JsonContent::Bool, MySql | MariaDb) => ("json_unquote(", ") = 'true'"),
+            (JsonContent::Text | JsonContent::Number | JsonContent::Bool, Sqlite) => ("", ""),
+            (JsonContent::Length, Postgres) => ("jsonb_array_length(", ")"),
+            (JsonContent::Length, MySql | MariaDb) => ("json_length(", ")"),
+            (JsonContent::Length, Sqlite) => ("json_array_length(", ")"),
+        };
+        self.write_enclosed_part(before, after, writer)
+    }
+
+    /// The number at the path, or NULL where it is no integer of 64 bits.
+    fn write_integer(&self, writer: &mut Writer) -> Result<(), BuildError> {
+        match writer.dialect() {
+            // The bounds stand in a `case` of their own, since only a number can be cast to one. A number with
+            // a fraction or an exponent is no integer, as in the other databases.
+            Dialect::Postgres => {
+                self.write_enclosed_part("case when ", " #>> '{}' ~ ", writer)?;
+                writer.push_literal("^-?[0-9]+$")?;
+                let bounds = " as numeric) between -9223372036854775808 and 9223372036854775807 then ";
+                self.write_enclosed_part(" and cast(", bounds, writer)?;
+                self.write_enclosed_part("cast(", " as bigint) end", writer)
             }
-            // A piece can hold a `?` that is a mark of another database alone, as the pattern of an integer does.
-            writer.push_raw(piece)?;
+            // MySQL reads the sign of a JSON number from its 64 bits, and that of a text as it stands.
+            Dialect::MySql | Dialect::MariaDb => {
+                let bounds = ") as decimal(65, 0)) between -9223372036854775808 and 9223372036854775807 then ";
+                self.write_enclosed_part("case when cast(json_unquote(", bounds, writer)?;
+                self.write_enclosed_part("cast(", " as signed) end", writer)
+            }
+            // SQLite would answer the nearest float.
+            Dialect::Sqlite => {
+                self.write_enclosed_part("case when typeof(", ") = 'integer' then ", writer)?;
+                self.write_enclosed_part("", " end", writer)
+            }
         }
-        Ok(())
     }
 
     /// The name of the type of the value, by the function the database has for it.
     fn write_type(&self, writer: &mut Writer) -> Result<(), BuildError> {
         match writer.dialect() {
-            Dialect::Postgres => self.write_between(&["jsonb_typeof(", ")"], writer),
-            Dialect::MySql | Dialect::MariaDb => self.write_between(&["json_type(", ")"], writer),
+            Dialect::Postgres => self.write_enclosed_part("jsonb_typeof(", ")", writer),
+            Dialect::MySql | Dialect::MariaDb => self.write_enclosed_part("json_type(", ")", writer),
             Dialect::Sqlite => self.write_call("json_type", writer),
         }
     }
@@ -155,14 +167,14 @@ impl JsonRead {
 
     fn write_contains(&self, item: &json::Value, writer: &mut Writer) -> Result<(), BuildError> {
         let is_scalar = !matches!(item, json::Value::Array(_) | json::Value::Object(_));
-        let (pieces, after) = match writer.dialect() {
-            Dialect::Postgres => (["", " @> cast("], " as jsonb)"),
+        let (before, between, after) = match writer.dialect() {
+            Dialect::Postgres => ("", " @> cast(", " as jsonb)"),
             // `json_contains` would find a scalar in an array inside the array too.
-            Dialect::MySql | Dialect::MariaDb if is_scalar => (["json_overlaps(", ", "], ")"),
-            Dialect::MySql | Dialect::MariaDb => (["json_contains(", ", "], ")"),
+            Dialect::MySql | Dialect::MariaDb if is_scalar => ("json_overlaps(", ", ", ")"),
+            Dialect::MySql | Dialect::MariaDb => ("json_contains(", ", ", ")"),
             Dialect::Sqlite => return self.write_sqlite_contains(item, writer),
         };
-        self.write_between(&pieces, writer)?;
+        self.write_enclosed_part(before, between, writer)?;
         writer.push_value(&Value::Json(item.to_string()))?;
         writer.push(after);
         Ok(())
@@ -205,50 +217,26 @@ impl JsonRead {
 }
 
 impl JsonContent {
-    /// The test of the type of the value, and what stands before, between, and behind the value to read it.
-    fn form(self, dialect: Dialect) -> (&'static str, &'static [&'static str])
-        ensures { specs.dialect.HasNoMark result.0.now }
+    /// The test of the type that the value has to have.
+    #[total]
+    fn type_test(self, dialect: Dialect) -> &'static str
+        ensures { specs.dialect.HasNoMark result.now }
     {
         use Dialect::{MariaDb, MySql, Postgres, Sqlite};
         match (self, dialect) {
-            (JsonContent::Text, Postgres) => ("= 'string'", &["", " #>> '{}'"]),
-            (JsonContent::Text, MySql | MariaDb) => ("= 'STRING'", &["json_unquote(", ")"]),
-            (JsonContent::Text, Sqlite) => ("= 'text'", &["", ""]),
-            // The bounds stand in a `case` of their own, since only a number can be cast to one. A number with
-            // a fraction or an exponent is no integer, as in the other databases.
-            (JsonContent::Integer, Postgres) => (
-                "= 'number'",
-                &[
-                    "case when ",
-                    " #>> '{}' ~ '^-?[0-9]+$' and cast(",
-                    " as numeric) between -9223372036854775808 and 9223372036854775807 then cast(",
-                    " as bigint) end",
-                ],
-            ),
-            // MySQL reads the sign of a JSON number from its 64 bits, and that of a text as it stands.
-            (JsonContent::Integer, MySql | MariaDb) => (
-                "in ('INTEGER', 'UNSIGNED INTEGER')",
-                &[
-                    "case when cast(json_unquote(",
-                    ") as decimal(65, 0)) between -9223372036854775808 and 9223372036854775807 then cast(",
-                    " as signed) end",
-                ],
-            ),
-            // SQLite would answer the nearest float.
-            (JsonContent::Integer, Sqlite) => {
-                ("= 'integer'", &["case when typeof(", ") = 'integer' then ", " end"])
-            }
-            (JsonContent::Number, Postgres) => ("= 'number'", &["cast(", " as numeric)"]),
-            (JsonContent::Number, MySql | MariaDb) => {
-                ("in ('INTEGER', 'UNSIGNED INTEGER', 'DOUBLE', 'DECIMAL')", &["cast(", " as double)"])
-            }
-            (JsonContent::Number, Sqlite) => ("in ('integer', 'real')", &["", ""]),
-            (JsonContent::Bool, Postgres) => ("= 'boolean'", &["cast(", " as boolean)"]),
-            (JsonContent::Bool, MySql | MariaDb) => ("= 'BOOLEAN'", &["json_unquote(", ") = 'true'"]),
-            (JsonContent::Bool, Sqlite) => ("in ('true', 'false')", &["", ""]),
-            (JsonContent::Length, Postgres) => ("= 'array'", &["jsonb_array_length(", ")"]),
-            (JsonContent::Length, MySql | MariaDb) => ("= 'ARRAY'", &["json_length(", ")"]),
-            (JsonContent::Length, Sqlite) => ("= 'array'", &["json_array_length(", ")"]),
+            (JsonContent::Text, Postgres) => "= 'string'",
+            (JsonContent::Text, MySql | MariaDb) => "= 'STRING'",
+            (JsonContent::Text, Sqlite) => "= 'text'",
+            (JsonContent::Integer | JsonContent::Number, Postgres) => "= 'number'",
+            (JsonContent::Integer, MySql | MariaDb) => "in ('INTEGER', 'UNSIGNED INTEGER')",
+            (JsonContent::Integer, Sqlite) => "= 'integer'",
+            (JsonContent::Number, MySql | MariaDb) => "in ('INTEGER', 'UNSIGNED INTEGER', 'DOUBLE', 'DECIMAL')",
+            (JsonContent::Number, Sqlite) => "in ('integer', 'real')",
+            (JsonContent::Bool, Postgres) => "= 'boolean'",
+            (JsonContent::Bool, MySql | MariaDb) => "= 'BOOLEAN'",
+            (JsonContent::Bool, Sqlite) => "in ('true', 'false')",
+            (JsonContent::Length, Postgres | Sqlite) => "= 'array'",
+            (JsonContent::Length, MySql | MariaDb) => "= 'ARRAY'",
         }
     }
 }
