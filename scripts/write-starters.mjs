@@ -1,8 +1,7 @@
-import { execFileSync } from 'node:child_process';
-import { existsSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 
-import { readArguments, reportFaults, root } from './root-check.mjs';
+import { listFolders, listGitFiles, readArguments, reportFaults, root } from './root-check.mjs';
 
 // Writes the modules of the program rattlevel that hold the layers of a new project and the versions it depends on:
 //
@@ -22,29 +21,10 @@ const read = (file) => readFileSync(join(root, file), 'utf8');
 // counts, so the layers are built without `vec!`.
 const toLiteral = (text) => `"${text.replace(/[\\"]/gu, String.raw`\$&`).replace(/\bmod (?=\w+;)/gu, String.raw`mod\x20`)}"`;
 
-const listLayers = () =>
-  readdirSync(join(root, program, 'starters'), { withFileTypes: true })
-    .filter((entry) => entry.isDirectory())
-    .map((entry) => entry.name)
-    .sort();
+const listLayers = () => listFolders(join(root, program, 'starters'));
 
-// The files that git holds of the layer, or would add. What pnpm and Vite leave in one that somebody worked in is none.
-const listLayerFiles = (layer) =>
-{
-  const folder = join(root, program, 'starters', layer);
-  const output = execFileSync('git', ['ls-files', '-z', '--cached', '--others', '--exclude-standard'], {
-    cwd: folder,
-    encoding: 'utf8',
-  });
-
-  return (
-    output
-      .split('\0')
-      // The index holds a deleted file until the deletion is staged. Behind the last path stands an empty one.
-      .filter((path) => path !== '' && existsSync(join(folder, path)))
-      .sort()
-  );
-};
+// What pnpm and Vite leave in a layer that somebody worked in is no file of it.
+const listLayerFiles = (layer) => listGitFiles(join(root, program, 'starters', layer));
 
 const buildLayer = (layer) =>
 {

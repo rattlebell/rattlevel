@@ -1,6 +1,6 @@
 import { describe } from 'node:test';
 
-import { itJudgesFiles } from './test-root-check.mjs';
+import { buildJudge } from './test-root-check.mjs';
 
 const manifest = {
   dependencies: {
@@ -22,10 +22,7 @@ const completeFiles = {
   'examples/tour/src/main.rt': 'config! {}\n',
 };
 
-// One test: the check of the complete checkout with these files in place of its own prints these fault lines and no
-// other, and accepts it when there is none.
-const itJudges = (name, files, faultLines) =>
-  itJudgesFiles('check-given-on.mjs', name, { ...completeFiles, ...files }, faultLines);
+const itJudges = buildJudge('check-given-on.mjs', completeFiles);
 
 const lackingFault = (file, name) => `${file}: shows ${name}, which no module of packages/rattlevel gives on`;
 

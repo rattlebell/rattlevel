@@ -17,7 +17,7 @@ import { execFileSync } from 'node:child_process';
 import { mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { basename, join } from 'node:path';
 
-import { askBell, isPublished, readPathArguments, root, statesContracts } from './root-check.mjs';
+import { askBell, hasContracts, isPublished, readPathArguments, root } from './root-check.mjs';
 
 const [bellPath, packageFolder, packedFolder] = readPathArguments('bell', 'package', 'folder');
 const packageName = basename(packageFolder);
@@ -61,7 +61,7 @@ const installFromSource = async (manifest, dependencies, paths) =>
     source: `the packages of this repository by path, which the platform does not do: ${reason}`,
   });
 
-  if (canTakePaths && statesContracts(packageName) && isPublished(bellPath, manifest))
+  if (canTakePaths && hasContracts(packageName) && isPublished(bellPath, manifest))
   {
     return await installByPath(`${manifest.version} is out, and the registry can lack what they state since`);
   }

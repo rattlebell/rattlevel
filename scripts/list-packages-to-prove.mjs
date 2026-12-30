@@ -7,7 +7,7 @@
 // - They have specs, lemmas, or proofs of their own. Whether bell packs all that a contract rests on shows in this form
 //   alone, so each change of such a package is proved in it, and not only the one that releases it.
 import { loadChangedPackageNames, loadManifest } from './release/checkout.mjs';
-import { isPublished, readPathArguments, statesContracts } from './root-check.mjs';
+import { hasContracts, isPublished, readPathArguments } from './root-check.mjs';
 
 const [bellPath] = readPathArguments('bell');
 
@@ -31,7 +31,7 @@ const listPackagesToProve = async () =>
 
   for (const packageName of changedPackageNames)
   {
-    if (statesContracts(packageName) || (await hasUnpublishedVersion(packageName)))
+    if (hasContracts(packageName) || (await hasUnpublishedVersion(packageName)))
     {
       packageNames.push(packageName);
     }

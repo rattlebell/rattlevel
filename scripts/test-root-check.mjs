@@ -18,3 +18,8 @@ export const itJudgesFiles = (script, name, files, faultLines, scriptArguments =
     });
   });
 };
+
+// The same for the tests of one script that each change a part of one checkout: a test names only the files it lays in
+// place of those, or beside them.
+export const buildJudge = (script, checkoutFiles) => (name, files, faultLines) =>
+  itJudgesFiles(script, name, { ...checkoutFiles, ...files }, faultLines);
