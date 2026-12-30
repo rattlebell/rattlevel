@@ -6,24 +6,13 @@ This repository takes its rules, its scripts, and its workflows from
 without a change of shape. `docs/GUIDE.md` of the Rattle repository and the README of its Rust dialect
 (`tests/dialect/README.md`) explain the terms.
 
-The scripts are copies, since bell publishes packages of Rattle alone and `rattlebell/io` offers its scripts to no other
-repository. Mend a fault of one there too.
+These scripts are copies, since bell publishes packages of Rattle alone and `rattlebell/io` offers its scripts to no
+other repository: `scripts/check.sh`, `scripts/check-verified-build.sh`, `scripts/check-tag.sh`,
+`scripts/check-pull-request-title.mjs`, `scripts/write-changelog.mjs`, `scripts/has-passed-on-main.mjs`,
+`scripts/release/`, and `scripts/shared.sh`, which is `common.sh` there. Mend a fault of one there too.
 
-**Differs:** `scripts/run-program.sh`, `scripts/check-refused.mjs`, `scripts/check-databases.sh`,
-`scripts/check-redis.sh`, `scripts/servers.sh`, `scripts/check-modules.mjs`, `scripts/check-given-on.mjs`,
-`scripts/check-readme-code.mjs`, `scripts/check-growing-enums.mjs`, `scripts/check-proofs.mjs`,
-`scripts/list-packages-to-prove.mjs`, `scripts/lay-out-package.mjs`, `scripts/root-check.mjs`,
-`scripts/check-new-projects.mjs`, `scripts/make-database-projects.mjs`, `scripts/new-projects.mjs`,
-`scripts/new-frontends.mjs`, `scripts/check-tour.mjs`, `scripts/write-starters.mjs`, `scripts/programs.mjs`,
-`scripts/check-make.mjs`, and the tests beside them have no counterpart there: only here does a package promise what
-does not compile, write text that a database reads, hold the stores on a server to the promises of those in memory, have
-so many modules that their order needs a check, let its enums get cases, take contracts from several pull requests at
-once, give on what others hold, with a README that builds a whole application, prove what it publishes before its
-release, and write a new project and the parts of an application.
-
-**Differs:** a release tag takes the verdict of the run of CI on `main` for its commit, which
-`scripts/has-passed-on-main.mjs` finds for `.github/workflows/publish.yml`. A release here gives many packages their
-tags on one commit, and the whole CI, which each tag runs there, takes about an hour.
+**Differs:** every other script has no counterpart there, since it holds what only a framework of many packages
+promises. "Layout" in the README says what.
 
 ## The rules of a package
 
@@ -210,18 +199,21 @@ These have no counterpart in `rattlebell/io`, whose packages stand alone. Here o
 
 A package may state contracts, and `bell check` then proves them. The rules are those of
 [`rattlebell/fundamentals`](https://github.com/rattlebell/fundamentals), whose packages `url`, `json`, and `postgres`
-show what a whole package looks like. "The smallest example" below is the one to start from here. Each part has its
-place, for the module `src/array.rt` of a package:
+show what a whole package looks like. The smallest example here, and the one to start from, is the function
+`needs_quotes` of `packages/rattlevel_postgres`, which is proven end to end. Each part has its place, as those of its
+module `src/array.rt` do:
 
 - `src/array.rt`: the contract of a function stands between its signature and its body, as `requires` and `ensures`. The
   contract of a public function is part of the public surface of the package, and so are the specs it names.
 - `specs/Array.antt`: the words the contracts of the module are written in, `specs.array.<name>` in a contract. A spec
   stands apart from the code: it follows the RFC, the standard, or the documentation of what reads the result, such as
-  a database, and names no function and no constant of the package, since it would change along with a fault there. What
-  only the contract of a private function writes stands under a comment that says so, since it may change with that
-  function.
+  a database, and names no function and no constant of the package, since it would change along with a fault there. So
+  `scripts/check-proofs.mjs` refuses a path to the code of the package in these files. What only the contract of a
+  private function writes stands under a comment in this file that says so, since it may change with that function.
 - `lemmas/`: `Laws.antt` holds what follows from the specs, for the proofs of other packages to import. Any other file
-  there serves the proofs of the package alone, and a comment in `specs/Lemmas.antt`, which lists them all, says so.
+  there serves the proofs of the package alone, as a comment at its head says. A package that states contracts of
+  private functions alone, as `rattlevel_postgres` does, needs no laws. The package `hex` of `rattlebell/fundamentals`
+  is a small one that has some.
 - `proofs/Array.antt`: the loop invariants of the module, the answers to the goals that the default tactic leaves open,
   and a tactic for its goals alone, such as `pub ruleset array-default_tactic = (auto, append-nil)`. No other package
   names these files, so they may change freely.
@@ -247,8 +239,10 @@ pub from Array use *
 
 Where two branches add such lines in one place, git takes both in a rebase, because `.gitattributes` gives these files
 the merge driver `union`. It would do so with any other line too and say nothing, so `scripts/check-proofs.mjs` holds
-each file with that driver to be such a list. A further one, such as `specs/Lemmas.antt`, or a `lemmas/Laws.antt` that
-only gives on laws of the files beside it, joins with a line in `.gitattributes`.
+each file with that driver to be such a list, which names each module once. A comment in it speaks of the whole file,
+since a merge can put any line below it. A branch that changes or deletes a line reads the list again after a rebase,
+because git can bring the old line back. A further file, such as `specs/Lemmas.antt`, or a `lemmas/Laws.antt` that only
+gives on laws of the files beside it, joins with a line in `.gitattributes`.
 
 **A contract says what a caller needs**: what the result is, for which arguments the function fails and with which
 error, and what a mutation leaves behind. One that says next to nothing is worse than none, since it reads as a promise.
@@ -460,7 +454,8 @@ rest. Beside them, the verified build has to accept the package: see "The verifi
 - `packages/<name>/`, where `rattlebell__<name>` is a package name bell takes, which `scripts/check.sh` checks, with
   `rattlebell.json` (name `rattlebell__<name>`, version `0.1.0`, or that of the other core packages for one of them,
   license `Apache-2.0`, the repository, keywords), `README.md`, `src/lib.rt`, and `LICENSE` and `proofs/Lib.antt` with
-  the bytes of those at the root. "Contracts and proofs" says what a package with contracts holds beside them.
+  the bytes of those at the root. A package with contracts has a `proofs/Lib.antt` of its own, and further files, as
+  "Contracts and proofs" says.
 - In `tests/rattlebell.json`, the dependency `"rattlebell__<name>": { "path": "../packages/<name>" }`, then
   `bell install` in `tests/` to renew the lock.
 - In `tests/src/main.rt`, the line `mod <name>;` and, in `main`, the call `<name>::run();` on a line of its own, and
@@ -481,12 +476,3 @@ rest. Beside them, the verified build has to accept the package: see "The verifi
 
   **Differs:** with the argument `test` it checks itself, and `scripts/check.sh` runs it so. An example here is a whole
   application, and how to test one is a part of what it shows.
-
-## The smallest example
-
-`needs_quotes` in `packages/rattlevel_postgres/src/array.rt` is the smallest function here that is proven end to end. It
-decides whether an element of an array stands in quotes. Its contract says for which elements the answer is yes, in the
-words of `specs/Array.antt`, which follow the documentation of PostgreSQL. `proofs/Array.antt` holds the proof, a case
-for each branch of the code, and `#[total]` says that it always ends and never panics. The README of the package says
-what that proves, and what stays open. The function is private, so the package has no `lemmas/`: `hex` of
-`rattlebell/fundamentals` is a small package with laws for its callers.
