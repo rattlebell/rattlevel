@@ -605,8 +605,8 @@ for each connect, each read, and each write.
   where no key signed it for any end. Both are `#[total]`, so no text of a client ends the process there.
 - **No line of a header ends early.** Each byte of the `content-disposition` of a download is a visible character of
   ASCII or a blank, whatever name a client gave an upload, and what the header says of the name is stated to the byte.
-  The check of a path that `Redirect::to`, `Urls::absolute`, and `sign` share takes a text of visible characters of
-  ASCII alone, without a `\`, that starts with one `/` and not with two.
+  The target that `Redirect::away` takes holds visible characters of ASCII alone, and no `\`. So does the path that
+  `Redirect::to`, `Urls::absolute`, and `sign` take, which also starts with one `/` and not with two.
 - **The forms of a text.** `is_word`, `is_atom`, `is_host_label`, and `split_email` answer exactly what they state, with
   the first rule that an address breaks as its fault. `parse_digits` gives `None` for each text with a byte that is no
   digit, and else what `parse` of the type gives. It is `#[total]` where that `parse` is, as the others always are.
