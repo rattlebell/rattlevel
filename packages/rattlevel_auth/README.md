@@ -379,7 +379,8 @@ form comes from.
   comes back has proven nothing yet, so `confirmed_or_to` asks it for the password. A request that offers to speak
   another protocol, as a WebSocket begins, has the user for itself alone: it leaves the session as it is, and changes
   the token only where the answer is no 101.
-- What an action does shows in `SignedIn` and `Identity` from the next request on.
+- What an action does shows in `SignedIn` and `Identity` from the next request on. Where a handler begins an action while
+  another one runs, as by a `join` of both, it waits for that one.
 
 `beside` puts the text of the failure beside a field of the form, in the `FieldErrors` of the page and in the JSON of
 any other client. The status stays, and so does `retry-after`:
