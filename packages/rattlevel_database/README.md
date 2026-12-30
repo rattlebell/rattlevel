@@ -1484,9 +1484,9 @@ is one connection for several calls: that of a transaction, one of `hold`, or th
   order.
 - **What a dropped transaction leaves**: those further out as they were, and one rollback that is owed, that of the
   transaction right above them. A commit or a begin above them that was under way does not count as done.
-- **What a commit is on its way**: the transaction is over before the server is asked, and its rollback is owed until
-  the server has answered. So one that fails leaves nothing else to do, and one of the server that goes through stands,
-  even where the session ended meanwhile.
+- **What holds while a commit is under way**: the transaction is over before the server is asked, and its rollback is
+  owed until the server has answered. So a commit that fails leaves nothing else to do, and one of the server that goes
+  through stands, even where the session ended meanwhile.
 - **Of which kind a step is**: a begin, a commit, and a rollback go to the transaction of the server at depth 1 outside
   of a test, and to the savepoint of their depth everywhere else. Outside of a test the commit of an outermost
   transaction is that of the server, and no other is.
@@ -1498,7 +1498,7 @@ is one connection for several calls: that of a transaction, one of `hold`, or th
 - **Which failure stays kept** of a transaction: the first one, where those behind it are refused for it alone. So a
   deadlock is still worth another attempt.
 
-These functions always end and never panic.
+The private functions that decide all of this always end and never panic.
 
 **Nothing is stated of the way to the server**: that each step is sent where the session says so, that calls take turns,
 and that a server does what the statement says. The tests hold the first two, and run the statements on each server.
