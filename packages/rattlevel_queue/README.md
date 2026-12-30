@@ -645,9 +645,19 @@ dialect of `rattlevel_query`:
   nothing else. That a job whose time is over by its dispatch is due at once is not proven.
 - **How long it is from one time to another**, by which a worker knows how long it can wait: every nanosecond between
   them, and none where the other one is not later.
+- **How often a job is tried.** Its first attempt begins, however late. A further one begins only where fewer attempts
+  than `attempts` count, fewer errors than `errors`, and where the `window`, which begins with the dispatch, is not over
+  by then. So a job that errs and comes again is within all three when it is due, and one whose worker dies each time
+  comes to its end too. A job that fails at a limit tells the first one it reached, in this order.
+- **What becomes of a job after an attempt**, as the table on it says: what counts from then on, whether it is done,
+  comes again, or fails, and when it comes again. A pause that a `Retry` names only ever lengthens that of the options.
+- **How much of an error is kept**: as much from its start as 4000 bytes hold, and no character is cut in two.
 
-**Nothing is stated of the rest**: not how often a job is tried, not how a batch counts, nothing of a store, and nothing
-of which step of a workflow runs again. The tests hold those.
+Two things of an attempt are left out: how long the pause of the options is after so many errors, which `Backoff` of
+`rattlevel_app` decides, and how the text and the `Retry` are read from an `Err`.
+
+**Nothing is stated of the rest**: not how a batch counts, nothing of a store, and nothing of which step of a workflow
+runs again. The tests hold those.
 
 ## Not here
 
