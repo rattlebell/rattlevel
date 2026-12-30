@@ -637,9 +637,10 @@ Of these it proves what comes out, and not that each of the functions always end
   whichever order: once another user is signed in, or nobody, nothing in the session depends on the values and the flash
   data from before, and the session of the first user goes on for nobody else.
 - **The user of a session changes only by a sign in, a sign out, or a sign in that is good no more**, and always
-  together with the id. A new proof and a new stamp never change the user, also where a sign out came in between. A
-  value, flash data, or a cookie that a request puts beside its session changes neither the user nor the id, and a
-  change that fails leaves the session as it was.
+  together with the id. A value, flash data, or a cookie that a request puts beside its session changes neither the user
+  nor the id, and a change that fails leaves the session as it was.
+- **A new proof and a new stamp count only for the sign in that they were judged under**: the same user, still under the
+  same stamp. So neither signs anybody in after a sign out, and neither takes the other back, whichever comes first.
 - **A sign out has no way back.** The session that the request brought goes on under no id after it, whatever else the
   request does. One whose sign in is good no more is left as it is, unless a sign out follows.
 - **A page gets what waits for it, once.** It gets all that is not over and is for it or for whichever page comes next,
@@ -666,8 +667,9 @@ What it does not show:
   first that may stay, and the errors alone the second. Both stand in the code alone.
 - Which values a change makes, and which flash data come of the ones before and a new one. Nothing else of the session
   changes with them.
-- That `Session` and the middlewares, which do IO, change a session through the proven calls alone. The compiler does
-  not refuse a write into a field from another file.
+- That `Session` and the middlewares, which do IO, change a session through the proven calls alone, and that `Session`
+  asks whether a sign in still stands and acts on the answer at once. The compiler does not refuse a write into a field
+  from another file.
 - What a handler does with a value that it read itself. It can put one of the first user back for the next one.
 - Which of two that are the same a page took. Where two requests leave the same for one page in the same millisecond,
   whoever takes the one takes both.
