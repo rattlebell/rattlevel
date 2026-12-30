@@ -37,55 +37,111 @@ pub(crate) struct Settled {
 }
 
 /// What becomes of the job by the end that its worker told, or by one of the two others that `Ended` names.
-pub(crate) fn settle(job: Ending, end: &End, now: DateTime) -> Settled {
-    let Ending { counts, weight, followers, batch } = job;
-    let is_cancelled = batch.is_some_and(|(_, tally)| tally.is_cancelled);
-    let of_batch = |change: Change| batch.map(|_| change);
-    let as_told = |kept: Option<Followers>, change: Option<Change>, starts: Vec<NewJob>| {
-        Settled { end: end.clone(), ended: Ended::AsTold, kept, change, starts }
-    };
-    match (end, followers) {
-        (End::Later { .. }, _) if is_cancelled => {
-            let change = of_batch(Change::Dropped(weight));
-            Settled { end: End::Done, ended: Ended::Dropped, kept: None, change, starts: Vec::new() }
-        }
-        (End::Later { .. }, _) => as_told(None, None, Vec::new()),
-        (End::Done, Ok(followers)) => {
-            let next = start_next(followers, batch.map(|(id, _)| id), now).map(|next| NewJob {
-                // Nothing of a cancelled batch waits for a time, so that a claim soon meets it.
-                due_at: if is_cancelled { now } else { next.due_at },
-                ..next
-            });
-            let left_out = next.as_ref().map_or(0, |next| next.followers.weight());
-            as_told(None, of_batch(Change::Done { left_out }), next.into_iter().collect())
-        }
-        (End::Done, Err(reason)) => {
-            let error = format!("it is done, but what follows it cannot be read: {}", reason);
-            let (end, ended) = (End::Failed { counts, error: error.clone() }, Ended::Failed { error });
-            Settled { end, ended, kept: None, change: of_batch(Change::Failed(weight)), starts: Vec::new() }
-        }
-        (End::Failed { .. }, Ok(Followers { next, when_failed })) => {
-            let kept = (!when_failed.is_empty()).then(|| Followers { next, when_failed: Vec::new() });
-            as_told(kept, of_batch(Change::Failed(weight)), start_all(when_failed, now))
-        }
-        (End::Failed { .. }, Err(_)) => as_told(None, of_batch(Change::Failed(weight)), Vec::new()),
+pub(crate) fn settle(job: Ending, end: &End, now: DateTime) -> Settled
+    ensures { specs.settle.Settles job end.now now result }
+{
+    match end.clone() {
+        End::Done => settle_done(job, now),
+        End::Later { due_at, counts, error } => settle_later(job, due_at, counts, error),
+        End::Failed { counts, error } => settle_failed(job, counts, error, now),
     }
 }
 
-/// The first job of the chain, which takes the rest along.
-fn start_next(followers: Followers, batch: Option<BatchId>, now: DateTime) -> Option<NewJob> {
-    let Followers { next, when_failed } = followers;
-    let mut next = next.into_iter();
-    let first = next.next()?;
-    Some(start(first, batch, Followers { next: next.collect(), when_failed }, now))
+/// It starts the first job of its chain. Where nobody can read that chain, it fails in place of losing it.
+fn settle_done(job: Ending, now: DateTime) -> Settled
+    ensures { specs.settle.SettlesDone job now result }
+{
+    match job.followers {
+        Ok(followers) => {
+            let (starts, left_out) = start_next(followers, job.batch, now);
+            as_told(End::Done, None, starts, of_batch(job.batch, Change::Done { left_out }))
+        }
+        Err(reason) => {
+            let error = format!("it is done, but what follows it cannot be read: {}", reason);
+            let (end, ended) = (End::Failed { counts: job.counts, error: error.clone() }, Ended::Failed { error });
+            let change = of_batch(job.batch, Change::Failed(job.weight));
+            Settled { end, ended, kept: None, starts: Vec::new(), change }
+        }
+    }
+}
+
+/// It comes again, or leaves the store with its cancelled batch.
+fn settle_later(job: Ending, due_at: DateTime, counts: Counts, error: Option<String>) -> Settled
+    ensures { result ≡ specs.settle.settled_later job due_at counts error }
+{
+    if is_cancelled(job.batch) {
+        let change = of_batch(job.batch, Change::Dropped(job.weight));
+        return Settled { end: End::Done, ended: Ended::Dropped, kept: None, starts: Vec::new(), change };
+    }
+    as_told(End::Later { due_at, counts, error }, None, Vec::new(), None)
+}
+
+/// It keeps its chain for another run, and gives those up that start with its failure, so that they start once.
+fn settle_failed(job: Ending, counts: Counts, error: String, now: DateTime) -> Settled
+    ensures { specs.settle.SettlesFailed job counts error now result }
+{
+    let (kept, starts) = match job.followers {
+        Ok(Followers { next, when_failed }) => {
+            let kept = if when_failed.is_empty() { None } else { Some(Followers { next, when_failed: Vec::new() }) };
+            (kept, start_all(when_failed, now))
+        }
+        Err(_) => (None, Vec::new()),
+    };
+    as_told(End::Failed { counts, error }, kept, starts, of_batch(job.batch, Change::Failed(job.weight)))
+}
+
+fn as_told(end: End, kept: Option<Followers>, starts: Vec<NewJob>, change: Option<Change>) -> Settled
+    ensures { result ≡ specs.settle.as_told end kept starts change }
+{
+    Settled { end, ended: Ended::AsTold, kept, starts, change }
+}
+
+fn is_cancelled(batch: Option<(BatchId, Tally)>) -> bool
+    ensures { result ≡ specs.settle.is_cancelled batch }
+{
+    batch.is_some_and(|(_, tally)| tally.stored().is_cancelled)
+}
+
+/// The change, where there is a batch to count it.
+fn of_batch(batch: Option<(BatchId, Tally)>, change: Change) -> Option<Change>
+    ensures { result ≡ specs.settle.of_batch batch change }
+{
+    batch.map(|_| change)
+}
+
+/// The first job of the chain, which takes the rest along, and how many jobs of the batch it stands for.
+fn start_next(followers: Followers, batch: Option<(BatchId, Tally)>, now: DateTime) -> (Vec<NewJob>, u64)
+    ensures { specs.settle.StartsNext followers batch now result.0 result.1 }
+{
+    let Followers { next: mut rest, when_failed } = followers;
+    if rest.is_empty() {
+        return (Vec::new(), 0);
+    }
+    let first = rest.remove(0);
+    let followers = Followers { next: rest, when_failed };
+    let weight = followers.weight();
+    let mut next = start(first, batch.map(|(id, _)| id), followers, now);
+    // Nothing of a cancelled batch waits for a time, so that a claim soon meets it.
+    if is_cancelled(batch) {
+        next.due_at = now;
+    }
+    (vec![next], weight)
 }
 
 /// The jobs that start by themselves, outside of any batch.
-pub(crate) fn start_all(followers: Vec<Follower>, now: DateTime) -> Vec<NewJob> {
-    followers.into_iter().map(|follower| start(follower, None, Followers::default(), now)).collect()
+pub(crate) fn start_all(followers: Vec<Follower>, now: DateTime) -> Vec<NewJob>
+    ensures { specs.settle.AllStart followers now result }
+{
+    let mut jobs = Vec::new();
+    for follower in followers {
+        jobs.push(start(follower, None, Followers::default(), now));
+    }
+    jobs
 }
 
-fn start(follower: Follower, batch: Option<BatchId>, followers: Followers, now: DateTime) -> NewJob {
+fn start(follower: Follower, batch: Option<BatchId>, followers: Followers, now: DateTime) -> NewJob
+    ensures { specs.settle.IsStart follower batch followers now result }
+{
     let Follower { id, name, queue, payload, start } = follower;
     let due_at = start.due_at(now);
     NewJob { id, name, queue, payload, due_at, dispatched_at: now, unique: None, batch, followers }
@@ -104,7 +160,9 @@ pub(crate) enum Became<'a> {
 }
 
 impl<'a> Became<'a> {
-    pub(crate) fn of(end: &'a End, ended: &'a Ended) -> Became<'a> {
+    pub(crate) fn of(end: &'a End, ended: &'a Ended) -> Became<'a>
+        ensures { specs.settle.IsBecame end.now ended.now result }
+    {
         match (ended, end) {
             (Ended::Failed { error }, _) | (Ended::AsTold, End::Failed { error, .. }) => Became::Failed { error },
             (Ended::Dropped, End::Later { error, .. }) => Became::Dropped { error: error.as_deref() },
