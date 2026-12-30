@@ -101,7 +101,7 @@ WRITABLE_FOLDER="$work" "$root/scripts/run-program.sh" tests database-scripts "$
 "$root/scripts/run-program.sh" examples/toolshed test
 if runs_programs; then
   build_rattlevel
-  node "$root/scripts/check-new-projects.mjs" "$bell" "$rattlevel"
+  node "$root/scripts/make-database-projects.mjs" "$bell" "$rattlevel"
 else
   echo "check-databases.sh: left out the new projects, which need x86-64 Linux: CI runs them"
 fi

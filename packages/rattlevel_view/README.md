@@ -180,6 +180,9 @@ The address that `Vite::of` takes for this server is `http://127.0.0.1:5173/buil
   @source "../../views";
   ```
 
+  While the server of Vite runs, the classes of a file that is new since its start do not come. The
+  [starters][starters] bring them by a small plugin beside that of Tailwind, in
+  `inertia_tailwind/frontend/vite.tailwind.ts`.
 - The server of Vite gives its files to a page from any port of `localhost` and `127.0.0.1`. Where a developer opens the
   application under another host, `server.cors` names its origin.
 
@@ -204,7 +207,8 @@ the page as data, and each later one, which the client of Inertia makes, gets th
 
 The entry of the frontend starts the client of Inertia, `@inertiajs/react` or `@inertiajs/vue3`, as the documentation of
 Inertia shows it for each. `serverHead: true` among the options of `createInertiaApp` has the client take the head of
-each later page too.
+each later page too. The [starters of `rattlevel`][starters] are the same small application with each of the two, with
+every file of its frontend.
 
 `HandleInertia` is a global middleware. It answers a client with older assets with a 409, on which it loads the whole
 page anew, and it turns each redirect into the form that the client can follow: a 303 after a `PUT`, `PATCH`, or
@@ -350,3 +354,4 @@ Apache License 2.0, see [LICENSE](LICENSE).
 [rattlevel_app]: https://rattlebell.com/packages/rattlebell__rattlevel_app
 [rattlevel_auth]: https://rattlebell.com/packages/rattlebell__rattlevel_auth
 [notes]: https://github.com/rattlebell/rattlevel/tree/main/examples/notes
+[starters]: https://github.com/rattlebell/rattlevel/tree/main/packages/rattlevel/bins/rattlevel/starters

@@ -1,5 +1,5 @@
-// Holds examples/tour to the project that `rattlevel new tour --database sqlite` writes, which the guide in
-// packages/rattlevel/README.md goes on from:
+// Holds examples/tour to the project that `rattlevel new tour` writes with the first answer to each question, which the
+// guide in packages/rattlevel/README.md goes on from:
 //
 //   node scripts/check-tour.mjs <rattlevel> [--write]
 //
@@ -28,10 +28,7 @@ const replacedLines = {
   'src/main.rt': [],
   'src/migrations.rt': ['    vec![', '    ]'],
   'src/pages.rt': [],
-  'src/routes.rt': [
-    'use rattlebell__rattlevel::auth::{Csrf, Sessions};',
-    'use crate::pages::show_home;',
-  ],
+  'src/routes.rt': ['use crate::pages::show_home;'],
 };
 
 const manifestFile = 'rattlebell.json';
@@ -50,7 +47,9 @@ const readNewProject = (rattlevel) =>
 
   try
   {
-    execFileSync(rattlevel, ['new', 'tour', '--database', 'sqlite'], {
+    const answers = ['--frontend', 'templates', '--styles', 'plain', '--database', 'sqlite'];
+
+    execFileSync(rattlevel, ['new', 'tour', ...answers], {
       cwd: folder,
       stdio: ['ignore', 'ignore', 'inherit'],
     });

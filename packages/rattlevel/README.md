@@ -43,23 +43,38 @@ needs bell 0.12.0 or later, and `bell --version` shows yours. bell needs Node.js
 machines that cannot build.
 
 `bell x` runs the program `rattlevel` of this package, and asks first whether you allow it. The command `new` of that
-program writes a project into the folder `club`, which must not hold anything yet. It asks for the database: SQLite,
-which needs no server, PostgreSQL, or MySQL. A script answers both questions in the call:
+program writes a project into the folder `club`, which must not hold anything yet. It asks three questions, and the
+first answer of each needs nothing beside bell:
+
+| Option       | Answers                                                                                            |
+| ------------ | -------------------------------------------------------------------------------------------------- |
+| `--frontend` | `templates`, which the program fills in, or `react` or `vue`, whose pages Inertia connects to it   |
+| `--styles`   | `plain`, a small stylesheet, or `tailwind`                                                         |
+| `--database` | `sqlite`, which needs no server, `postgres`, or `mysql`                                            |
+
+A script answers every question in the call, that of `bell x` too:
 
 ```sh
-bell x --yes @rattlebell/rattlevel new club --database sqlite
+bell x --yes @rattlebell/rattlevel new club --frontend react --styles tailwind --database sqlite
 ```
 
-The project has a first page, the table of its users, and a test, and it runs as it is:
+The project has a first page, the table of its users, and a test. The command prints what starts it:
 
 ```sh
 cd club
+pnpm --dir frontend install
+pnpm --dir frontend build
 bell install
 bell run -- migrate
 bell run
 ```
 
-Then it answers at `http://localhost:8000/`, and `bell run -- test` runs its test.
+The two lines of [pnpm](https://pnpm.io/installation), which you need beside Node.js then, are for React, Vue, and
+Tailwind alone: Vite builds their folder `frontend/` before the program starts. Then the project answers at
+`http://localhost:8000/`, and `bell run -- test` runs its test.
+
+While you work on the frontend, `pnpm --dir frontend dev` follows your changes. With React and Vue it is the server of
+Vite, which the program takes in place of the build once you lift the `#` before `APP_VITE` in `.env`.
 
 With PostgreSQL or MySQL, the line `DATABASE_URL` in `.env` names a database that has to be there before `migrate`.
 Where the program runs in Docker, `127.0.0.1` is the container itself, and a server on your machine is
@@ -75,16 +90,17 @@ club/
   .env               the settings of your machine, with the key of the application, never in git
   .env.example       the same settings without the key, for whoever clones the project
   .gitignore         what stays out of git
-  public/            the files that a browser gets as they are
+  frontend/          with React, Vue, or Tailwind: what Vite builds
+  public/            with templates: the files that a browser gets as they are
   src/
     main.rt          the start: settings, services, commands
-    site.rt          what the pages need: the templates and the files of `public/`
+    site.rt          what the pages need: the templates, and the files of `public/` or the build of `frontend/`
     routes.rt        which function answers which address
-    pages.rt         the first page
+    pages.rt         the functions that answer with a page
     database.rt      the database
     migrations.rt    the list of the migrations, each a file in `migrations/`
     checks.rt        the test
-  views/             the templates
+  views/             the templates, with React and Vue the one around every page
 ```
 
 **Where `bell x` does not run the program:** it serves the machines that [Where a program runs][programs] names, and
@@ -113,7 +129,9 @@ it out, and `start` can go.
 ## What stands in it
 
 Each section from here on adds to the project, and after each one it builds, and `bell run -- test` passes. This guide
-took SQLite, and says where another database asks for more.
+took the first answer to each question: templates, the small stylesheet, and SQLite. It says where another database asks
+for more. In React or Vue the pages are components in the place of these templates, as
+[`rattlevel_view`][rattlevel_view] explains.
 
 Of the lines in `rattlebell.json`, these are worth a word:
 
@@ -133,11 +151,12 @@ If bell says that a check at the platform still runs, the version is so new that
 `bell run -- help` shows its commands. Ctrl+C ends it. In Docker, bell opens the port of the program at `127.0.0.1` of
 your machine and writes a line with the address, so the addresses of this guide are the same there.
 
-For a server, take the file `.rattlebell/build/club`, which `bell run` leaves, and the folders `views/` and `public/`.
-It is a program for Linux on x86-64. Start it in the folder that holds the two: it looks for them, and for `.env`, where
-it is started, not where its file lies. If you put it into an image, that folder is the working directory, `WORKDIR` in
-a `Dockerfile`. The image has to hold the certificates of the usual authorities too, which the program needs once it
-sends mails, and nothing outside of the container reaches the program without `APP_ADDRESS=0.0.0.0:8000`.
+For a server, take the file `.rattlebell/build/club`, which `bell run` leaves, and the folders `views/` and `public/`,
+or with React and Vue `views/` and `frontend/dist/`. It is a program for Linux on x86-64. Start it in the folder that
+holds the two: it looks for them, and for `.env`, where it is started, not where its file lies. If you put it into an
+image, that folder is the working directory, `WORKDIR` in a `Dockerfile`. The image has to hold the certificates of the
+usual authorities too, which the program needs once it sends mails, and nothing outside of the container reaches the
+program without `APP_ADDRESS=0.0.0.0:8000`.
 
 ## The first route
 
@@ -150,6 +169,7 @@ sockets!(Listening, Stream);
 config! {
     /// What the application is told from outside, by variables of the process or by the file `.env`.
     pub struct AppConfig {
+        pub environment: Environment,
         pub address: ServerAddress,
         pub keys: AppKeys,
         pub database: DatabaseConfig,
@@ -161,7 +181,8 @@ config! {
 - **`sockets!`** writes two types into your program: `Listening`, which waits for visitors, and `Stream`, a connection.
   You never use the types but to name them.
 - **`config!`** declares the settings. `Env::load` in `main` reads the variables of the process and, below them, the
-  file `.env`. `ServerAddress` is the variable `APP_ADDRESS`, and `127.0.0.1:8000` where it is not set.
+  file `.env`. `Environment` is the variable `APP_ENV`, and `production` where it is not set. `ServerAddress` is
+  `APP_ADDRESS`, and `127.0.0.1:8000` without it.
 - **Every fault of the settings comes at the start, all at once.** With `APP_ADDRESS=localhost` the program ends with
   `APP_ADDRESS: expected an IP address with its port, such as 127.0.0.1:8000`, and with a line for each other fault.
 
@@ -321,9 +342,9 @@ call names, and what stands between `component` and `endcomponent` goes to the p
 - **`by Anyone`** says who may send this input. Leave it out and the input does not compile, so nobody forgets the
   question.
 - **A form that `input!` refuses leads back to its page.** There `errors` holds the first text for each field, and
-  `flash.old_input` what the visitor had typed, both for this one time. The sessions of your project do that, by the
-  first line of `define_routes`. `?? ""` stands for a value that is not there. What a handler refuses by itself, as
-  those of [the login](#the-forms-and-the-routes) do, brings its text and no old input.
+  `flash.old_input` what the visitor had typed, both for this one time. The sessions of your project do that, which
+  `build_application` in `main.rt` puts around `define_routes`. `?? ""` stands for a value that is not there. What a
+  handler refuses by itself, as those of [the login](#the-forms-and-the-routes) do, brings its text and no old input.
 - **A redirect follows the form.** A page as the answer to a `POST` is sent again when the visitor reloads it, and the
   walk with it.
 - **Only the fields of the struct reach you.** A request that adds `is_admin=true` adds nothing.
@@ -344,10 +365,10 @@ A program that asks for JSON gets a wrong field as a 422:
 
 What goes wrong the first time:
 
-- **The form comes back empty, without a word of what was wrong.** The browser sends the cookie of a session over HTTPS
-  or to `localhost` alone. Open `http://localhost:8000`, not the address of your machine in the network. For another
-  address without HTTPS, `rattlevel_auth` has a policy of its own.
-- **A form gives a 403 from `curl` or a test.** `Csrf`, in the same line as the sessions, refuses a form that a page of
+- **The form comes back empty, without a word of what was wrong.** Then the browser kept no cookie of the session. By
+  `CookiePolicy::in_environment` in `main.rt` it takes one over plain HTTP with `APP_ENV=local` alone, which `.env`
+  holds. Everywhere else it needs HTTPS.
+- **A form gives a 403 from `curl` or a test.** `Csrf`, beside the sessions in `main.rt`, refuses a form that a page of
   another site sent. It reads the header `sec-fetch-site`, which every browser sends and they do not. Send
   `sec-fetch-site: same-origin` with it.
 
@@ -696,8 +717,8 @@ And this is `views/sign-in.html`:
 {% endblock %}
 ```
 
-In `routes.rt`, `Guard` stands behind the two middleware that are there, and the pages of the account get their lines.
-Those of `/walks/new` and of `add_walk` move into the group:
+In `routes.rt`, `Guard` becomes the first line of `define_routes`, and the pages of the account get their lines. Those
+of `/walks/new` and of `add_walk` move into the group:
 
 ```rust
 routes.middleware(<Guard<Users>>::by_session());
@@ -717,10 +738,10 @@ routes.group(|routes| {
 });
 ```
 
-They come from here, the first line in the place of the one with `Csrf`:
+They come from here:
 
 ```rust
-use rattlebell__rattlevel::auth::{Authorize, Csrf, Guard, Sessions};
+use rattlebell__rattlevel::auth::{Authorize, Guard};
 ```
 
 ```rust
@@ -728,7 +749,8 @@ use crate::users::{join_club, show_joining, show_me, show_signing_in, sign_in, s
 ```
 
 - A **middleware** runs before the handlers of its routes. `Sessions` finds the session, `Csrf` refuses a form that a
-  page of another site sent, and `Guard` finds the user. They stand in this order, since each needs the one before.
+  page of another site sent, and `Guard` finds the user. They run in this order, since each needs the one before: the
+  first two stand in `main.rt`, around all that `define_routes` holds.
 - The **group** has a middleware of its own, which leads a guest to `/sign-in`.
 
 `main.rt` gets `mod users;`, and one more line in the chain of `build_application`:
@@ -918,7 +940,8 @@ is `src/checks.rt`, and asks for the first page so far:
 async fn check_home(client: &Client) -> Result<()> {
     let home = client.get("/").await?;
     assert_eq!(home.status(), Status::OK);
-    assert!(home.text()?.contains("<title>club</title>"));
+    // A page of Inertia has an attribute in the tag, by which its client changes the title.
+    assert!(home.text()?.contains(">club</title>"));
     Ok(())
 }
 ```

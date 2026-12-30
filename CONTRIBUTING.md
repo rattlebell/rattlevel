@@ -12,7 +12,8 @@ repository. Mend a fault of one there too.
 **Differs:** `scripts/run-program.sh`, `scripts/check-refused.mjs`, `scripts/check-databases.sh`,
 `scripts/check-redis.sh`, `scripts/servers.sh`, `scripts/check-modules.mjs`, `scripts/check-given-on.mjs`,
 `scripts/check-readme-code.mjs`, `scripts/check-growing-enums.mjs`, `scripts/list-packages-to-prove.mjs`,
-`scripts/lay-out-package.mjs`, `scripts/root-check.mjs`, `scripts/check-new-projects.mjs`, `scripts/check-tour.mjs`,
+`scripts/lay-out-package.mjs`, `scripts/root-check.mjs`, `scripts/check-new-projects.mjs`,
+`scripts/make-database-projects.mjs`, `scripts/new-projects.mjs`, `scripts/new-frontends.mjs`, `scripts/check-tour.mjs`,
 `scripts/write-starters.mjs`, `scripts/programs.mjs`, `scripts/check-make.mjs`, and the tests beside them have no
 counterpart there: only here does a package promise what does not compile, write text that a database reads, hold the
 stores on a server to the promises of those in memory, have so many modules that their order needs a check, let its
@@ -100,7 +101,8 @@ tags on one commit, and the whole CI, which each tag runs there, takes about an 
    `rattlevel_broadcast` with the published clients of its protocol, which `package.json` pins. With other arguments the
    test program is one of two processes that migrate the same file of SQLite, or work on the jobs in it, at once.
    `scripts/check-new-projects.mjs` holds what `rattlevel new` writes in the same way: it builds a project of each
-   choice, runs its test, and asks its first page.
+   choice with its frontend, runs its test, and asks its first page. Of a project with a frontend it asks each file of
+   that page too, and with React and Vue the form.
 8. **`proofs/Lib.antt` and nothing else of proofs.** Safe code that calls the kernel or awaits a future leaves goals, so
    each package carries this one file, a copy of `proofs/Lib.antt` at the root, which has the default tactic of Rattle
    try them. bell takes it for the package alone, and not for a program in it, which gets a copy of its own once its
