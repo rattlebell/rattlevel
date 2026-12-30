@@ -95,10 +95,12 @@ build, which rule 9 of [CONTRIBUTING.md](CONTRIBUTING.md) answers.
 | `tests/src/<name>.rt`             | the checks of one package, with a submodule per part of it in `tests/src/<name>/`      |
 | `tests/src/<part>_of_<name>.rt`   | a part of these checks that the verified build can prove apart from the others         |
 | `tests/refused/<name>`            | programs the compiler has to refuse, for what the types of a package keep out          |
+| `tests/made`                      | the test of what the command `make` writes, one part of each kind                      |
 | `examples/<name>`                 | a private program that shows the packages at work, and checks itself                   |
 | `proofs/Lib.antt`                 | the default tactic of the verified build, which each package carries a copy of         |
 | `scripts/check.sh`                | the check that builds and tests, the same on a machine and in CI                       |
-| `scripts/run-program.sh`          | the part of that check which builds and runs the test program and each example         |
+| `scripts/run-program.sh`          | the part of that check which builds a program and runs it, such as each example        |
+| `scripts/check-make.mjs`          | the part of that check which makes a part of each kind in a copy of `examples/tour`    |
 | `scripts/check-refused.mjs`       | the part of that check which builds the programs of `tests/refused`                    |
 | `scripts/check-databases.sh`      | the statements, the drivers, and migrations on real databases, also in CI              |
 | `scripts/check-redis.sh`          | the tests of `rattlevel_redis` and `toolshed` that need a server, also in CI           |

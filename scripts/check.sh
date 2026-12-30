@@ -120,6 +120,16 @@ for dir in "$root"/examples/*/; do
   "$root/scripts/run-program.sh" "$program" test
 done
 
+# Before the refused programs, whose project empties the folder .rattlebell that holds the copy.
+step="make a part of each kind in a copy of the tour"
+if runs_programs; then
+  node "$root/scripts/check-make.mjs" "$bell"
+else
+  node "$root/scripts/check-make.mjs" "$bell" --by-bell
+fi
+step="build the copy of the tour and run it with the argument test"
+"$root/scripts/run-program.sh" .rattlebell/made test
+
 step="build and run the test program"
 "$root/scripts/run-program.sh" tests
 

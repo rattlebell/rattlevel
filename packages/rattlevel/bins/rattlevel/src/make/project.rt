@@ -1,0 +1,153 @@
+#![dialect(Rust)]
+
+//! The files of the application that `make` runs in. Every path is one below the folder of the application.
+
+use std::fs::{self, OpenOptions};
+use std::io::{ErrorKind, Write};
+use std::path::Path;
+
+use rattlebell__rattlevel_app::read_bounded_text;
+use rattlebell__rattlevel_http::{Error, Result};
+
+use crate::make::draft::NewFile;
+use crate::make::source::{file_of, Source, ROOT_FILE, SOURCE_FOLDER};
+
+/// How deep the folders may nest, so that a link to a folder above itself comes to an end.
+const MAX_DEPTH: usize = 16;
+
+/// The most sources of an application.
+const MAX_SOURCES: usize = 10_000;
+
+/// The most bytes of one file.
+const MAX_FILE_BYTES: u64 = 1 << 20;
+
+/// The application in the folder that the process runs in.
+pub struct Project;
+
+impl Project {
+    /// The application, or an `Err` where the folder holds none.
+    #[unconfined]
+    pub fn open() -> Result<Project> {
+        if Path::new(ROOT_FILE).is_file() {
+            return Ok(Project);
+        }
+        Err(Error::internal("there is no src/main.rt here, and `make` runs in the folder of an application"))
+    }
+
+    /// The file of a module that stands, whose path begins below the folder of the sources, or `None` where there is no
+    /// such module.
+    #[unconfined]
+    pub fn find_module(&self, module_path: &str) -> Result<Option<String>> {
+        for file in [file_of(module_path), file_of(&format!("{}/mod", module_path))] {
+            // A link that leads nowhere stands there too.
+            match fs::symlink_metadata(&file) {
+                Ok(_) => return Ok(Some(file)),
+                Err(error) if matches!(error.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {}
+                Err(error) => return Err(unreadable(&file, error.kind())),
+            }
+        }
+        Ok(None)
+    }
+
+    /// Is an `Err` where the module stands, since `make` writes none anew.
+    #[unconfined]
+    pub fn refuse_standing(&self, module_path: &str) -> Result<()> {
+        match self.find_module(module_path)? {
+            Some(file) => Err(stands_already(&file)),
+            None => Ok(()),
+        }
+    }
+
+    /// Every source below `src/`, in the order of the paths. A folder or a file whose name begins with a dot is none.
+    #[unconfined]
+    pub fn read_sources(&self) -> Result<Vec<Source>> {
+        let mut sources = Vec::new();
+        for path in self.list_source_paths()? {
+            let text = read_bounded_text(Path::new(&path), MAX_FILE_BYTES)
+                .map_err(|fault| Error::internal(&format!("{}: {}", path, fault)))?;
+            sources.push(Source::of(&path, text));
+        }
+        Ok(sources)
+    }
+
+    #[unconfined]
+    fn list_source_paths(&self) -> Result<Vec<String>> {
+        let mut paths = Vec::new();
+        let mut waiting = vec![(SOURCE_FOLDER.to_string(), 0)];
+        while let Some((folder, depth)) = waiting.pop() {
+            for (path, is_folder) in list_folder(&folder)? {
+                if is_folder {
+                    if depth == MAX_DEPTH {
+                        return Err(Error::internal(&format!("{}: lies deeper than {} folders", path, MAX_DEPTH)));
+                    }
+                    waiting.push((path, depth + 1));
+                } else if path.ends_with(".rt") {
+                    if paths.len() == MAX_SOURCES {
+                        let fault = format!("{}: holds more than {} sources", SOURCE_FOLDER, MAX_SOURCES);
+                        return Err(Error::internal(&fault));
+                    }
+                    paths.push(path);
+                }
+            }
+        }
+        paths.sort();
+        Ok(paths)
+    }
+
+    /// Writes each of the files, or none of them. One that stands there is an `Err` and stays as it is.
+    #[unconfined]
+    pub fn write_all_new(&self, files: &[NewFile]) -> Result<()> {
+        for (index, file) in files.iter().enumerate() {
+            if let Err(error) = write_new(file) {
+                // They would stand in the way of the next call. Where one cannot go either, the fault says enough.
+                for written in files.iter().take(index) {
+                    let _ = fs::remove_file(&written.path);
+                }
+                return Err(error);
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Writes a new file, and the folder around it where that is missing.
+#[unconfined]
+fn write_new(NewFile { path, text }: &NewFile) -> Result<()> {
+    let unwritable = |error: std::io::Error| Error::internal(&format!("{}: cannot be written: {}", path, error.kind()));
+    if let Some(folder) = Path::new(path).parent() {
+        fs::create_dir_all(folder).map_err(unwritable)?;
+    }
+    let mut file = match OpenOptions::new().write(true).create_new(true).open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == ErrorKind::AlreadyExists => return Err(stands_already(path)),
+        Err(error) => return Err(unwritable(error)),
+    };
+    file.write_all(text.as_bytes()).map_err(|error| {
+        // Half a file would stand in the way too.
+        let _ = fs::remove_file(path);
+        unwritable(error)
+    })
+}
+
+/// Each file and folder in a folder but the hidden ones: its path, and whether it is a folder, also through a link.
+#[unconfined]
+fn list_folder(folder: &str) -> Result<Vec<(String, bool)>> {
+    let refuse = |error: std::io::Error| unreadable(folder, error.kind());
+    let mut entries = Vec::new();
+    for entry in fs::read_dir(folder).map_err(refuse)? {
+        let entry = entry.map_err(refuse)?;
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if !name.starts_with('.') {
+            entries.push((format!("{}/{}", folder, name), entry.path().is_dir()));
+        }
+    }
+    Ok(entries)
+}
+
+fn stands_already(path: &str) -> Error {
+    Error::internal(&format!("{}: stands already, and nothing was written", path))
+}
+
+fn unreadable(path: &str, kind: ErrorKind) -> Error {
+    Error::internal(&format!("{}: cannot be read: {}", path, kind))
+}
