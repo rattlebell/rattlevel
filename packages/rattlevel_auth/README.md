@@ -622,8 +622,9 @@ always ends and never panics:
 - **A remembered browser has one good token at a time.** A change makes the next token the good one. For a minute the
   one before it still leads to that one, and after that it counts as stolen, as does every token that is neither of the
   two, at every time.
-- **What a store gets of a secret** is the SHA-256 of its bytes or an HMAC-SHA-256 under them, as FIPS 180-4 and RFC
-  2104 state these. The text of a secret has 43 characters and gives its bytes back, and no other text reads as one.
+- **What stands in a record in the place of a secret** is the SHA-256 of a remember token, and an HMAC-SHA-256 of the
+  state of the user under a token that is good once, as FIPS 180-4 and RFC 2104 state these. The text of a secret has 43
+  characters and gives its bytes back, and no other text reads as one.
 - **An end is never too early.** It comes less than a millisecond after the time that was asked for, unless that lies
   beyond the last number of 64 bits, at which every later end stands.
 
@@ -635,6 +636,8 @@ What it does not show:
 - That the words in `specs/` say what the URL standard and the RFCs say. They follow their sections, and the tests hold
   examples.
 - That nobody guesses a secret, or finds two texts with one digest. That rests on the kernel, on SHA-256, and on HMAC.
+- That the id of a record is the SHA-256 of its kind and the secret that opens it. The function that makes it states no
+  contract.
 - What `Redirect::to` of `rattlevel_http` takes for a path of this site. It judges a text by a rule of its own, and a
   test holds both to the same answers.
 - What a store keeps, and what two requests at once leave there. The tests cover both.
