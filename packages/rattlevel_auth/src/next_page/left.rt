@@ -31,8 +31,10 @@ pub(crate) struct Left {
 }
 
 impl Left {
-    pub(crate) fn new(page: Option<Page>, content: Content, now: UnixMillis) -> Left {
-        Left { page, ends_at: now.after(Duration::from_secs(WAIT_SECONDS)), content }
+    /// Each of the contents for the page, or for the next one where there is none.
+    pub(crate) fn each_for(page: Option<&Page>, contents: Vec<Content>, now: UnixMillis) -> Vec<Left> {
+        let ends_at = now.after(Duration::from_secs(WAIT_SECONDS));
+        contents.into_iter().map(|content| Left { page: page.cloned(), ends_at, content }).collect()
     }
 
     /// What a refused form may leave for its page, the better one first: the errors with the old input, and the errors
@@ -40,16 +42,64 @@ impl Left {
     pub(crate) fn choice_of_form(page: &Page, refused: &InputErrors, now: UnixMillis) -> Vec<Left> {
         let errors = Content::of_form(refused);
         let without_old_input = errors.without_old_input();
-        vec![Left::new(Some(page.clone()), errors, now), Left::new(Some(page.clone()), without_old_input, now)]
-    }
-
-    pub(crate) fn is_empty(&self) -> bool {
-        self.content.is_empty()
+        Left::each_for(Some(page), vec![errors, without_old_input], now)
     }
 
     /// How many bytes the entry of the session takes where this waits alone.
     fn size(&self) -> Result<usize, SessionFault> {
         Entry::of(&vec![self.clone()], Some(self.ends_at))?.size()
+    }
+
+    /// Whether it has room by itself.
+    fn fits(&self, room: usize) -> Result<bool, SessionFault> {
+        Ok(newest_fitting(&[self.size()?], room) == 1)
+    }
+}
+
+/// What a request leaves. Which of it stays is known once there is a room for it, which another request may change.
+pub(crate) struct Leaving {
+    pub form: Option<LeavingForm>,
+    /// The flash data where no form was refused, or where its errors have no room.
+    pub flash: Vec<Left>,
+}
+
+/// What a form that was refused leaves for its page.
+pub(crate) struct LeavingForm {
+    /// What may stay of the errors, see `Left::choice_of_form`.
+    pub errors: Vec<Left>,
+    /// The flash data, which come along to the page where the errors have room.
+    pub flash: Vec<Left>,
+}
+
+/// What stays of a `Leaving`.
+pub(crate) struct Staying {
+    pub all: Vec<Left>,
+    /// Whether none of the flash data had to go.
+    pub has_flash: bool,
+    /// Whether the errors of a form stay, with the old input or without it.
+    pub has_errors: bool,
+}
+
+impl Leaving {
+    /// What has room by itself. The errors come last, since what came first goes where there is no room for all.
+    pub(crate) fn staying_in(&self, room: usize) -> Result<Staying, SessionFault> {
+        let mut errors = None;
+        let mut flash = &self.flash;
+        if let Some(form) = &self.form {
+            errors = first_fitting(&form.errors, room)?;
+            if errors.is_some() {
+                flash = &form.flash;
+            }
+        }
+        let mut staying = Staying { all: Vec::new(), has_flash: true, has_errors: errors.is_some() };
+        for left in flash.iter().chain(errors).filter(|left| !left.content.is_empty()) {
+            if left.fits(room)? {
+                staying.all.push(left.clone());
+            } else {
+                staying.has_flash = false;
+            }
+        }
+        Ok(staying)
     }
 }
 
@@ -60,28 +110,25 @@ pub(crate) fn share_of(bound: usize, room: usize) -> usize {
 }
 
 /// The first of the choice that has room by itself, or `None` where none has.
-pub(crate) fn first_fitting(choice: &[Left], room: usize) -> Result<Option<&Left>, SessionFault> {
+fn first_fitting(choice: &[Left], room: usize) -> Result<Option<&Left>, SessionFault> {
     for left in choice {
-        if newest_fitting(&[left.size()?], room) == 1 {
+        if left.fits(room)? {
             return Ok(Some(left));
         }
     }
     Ok(None)
 }
 
-/// The entry of the session with the first of the choice that has room behind what waits there, or `None` where none
-/// has. What came first goes where all of it would take more bytes than there is room.
+/// The entry of the session with these behind what waits there. What came first goes where all of it would take more
+/// bytes than there is room.
 pub(crate) fn behind(
-    choice: &[Left],
+    new: Vec<Left>,
     before: Option<&Entry>,
     room: usize,
     now: UnixMillis,
 ) -> Result<Option<Entry>, SessionFault> {
-    let Some(left) = first_fitting(choice, room)? else {
-        return Ok(None);
-    };
     let mut all = read(before, now);
-    all.push(left.clone());
+    all.extend(new);
     let mut sizes = Vec::with_capacity(all.len());
     for left in &all {
         sizes.push(left.size()?);

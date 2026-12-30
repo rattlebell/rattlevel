@@ -21,7 +21,7 @@ use rattlebell__rattlevel_http::{
 
 use crate::clock::{now, UnixMillis};
 use crate::next_page::answer::Answer;
-use crate::next_page::left::{behind, first_fitting, share_of, waiting_for, without, Content, Left};
+use crate::next_page::left::{behind, share_of, waiting_for, without, Content, Leaving, LeavingForm, Left, Staying};
 use crate::next_page::page::Page;
 use crate::session::values::Entry;
 use crate::session::{Session, SessionFault};
@@ -82,61 +82,72 @@ impl Visit {
         // What came with a session that the request has ended goes with it.
         let brought = if self.session.is_emptied()? { Content::default() } else { self.brought.clone() };
         let now = now()?;
-        let mut outcome = Outcome { flash: Vec::new(), errors: None, way_back: None };
-        if let (Some(form), Some(refused)) = (&self.form, response.extensions().get::<InputErrors>()) {
-            let errors = Left::choice_of_form(&form.page, refused, now);
-            let room = share_of(self.session.bound()?, self.session.room_for(WAITING)?);
-            if first_fitting(&errors, room)?.is_some() {
-                for content in [brought, flashed] {
-                    outcome.flash.push(self.leave(vec![Left::new(Some(form.page.clone()), content, now)], now)?);
-                }
-                outcome.errors = Some(self.leave(errors, now)?);
-                outcome.way_back = Some(lead_back(form.way.clone(), response)?);
-                return Ok(outcome);
-            }
-            outcome.errors = Some(Arc::new(AtomicBool::new(false)));
-        }
         let answer = Answer {
             status: response.status().code(),
             target: response.redirect_target(),
             is_loaded_anew: self.reload.is_some_and(|rule| rule.holds_for(response)),
         };
-        let page = answer.next_page(self.page.as_ref(), self.is_read);
-        if answer.shows_nothing() {
-            outcome.flash.push(self.leave(vec![Left::new(page.clone(), brought, now)], now)?);
+        let next_page = answer.next_page(self.page.as_ref(), self.is_read);
+        let passed_on = if answer.shows_nothing() { brought.clone() } else { Content::default() };
+        let flash = Left::each_for(next_page.as_ref(), vec![passed_on, flashed.clone()], now);
+        let mut form = None;
+        let mut way_back = None;
+        if let (Some(FormPage { page, way }), Some(refused)) = (&self.form, response.extensions().get::<InputErrors>())
+        {
+            let errors = Left::choice_of_form(page, refused, now);
+            form = Some(LeavingForm { errors, flash: Left::each_for(Some(page), vec![brought, flashed], now) });
+            way_back = Some(lead_back(way.clone(), response)?);
         }
-        outcome.flash.push(self.leave(vec![Left::new(page, flashed, now)], now)?);
-        Ok(outcome)
+        Ok(Outcome { marks: self.leave(Leaving { form, flash }, now)?, way_back })
     }
 
-    /// Leaves the first of the choice that has room behind what waits already, and gives the mark whether one has.
-    /// Where none has, what waits stays as it is. The change runs again where another request wrote the session first,
-    /// and there may be another room by then, so the mark counts once the session is saved.
+    /// Leaves behind what waits already what has room there, and marks what that is. The change runs again where another
+    /// request wrote the session first, and there may be another room by then, so the marks count once the session is
+    /// saved. Where nothing has room, the session does not change, since a change that leaves everything as it is would
+    /// still write the session in the place of what another request wrote.
     #[unconfined]
-    fn leave(&self, choice: Vec<Left>, now: UnixMillis) -> Result<Arc<AtomicBool>, SessionFault> {
-        let has_room = Arc::new(AtomicBool::new(true));
-        if choice.iter().all(|left| left.is_empty()) {
-            return Ok(has_room);
-        }
+    fn leave(&self, leaving: Leaving, now: UnixMillis) -> Result<Arc<Marks>, SessionFault> {
         let bound = self.session.bound()?;
-        let mark = has_room.clone();
+        let staying = leaving.staying_in(share_of(bound, self.session.room_for(WAITING)?))?;
+        let marks = Arc::new(Marks::default());
+        marks.set(&staying);
+        if staying.all.is_empty() {
+            return Ok(marks);
+        }
+        let marks_of_rewrite = marks.clone();
         let rewrite = move |before: Option<&Entry>, room: usize| {
-            let entry = behind(&choice, before, share_of(bound, room), now)?;
-            mark.store(entry.is_some(), Ordering::Release);
-            Ok(entry.or_else(|| before.cloned()))
+            let room = share_of(bound, room);
+            let staying = leaving.staying_in(room)?;
+            marks_of_rewrite.set(&staying);
+            if staying.all.is_empty() {
+                return Ok(before.cloned());
+            }
+            behind(staying.all, before, room, now)
         };
         self.session.rewrite(WAITING, Arc::new(rewrite))?;
-        Ok(has_room)
+        Ok(marks)
+    }
+}
+
+/// What a request left that stays, by the last write of its session. See `Staying`.
+#[derive(Default)]
+struct Marks {
+    has_flash: AtomicBool,
+    has_errors: AtomicBool,
+}
+
+impl Marks {
+    #[unconfined]
+    fn set(&self, staying: &Staying) {
+        self.has_flash.store(staying.has_flash, Ordering::Release);
+        self.has_errors.store(staying.has_errors, Ordering::Release);
     }
 }
 
 /// What came of a visit, which is known once the session is saved.
 pub(crate) struct Outcome {
-    /// For each part of the flash data whether it has found room.
-    flash: Vec<Arc<AtomicBool>>,
-    /// The same for the errors of a form that was refused.
-    errors: Option<Arc<AtomicBool>>,
-    /// The redirect to the page of that form.
+    marks: Arc<Marks>,
+    /// The redirect to the page of a form that was refused.
     way_back: Option<Response>,
 }
 
@@ -145,11 +156,11 @@ impl Outcome {
     /// does not stand or has no room for the errors, since the form finds them there. The log says what had no room.
     #[unconfined]
     pub(crate) fn settle(self, stands: bool, log: &Log) -> Option<Response> {
-        if !self.flash.iter().all(|has_room| has_room.load(Ordering::Acquire)) {
+        if !self.marks.has_flash.load(Ordering::Acquire) {
             log.warn("the session has no room for the flash data of a request, so they are dropped");
         }
-        let has_errors = self.errors.is_none_or(|has_room| has_room.load(Ordering::Acquire));
-        if !has_errors {
+        let has_errors = self.marks.has_errors.load(Ordering::Acquire);
+        if self.way_back.is_some() && !has_errors {
             log.warn("the session has no room for the errors of a form, so its answer is no redirect to the form");
         }
         self.way_back.filter(|_| stands && has_errors)
