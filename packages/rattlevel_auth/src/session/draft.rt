@@ -18,6 +18,8 @@ use crate::session::fault::SessionFault;
 use crate::session::values::{Change, Entry, Rewrite, SessionValues};
 use crate::users::Stamp;
 
+ghost { from Rattle.rattlebell__rattlevel_auth.types use Update };
+
 /// What the middleware sets for each of its sessions.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(crate) struct Rules {
@@ -96,9 +98,9 @@ pub(crate) enum Course {
 }
 
 impl Course {
-    /// Whether the values that the request brought are gone.
+    /// Whether the values that the request brought are none of the session any more.
     #[total]
-    fn is_emptied(self) -> bool
+    pub(crate) fn is_emptied(self) -> bool
         ensures { result ≡ specs.session_draft.is_emptied self }
     {
         matches!(self, Course::Ended | Course::Dropped)
@@ -117,7 +119,8 @@ impl Course {
     }
 }
 
-/// What a request leaves of its session so far.
+/// What a request leaves of its session so far. Nothing outside of this file writes its fields, since the laws on a
+/// session hold for the methods below alone.
 #[derive(Clone)]
 pub(crate) struct Draft {
     pub standing: Standing,
@@ -177,14 +180,6 @@ impl Draft {
         !is_used && self.standing.sign_in.is_none() && self.values.is_empty()
     }
 
-    /// Whether the values that the request brought are none of this session any more.
-    #[total]
-    pub(crate) fn is_emptied(&self) -> bool
-        ensures { result ≡ specs.session_draft.is_emptied self.now.course }
-    {
-        self.course.is_emptied()
-    }
-
     /// Whether the visitor needs the cookie of the token, and has none of this session.
     pub(crate) fn lacks_token_cookie(&self) -> bool
         ensures { self.now.token_cookie ≡ None → result ≡ false }
@@ -199,15 +194,41 @@ impl Draft {
         self.lacks_token_cookie() || self.other_cookies.iter().any(|other| other.is_bound)
     }
 
+    /// Lets the visitor have the cookie of the token, under the id that the session has in the end.
+    #[total]
+    pub(crate) fn give_token_cookie(&mut self, cookie: TokenCookie)
+        ensures {
+            self.new ≡ specs.session_draft.after
+                (specs.session_draft.mark λ it. record it { token_cookie = Some cookie }) self.old
+        }
+    {
+        self.token_cookie = Some(cookie);
+    }
+
     /// Sets a cookie in the place of one of its name.
-    pub(crate) fn set_cookie(&mut self, cookie: SetCookie, is_bound: bool) {
-        self.other_cookies.retain(|other| other.cookie.name() != cookie.name());
+    pub(crate) fn set_cookie(&mut self, cookie: SetCookie, is_bound: bool)
+        ensures {
+            self.new ≡ specs.session_draft.after
+                (specs.session_draft.mark λ it. record it {
+                  other_cookies = specs.session_draft.with_cookie
+                      (record { cookie = cookie; is_bound = is_bound }) it.other_cookies
+                }) self.old
+        }
+    {
+        self.other_cookies.retain(|other| other.cookie.name().ne(cookie.name()));
         self.other_cookies.push(OtherCookie { cookie, is_bound });
     }
 
     /// Takes back a value for the cookie of the name, so that the browser keeps the one that it has. A removal stays.
-    pub(crate) fn withdraw_cookie(&mut self, name: &str) {
-        self.other_cookies.retain(|other| other.cookie.name() != name || other.cookie.value().is_empty());
+    pub(crate) fn withdraw_cookie(&mut self, name: &str)
+        ensures {
+            self.new ≡ specs.session_draft.after
+                (specs.session_draft.mark λ it. record it {
+                  other_cookies = specs.session_draft.without_value name.now it.other_cookies
+                }) self.old
+        }
+    {
+        self.other_cookies.retain(|other| other.cookie.name().ne(name) || other.cookie.value().is_empty());
     }
 
     /// When the session ends if nobody uses it after `now`.
@@ -223,15 +244,58 @@ impl Draft {
         }
     }
 
-    /// Does the change.
-    pub(crate) fn apply(&mut self, change: Change) -> Result<(), SessionFault> {
+    /// The id, for a value that leaves the server and rests on it, so that the session has to be kept.
+    #[total]
+    pub(crate) fn use_id(&mut self) -> SecretBytes
+        ensures id { result ≡ self.old.standing.secret }
+        ensures used {
+            self.new ≡ specs.session_draft.after
+                (specs.session_draft.mark λ it. record it { is_id_used = true }) self.old
+        }
+    {
+        self.is_id_used = true;
+        self.standing.secret.clone()
+    }
+
+    /// Puts flash data in the place of those of the request so far.
+    #[total]
+    pub(crate) fn set_flash(&mut self, flash: Flash)
+        ensures {
+            self.new ≡ specs.session_draft.after
+                (specs.session_draft.put λ it. record it { flash = flash }) self.old
+        }
+    {
+        self.flash = flash;
+    }
+
+    /// Takes the flash data of the request so far, and leaves none.
+    pub(crate) fn take_flash(&mut self) -> Flash
+        ensures taken { result ≡ self.old.flash }
+        ensures left {
+            self.new ≡ specs.session_draft.after
+                (specs.session_draft.put λ it. record it { flash = specs.session_draft.no_flash }) self.old
+        }
+    {
+        std::mem::take(&mut self.flash)
+    }
+
+    /// Does the change. Where it fails, the draft stays as it was.
+    pub(crate) fn apply(&mut self, change: Change) -> Result<(), SessionFault>
+        ensures done {
+            result ≡ Ok tt → self.new ≡ specs.session_draft.after
+                (specs.session_draft.put λ it. record it {
+                  values = self.new.values; changes = it.changes ++ [ change ]
+                }) self.old
+        }
+        ensures failed { (fault : _) → result ≡ Err fault → self.new ≡ self.old }
+    {
         self.values = self.values.with(&change, self.rules.bound)?;
         self.changes.push(change);
         Ok(())
     }
 
     /// Puts what `rewrite` made of `before` for that room. `false` says that another one stands there by now, or that
-    /// the entry has no room any more since there is less of it.
+    /// the entry has no room any more since there is less of it. Then, and where it fails, the draft stays as it was.
     pub(crate) fn update(
         &mut self,
         name: &'static str,
@@ -239,7 +303,17 @@ impl Draft {
         room: usize,
         entry: Option<Entry>,
         rewrite: &Rewrite,
-    ) -> Result<bool, SessionFault> {
+    ) -> Result<bool, SessionFault>
+        ensures done {
+            let rewrite = rewrite.now in
+            result ≡ Ok true → self.new ≡ specs.session_draft.after
+                (specs.session_draft.put λ it. record it {
+                  values = self.new.values; changes = it.changes ++ [ Update name rewrite ]
+                }) self.old
+        }
+        ensures refused { result ≡ Ok false → self.new ≡ self.old }
+        ensures failed { (fault : _) → result ≡ Err fault → self.new ≡ self.old }
+    {
         if self.values.get(name) != before {
             return Ok(false);
         }
@@ -323,7 +397,13 @@ impl Draft {
 
     /// The draft as it is to be written. This one keeps its values, so that they can still be read, and lets go of the
     /// changes, whose functions may hold the session itself.
-    pub(crate) fn finish(&mut self) -> Draft {
+    pub(crate) fn finish(&mut self) -> Draft
+        ensures written { result ≡ self.old }
+        ensures left {
+            self.new ≡ specs.session_draft.after
+                (specs.session_draft.put λ it. record it { changes = [] }) self.old
+        }
+    {
         let changes = std::mem::take(&mut self.changes);
         Draft { changes, ..self.clone() }
     }

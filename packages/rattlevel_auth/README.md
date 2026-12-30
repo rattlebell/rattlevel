@@ -628,8 +628,8 @@ always ends and never panics:
 - **An end is never too early.** It comes less than a millisecond after the time that was asked for, unless that lies
   beyond the last number of 64 bits, at which every later end stands.
 - **Where there is no room for all that waits for the next pages, the newest stay**, as many as fit together. The errors
-  of a form that is refused come last, so they are the newest: with the old input where that has room by itself, and
-  else alone.
+  of a form that is refused come last, so they are the newest: the first of what may stay of them that has room by
+  itself.
 
 Of these it proves what comes out, and not that each of the functions always ends:
 
@@ -637,7 +637,9 @@ Of these it proves what comes out, and not that each of the functions always end
   whichever order: once another user is signed in, or nobody, nothing in the session depends on the values and the flash
   data from before, and the session of the first user goes on for nobody else.
 - **The user of a session changes only by a sign in, a sign out, or a sign in that is good no more**, and always
-  together with the id. A new proof and a new stamp never change the user, also where a sign out came in between.
+  together with the id. A new proof and a new stamp never change the user, also where a sign out came in between. A
+  value, flash data, or a cookie that a request puts beside its session changes neither the user nor the id, and a
+  change that fails leaves the session as it was.
 - **A sign out has no way back.** The session that the request brought goes on under no id after it, whatever else the
   request does. One whose sign in is good no more is left as it is, unless a sign out follows.
 - **A page gets what waits for it, once.** It gets all that is not over and is for it or for whichever page comes next,
@@ -656,9 +658,16 @@ What it does not show:
   contract.
 - What `Redirect::to` of `rattlevel_http` takes for a path of this site. It judges a text by a rule of its own, and a
   test holds both to the same answers.
-- What a store keeps, and what two requests at once leave there. The tests cover both.
-- That a value, flash data, or a cookie that a request puts beside its session changes neither the user nor the id. The
-  laws on a session take it as given.
+- What a store keeps, and what two requests at once leave there. The tests cover both. Two requests for one page at once
+  may both get what waits for it.
+- That what waits for a page reads back from the session as it was written. The claims speak of the lists between the
+  read and the write.
+- That what a request leaves goes behind what waits already, and that of a form the errors with the old input are the
+  first that may stay, and the errors alone the second. Both stand in the code alone.
+- Which values a change makes, and which flash data come of the ones before and a new one. Nothing else of the session
+  changes with them.
+- That `Session` and the middlewares, which do IO, change a session through the proven calls alone. The compiler does
+  not refuse a write into a field from another file.
 - What a handler does with a value that it read itself. It can put one of the first user back for the next one.
 - Which of two that are the same a page took. Where two requests leave the same for one page in the same millisecond,
   whoever takes the one takes both.
