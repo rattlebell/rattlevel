@@ -17,7 +17,7 @@ import { execFileSync } from 'node:child_process';
 import { mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { basename, join } from 'node:path';
 
-import { askBell, hasContracts, isPublished, readPathArguments, root } from './root-check.mjs';
+import { askBell, hasOwnProofFiles, isPublished, readPathArguments, root } from './root-check.mjs';
 
 const [bellPath, packageFolder, packedFolder] = readPathArguments('bell', 'package', 'folder');
 const packageName = basename(packageFolder);
@@ -54,14 +54,14 @@ const installDependencies = async (manifest, dependencies) =>
 };
 
 // Installs with the packages of this repository from the registry or by path, as the header says, and tells which.
-const installFromSource = async (manifest, dependencies, paths) =>
+const installFromRegistryOrPaths = async (manifest, dependencies, paths) =>
 {
   const installByPath = async (reason) => ({
     install: await installDependencies(manifest, { ...dependencies, ...paths }),
     source: `the packages of this repository by path, which the platform does not do: ${reason}`,
   });
 
-  if (canTakePaths && hasContracts(packageName) && isPublished(bellPath, manifest))
+  if (canTakePaths && hasOwnProofFiles(packageName) && isPublished(bellPath, manifest))
   {
     return await installByPath(`${manifest.version} is out, and the registry can lack what they state since`);
   }
@@ -90,7 +90,7 @@ const layOutPackage = async () =>
   const paths = Object.fromEntries(
     Object.entries(testManifest.dependencies).filter(([name, { path }]) => name in dependencies && path !== undefined),
   );
-  const { install, source } = await installFromSource(manifest, dependencies, paths);
+  const { install, source } = await installFromRegistryOrPaths(manifest, dependencies, paths);
 
   if (!install.ok)
   {

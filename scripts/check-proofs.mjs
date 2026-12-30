@@ -6,7 +6,7 @@ import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 
 import {
-  hasContracts,
+  hasOwnProofFiles,
   listFolders,
   listGitFiles,
   readFiles,
@@ -96,7 +96,7 @@ const judgeTacticFile = (packageName, rootText) =>
     return [`${file}: is missing, and every package carries it`];
   }
 
-  if (!hasContracts(packageName))
+  if (!hasOwnProofFiles(packageName))
   {
     return text === rootText
       ? []

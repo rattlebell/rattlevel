@@ -1,7 +1,7 @@
 // What the .mjs scripts of this folder share: the root of the checkout they stand in, how they read their arguments,
 // how they run bell and what it built, whether a version is out, the bare text of a module and of a proof, the paths in
 // a module, the files and folders of the checkout and what git holds of them, the proof files of a package and whether
-// it has contracts, and how they tell the faults.
+// it has any of its own, and how they tell the faults.
 import { execFileSync, spawnSync } from 'node:child_process';
 import { existsSync, globSync, readdirSync, readFileSync } from 'node:fs';
 import { basename, join, relative, resolve } from 'node:path';
@@ -198,7 +198,7 @@ export const readProofFiles = (packageName) =>
   readFiles(['specs', 'lemmas', 'proofs'].map((folder) => `packages/${packageName}/${folder}/**/*.antt`));
 
 // Whether the package has such a file of its own. One without holds proofs/Lib.antt alone, the copy of the root.
-export const hasContracts = (packageName) =>
+export const hasOwnProofFiles =(packageName) =>
   readProofFiles(packageName).some(({ file }) => file !== `packages/${packageName}/proofs/Lib.antt`);
 
 // The path of each file at any depth of the folder, below it and in order, also of one whose name starts with a dot.
