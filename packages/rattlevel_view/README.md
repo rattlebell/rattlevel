@@ -358,17 +358,18 @@ async fn add_tea(Service(teas): Service<Teas>, session: Session, Valid(tea): Val
   exactly where it says something, so never null, false, or empty. The props are those that were sent and loaded, and
   nothing else. The first one that fails is the error of the page, and a partial reload alone passes over one that is
   `rescued`.
-- **What a header of the client says.** Its value is read as UTF-8 where it is that, and else each byte is a character of
-  Latin-1. A list of names is cut at its commas, each name without the space around it and an empty one left out. It
+- **What a header of the client says.** Its value is read as UTF-8 where it is that, and else each byte is a character
+  of Latin-1. A list of names is cut at its commas, each name without the space around it and an empty one left out. It
   holds at most 256 names, and exactly one that holds more is no list, for which the request is a 400. A partial reload
   counts for a page of the component that it names alone.
 - **How the client follows a redirect.** It leaves for a target that is not of the own site, and makes the visit to one
   with a fragment itself, but for a prefetch. Of the others a 302 becomes a 303 exactly after a method that is none of
   `GET`, `HEAD`, and `POST`. A location that names no site is merged with the page as section 5.2.3 of RFC 3986 merges
-  paths, and a `..` in it is left to the browser.
-- **Which page the client loads anew.** The check of its assets has it do so exactly for a `GET` whose version is another
-  one. The address of that page starts with one `/` and no second one: those at the start of what was sent become one,
-  and the rest stays as it is.
+  paths, and a `..` in it is left to the browser. Before a target is judged, each blank and each byte beyond ASCII in it
+  is escaped, and a `\` behind its path, and nothing else of it changes.
+- **Which page the client loads anew.** The check of its assets has it do so exactly for a `GET` whose version is
+  another one. The address of that page starts with one `/` and no second one: those at the start of what was sent
+  become one, and the rest stays as it is.
 
 The functions behind this always end and never panic, but for seven of which that is not proven: `Prop::of` and
 `Prop::lazy`, the one that takes the address of a page out of its request, the one that sorts the props, the one that
