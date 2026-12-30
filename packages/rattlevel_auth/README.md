@@ -4,8 +4,10 @@ Who a request comes from, what its user may do, and what stays between two of th
 sessions, protection against forged forms, the sign in of users and of programs, their rights, the hashing of passwords,
 and encryption under a key of the application. It builds on [`rattlevel_app`][rattlevel_app], whose services it takes.
 
-All of its public functions but `UnixMillis::new` and `UnixMillis::as_u64` are partial, so a `#[total]` caller cannot
-call them yet. [What is proven](#what-is-proven) says what holds inside. Under 0.x a minor version may break the API.
+All of its public functions are partial, so a `#[total]` caller cannot call them yet, but for `UnixMillis::new`,
+`UnixMillis::as_u64`, `AppKeys::new`, `AppKeys::with_retired`, `AppKeys::decrypt`, `Decrypted::value`,
+`Decrypted::into_value`, and `Decrypted::is_by_current_key`. [What is proven](#what-is-proven) says what holds inside.
+Under 0.x a minor version may break the API.
 
 ## Example
 
@@ -638,8 +640,6 @@ always ends and never panics:
 - **No two purposes are derived alike.** The text that a derivation is bound to differs wherever two purposes or two
   seeds do, for names of less than 2^64 bytes, as every one in a real machine has. So a purpose of an application is
   never one of this package, and the cookies, the signed URLs, and the counted tries have uses of their own.
-- **The text of a protected cookie counts for its whole name alone.** It gives back exactly the bytes that a key of the
-  application encrypted or signed for this name, and none where no key did. Its value is taken only before its end.
 - **A token against forged forms** is taken exactly where its 64 bytes are any 32 and, hidden under these, the
   HMAC-SHA-256 that the session has. So each token that the package makes is taken, whatever its random bytes are.
 - **What stands for an account in the store of the counted tries** is a key in hexadecimal digits, which HKDF derives
@@ -647,6 +647,10 @@ always ends and never panics:
 
 Of the following it proves what comes out, and not that each function behind them always ends:
 
+- **What a key encrypts is a text that opens to the same bytes**, whatever its random bytes are. Only what is longer
+  than the cipher takes is refused.
+- **The text of a protected cookie counts for its whole name alone.** A value comes only out of bytes that a key of the
+  application encrypted or signed for this name, and only before its end.
 - **Nothing of one user reaches another one within a request.** Whatever a request does with its session, and in
   whichever order: once another user is signed in, or nobody, nothing in the session depends on the values and the flash
   data from before, and the session of the first user goes on for nobody else.
@@ -673,9 +677,11 @@ What it does not show:
 - That nobody guesses a secret, or finds two texts with one digest. That rests on the kernel, on SHA-256, and on HMAC.
 - That nobody makes a text that opens, or a signature, without a key, and that no two keys fit one text. That rests on
   ChaCha20-Poly1305, on HMAC, and on HKDF.
-- That `AppKeys::encrypt`, `ProtectedCookie::write`, and `CsrfToken` draw good random bytes, and what JSON makes of a
-  value. The proofs hold what is made of the bytes once they are there, and the tests that a value comes back.
-- What the `UrlSigner` of `rattlevel_http` does with its keys.
+- That `AppKeys::encrypt`, `ProtectedCookie::write`, and `CsrfToken` draw good random bytes, what JSON makes of a value,
+  and that `Cookies::get` of `rattlevel_http` gives the cookie of the name. The proofs hold what is made of the bytes
+  once they are there, and the tests that a value comes back.
+- What the `UrlSigner` of `rattlevel_http` does with its keys. That `AppKeys::url_signer` takes those of the signed URLs
+  stands in the code alone.
 - That the id of a record is the SHA-256 of its kind and the secret that opens it. The function that makes it states no
   contract.
 - What `Redirect::to` of `rattlevel_http` takes for a path of this site. It judges a text by a rule of its own, and a
