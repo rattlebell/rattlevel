@@ -228,11 +228,13 @@ the new version into the heading of that section before the script runs, so that
 package was added.
 
 Where no core package changed, `rattlevel` takes a patch version alone, such as `0.1.1` beside core packages at `0.1.0`,
-and no range changes. The next version that all of them share is then above that one.
+and no range between the packages changes. The next version that all of them share is then above that one.
 
 `rattlevel new` writes the ranges of `rattlevel_view` and of the drivers into a project, and the pin of the compiler, and
 `scripts/check.sh` fails until `node scripts/write-starters.mjs` followed their manifests. So a new minor version of one
 of them, or another compiler, reaches a new project with a release of `rattlevel` alone, whose tag comes behind theirs.
+The range of `rattlevel` itself starts at the version that writes the project, so run the script with each new version
+of it too.
 
 ## What the owner sets up
 

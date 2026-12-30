@@ -90,14 +90,14 @@ pub fn templates_plain() -> Vec<File> {
     });
   });
 
-  it('writes the compiler, and the range of the versions that hold the API of each package', async () =>
+  it('writes the compiler, and the range of each package, which starts for rattlevel at its very version', async () =>
   {
     const run = await runWithFiles(`node scripts/write-starters.mjs; grep '^pub const' ${versionsFile}`);
 
     assert.deepEqual(run, {
       status: 0,
       stdout: `pub const COMPILER: &str = "rattle-foundation@0.1.0";
-pub const RATTLEVEL: Package = Package { name: "rattlebell__rattlevel", range: "^0.1.0" };
+pub const RATTLEVEL: Package = Package { name: "rattlebell__rattlevel", range: "^0.1.1" };
 pub const RATTLEVEL_MYSQL: Package = Package { name: "rattlebell__rattlevel_mysql", range: "^0.2.0" };
 pub const RATTLEVEL_POSTGRES: Package = Package { name: "rattlebell__rattlevel_postgres", range: "^0.1.0" };
 pub const RATTLEVEL_SQLITE: Package = Package { name: "rattlebell__rattlevel_sqlite", range: "^0.12.0" };
@@ -141,14 +141,21 @@ node scripts/write-starters.mjs --check`,
     assert.deepEqual(run, tellBehind(startersFile));
   });
 
-  it('names the module of the versions alone once a package has a new minor version', async () =>
-  {
-    const manifest = 'packages/rattlevel/rattlebell.json';
-    const run = await runWithFiles(
-      `node scripts/write-starters.mjs; echo '{ "name": "rattlebell__rattlevel", "version": "0.2.0" }' > ${manifest}
+  const checkWithVersion = (name, version) =>
+    runWithFiles(
+      `node scripts/write-starters.mjs
+echo '{ "name": "rattlebell__${name}", "version": "${version}" }' > packages/${name}/rattlebell.json
 node scripts/write-starters.mjs --check`,
     );
 
-    assert.deepEqual(run, tellBehind(versionsFile));
+  it('names the module of the versions alone once a package has a new minor version', async () =>
+  {
+    assert.deepEqual(await checkWithVersion('rattlevel_view', '1.5.0'), tellBehind(versionsFile));
+  });
+
+  it('names it for a new patch version of rattlevel, and of no other package', async () =>
+  {
+    assert.deepEqual(await checkWithVersion('rattlevel', '0.1.2'), tellBehind(versionsFile));
+    assert.deepEqual(await checkWithVersion('rattlevel_view', '1.4.3'), { status: 0, stdout: '', stderr: '' });
   });
 });

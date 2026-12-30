@@ -2,6 +2,13 @@
 
 What changed for a user of `rattlebell__rattlevel_app` in each release, the newest first.
 
+## 0.1.2
+
+### Features
+
+- run the commands of a program without a server (#105)
+- list the routes and clear the cache by a command (#106)
+
 ## 0.1.0
 
 ### Features

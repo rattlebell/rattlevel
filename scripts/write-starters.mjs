@@ -79,8 +79,10 @@ pub struct File {
 }
 ${listLayers().map(buildLayer).join('')}`;
 
-// The range of the versions that hold the API of this one: under 0.x a minor version may break it.
-const toRange = (version) => `^${version.split('.').slice(0, 2).join('.')}.0`;
+// The program is a part of `rattlevel`, and what it writes may use what came with its very version. Of the others it
+// uses only what the first version of the range has: one that needs a later patch has to start its range there.
+const toRange = (name, version) =>
+  name === 'rattlevel' ? `^${version}` : `^${version.split('.').slice(0, 2).join('.')}.0`;
 
 const buildVersionsModule = () =>
 {
@@ -88,7 +90,7 @@ const buildVersionsModule = () =>
   {
     const manifest = JSON.parse(read(`packages/${name}/rattlebell.json`));
 
-    return `pub const ${name.toUpperCase()}: Package = Package { name: "${manifest.name}", range: "${toRange(manifest.version)}" };\n`;
+    return `pub const ${name.toUpperCase()}: Package = Package { name: "${manifest.name}", range: "${toRange(name, manifest.version)}" };\n`;
   });
 
   return `#![dialect(Rust)]
