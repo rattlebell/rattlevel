@@ -5,8 +5,8 @@ responses, and one rendering of every error. It turns a `Request` into a `Respon
 socket, starts no runtime, and holds no global. The server is that of [`@rattlebell/http_async`][http_async]; the
 package `rattlevel_app` of the same repository puts both together.
 
-Built without proofs so far: its functions are partial, so a `#[total]` caller cannot call them yet. Under 0.x a minor
-version may break the API.
+Its public functions state no contract so far and are partial, so a `#[total]` caller cannot call them yet. "What is
+proven" says what holds inside. Under 0.x a minor version may break the API.
 
 ## Example
 
@@ -584,6 +584,26 @@ for each connect, each read, and each write.
 - The `Debug` of `InputFault`, `InputErrors`, `FieldErrors`, `Flash`, and `Upload` leaves out what the client sent: a
   path, whose keys a client can choose, the old input, and the name and the content of a file.
 
+## What is proven
+
+`bell check`, the verified build of bell, proves this, and no proof takes an axiom:
+
+- **What a type gets that reads itself** from the parameters of a path, the fields of a query or a form, or a single
+  text, through the `Source` of [`rattlebell__serialize`][serialize]:
+  - A text that is wholly an integer within an `i128`, a finite float, or one of the words of a bool is that value where
+    the type asks for its kind. An empty one is null, unless the type asks for a text, and any other stays the text,
+    which the type refuses.
+  - A name that stands several times is a list in its order, and one that stands once is a list of one where the type
+    asks for a list. Keys that are all numbers are a list in the order of the numbers where the type asks for one. In
+    each other case keys are a map.
+  - The parameters of a path are a list in the order of its pattern, or a map by their names, which leaves out one that
+    the path does not have. A single one is a text to any other type, and null where the path does not have it.
+  - A file is of no kind that a type can ask for, so a type gets another kind there, which it refuses.
+
+**It speaks of the fields once they are taken apart.** Nothing is stated of how the names and the texts of a request
+become fields: which keys the brackets of a name hold, in which order the fields stand, and that the number of a key is
+the one its digits spell. The tests send what a client sends.
+
 ## Not here
 
 - No protection against forged forms, and no login: `Cors` and `RequireSignature` take the place of neither. Other
@@ -603,5 +623,6 @@ Apache License 2.0, see [LICENSE](LICENSE).
 
 [http_async]: https://rattlebell.com/packages/rattlebell__http_async
 [net_async]: https://rattlebell.com/packages/rattlebell__net_async
+[serialize]: https://rattlebell.com/packages/rattlebell__serialize
 [websocket_async]: https://rattlebell.com/packages/rattlebell__websocket_async
 [packages]: https://github.com/rattlebell/rattlevel#the-packages

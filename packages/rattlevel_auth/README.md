@@ -607,8 +607,8 @@ match passwords.verify(&password, &hash).await? {
 
 ## Not here
 
-- No passkeys and no sign in by another site in 0.1.0. Both end where a sign in by a password does, in `Auth::sign_in`,
-  so a package or an application can add them on top.
+- No passkeys and no sign in by another site. Both end where a sign in by a password does, in `Auth::sign_in`, so a
+  package or an application can add them on top.
 - No second factor, and so no check of a password that signs nobody in.
 - No check of a hash of bcrypt, since no published package has it: such a text is a wrong password. `PasswordResets` is
   the way out for the users of an older application.

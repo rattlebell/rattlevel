@@ -60,8 +60,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 ```
 
 `mysql_connector!` declares the connector that `connector!` of [`rattlevel_app`][rattlevel_app] does, whose README says
-more of it. It writes beside it the calls of the client that the driver makes, since the verified build refuses a
-library that awaits them. A program that has a connector already adds the calls to it by its name alone:
+more of it. It writes beside it the calls of the client that the driver makes, since the verified build refused a
+library that awaited them with `mysql_async` 0.1.0. With 0.2.0 it accepts one, and the macro still writes them, so that
+no program has to change its call of it for that version. A program that has a connector already adds the calls to it by
+its name alone:
 
 ```rust
 connector!(Connecting, Stream);
@@ -231,8 +233,8 @@ of the connection at the latest, and with the process that held it.
 - **A connection of its own** opens `Client::new(&handle, Connecting, config.server())` of `mysql_async`, with the login
   and the TLS of the others.
 
-This is the way of a program. The verified build refuses a library that awaits a call of `mysql_async` 0.1.0, as "The
-verified build" in CONTRIBUTING.md of the repository says, so a library stays with the functions of a `Database`.
+A library can await these calls as a program does. The verified build refused one with `mysql_async` 0.1.0, and accepts
+it with 0.2.0.
 
 ## Migrations
 

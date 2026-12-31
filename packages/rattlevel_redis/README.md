@@ -310,9 +310,9 @@ let services = services.single(open_redis).single(RedisRelay::open);
 
 ## Commands of Redis
 
-The client of a connection has every command, as `redis_async` says. `key` puts the prefix before a name, and `traced` a
-span around the call. This is the way of a program, and a library takes `run`, as "For packages that build on this one"
-says:
+The client of a connection has every command, as `redis_async` says. `run` makes the call of one command and its span in
+one step, as "For packages that build on this one" shows. With the client itself, `key` puts the prefix before a name,
+and `traced` a span around the call:
 
 ```rust
 async fn remember(redis: &Redis, page: &str) -> Result<Vec<String>> {
@@ -430,7 +430,7 @@ queue have one slot in any case, by the hash tag `{queue}` in their names, unles
 
 ## For packages that build on this one
 
-- **A library sends every command by `run`**, under a name that stands in the code. It takes a command of
+- **A library sends a command by `run`**, under a name that stands in the code. It takes a command of
   [`rattlebell__redis`][redis], or a script, and reads the answer as any type that is `FromReply`:
 
   ```rust
@@ -439,11 +439,11 @@ queue have one slot in any case, by the hash tag `{queue}` in their names, unles
   }
   ```
 
-  The verified build refuses a library that awaits a call of `redis_async` 0.1.0 itself, `client().run` among them, as
-  "The verified build" in CONTRIBUTING.md of the repository says. So `redis_connector!` writes that call into the
-  program, and `run` goes there. For the same reason a pipeline and a transaction work in a program and in no library
-  yet. A script does in one step what either does. A way for one of them is one more function of `RedisConnector`, which
-  the macro writes.
+  A pipeline and a transaction have no such function: a library awaits `client().pipeline(batch)` and
+  `client().transaction(batch)` itself, as a program does. Behind `run` and `subscribe` stand the calls that
+  `redis_connector!` writes into the program, since the verified build refused a library that awaited one of
+  `redis_async` 0.1.0. With 0.2.0 it accepts one, and the macro still writes them, so that no program has to change its
+  call of it for that version.
 - **A library listens by `subscribe`**, for a subscriber of the client, whose `next` it awaits itself:
 
   ```rust
@@ -500,7 +500,6 @@ queue have one slot in any case, by the hash tag `{queue}` in their names, unles
 
 - No Redis Cluster, no Sentinel, and no Unix socket.
 - No function for each command: the client has them.
-- No pipeline and no transaction in a library yet, as "For packages that build on this one" says.
 - No wake-up for a job at the time it comes due, and no list of the members of a presence channel between processes.
 - No store for the runs of the workflows of `rattlevel_queue` yet. They stand in a database, also where the jobs that
   drive them stand in a `RedisQueue`. A store over Redis can come later beside what stands.

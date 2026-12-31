@@ -214,16 +214,18 @@ module `src/array.rt` do:
   there serves the proofs of the package alone, as a comment at its head says. A package that states contracts of
   private functions alone, as `rattlevel_postgres` does, needs no laws. The package `hex` of `rattlebell/fundamentals`
   is a small one that has some.
-- `proofs/Array.antt`: the loop invariants of the module, the answers to the goals that the default tactic leaves open,
-  and a tactic for its goals alone, such as `pub ruleset array-default_tactic = (auto, append-nil)`. No other package
-  names these files, so they may change freely.
+- `proofs/Array.antt`: the answers to the goals that the default tactic leaves open, and a tactic for the goals of the
+  module alone, such as `pub ruleset array-default_tactic = (auto, append-nil)`. The invariants of its loops, which
+  `src/array.rt` needs none of, stand in a file of their own, such as `proofs/Invariants/Fields.antt` of
+  `rattlevel_http`. No other package names the files of `proofs/`, so they may change freely.
 
 A module below a folder, such as `src/value/parameter.rt`, has the files `ValueParameter.antt` and writes
 `specs.value_parameter.<name>`, and its tactic is `value-parameter-default_tactic`.
 
 **Several pull requests add contracts to one package without a conflict**, since each works in the files of its module.
-What they share is `Lib.antt` of `specs/` and of `proofs/`, and each of the two is a list: beside its head and comments
-it holds exports alone, each whole in one line. A module adds two lines to `specs/Lib.antt`:
+What they share is `Lib.antt` of `specs/` and of `proofs/`, and `proofs/Invariants.antt`, and each of the three is a
+list: beside its head and comments it holds exports alone, each whole in one line. A module adds two lines to
+`specs/Lib.antt`:
 
 ```
 pub mod Array
@@ -236,6 +238,8 @@ And it adds two to `proofs/Lib.antt`, which also names the one default tactic, w
 pub mod Array
 pub from Array use *
 ```
+
+A module whose loops have invariants adds the same two lines, with its own name, to `proofs/Invariants.antt`.
 
 Where two branches add such lines in one place, git takes both in a rebase, because `.gitattributes` gives these files
 the merge driver `union`. It would do so with any other line too and say nothing, so `scripts/check-proofs.mjs` holds
@@ -319,9 +323,9 @@ language, only the word `language-feature`.
   `async fn`**, such as the `timeout` of `beasync`: "the MIR of" the library "fails its type check with
   `--max-type-depth`". The package that has the function is accepted, and so is a program that awaits it, so only a
   library over it shows the fault. In a function of your own, hand on the future of an `async fn` in place of the block.
-  Where another package has the function, as `redis_async` 0.1.0 has `Client::run` and `Subscriber::subscribe`, let a
+  Where another package has the function, as `redis_async` 0.1.0 had `Client::run` and `Subscriber::subscribe`, let a
   macro write the call into the program and keep it as a pointer to a function, as `redis_connector!` of
-  `rattlevel_redis` does with these two. `Subscriber::next` hands on no block, so a library may await it itself.
+  `rattlevel_redis` does with these two. With `redis_async` 0.2.0 a library may await both itself.
 - **An `async fn` in an impl whose parameter has an `Fn` bound**, such as a trait of handlers implemented for every
   function: "proofs don't support this bound on a function that is `async` yet". Write a plain `fn` that gives a
   `Pin<Box<dyn Future<Output = _> + Send>>` and boxes an `async` block.
