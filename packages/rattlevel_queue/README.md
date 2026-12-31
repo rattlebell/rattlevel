@@ -138,7 +138,8 @@ queue.dispatch_all(guests.into_iter().map(|guest| Dispatch::of(Greet { guest }))
 
 The answer is a `Dispatched`: `Queued`, `AfterCommit`, or `AlreadyThere` where another job holds the key. `dispatch_all`
 writes all of its jobs or none. An `Err` says that the store failed, that the job is too large or no JSON, that its
-queue is not declared, or that two jobs of one `dispatch_all` have the same id.
+queue is not declared, that no table takes its name, which is empty, longer than 100 bytes, or holds a zero byte, or that
+two jobs of one `dispatch_all` have the same id. It says the same of a job that follows this one, before either runs.
 
 **Where the store failed, nobody knows whether the job is there**, since the answer alone may be lost. A dispatch made
 again could so write a second job. One with an id of its own does not:
