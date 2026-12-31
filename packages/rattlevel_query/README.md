@@ -248,9 +248,9 @@ What the databases do differently and this package does not hide:
   column of what the query reads, or an error of SQLite. Where another source has the alias `entries`, it is an `Err`.
   Give the source another alias to reach the changed row.
 - A name longer than the database keeps is an `Err`: 63 bytes on PostgreSQL, 64 characters on MySQL and MariaDB. So is
-  one that these two would take for another name: with a character beyond U+FFFF, such as an emoji, which MySQL would
-  write as a `?`; on MariaDB one that begins with `#mysql50#`, since `#mysql50#users` is the table `users` there; and the
-  `alias` of a selected column that begins with a blank or a control character, which they cut off.
+  one that these two do not take as it is: with a character beyond U+FFFF, such as an emoji, which MySQL would write as
+  a `?` and MariaDB refuses; on MariaDB one that begins with `#mysql50#`, since `#mysql50#users` is the table `users`
+  there; and the `alias` of a selected column that begins with a blank or a control character, which they cut off.
 
 ### JSON
 
