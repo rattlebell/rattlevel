@@ -310,9 +310,9 @@ let services = services.single(open_redis).single(RedisRelay::open);
 
 ## Commands of Redis
 
-The client of a connection has every command, as `redis_async` says. `key` puts the prefix before a name, and `traced` a
-span around the call. This is the way of a program, and a library takes `run`, as "For packages that build on this one"
-says:
+The client of a connection has every command, as `redis_async` says. `run` makes the call of one command and its span in
+one step, as "For packages that build on this one" shows. With the client itself, `key` puts the prefix before a name,
+and `traced` a span around the call:
 
 ```rust
 async fn remember(redis: &Redis, page: &str) -> Result<Vec<String>> {
@@ -499,7 +499,6 @@ queue have one slot in any case, by the hash tag `{queue}` in their names, unles
 
 - No Redis Cluster, no Sentinel, and no Unix socket.
 - No function for each command: the client has them.
-- No pipeline and no transaction in a library yet, as "For packages that build on this one" says.
 - No wake-up for a job at the time it comes due, and no list of the members of a presence channel between processes.
 - No store for the runs of the workflows of `rattlevel_queue` yet. They stand in a database, also where the jobs that
   drive them stand in a `RedisQueue`. A store over Redis can come later beside what stands.
