@@ -430,7 +430,7 @@ queue have one slot in any case, by the hash tag `{queue}` in their names, unles
 
 ## For packages that build on this one
 
-- **A library sends every command by `run`**, under a name that stands in the code. It takes a command of
+- **A library sends a command by `run`**, under a name that stands in the code. It takes a command of
   [`rattlebell__redis`][redis], or a script, and reads the answer as any type that is `FromReply`:
 
   ```rust
@@ -439,11 +439,10 @@ queue have one slot in any case, by the hash tag `{queue}` in their names, unles
   }
   ```
 
-  The verified build refuses a library that awaits a call of `redis_async` 0.1.0 itself, `client().run` among them, as
-  "The verified build" in CONTRIBUTING.md of the repository says. So `redis_connector!` writes that call into the
-  program, and `run` goes there. For the same reason a pipeline and a transaction work in a program and in no library
-  yet. A script does in one step what either does. A way for one of them is one more function of `RedisConnector`, which
-  the macro writes.
+  A pipeline and a transaction have no such function: a library awaits `client().pipeline(batch)` and
+  `client().transaction(batch)` itself, as a program does. Behind `run` and `subscribe` stand the calls that
+  `redis_connector!` writes into the program, since the verified build refused a library that awaited one of
+  `redis_async` 0.1.0. With 0.2.0 it accepts one.
 - **A library listens by `subscribe`**, for a subscriber of the client, whose `next` it awaits itself:
 
   ```rust
