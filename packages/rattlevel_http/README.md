@@ -5,8 +5,8 @@ responses, and one rendering of every error. It turns a `Request` into a `Respon
 socket, starts no runtime, and holds no global. The server is that of [`@rattlebell/http_async`][http_async]; the
 package `rattlevel_app` of the same repository puts both together.
 
-Its public functions state no contract so far and are partial, so a `#[total]` caller cannot call them yet. "What is
-proven" says what holds inside. Under 0.x a minor version may break the API.
+A public function is `#[total]` only where "What is proven" says so. Every other one is partial, even if that section
+names it, and a `#[total]` caller cannot call it yet. Under 0.x a minor version may break the API.
 
 ## Example
 
@@ -599,10 +599,75 @@ for each connect, each read, and each write.
   - The parameters of a path are a list in the order of its pattern, or a map by their names, which leaves out one that
     the path does not have. A single one is a text to any other type, and null where the path does not have it.
   - A file is of no kind that a type can ask for, so a type gets another kind there, which it refuses.
+- **What the path of a request reads as.** Each path has one right reading: its segments with what each decodes to, or
+  the fault it is refused with. The first segment with a fault decides, and of its faults the first in the order of
+  `PathFault`. The reading always ends and never panics, whatever a client sent.
+- **What lies below a prefix.** `RequestPath::starts_with` answers `true` exactly where the segments of the prefix are
+  the first ones of the path, each the same byte for byte. So `/admin` covers `/admin/users` and not `/administrator`.
+  The `parse` of a `PathPrefix` has one right answer for each text, its fault included. Both are `#[total]`.
+- **Which names `Files` takes.** `send` and `remove` take one name, and `send_path` several with one `/` between them. A
+  name is not empty, is neither `.` nor `..`, and holds no `/`, no `\`, and no control character. The type of a taken
+  path holds this as its invariant, and nothing else becomes a path below the folder: that path is the folder joined
+  with the names, so its components are those of the folder, then the names, and nothing else. A name that starts with a
+  `.` is taken only where the check is told that the hidden files are shown, which the type does not remember. The proof
+  is of this check: the three methods ask it first, but read or write files too, so they state no contract themselves.
+- **What a signed URL is, and when it is taken.** `UrlSigner::sign` has one right answer for each key, path, and end:
+  the URL to the byte, or the fault. `verify` answers `Ok` exactly where one of its keys signed the URL for an end that
+  is not over, `Expired` where one did and the end is over, `Missing` for a URL without the parameter, and `Invalid`
+  where no key signed it for any end. `UrlSigner::new` and these two are `#[total]`, so no text of a client ends the
+  process there.
+- **No line of a header ends early.** Each byte of the `content-disposition` of a download is a visible character of
+  ASCII or a blank, whatever name a client gave an upload, and what the header says of the name is stated to the byte.
+  The target that `Redirect::away` takes holds visible characters of ASCII alone, and no `\`. So does the path that
+  `Redirect::to`, `Urls::absolute`, and `sign` take, which also starts with one `/` and not with two.
+- **The forms of a text.** `is_word`, `is_atom`, `is_host_label`, and `split_email` answer exactly what they state, with
+  the first rule that an address breaks as its fault, and are `#[total]`. `parse_digits` gives `None` for each text with
+  a byte that is no digit, and else what `parse` of the type gives, and is `#[total]` where that `parse` is.
+- **What a parameter of a route takes.** The match of one parameter has one right answer: as many segments as its `?` or
+  its `*` lets there be, each one that its constraint admits and that a path can hold. `Urls::path` asks it for each
+  value. A constraint such as `int` names a class of texts, and of two classes that share a text, one lies within the
+  other. So each text has one narrowest class, by which the table of the routes looks up the next step. The narrower
+  class has the lower rank and wins, but for that of a `{path*}`, which comes last. The lookup of a path is `#[total]`.
+- **The readers of these headers never panic**, whatever a client wrote: what judges the text of an `accept`, a
+  `content-type`, an `origin`, or an `x-forwarded-…`, and what holds a `host` against the trusted ones. Each of these
+  functions, `name_media_type` among them, is `#[total]` too, but for those that parse an address of IP out of the text.
+  `Network::contains` and `Network::of_client`, which take an address that is parsed, are `#[total]`, and so are
+  `media_type_of`, `is_parameter_name`, and `Scheme::as_str`.
+- **Laws for the proofs of a caller**, in `lemmas/Laws.antt`. Import them from
+  `Rattle.rattlebell__rattlevel_http.specs.Lemmas.Laws`: `below_nothing`, `below_shorter`, and `below_each` say what
+  lies below a prefix, one segment after another, and `below_no_server` and `below_no_refused` that nothing but
+  segments does. So a guard of `/` holds neither the `*` of `OPTIONS` nor a refused path. By `signed_is_taken`, `verify`
+  takes what `sign` gave until its end, also by a key that has retired since. By `one_end`, a URL has one end at most.
 
-**It speaks of the fields once they are taken apart.** Nothing is stated of how the names and the texts of a request
-become fields: which keys the brackets of a name hold, in which order the fields stand, and that the number of a key is
-the one its digits spell. The tests send what a client sends.
+What it does not show:
+
+- **How the names and the texts of a request become fields**: which keys the brackets of a name hold, in which order the
+  fields stand, and that the number of a key is the one its digits spell. The tests send what a client sends.
+- **That nobody can forge a signature.** This rests on HMAC-SHA-256, whose security is no theorem here. The proof shows
+  that `verify` lets nothing through but what a key signs.
+- That a response sends no other line. The text of the value is proven, and `Headers` of `http_async`, which refuses a
+  line break in any value, states no contract. The same holds for a header that the application sets itself.
+- **Where a link leads.** The proof speaks of the text of a path, and only the file system knows its links. `send`,
+  `send_path`, and `remove` ask it before they open a file, which tests hold and no proof does. Nor does a proof cover
+  a folder that changes between that question and the open.
+- What the callers make of these functions. No contract says that a request keeps the path that was read for it, or that
+  `Files` checks a name by its own `showing_hidden` and hands the file system no path but a checked one. The tests hold
+  both.
+- **Which of all routes wins.** `Router::build` compiles the routes into a table, sorts those that match one path, and
+  finds the collisions. No contract says that the table holds the order that "Routes" names, that it misses no route, or
+  that it tells every collision. The tests hold all three.
+- What the readers of a header make of it, such as the weight of a type or the address of a client: their results have
+  no contract. Those that read an address of IP, such as the `parse` of a `Network` or an `Origin`, are called
+  `#[never_panics]` and not `#[total]`, since `std` does not state that its parser of an address ends.
+- That nothing on the way to these readers panics. `http_async` reads the head of a request, its `host` among it, and
+  states no contract. Nor does the code here that takes the headers out of a request and joins the readers, such as that
+  of `TrustedProxies`, or that compares the host of a request, as `Origin::is_site_of` does.
+- That the definitions in `specs/` say what the RFC each of them names says. They follow it, and the tests hold their
+  examples.
+- Anything of the other functions, which state no contract so far.
+
+One proof looks into a definition of another package. That a signature holds no `&` rests on the alphabet of `base64`,
+which has no law for it, so a new version of `base64` can break that proof, though not the code.
 
 ## Not here
 

@@ -2,6 +2,8 @@
 
 //! URLs that carry a signature, so that nobody can change one or use it past its end.
 
+ghost { from std.Option use map };
+
 use std::lang::rust::native::{Eq, Hash, Ord, PartialEq, PartialOrd};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -42,7 +44,10 @@ pub struct UrlSigner {
 
 impl UrlSigner {
     /// Signs by the `Signer` of the package `cookie`, which holds the key and the earlier ones whose URLs still pass.
-    pub fn new(signer: Signer) -> UrlSigner {
+    #[total]
+    pub fn new(signer: Signer) -> UrlSigner
+        ensures { result.signer ≡ signer }
+    {
         UrlSigner { signer }
     }
 
@@ -51,62 +56,125 @@ impl UrlSigner {
     ///
     /// `path` is a path of the own site with its query, encoded as `Urls` gives it, since the bytes are signed as they
     /// stand. It has no parameter `signature` yet.
-    pub fn sign(&self, path: &str, expires_at: SystemTime) -> Result<String, SigningFault> {
+    #[total]
+    pub fn sign(&self, path: &str, expires_at: SystemTime) -> Result<String, SigningFault>
+        ensures {
+            (current : List ℕ) (retired : List (List ℕ))
+            → specs.signing.IsSigner current retired self.now
+            → result ≡ specs.signing.signed_url current path.now (specs.signing.seconds expires_at)
+        }
+    {
         if check_own_path(path).is_err() || path.contains('#') {
             return Err(SigningFault::NoOwnPath);
         }
-        let query = path.split_once('?').map(|parts| parts.1);
-        if query.is_some_and(has_signature) {
+        if has_signature(path) {
             return Err(SigningFault::SignatureTaken);
         }
         // An end before 1970 is over as well as one in that second.
         let end = expires_at.duration_since(UNIX_EPOCH).map_or(0, |since| since.as_secs());
         let signature = self.signer.sign(&signed_name(path), &end.to_be_bytes());
-        let separator = if query.is_some() { "&" } else { "?" };
-        Ok([path, separator, PARAMETER, "=", &signature].concat())
+        Ok(format!("{}{}{}={}", path, separator_behind(path), PARAMETER, signature))
     }
 
     /// Whether `path_and_query`, as a client sent it, is what `sign` gave, and `now` is before its end.
     ///
     /// Nothing is normalised: a parameter that was added, another order, or another way to encode a character makes the
     /// signature invalid. The compare takes the same time wherever the texts differ.
-    pub fn verify(&self, path_and_query: &str, now: SystemTime) -> Result<(), SignatureFault> {
-        let Some((_, query)) = path_and_query.split_once('?') else {
-            return Err(SignatureFault::Missing);
-        };
-        if !has_signature(query) {
+    #[total]
+    pub fn verify(&self, path_and_query: &str, now: SystemTime) -> Result<(), SignatureFault>
+        ensures {
+            (current : List ℕ) (retired : List (List ℕ))
+            → specs.signing.IsSigner current retired self.now
+            → specs.signing.Verifies (current ∷ retired) path_and_query.now now result
+        }
+    {
+        if !has_signature(path_and_query) {
             return Err(SignatureFault::Missing);
         }
-        // The last parameter alone can be the signature, and `sign` signs no path that holds another one.
-        let last = query.rsplit('&').next().unwrap_or(query);
-        let signature = last.strip_prefix(PARAMETER).and_then(|rest| rest.strip_prefix('='));
-        // The mark before the parameter goes with it, a `?` or an `&`, which is one byte.
-        let signed = path_and_query.strip_suffix(last).and_then(|rest| rest.strip_suffix(['?', '&']));
-        let (Some(signature), Some(signed)) = (signature, signed) else {
-            return Err(SignatureFault::Invalid);
-        };
-        let verified = self.signer.verify(&signed_name(signed), signature).map_err(|_| SignatureFault::Invalid)?;
+        let (path, signature) = split_signature(path_and_query).ok_or(SignatureFault::Invalid)?;
+        let verified = self.signer.verify(&signed_name(path), signature).map_err(|_| SignatureFault::Invalid)?;
         let end = <[u8; 8]>::try_from(verified.value()).map_err(|_| SignatureFault::Invalid)?;
-        // A clock that stands before 1970 is wrong, and lets nothing through.
-        let now = now.duration_since(UNIX_EPOCH).map_or(u64::MAX, |since| since.as_secs());
-        if now >= u64::from_be_bytes(end) {
-            return Err(SignatureFault::Expired);
-        }
-        Ok(())
+        if is_over(u64::from_be_bytes(end), now) { Err(SignatureFault::Expired) } else { Ok(()) }
+    }
+}
+
+/// Whether the clock has reached the second `end`. One that stands before 1970 is wrong, and lets nothing through.
+#[total]
+fn is_over(end: u64, now: SystemTime) -> bool
+    ensures { (result ≡ true) ↔ specs.signing.IsOver end now }
+{
+    match now.duration_since(UNIX_EPOCH) {
+        Ok(since) => end <= since.as_secs(),
+        Err(_) => true,
     }
 }
 
 /// What the signature of a path is bound to. No cookie has a name with a blank, so none has this one.
-fn signed_name(path_and_query: &str) -> String {
-    ["url ", path_and_query].concat()
+#[total]
+fn signed_name(path_and_query: &str) -> String
+    ensures { result ≡ specs.signing.name_of path_and_query.now }
+{
+    format!("url {}", path_and_query)
 }
 
-/// Whether a parameter of the query is named `signature`, however the name is encoded.
-fn has_signature(query: &str) -> bool {
-    query.split('&').any(|field| {
-        let name = field.split('=').next().unwrap_or(field);
-        percent_decode(name).is_ok_and(|name| name == PARAMETER.as_bytes())
-    })
+/// What stands between a path and one more parameter of its query.
+#[total]
+fn separator_behind(path: &str) -> &'static str
+    ensures { result.now ≡ specs.signing.separator_behind path.now }
+{
+    if path.contains('?') { "&" } else { "?" }
+}
+
+/// The path that `sign` got for a URL, and the signature it gave. The last parameter alone can be the signature, and
+/// `sign` signs no path that holds another one.
+#[total]
+fn split_signature(url: &str) -> Option<(&str, &str)>
+    ensures { map (λ it. (it.0.now, it.1.now)) result ≡ specs.signing.split_signature url.now }
+{
+    let (path, last) = split_last_parameter(url)?;
+    let (name, signature) = last.split_once('=')?;
+    // `eq`, since the `==` of two texts states no contract.
+    name.eq(PARAMETER).then_some((path, signature))
+}
+
+/// What stands before the last parameter of a URL, and the parameter. The mark between them, a `?` or an `&`, is in
+/// neither.
+#[total]
+fn split_last_parameter(url: &str) -> Option<(&str, &str)>
+    ensures { map (λ it. (it.0.now, it.1.now)) result ≡ specs.signing.split_last_parameter url.now }
+{
+    match url.rsplit_once('&') {
+        // One before the `?` parts no two parameters.
+        Some((path, last)) if path.contains('?') => Some((path, last)),
+        _ => url.split_once('?'),
+    }
+}
+
+/// Whether a parameter of the URL is named `signature`, however the name is encoded.
+#[total]
+fn has_signature(url: &str) -> bool
+    ensures { result ≡ specs.signing.has_signature url.now }
+{
+    let Some((_, query)) = url.split_once('?') else {
+        return false;
+    };
+    query.split('&').any(is_signature)
+}
+
+#[total]
+fn is_signature(field: &str) -> bool
+    ensures { result ≡ specs.signing.is_signature field.now }
+{
+    let name = field.split_once('=').map_or(field, |(name, _)| name);
+    percent_decode(name).is_ok_and(|name| is_signature_name(&name))
+}
+
+#[total]
+fn is_signature_name(name: &[u8]) -> bool
+    ensures { result ≡ specs.signing.is_signature_name name.now }
+{
+    // `eq`, since the `==` of two slices states no contract.
+    name.eq(PARAMETER.as_bytes())
 }
 
 /// Why a path is not signed.
