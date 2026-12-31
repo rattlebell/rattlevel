@@ -61,8 +61,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 `mysql_connector!` declares the connector that `connector!` of [`rattlevel_app`][rattlevel_app] does, whose README says
 more of it. It writes beside it the calls of the client that the driver makes, since the verified build refused a
-library that awaited them with `mysql_async` 0.1.0. A program that has a connector already adds the calls to it by its
-name alone:
+library that awaited them with `mysql_async` 0.1.0. With 0.2.0 it accepts one, and the macro still writes them, so that
+no program has to change its call of it for that version. A program that has a connector already adds the calls to it by
+its name alone:
 
 ```rust
 connector!(Connecting, Stream);

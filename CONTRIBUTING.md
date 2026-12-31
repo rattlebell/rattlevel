@@ -214,16 +214,18 @@ module `src/array.rt` do:
   there serves the proofs of the package alone, as a comment at its head says. A package that states contracts of
   private functions alone, as `rattlevel_postgres` does, needs no laws. The package `hex` of `rattlebell/fundamentals`
   is a small one that has some.
-- `proofs/Array.antt`: the loop invariants of the module, the answers to the goals that the default tactic leaves open,
-  and a tactic for its goals alone, such as `pub ruleset array-default_tactic = (auto, append-nil)`. No other package
-  names these files, so they may change freely.
+- `proofs/Array.antt`: the answers to the goals that the default tactic leaves open, and a tactic for the goals of the
+  module alone, such as `pub ruleset array-default_tactic = (auto, append-nil)`. The invariants of its loops, which
+  `src/array.rt` needs none of, stand in a file of their own, such as `proofs/Invariants/Fields.antt` of
+  `rattlevel_http`. No other package names the files of `proofs/`, so they may change freely.
 
 A module below a folder, such as `src/value/parameter.rt`, has the files `ValueParameter.antt` and writes
 `specs.value_parameter.<name>`, and its tactic is `value-parameter-default_tactic`.
 
 **Several pull requests add contracts to one package without a conflict**, since each works in the files of its module.
-What they share is `Lib.antt` of `specs/` and of `proofs/`, and each of the two is a list: beside its head and comments
-it holds exports alone, each whole in one line. A module adds two lines to `specs/Lib.antt`:
+What they share is `Lib.antt` of `specs/` and of `proofs/`, and `proofs/Invariants.antt`, and each of the three is a
+list: beside its head and comments it holds exports alone, each whole in one line. A module adds two lines to
+`specs/Lib.antt`:
 
 ```
 pub mod Array
@@ -236,6 +238,8 @@ And it adds two to `proofs/Lib.antt`, which also names the one default tactic, w
 pub mod Array
 pub from Array use *
 ```
+
+A module whose loops have invariants adds the same two lines, with its own name, to `proofs/Invariants.antt`.
 
 Where two branches add such lines in one place, git takes both in a rebase, because `.gitattributes` gives these files
 the merge driver `union`. It would do so with any other line too and say nothing, so `scripts/check-proofs.mjs` holds

@@ -442,7 +442,8 @@ queue have one slot in any case, by the hash tag `{queue}` in their names, unles
   A pipeline and a transaction have no such function: a library awaits `client().pipeline(batch)` and
   `client().transaction(batch)` itself, as a program does. Behind `run` and `subscribe` stand the calls that
   `redis_connector!` writes into the program, since the verified build refused a library that awaited one of
-  `redis_async` 0.1.0. With 0.2.0 it accepts one.
+  `redis_async` 0.1.0. With 0.2.0 it accepts one, and the macro still writes them, so that no program has to change its
+  call of it for that version.
 - **A library listens by `subscribe`**, for a subscriber of the client, whose `next` it awaits itself:
 
   ```rust
