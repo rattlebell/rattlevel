@@ -2,8 +2,9 @@
 
 use std::lang::rust::native::{Eq, Hash, Ord, PartialEq, PartialOrd};
 
-use crate::dialect::{Dialect, Feature};
+use crate::dialect::{Dialect, Feature, MAX_POSTGRES_INTEGER};
 use crate::error::BuildError;
+use crate::fixed::FixedSql;
 use crate::tree::order::Order;
 use crate::tree::{expressions, Part, Tree};
 use crate::writer::Writer;
@@ -50,7 +51,7 @@ impl Function {
 #[derive(Debug, Clone)]
 pub(crate) struct Aggregate {
     /// The function, as every database calls it.
-    pub(crate) name: &'static str,
+    pub(crate) name: FixedSql,
     /// What is aggregated, or `None` for the rows themselves.
     pub(crate) argument: Option<Tree>,
     pub(crate) is_distinct: bool,
@@ -66,7 +67,7 @@ impl Aggregate {
     }
 
     pub(super) fn write(&self, writer: &mut Writer) -> Result<(), BuildError> {
-        writer.push(self.name);
+        writer.push(self.name.text());
         writer.push(if self.is_distinct { "(distinct " } else { "(" });
         match &self.filter {
             // MySQL and MariaDB have no `filter`, and an aggregate leaves NULL out.
@@ -84,13 +85,15 @@ impl Aggregate {
             }
         }
         match &self.over {
-            Some(window) => window.write(None, writer),
+            Some(window) => window.write(false, writer),
             None => Ok(()),
         }
     }
 
     /// Writes the argument, or `rows` for the rows themselves.
-    fn write_argument(&self, rows: &str, writer: &mut Writer) -> Result<(), BuildError> {
+    fn write_argument(&self, rows: &str, writer: &mut Writer) -> Result<(), BuildError>
+        requires { specs.dialect.HasNoMark rows.now }
+    {
         if let Some(argument) = &self.argument {
             return argument.write(writer);
         }
@@ -103,7 +106,7 @@ impl Aggregate {
 #[derive(Debug, Clone)]
 pub(crate) struct WindowCall {
     /// The function, as every database calls it.
-    pub(crate) name: &'static str,
+    pub(crate) name: FixedSql,
     /// What it gives of another row.
     pub(crate) value: Option<Tree>,
     /// How far away the row lies, or how many buckets there are.
@@ -122,20 +125,22 @@ impl WindowCall {
         if self.over.frame.is_some() && !self.takes_frame {
             return Err(BuildError::FrameWithoutEffect);
         }
-        writer.push(self.name);
+        writer.push(self.name.text());
         writer.push("(");
         if let Some(value) = &self.value {
             value.write_alone(writer)?;
         }
         if let Some(number) = self.number {
             writer.push(if self.value.is_some() { ", " } else { "" });
-            // MariaDB takes no parameter in a window, so its numbers are typed and stand in the text.
-            writer.push(&number.to_string());
+            // MariaDB takes no parameter in a window, so its numbers are typed and stand in the text. The bound of
+            // PostgreSQL changes the answer only in a partition of more rows than that.
+            let is_bounded = writer.dialect() == Dialect::Postgres;
+            writer.push_number(u64::from(if is_bounded { number.min(MAX_POSTGRES_INTEGER) } else { number }));
         }
         writer.push(")");
-        // MariaDB refuses several of these functions without an order, and in this one all rows are equal.
-        let default_order = (writer.dialect() == Dialect::MariaDb).then_some("order by null");
-        self.over.write(default_order, writer)
+        // MariaDB refuses several of these functions without an order.
+        let needs_order = writer.dialect() == Dialect::MariaDb;
+        self.over.write(needs_order, writer)
     }
 }
 
@@ -181,8 +186,8 @@ impl Window {
         expressions(&self.partition).chain(keys).collect()
     }
 
-    /// Writes the window, with `default_order` where it has no order.
-    fn write(&self, default_order: Option<&str>, writer: &mut Writer) -> Result<(), BuildError> {
+    /// Writes the window. Where it `needs_order` and has none, it gets one in which all rows are equal.
+    fn write(&self, needs_order: bool, writer: &mut Writer) -> Result<(), BuildError> {
         writer.push(" over (");
         let mut separator = "";
         if !self.partition.is_empty() {
@@ -195,9 +200,9 @@ impl Window {
             writer.push("order by ");
             writer.push_list(&self.orders, ", ", |order, writer| order.write(writer))?;
             separator = " ";
-        } else if let Some(default_order) = default_order {
+        } else if needs_order {
             writer.push(separator);
-            writer.push(default_order);
+            writer.push("order by null");
             separator = " ";
         }
         if let Some(frame) = &self.frame {
@@ -206,9 +211,9 @@ impl Window {
                 FrameUnit::Rows => "rows between ",
                 FrameUnit::Range => "range between ",
             });
-            writer.push(&frame.start.text());
+            frame.start.write(writer);
             writer.push(" and ");
-            writer.push(&frame.end.text());
+            frame.end.write(writer);
         }
         writer.push(")");
         Ok(())
@@ -216,13 +221,19 @@ impl Window {
 }
 
 impl FrameBound {
-    fn text(self) -> String {
+    fn write(self, writer: &mut Writer) {
         match self {
-            FrameBound::PartitionStart => String::from("unbounded preceding"),
-            FrameBound::Preceding(distance) => format!("{} preceding", distance),
-            FrameBound::CurrentRow => String::from("current row"),
-            FrameBound::Following(distance) => format!("{} following", distance),
-            FrameBound::PartitionEnd => String::from("unbounded following"),
+            FrameBound::PartitionStart => writer.push("unbounded preceding"),
+            FrameBound::Preceding(distance) => {
+                writer.push_number(u64::from(distance));
+                writer.push(" preceding");
+            }
+            FrameBound::CurrentRow => writer.push("current row"),
+            FrameBound::Following(distance) => {
+                writer.push_number(u64::from(distance));
+                writer.push(" following");
+            }
+            FrameBound::PartitionEnd => writer.push("unbounded following"),
         }
     }
 }

@@ -3,6 +3,9 @@
 use std::fmt;
 use std::lang::rust::native::{Eq, Hash, Ord, PartialEq, PartialOrd};
 
+/// The greatest `integer` of PostgreSQL. The server refuses a greater number where a function or an operator takes one.
+pub(crate) const MAX_POSTGRES_INTEGER: u32 = 2_147_483_647;
+
 /// The database a statement is built for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Dialect {
@@ -122,33 +125,113 @@ impl Dialect {
     }
 
     /// Whether the database speaks the SQL of MySQL.
-    pub(crate) fn is_mysql_like(self) -> bool {
+    #[total]
+    pub(crate) fn is_mysql_like(self) -> bool
+        ensures { result ≡ specs.dialect.is_mysql_like self }
+    {
         matches!(self, Dialect::MySql | Dialect::MariaDb)
     }
 
     /// The first mark in `text` that the database would read as a parameter of the statement.
-    pub(crate) fn parameter_mark(self, text: &str) -> Option<char> {
-        let mut rest = text.chars().peekable();
-        while let Some(mark) = rest.next() {
-            let next = rest.peek().copied();
-            let is_mark = match self {
-                Dialect::Postgres => mark == '$' && next.is_some_and(|next| next.is_ascii_digit()),
-                Dialect::MySql | Dialect::MariaDb => mark == '?',
-                Dialect::Sqlite => {
-                    mark == '?' || matches!(mark, '#' | ':' | '@' | '$') && next.is_some_and(is_in_sqlite_name)
-                }
-            };
-            if is_mark {
-                return Some(mark);
+    #[total]
+    pub(crate) fn parameter_mark(self, text: &str) -> Option<char>
+        ensures { result ≡ specs.dialect.mark_in self text.now }
+    {
+        let mut rest = text.as_bytes();
+        while let Some((sign, behind)) = rest.split_first() {
+            if self.is_mark(*sign, behind) {
+                return Some(char::from(*sign));
             }
+            rest = behind;
         }
         None
     }
+
+    /// Whether the database would read `piece` right behind `text` as something else than the two apart, as `runs_on`
+    /// tells by the two bytes that meet there.
+    #[total]
+    pub(crate) fn joins(self, text: &str, piece: &str) -> bool
+        ensures { result ≡ specs.dialect.joins self text.now piece.now }
+    {
+        match (text.as_bytes().split_last(), piece.as_bytes().split_first()) {
+            (Some((last, _)), Some((first, _))) => self.runs_on(*last, *first),
+            _ => false,
+        }
+    }
+
+    /// Whether `next` right behind `last` is read as more of the same: of a word, of a parameter, of a number, of an
+    /// operator, or of what stands in quotes. PostgreSQL takes the `$` of a placeholder for more of a word before it.
+    #[total]
+    fn runs_on(self, last: u8, next: u8) -> bool
+        ensures { result ≡ specs.dialect.runs_on self last next }
+    {
+        is_in_name(char::from(last)) && is_in_name(char::from(next))
+            || self.goes_on(last, next)
+            || is_in_number(last) && is_in_number(next)
+            || is_in_operator(last) && is_in_operator(next)
+            || is_before_quote(last, next)
+            || matches!(last, b'\'' | b'"' | b'`') && last == next
+    }
+
+    /// Whether a parameter begins with `sign` where `behind` stands right behind it.
+    #[total]
+    fn is_mark(self, sign: u8, behind: &[u8]) -> bool
+        ensures { result ≡ specs.dialect.is_mark self sign behind.now }
+    {
+        let is_whole = !matches!(self, Dialect::Postgres) && sign == b'?';
+        is_whole || matches!(behind, [next, ..] if self.goes_on(sign, *next))
+    }
+
+    /// Whether `next` right behind `sign` is read as the number or the name of a parameter. MySQL and MariaDB have
+    /// neither, but take a `?` with one behind it for no parameter, and refuse it.
+    #[total]
+    fn goes_on(self, sign: u8, next: u8) -> bool
+        ensures { result ≡ specs.dialect.goes_on self sign next }
+    {
+        match self {
+            Dialect::Postgres => sign == b'$' && next.is_ascii_digit(),
+            Dialect::MySql | Dialect::MariaDb => sign == b'?' && is_in_name(char::from(next)),
+            Dialect::Sqlite if sign == b'?' => next.is_ascii_digit(),
+            Dialect::Sqlite => matches!(sign, b'#' | b':' | b'@' | b'$') && is_in_name(char::from(next)),
+        }
+    }
 }
 
-/// Whether SQLite takes `mark` as a part of a name without quotes.
-pub(crate) fn is_in_sqlite_name(mark: char) -> bool {
+/// Whether a database takes `mark` as a part of a name without quotes, and not as its end. A byte of a character past
+/// ASCII counts as that character.
+#[total]
+pub(crate) fn is_in_name(mark: char) -> bool
+    ensures { result ≡ specs.dialect.is_in_name mark }
+{
     mark.is_ascii_alphanumeric() || matches!(mark, '_' | '$') || !mark.is_ascii()
+}
+
+#[total]
+fn is_in_number(byte: u8) -> bool
+    ensures { result ≡ specs.dialect.is_in_number byte }
+{
+    byte.is_ascii_digit() || byte == b'.'
+}
+
+/// Whether PostgreSQL builds operators of `byte`, and takes as many such signs for one as it can. Two of them can also
+/// begin a comment, `--` or `/*`. The `?` is left out, since it is the placeholder of the other three.
+#[total]
+fn is_in_operator(byte: u8) -> bool
+    ensures { result ≡ specs.dialect.is_in_operator byte }
+{
+    matches!(
+        byte,
+        b'+' | b'-' | b'*' | b'/' | b'<' | b'>' | b'=' | b'~' | b'!' | b'@' | b'#' | b'%' | b'^' | b'&' | b'|'
+    )
+}
+
+/// Whether `last` can end what says how to read the quotes that `next` opens, as the `x` of `x'00'` does, or the `u&`
+/// of `u&'..'` and `u&".."` on PostgreSQL.
+#[total]
+fn is_before_quote(last: u8, next: u8) -> bool
+    ensures { result ≡ specs.dialect.is_before_quote last next }
+{
+    is_in_name(char::from(last)) && next == b'\'' || last == b'&' && matches!(next, b'\'' | b'"')
 }
 
 impl fmt::Display for Dialect {

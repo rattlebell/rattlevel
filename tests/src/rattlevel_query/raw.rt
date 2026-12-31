@@ -1,6 +1,7 @@
 //! Raw SQL and the values in it.
 
-use rattlebell__rattlevel_query::{col, sql, table, BuildError, Dialect, Raw};
+use rattlebell__rattlevel_query::schema::{alter, check, create, drop, integer, Change};
+use rattlebell__rattlevel_query::{case_when, col, set, sql, table, BuildError, Dialect, Raw};
 
 use crate::database_tests::DIALECTS;
 use crate::rattlevel_query::case::Case;
@@ -8,6 +9,11 @@ use crate::rattlevel_query::fixture::Users;
 
 pub fn run() {
     marks_of_parameters();
+    marks_of_two_pieces();
+    marks_beside_a_placeholder();
+    literals_beside_raw_sql();
+    expressions_beside_raw_sql();
+    definitions_as_raw_sql();
 }
 
 pub fn cases() -> Vec<Case> {
@@ -63,6 +69,44 @@ pub fn cases() -> Vec<Case> {
             sql!("select 1 where 1 in (" {..Vec::<i32>::new()} ")").build(dialect)
         })
         .refused_by_all(BuildError::EmptyList),
+        Case::new("a word right behind a value", |dialect| {
+            let between = sql!("votes between " {4} "and " {6});
+            table("users").select("name").filter(between).order_by("id").build(dialect)
+        })
+        .all("select `name` from `users` where votes between ? and ? order by `id` asc [4, 6]")
+        .sqlite("select `name` from `users` where votes between ?and ? order by `id` asc [4, 6]")
+        .rows("Bob\nCyd"),
+        // Two minuses beside each other would begin a comment, and the order would be a part of it.
+        Case::new("a minus right behind a minus", |dialect| {
+            let votes = sql!("0 -" {..[-col("votes")]} " > 0");
+            table("users").select("name").filter(votes).order_by(col("name").desc()).build(dialect)
+        })
+        .all("select `name` from `users` where 0 - -`votes` > 0 order by `name` desc")
+        .rows("Cyd\nBob\nAda"),
+        // PostgreSQL would read `u&"votes"` as the name `votes`, whose value is 3.
+        Case::new("a name right behind the bits of u", |dialect| {
+            sql!("with bits(u, votes) as (select 6, 3) select u&" {col("votes")} " from bits").build(dialect)
+        })
+        .all("with bits(u, votes) as (select 6, 3) select u&`votes` from bits")
+        .postgres("with bits(u, votes) as (select 6, 3) select u& \"votes\" from bits")
+        .rows("2"),
+        Case::change(
+            "raw SQL with values in a definition",
+            create("ranges")
+                .add(integer("votes"))
+                .add(check("ranges_votes", sql!("votes between 0 and" {10} "and votes <>" {5}))),
+        )
+        .all(
+            "create table `ranges` (`votes` integer not null, \
+             constraint `ranges_votes` check (votes between 0 and 10 and votes <>5))",
+        )
+        .mysql(
+            "create table `ranges` (`votes` int not null, \
+             constraint `ranges_votes` check (votes between 0 and 10 and votes <>5))",
+        )
+        .then(|dialect| table("ranges").insert([set! { votes: 10 }]).build(dialect))
+        .then(|dialect| table("ranges").build(dialect))
+        .rows("10"),
     ]
 }
 
@@ -97,4 +141,115 @@ fn marks_of_parameters() {
     assert_eq!(split(Dialect::Postgres), Some(BuildError::ParameterMark { mark: '$', dialect: Dialect::Postgres }));
     assert_eq!(split(Dialect::Sqlite), Some(BuildError::ParameterMark { mark: '$', dialect: Dialect::Sqlite }));
     assert_eq!(split(Dialect::MySql), None);
+}
+
+/// Two pieces of raw SQL that are right by themselves, and together a mark. They may stand in a text in quotes, whose
+/// value a blank between them would change.
+fn marks_of_two_pieces() {
+    let raw = Raw::from_trusted;
+    let pieces = [
+        (sql!("$" {..[raw("1")]}), "$1", [Some('$'), None, None, Some('$')]),
+        (sql!("$" {..[raw("a")]}), "$a", [None, None, None, Some('$')]),
+        (sql!(":" {..[raw("a")]}), ":a", [None, None, None, Some(':')]),
+        (sql!("@" {..[raw("\u{e9}")]}), "@\u{e9}", [None, None, None, Some('@')]),
+        (sql!("#" {..[raw("a :b")]}), "#a :b", [None, None, None, Some('#')]),
+        (sql!("select $$" {..[raw("1$$")]}), "select $$1$$", [Some('$'), None, None, Some('$')]),
+        (sql!("select $" {..[raw("$a$$")]}), "select $$a$$", [None, None, None, Some('$')]),
+        (sql!("select '12:" {..[raw("30'")]}), "select '12:30'", [None, None, None, Some(':')]),
+    ];
+    for (piece, text, due) in pieces {
+        for (dialect, mark) in DIALECTS.into_iter().zip(due) {
+            let expected = match mark {
+                Some(mark) => Err(BuildError::ParameterMark { mark, dialect }),
+                None => Ok(String::from(text)),
+            };
+            let built = piece.build(dialect).map(|statement| String::from(statement.text()));
+            assert_eq!(built, expected, "{:?} for {}", text, dialect);
+        }
+    }
+}
+
+/// A placeholder and raw SQL beside it, which would be another parameter or a name without a blank between them.
+fn marks_beside_a_placeholder() {
+    let raw = Raw::from_trusted;
+    let pieces: [(Raw, [&str; 4]); 8] = [
+        // A digit behind a placeholder: the tenth parameter in place of the first, or one by its number.
+        (sql!({1} "0"), ["$1 0", "? 0", "? 0", "? 0"]),
+        (sql!({1} {..[raw("0")]}), ["$1 0", "? 0", "? 0", "? 0"]),
+        // MySQL and MariaDB take a `?` with a name behind it for no parameter.
+        (sql!({1} "a"), ["$1 a", "? a", "? a", "?a"]),
+        (sql!({1} "\u{e9}"), ["$1 \u{e9}", "? \u{e9}", "? \u{e9}", "?\u{e9}"]),
+        (sql!({1} "+ 1"), ["$1+ 1", "?+ 1", "?+ 1", "?+ 1"]),
+        // A name before a placeholder, which PostgreSQL reads as one name.
+        (sql!("limit" {1}), ["limit $1", "limit?", "limit?", "limit?"]),
+        (sql!("\u{e9}" {1}), ["\u{e9} $1", "\u{e9}?", "\u{e9}?", "\u{e9}?"]),
+        (sql!("a$" {1}), ["a$ $1", "a$?", "a$?", "a$?"]),
+    ];
+    for (piece, due) in pieces {
+        for (dialect, text) in DIALECTS.into_iter().zip(due) {
+            assert_eq!(piece.build(dialect).unwrap().text(), text, "for {}", dialect);
+        }
+    }
+
+    // The tenth value is not the one that stands there.
+    let statement = sql!("select " {1} "0, " {..2..=10}).build(Dialect::Postgres).unwrap();
+    assert_eq!(statement.text(), "select $1 0, $2, $3, $4, $5, $6, $7, $8, $9, $10");
+}
+
+/// A literal in a definition and raw SQL beside it, which would be one word, one number, or one text without a blank
+/// between them. Two texts of raw SQL stay as they are.
+fn literals_beside_raw_sql() {
+    let conditions = [
+        (sql!("votes between 0 and" {10}), "votes between 0 and 10"),
+        (sql!("votes < " {1} "0"), "votes < 1 0"),
+        (sql!("votes < " {..[1]} "0"), "votes < 1 0"),
+        (sql!("votes < " {1} ".5"), "votes < 1 .5"),
+        (sql!("votes < 1." {5}), "votes < 1. 5"),
+        (sql!("votes = " {1} "or votes = 2"), "votes = 1 or votes = 2"),
+        (sql!("name in ('a'" {"b"} "'c')"), "name in ('a' 'b' 'c')"),
+        (sql!("votes < 1" "0"), "votes < 10"),
+        (sql!("votes < 1" {..[sql!("0")]} "0"), "votes < 100"),
+        (sql!("(votes)" {-1}), "(votes)(-1)"),
+        // `x'00'` is the literal of a byte, and `u&'00'` a text with escapes.
+        (sql!("name = x" {"00"}), "name = x '00'"),
+        (sql!("name = u&" {"00"}), "name = u& '00'"),
+    ];
+    for (condition, text) in conditions {
+        for dialect in DIALECTS {
+            let table = create("ranges").add(integer("votes")).add(check("range", condition.clone()));
+            let plan = table.build(dialect).unwrap();
+            let written = plan.statements()[0].text();
+            assert!(written.ends_with(&format!(" check ({}))", text)), "{} for {}", written, dialect);
+        }
+    }
+}
+
+/// An expression of this package and raw SQL beside it.
+fn expressions_beside_raw_sql() {
+    let name = || col("name").lower();
+    let is_ada = || case_when(col("name").eq("Ada"), 1).otherwise(0);
+    let pieces = [
+        (sql!("not" {name()}), "not lower(`name`)"),
+        (sql!("then" {is_ada()} "as is_ada"), "then case when `name` = ? then ? else ? end as is_ada"),
+        (sql!({col("name")} "`alias`"), "`name` `alias`"),
+        // Two signs of an operator can be another one, such as `%-` on PostgreSQL, or begin a comment.
+        (sql!("votes %" {..[-col("votes")]}), "votes % -`votes`"),
+        (sql!("votes -" {..[-col("votes")]}), "votes - -`votes`"),
+        (sql!("(votes)" {..[-col("votes")]}), "(votes)-`votes`"),
+    ];
+    for (piece, text) in pieces {
+        assert_eq!(piece.build(Dialect::MySql).unwrap().text(), text);
+    }
+}
+
+/// A statement of the schema is the same as raw SQL of its text.
+fn definitions_as_raw_sql() {
+    let dialect = Dialect::Postgres;
+    let raw = |text: &str| Raw::from_trusted(text).build(dialect).unwrap();
+    for plan in [drop("a").build(dialect), alter("a").drop_index("b").build(dialect)] {
+        let plan = plan.unwrap();
+        let statement = &plan.statements()[0];
+        assert_eq!(*statement, raw(statement.text()));
+        assert_ne!(*statement, raw("drop table \"b\""));
+    }
 }

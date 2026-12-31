@@ -6,7 +6,10 @@ statements that make it. It runs nothing: it does no IO, knows no driver, and aw
 part of the text of a query, a name is always quoted, and what a database cannot do is an `Err`, never a statement
 that does something else.
 
-Built without proofs so far: its functions are partial, so a `#[total]` caller cannot call them yet.
+That a value is bound, that each placeholder reads the value of its place, and that a name and a text cannot leave their
+quotes is proven, as "What is proven" says. Of the public functions these alone are total so far: `quote_text`;
+`dialect`, `text`, `parameters`, and `into_parts` of a `Statement`; and `len` and `is_empty` of its `Parameters`. A
+`#[total]` caller cannot call the others yet.
 
 ## Example
 
@@ -244,7 +247,10 @@ What the databases do differently and this package does not hide:
   `entries` and no raw SQL without an alias. A table of that name keeps the schema, as raw SQL does: the name is then a
   column of what the query reads, or an error of SQLite. Where another source has the alias `entries`, it is an `Err`.
   Give the source another alias to reach the changed row.
-- A name longer than the database keeps is an `Err`: 63 bytes on PostgreSQL, 64 characters on MySQL and MariaDB.
+- A name longer than the database keeps is an `Err`: 63 bytes on PostgreSQL, 64 characters on MySQL and MariaDB. So is
+  one that these two do not take as it is: with a character beyond U+FFFF, such as an emoji, which MySQL would write as
+  a `?` and MariaDB refuses; on MariaDB one that begins with `#mysql50#`, since `#mysql50#users` is the table `users`
+  there; and the `alias` of a selected column that begins with a blank or a control character, which they cut off.
 
 ### JSON
 
@@ -271,7 +277,14 @@ never does by accident.
 A mark in the text that the database would read as a parameter is `BuildError::ParameterMark`, since it would shift
 each value behind it: `$1` on PostgreSQL, `?` on the other three, and `:name`, `@name`, `#name`, and `$name` on
 SQLite. The check does not read the SQL, so it also counts a mark in a quoted literal, such as the one in `'12:30'`
-on SQLite. Bind such a literal: `{"12:30"}`.
+on SQLite. Bind such a literal: `{"12:30"}`. Texts right beside each other count as one, also those of two `Raw`.
+
+Where a value or an expression and a text beside it would be read as one, a blank comes between them. On PostgreSQL
+`sql!({1} "0")` is `$1 0` and not the tenth parameter, and `sql!("limit" {1})` is `limit $1` and not the name `limit$1`.
+On MySQL and MariaDB `sql!({1} "and")` is `? and`, since they refuse `?and`. On each database
+`sql!("5 -" {..[-col("votes")]})` is `5 - -"votes"` with its own quotes, and not a 5 with a comment behind it. In a
+definition, where a value is a literal, `sql!("votes < " {1} "0")` is `votes < 1 0`, which the database refuses, and not
+the bound 10.
 
 ## Limits
 
@@ -513,6 +526,72 @@ A public type that is a value derives `PartialEq`, `Eq`, `PartialOrd`, `Ord`, an
   no values, and neither is `schema::PresentTable`, which only a plan reads; they are `Clone` and `Debug`.
 
 `Debug` of `Value`, of a parameter, and of `Json<T>` shows the kind and not the value, since a value may be personal.
+
+## What is proven
+
+`bell check` proves of each `Statement`, for all inputs:
+
+- **A value is bound.** Where a statement defines nothing, as a query does not, its text is written of four kinds of
+  pieces: SQL in which its database reads no parameter, names in their quotes, texts in their quotes, and one
+  placeholder for each parameter. A value becomes the parameter that "Values" names, behind the others, and its
+  placeholder joins the text, or it is `UnfitValue` where the database cannot hold it.
+- **The placeholders and the parameters agree**, in number and in order: the placeholders stand in the text one behind
+  the other, as the parameters do in their list, and the parameters have the form of the database. On PostgreSQL the
+  first placeholder is `$1`, the second `$2`, and so on, with the type of a time or of a local date and time behind it;
+  elsewhere each is a `?`.
+- **Two pieces beside each other stay two.** A blank keeps them apart where they would be read as another parameter or
+  as none, as one word or number, as one operator or the begin of a comment, or as one text or name in quotes. So a
+  placeholder stays the one it is, whatever stands beside it.
+- **Raw SQL makes no parameter.** A mark in it is `ParameterMark`, so raw SQL shifts no value.
+- **In a definition a value is a literal**, and the statement has no parameter. For NULL, a boolean, an integer, a
+  decimal, a text, a document, and bytes it is exactly the one that `specs/Literal.antt` states. A date, a time, a UUID,
+  and on PostgreSQL a float are a text in its quotes.
+
+And of the names and the texts in quotes:
+
+- **A name is read back as that one name.** Each part of a name stands between the quotes of its database, `"` on
+  PostgreSQL and the backtick elsewhere, with each such quote in it written twice. The database reads this as the one
+  name that was given, neither cut nor changed, whatever stands behind it but another such quote.
+- **A name that the database would cut or change is an `Err`.** The contract leaves one right answer for each name:
+  `EmptyName`, `ZeroByteInName`, `NameTooLong`, or `UnfitName`, the first of them that applies, or the name in its
+  quotes. For the alias of a selected column this counts the marks that MySQL and MariaDB cut off its front.
+- **The literal of a text is read back as that one text**, in each quoting mode of the server: with
+  `standard_conforming_strings` or without on PostgreSQL, and with `NO_BACKSLASH_ESCAPES` or without on MySQL and
+  MariaDB. `quote_text` returns exactly this literal, or `UnfitValue` for a text with a zero byte on PostgreSQL and
+  SQLite.
+- The literal of a text in an expression that MySQL or MariaDB keeps, and that of a text of an `enum`, have exactly the
+  form that `specs/Literal.antt` states.
+
+The contracts stand beside the functions in `src/`, in the words of `specs/`: what a statement is made of in
+`Writer.antt`, what a value becomes in `ValueParameter.antt`, which text a database reads as a parameter in
+`Dialect.antt`, and how it reads a name and a text in quotes in `Lexer.antt`. `lemmas/Laws.antt` holds what follows for
+the proofs of a caller. Import it from `Rattle.rattlebell__rattlevel_query.specs.Lemmas.Laws`:
+
+- `placeholder_for_each`, `placeholders_in_order`, and `placeholder_stands` of the parameters, and `no_other_mark` of
+  the SQL between them;
+- `behind_apart`, `placeholder_apart`, `number_ends`, and `quotes_end` of what stands beside a piece;
+- `name_reads_back`, `column_alias_reads_back`, and `text_reads_back` of what stands in quotes.
+
+Not proven:
+
+- That `specs/Lexer.antt` and `specs/Dialect.antt` say what each database does. They follow the manuals, and the tests
+  run hostile names and texts against all four. Of the pieces beside each other they run three there: a word behind a
+  value, a minus behind a minus, and a name behind `u&`. What other bytes mean beside each other no test asks.
+- That raw SQL closes each quote and each comment that it opens. Where it does not, the database reads the placeholder
+  behind it as a part of that text.
+- That each method hands a value on as a value, and that a query asks what its methods say: which SQL, which name, and
+  which text in quotes stands at a place. The only texts in quotes that a query takes are the path into a document and
+  the language of a search.
+- That the server reads the statement as UTF-8. In another character set of the connection, such as GBK, a byte of a
+  character can be a quote or a backslash.
+- What a literal means beside another one. PostgreSQL, MySQL, and MariaDB join two that follow each other, so SQL behind
+  a literal must not begin with one.
+- What the text of a definition holds as a whole. To build a table anew on SQLite, it takes the definitions as SQLite
+  wrote them, and `drop_objects` the arguments of a routine as PostgreSQL wrote them. Both stand as they are.
+- The literal of a float in a definition on MySQL, MariaDB, and SQLite, which has no quotes, since std states nothing of
+  the text of a float.
+- Which text a date, a time, or a UUID becomes, how a time is cut to microseconds, and which number a decimal becomes on
+  SQLite. Tests hold these and the literal of a float.
 
 ## Left out
 

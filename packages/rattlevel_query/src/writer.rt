@@ -4,8 +4,9 @@ use std::lang::rust::LoosePartialEq;
 
 use crate::dialect::{Dialect, Feature};
 use crate::error::BuildError;
-use crate::literal::{quote_constant, quote_kept_text, quote_operand, quote_text};
-use crate::name::{quote_part, Name};
+use crate::fixed::FixedSql;
+use crate::literal::{quote_constant, quote_enum_text, quote_kept_text, quote_operand, quote_text};
+use crate::name::{quote_column_alias, quote_part, Name};
 use crate::value::{Parameters, Value};
 
 /// The name of the new row in an upsert on MySQL.
@@ -15,12 +16,17 @@ pub(crate) const NEW_ROW: &str = "new";
 const MAX_CHAIN_LENGTH: usize = 64;
 
 /// A finished statement: its text, and beside it the values of its parameters.
-#[derive(Debug, Clone, LoosePartialEq)]
+#[derive(Debug, Clone)]
 pub struct Statement {
     dialect: Dialect,
+    /// The table, or another object of that name, whose definition the statement makes, changes, or drops. No database
+    /// takes a parameter there, so each value stands in the text.
+    defined: Option<Name>,
     text: String,
     parameters: Parameters,
     is_locking: bool,
+    ghost written: { specs.writer.IsStatement dialect defined text parameters },
+    ghost form: { specs.value_parameter.AreFor dialect parameters },
 }
 
 impl Statement {
@@ -32,14 +38,15 @@ impl Statement {
         Statement::write(dialect, None, write)
     }
 
-    /// The statement of what `write` writes to define a part of `table`. No database takes a parameter there, so
-    /// each value stands in the text as a literal, and each column stands without the table, which has to be this
-    /// one.
-    pub(crate) fn define<F>(dialect: Dialect, table: &Name, write: F) -> Result<Statement, BuildError>
+    /// The statement of what `write` writes to make, change, or drop `defined` or a part of it. No database takes a
+    /// parameter there, so each value stands in the text as a literal, and each column stands without the table, which
+    /// has to be this one. That holds of a drop too, which writes no value: one that a later change adds to it becomes
+    /// a literal, and not a parameter that the database refuses.
+    pub(crate) fn define<F>(dialect: Dialect, defined: &Name, write: F) -> Result<Statement, BuildError>
     where
         F: FnOnce(&mut Writer) -> Result<(), BuildError>,
     {
-        Statement::write(dialect, Some(table.clone()), write)
+        Statement::write(dialect, Some(defined.clone()), write)
     }
 
     fn write<F>(dialect: Dialect, defined: Option<Name>, write: F) -> Result<Statement, BuildError>
@@ -47,8 +54,8 @@ impl Statement {
         F: FnOnce(&mut Writer) -> Result<(), BuildError>,
     {
         let parameters = Parameters::new(dialect);
-        let statement = Statement { dialect, text: String::new(), parameters, is_locking: false };
-        let mut writer = Writer { defined, is_immutable: false, returned: None, scopes: Vec::new(), statement };
+        let statement = Statement { dialect, defined, text: String::new(), parameters, is_locking: false };
+        let mut writer = Writer { is_immutable: false, returned: None, scopes: Vec::new(), statement };
         write(&mut writer)?;
         let statement = writer.statement;
         let (found, max) = (statement.parameters.len(), dialect.max_parameters());
@@ -59,18 +66,27 @@ impl Statement {
     }
 
     /// The database it is built for.
-    pub fn dialect(&self) -> Dialect {
+    #[total]
+    pub fn dialect(&self) -> Dialect
+        ensures { result ≡ self.now.dialect }
+    {
         self.dialect
     }
 
     /// The SQL, with `$1`, `$2`, .. on PostgreSQL and `?` elsewhere in place of each value. On PostgreSQL a time and a
     /// local date and time have their type behind it, such as `$1::timestamp`.
-    pub fn text(&self) -> &str {
+    #[total]
+    pub fn text(&self) -> &str
+        ensures { result.now ≡ self.now.text }
+    {
         &self.text
     }
 
     /// The values, in the order of their places in the text.
-    pub fn parameters(&self) -> &Parameters {
+    #[total]
+    pub fn parameters(&self) -> &Parameters
+        ensures { result.now ≡ self.now.parameters }
+    {
         &self.parameters
     }
 
@@ -81,17 +97,43 @@ impl Statement {
     }
 
     /// The text and the values.
-    pub fn into_parts(self) -> (String, Parameters) {
+    #[total]
+    pub fn into_parts(self) -> (String, Parameters)
+        ensures { result ≡ (self.text, self.parameters) }
+    {
         (self.text, self.parameters)
     }
 }
 
-/// The statement under construction. A value enters it through `push_value` or `push_constant` alone and a name
-/// through `push_name`, `push_column`, `push_star_of`, `push_part`, or `push_alias`. `push` is for what is SQL already:
-/// that of this package, the raw SQL of the application, which it answers for, and the definitions SQLite keeps.
+/// Two statements are the same where the database gets the same of them, also where only one was built as a definition.
+impl LoosePartialEq for Statement {
+    fn eq(&self, other: &Statement) -> bool {
+        self.dialect == other.dialect
+            && self.text == other.text
+            && self.parameters == other.parameters
+            && self.is_locking == other.is_locking
+    }
+}
+
+/// Adds `piece` to the text of a statement, behind a blank where `Dialect::joins` says that the database would
+/// otherwise read the two as one: `$1` and a `0` as another parameter, `limit` and `$1` as a name, two minuses as the
+/// begin of a comment, and in a definition the literal `1` and a `0` as another number.
+#[total]
+fn append(text: &mut String, piece: &str, dialect: Dialect)
+    ensures { text.new ≡ specs.dialect.appended dialect text.old piece.now }
+{
+    if dialect.joins(text, piece) {
+        text.push(' ');
+    }
+    text.push_str(piece);
+}
+
+/// The statement under construction. Each text enters it through the method for its kind: `push` and `push_lock` for
+/// SQL of this package, `push_number` for a number of it, `push_raw` for the raw SQL of the application, which it
+/// answers for, `push_kept` for a definition the database keeps, `push_part` and `push_column_alias` for a name,
+/// `push_literal` and `push_enum_text` for a text in quotes, and `push_value` and `push_constant` for a value. The
+/// other methods rest on these.
 pub(crate) struct Writer {
-    /// The table whose parts the statement defines.
-    defined: Option<Name>,
     /// Whether the place takes only an expression that the database holds as immutable.
     is_immutable: bool,
     /// The changed table while the list behind `returning` itself is written for SQLite, and no query in it.
@@ -244,7 +286,10 @@ fn meaning_in(scopes: &[Vec<Known>], table: &Name) -> Meaning {
 }
 
 impl Writer {
-    pub(crate) fn dialect(&self) -> Dialect {
+    #[total]
+    pub(crate) fn dialect(&self) -> Dialect
+        ensures { result ≡ self.now.statement.dialect }
+    {
         self.statement.dialect
     }
 
@@ -253,14 +298,70 @@ impl Writer {
         self.is_immutable
     }
 
-    pub(crate) fn push(&mut self, sql: &str) {
-        self.statement.text.push_str(sql);
+    /// Adds what is no placeholder. Each method for a kind of text ends here.
+    #[total]
+    fn add(&mut self, piece: &str)
+        requires { specs.writer.Fits self.old.statement piece.now }
+        ensures { self.new ≡ specs.writer.with_piece self.old piece.now }
+    {
+        append(&mut self.statement.text, piece, self.statement.dialect);
+    }
+
+    /// Adds SQL of this package. The caller gives SQL that closes each quote it opens, since a blank before the next
+    /// piece would fall into an open one. The contract does not ask for this.
+    #[total]
+    pub(crate) fn push(&mut self, sql: &str)
+        requires { specs.dialect.HasNoMark sql.now }
+        ensures { self.new ≡ specs.writer.with_piece self.old sql.now }
+    {
+        self.add(sql);
     }
 
     /// Adds the lock of a query on its rows.
-    pub(crate) fn push_lock(&mut self, sql: &str) {
+    #[total]
+    pub(crate) fn push_lock(&mut self, sql: &str)
+        requires { specs.dialect.HasNoMark sql.now }
+        ensures { self.new ≡ specs.writer.with_piece (specs.writer.with_lock self.old) sql.now }
+    {
         self.statement.is_locking = true;
         self.push(sql);
+    }
+
+    /// Adds the digits of a number that is no value of the application, such as the length of a type.
+    #[total]
+    pub(crate) fn push_number(&mut self, number: u64)
+        ensures { self.new ≡ specs.writer.with_number self.old number }
+    {
+        self.add(&number.to_string());
+    }
+
+    /// Adds raw SQL of the application, or an error where it holds the mark of a parameter. Raw texts that stand right
+    /// beside each other have to come in one call, since a blank between two calls could fall into a text in quotes.
+    #[total]
+    pub(crate) fn push_raw(&mut self, sql: &str) -> Result<(), BuildError>
+        ensures {
+            specs.writer.Adds self.old (specs.writer.raw_piece self.old.statement.dialect sql.now) result self.new
+        }
+    {
+        let dialect = self.dialect();
+        if let Some(mark) = dialect.parameter_mark(sql) {
+            return Err(BuildError::ParameterMark { mark, dialect });
+        }
+        self.add(sql);
+        Ok(())
+    }
+
+    /// Adds SQL as the database itself wrote it into a definition it keeps, such as that of a column of SQLite. It may
+    /// hold a mark there, which is that of no parameter. Elsewhere it is raw SQL.
+    #[total]
+    pub(crate) fn push_kept(&mut self, sql: &str) -> Result<(), BuildError>
+        ensures { specs.writer.Adds self.old (specs.writer.kept_piece self.old.statement sql.now) result self.new }
+    {
+        if self.statement.defined.is_none() {
+            return self.push_raw(sql);
+        }
+        self.add(sql);
+        Ok(())
     }
 
     pub(crate) fn push_name(&mut self, name: &Name) -> Result<(), BuildError> {
@@ -275,7 +376,7 @@ impl Writer {
     /// last part of its name alone.
     pub(crate) fn push_column(&mut self, name: &Name) -> Result<(), BuildError> {
         let foreign = || BuildError::ColumnOfAnotherTable { column: name.parts().join(".") };
-        if let Some(own) = self.defined.as_ref().or(self.returned.as_ref()) {
+        if let Some(own) = self.statement.defined.as_ref().or(self.returned.as_ref()) {
             return if own.parts().ends_with(name.owner()) { self.push_part(name.last()) } else { Err(foreign()) };
         }
         let Some(table) = name.table() else {
@@ -348,44 +449,91 @@ impl Writer {
     }
 
     /// Adds one part of a name.
-    pub(crate) fn push_part(&mut self, part: &str) -> Result<(), BuildError> {
-        self.push(&quote_part(part, self.dialect())?);
+    #[total]
+    pub(crate) fn push_part(&mut self, part: &str) -> Result<(), BuildError>
+        ensures {
+            specs.writer.Adds self.old (specs.name.quoted_name self.old.statement.dialect part.now) result self.new
+        }
+    {
+        self.add(&quote_part(part, self.dialect())?);
         Ok(())
     }
 
-    /// Adds the name that what stands before it gets.
+    /// Adds the name that the table or the query before it gets.
     pub(crate) fn push_alias(&mut self, alias: &str) -> Result<(), BuildError> {
         self.push(" as ");
         self.push_part(alias)
     }
 
-    /// Adds a text the database has to see as a constant, as an operand of an expression.
-    pub(crate) fn push_literal(&mut self, text: &str) -> Result<(), BuildError> {
-        let literal = match self.defined {
-            Some(_) => quote_kept_text(text, self.dialect())?,
-            None => quote_text(text, self.dialect())?,
-        };
-        self.push(&literal);
+    /// Adds the name that the selected expression before it gets in the answer.
+    #[total]
+    pub(crate) fn push_column_alias(&mut self, alias: &str) -> Result<(), BuildError>
+        ensures {
+            elim (specs.name.quoted_column_alias self.old.statement.dialect alias.now) [
+              | Ok quoted ↦
+                  specs.writer.Adds (specs.writer.with_piece self.old specs.writer.before_alias) (Ok quoted) result
+                    self.new
+              | Err error ↦ specs.writer.Adds self.old (Err error) result self.new
+            ]
+        }
+    {
+        let quoted = quote_column_alias(alias, self.dialect())?;
+        self.push(" as ");
+        self.add(&quoted);
         Ok(())
     }
 
-    /// Adds `value` as a literal, the whole of what stands there, such as a default.
-    pub(crate) fn push_constant(&mut self, value: &Value) -> Result<(), BuildError> {
-        self.push(&quote_constant(value, self.dialect())?);
+    /// Adds a text the database has to see as a constant, as an operand of an expression.
+    #[total]
+    pub(crate) fn push_literal(&mut self, text: &str) -> Result<(), BuildError>
+        ensures { specs.writer.Adds self.old (specs.writer.literal_piece self.old.statement text.now) result self.new }
+    {
+        let dialect = self.dialect();
+        let literal = match self.statement.defined {
+            Some(_) => quote_kept_text(text, dialect)?,
+            None => quote_text(text, dialect)?,
+        };
+        self.add(&literal);
+        Ok(())
+    }
+
+    /// Adds one of the texts of an `enum` of MySQL and MariaDB.
+    #[total]
+    pub(crate) fn push_enum_text(&mut self, text: &str) -> Result<(), BuildError>
+        ensures {
+            specs.writer.Adds self.old (specs.literal.enum_text self.old.statement.dialect text.now) result self.new
+        }
+    {
+        self.add(&quote_enum_text(text, self.dialect())?);
         Ok(())
     }
 
     /// Binds `value` and adds the placeholder of its parameter. In a definition it adds the literal, as an operand
     /// of an expression.
-    pub(crate) fn push_value(&mut self, value: &Value) -> Result<(), BuildError> {
+    pub(crate) fn push_value(&mut self, value: &Value) -> Result<(), BuildError>
+        ensures { specs.writer.AddsValue specs.literal.IsOperand self.old value.now result self.new }
+    {
         let dialect = self.dialect();
-        if self.defined.is_some() {
-            self.push(&quote_operand(value, dialect)?);
+        if self.statement.defined.is_some() {
+            self.add(&quote_operand(value, dialect)?);
             return Ok(());
         }
         let placeholder =
             self.statement.parameters.push(value).map_err(|fault| BuildError::UnfitValue { fault, dialect })?;
-        self.push(&placeholder);
+        append(&mut self.statement.text, &placeholder, dialect);
+        Ok(())
+    }
+
+    /// Adds `value` where it is the whole of what stands there, as the default and the comment of a column do: in a
+    /// definition the literal, and elsewhere the placeholder, since a statement that defines nothing holds no value in
+    /// its text. Both stand in definitions alone, so today no caller of it binds a value.
+    pub(crate) fn push_constant(&mut self, value: &Value) -> Result<(), BuildError>
+        ensures { specs.writer.AddsValue specs.literal.IsConstant self.old value.now result self.new }
+    {
+        if self.statement.defined.is_none() {
+            return self.push_value(value);
+        }
+        self.add(&quote_constant(value, self.dialect())?);
         Ok(())
     }
 
@@ -393,6 +541,7 @@ impl Writer {
     pub(crate) fn push_enclosed<F>(&mut self, before: &str, after: &str, write: F) -> Result<(), BuildError>
     where
         F: FnOnce(&mut Writer) -> Result<(), BuildError>,
+        requires { specs.dialect.HasNoMark before.now × specs.dialect.HasNoMark after.now }
     {
         self.push(before);
         write(self)?;
@@ -416,6 +565,7 @@ impl Writer {
     pub(crate) fn push_list<T, F>(&mut self, items: &[T], separator: &str, write: F) -> Result<(), BuildError>
     where
         F: Fn(&T, &mut Writer) -> Result<(), BuildError>,
+        requires { specs.dialect.HasNoMark separator.now }
     {
         for (index, item) in items.iter().enumerate() {
             if index > 0 {
@@ -428,15 +578,15 @@ impl Writer {
 
     /// Adds each item by `write`, with `operator` between two, whose answer no grouping of the items changes. A
     /// long chain stands in groups with parentheses.
-    pub(crate) fn push_chain<T, F>(&mut self, items: &[T], operator: &str, write: &F) -> Result<(), BuildError>
+    pub(crate) fn push_chain<T, F>(&mut self, items: &[T], operator: FixedSql, write: &F) -> Result<(), BuildError>
     where
         F: Fn(&T, &mut Writer) -> Result<(), BuildError>,
     {
         if items.len() <= MAX_CHAIN_LENGTH {
-            return self.push_list(items, operator, |item, writer| write(item, writer));
+            return self.push_list(items, operator.text(), |item, writer| write(item, writer));
         }
         let groups: Vec<&[T]> = items.chunks(items.len().div_ceil(MAX_CHAIN_LENGTH)).collect();
-        self.push_list(&groups, operator, |group, writer| {
+        self.push_list(&groups, operator.text(), |group, writer| {
             writer.push_enclosed("(", ")", |writer| writer.push_chain(group, operator, write))
         })
     }
