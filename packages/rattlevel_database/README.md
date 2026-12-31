@@ -7,8 +7,8 @@ rows, and changes the schema by migrations. It opens no database and no socket: 
 this one holds the traits it implements. There are [`rattlevel_postgres`][rattlevel_postgres] for PostgreSQL,
 [`rattlevel_mysql`][rattlevel_mysql] for MySQL and MariaDB, and [`rattlevel_sqlite`][rattlevel_sqlite] for SQLite.
 
-Its public functions state no contract so far and are partial, so a `#[total]` caller cannot call them yet. "What is
-proven" says what holds inside. Under 0.x a minor version may break the API.
+A public function is `#[total]` only where "What is proven" says so. Every other one is partial, even if that section
+names it, and a `#[total]` caller cannot call it yet. Under 0.x a minor version may break the API.
 
 ## Example
 
@@ -1495,7 +1495,8 @@ stands in `lemmas/Laws.antt`.
 - **The last statement of each step that this package writes reads back as what the step does**, at every depth, with
   all options, and in every dialect. Two depths have two names of savepoints, and none of them needs a quote.
 
-All of these always end and never panic, but `begin` and `succeed` of the watch, which run an iterator of the caller.
+All of these are `#[total]`, so they always end and never panic, but for `begin` and `succeed` of the watch, which run
+an iterator of the caller.
 
 **Whether the servers do as their documentation says is not proven.** The tests run the steps on each of them.
 
