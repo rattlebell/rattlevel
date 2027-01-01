@@ -6,10 +6,15 @@ What changed for a user of `rattlebell__rattlevel_database` in each release, the
 
 ### Features
 
+- prove the plan of the migrations and the scopes of a query (#150)
 - prove what a session decides and what a statement tells of its transactions (#131)
 
 ### Fixes
 
+- refuse a run of migrations that finds no number left for its batch, by `MigrationFault::NoBatchLeft` (#150)
+- let a loop join a condition over related rows as often as it likes, where a long one overflowed the stack (#150)
+- give `BuildError::TooDeep` for such a condition that nests deeper than 256 levels, in place of the overflow (#150)
+- take such a condition of 256 levels also where the model has a scope (#150)
 - run the work of `after_commit` whenever the server has committed, also where the call was dropped meanwhile (#131)
 - let `retry_transaction` judge a transaction by its own failure alone, also beside others in a test (#131)
 - give no `InnerTransactionOpen` for a `roll_back` where another transaction of a test begins meanwhile (#131)
