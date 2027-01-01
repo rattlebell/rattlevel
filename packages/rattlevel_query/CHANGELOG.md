@@ -24,7 +24,8 @@ Three names are refused now, each of which a query could hold before:
 - On both the alias of a selected column that begins with a blank or a control character. They cut it off, so write the
   alias without it.
 
-Bind a literal such as `'12:30'` as a value in place of putting it together from two pieces of raw SQL.
+Two pieces of raw SQL are refused now where they make a mark together, such as the `:3` of `'12:` and `30'`. Bind such a
+literal as a value.
 
 ## 0.2.0
 
