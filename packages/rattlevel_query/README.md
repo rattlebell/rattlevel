@@ -572,8 +572,9 @@ Of the pages:
   at most, has the fingerprint of these columns in this order and these directions, and holds one value for each key.
   Each is bound, and never a name or SQL. Whatever the text is, taking it apart ends, and without a panic.
 - **The tokens of a page come from its own rows.** `next()` holds what the last item of the page has in the keys, and
-  `previous()` what the first one has, each exactly where there is such a page. `finish` fails only where such a row
-  has no one value for a key, with `Row` or `UnfitKey`, or where its token is `TokenTooLong`.
+  `previous()` what the first one has, each exactly where there is such a page. `finish` fails only where such a row has
+  no value or several for a key, with `Row`, has one that no key can have, with `UnfitKey`, or makes a token that is too
+  long, with `TokenTooLong`.
 - **A token gives back what was written into it**: the way it leads, and the value of each key. A boolean and a text
   come back as the database answered them, and an integer as one of the same number. The fingerprint is the CRC-32 of a
   text that no other keys have.
