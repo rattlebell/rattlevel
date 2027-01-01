@@ -364,9 +364,10 @@ async fn add_tea(Service(teas): Service<Teas>, session: Session, Valid(tea): Val
   counts for a page of the component that it names alone.
 - **How the client follows a redirect.** It leaves for a target that is not of the own site, and makes the visit to one
   with a fragment itself, but for a prefetch. Of the others a 302 becomes a 303 exactly after a method that is none of
-  `GET`, `HEAD`, and `POST`. A location that names no site is merged with the page as section 5.2.3 of RFC 3986 merges
-  paths, and a `..` in it is left to the browser. Before a target is judged, each blank and each byte beyond ASCII in it
-  is escaped, and a `\` behind its path, and nothing else of it changes.
+  `GET`, `HEAD`, and `POST`. A location that starts with no `/` and with no scheme of section 3.1 of RFC 3986, such as
+  `12:30`, is merged with the page as section 5.2.3 merges paths, and a `..` in it is left to the browser. Before a
+  target is judged, each blank and each byte beyond ASCII in it is escaped, and a `\` behind its path, and nothing else
+  of it changes.
 - **Which page the client loads anew.** The check of its assets has it do so exactly for a `GET` whose version is
   another one. The address of that page starts with one `/` and no second one.
 
