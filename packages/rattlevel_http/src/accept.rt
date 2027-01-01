@@ -6,7 +6,7 @@ use std::lang::rust::native::{Eq, Hash, Ord, PartialEq, PartialOrd};
 
 use rattlebell__http_async::Method;
 
-use crate::text_form::parse_digits;
+use crate::text_form::{parse_digits, trim_blanks};
 
 /// The form in which an error reaches the client.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -31,7 +31,9 @@ const FULL_WEIGHT: Weight = 1000;
 /// names nothing, gets JSON. A browser names HTML first, and gets that. Where it takes none of the three, it gets text,
 /// which a person can read at least.
 #[total]
-pub(crate) fn choose_error_format(accept: &[&[u8]]) -> ErrorFormat {
+pub(crate) fn choose_error_format(accept: &[&[u8]]) -> ErrorFormat
+    ensures { result ≡ specs.accept.error_format (specs.syntax.shown accept.now) }
+{
     let ranges = parse_ranges(accept);
     if ranges.is_empty() {
         return ErrorFormat::Json;
@@ -57,125 +59,175 @@ struct Range {
 
 /// The entries that have the form of RFC 9110, section 12.5.1. Any other is passed over.
 #[total]
-fn parse_ranges(accept: &[&[u8]]) -> Vec<Range> {
+fn parse_ranges(accept: &[&[u8]]) -> Vec<Range>
+    ensures { result ≡ specs.accept.ranges_of (specs.syntax.shown accept.now) }
+{
     let mut ranges = Vec::new();
     for value in accept {
         let Ok(value) = std::str::from_utf8(value) else {
             continue;
         };
-        for entry in split_unquoted(value, ',') {
-            let mut parts = split_unquoted(entry, ';').into_iter();
-            let Some((kind, subkind)) = parts.next().and_then(|range| range.trim().split_once('/')) else {
-                continue;
-            };
-            let weight = parts.find_map(parse_weight).unwrap_or(FULL_WEIGHT);
-            ranges.push(Range { kind: kind.to_ascii_lowercase(), subkind: subkind.to_ascii_lowercase(), weight });
+        for entry in split_unquoted(value, b',') {
+            if let Some(range) = parse_range(entry) {
+                ranges.push(range);
+            }
         }
     }
     ranges
 }
 
-/// The parts of a text between the marks that stand outside a quoted string of RFC 9110, section 5.6.4, in which a `\`
-/// takes the meaning from the character behind it. A string that never ends goes to the end of the text.
 #[total]
-fn split_unquoted(text: &str, mark: char) -> Vec<&str> {
-    let mut parts = Vec::new();
-    let mut start = 0;
-    let mut is_quoted = false;
-    let mut is_escaped = false;
-    for (place, character) in text.char_indices() {
-        if is_escaped {
-            is_escaped = false;
-        } else if is_quoted && character == '\\' {
-            is_escaped = true;
-        } else if character == '"' {
-            is_quoted = !is_quoted;
-        } else if character == mark && !is_quoted {
-            // Each cut lies beside a mark and so between two characters, where `get` always gives a part.
-            parts.extend(text.get(start..place));
-            start = place.saturating_add(mark.len_utf8());
+fn parse_range(entry: &str) -> Option<Range>
+    ensures { result ≡ specs.accept.range_of entry.now }
+{
+    let parts = split_unquoted(entry, b';');
+    let (range, parameters) = parts.split_first()?;
+    let (kind, subkind) = trim_blanks(range).split_once('/')?;
+    let weight = parameters.iter().find_map(|parameter| parse_weight(parameter)).unwrap_or(FULL_WEIGHT);
+    Some(Range { kind: kind.to_ascii_lowercase(), subkind: subkind.to_ascii_lowercase(), weight })
+}
+
+/// Where a place of a header stands to the quoted strings of RFC 9110, section 5.6.4.
+#[derive(Clone, Copy)]
+enum Quoting {
+    Outside,
+    Inside,
+    /// Inside, and behind a `\`, which takes the meaning from the character at this place.
+    Escaped,
+}
+
+impl Quoting {
+    /// The same for the place behind the byte.
+    #[total]
+    fn behind(self, byte: u8) -> Quoting
+        ensures { result ≡ specs.accept.behind self byte }
+    {
+        match (self, byte) {
+            (Quoting::Outside, b'"') => Quoting::Inside,
+            (Quoting::Outside, _) => Quoting::Outside,
+            (Quoting::Inside, b'"') => Quoting::Outside,
+            (Quoting::Inside, b'\\') => Quoting::Escaped,
+            (Quoting::Inside | Quoting::Escaped, _) => Quoting::Inside,
         }
     }
-    parts.extend(text.get(start..));
+}
+
+/// The parts of a text between the marks that stand outside a quoted string. A string that never ends goes to the end
+/// of the text.
+#[total]
+fn split_unquoted(text: &str, mark: u8) -> Vec<&str>
+    requires { mark < 128 }
+    ensures { specs.syntax.shown result ≡ specs.accept.unquoted_parts mark text.now }
+{
+    let mut parts = Vec::new();
+    let mut start = 0;
+    let mut quoting = Quoting::Outside;
+    for (place, &byte) in text.as_bytes().iter().enumerate() {
+        if byte == mark && matches!(quoting, Quoting::Outside) {
+            // Each cut lies beside a mark and so between two characters, where `get` always gives a part.
+            parts.push(text.get(start..place).unwrap_or(""));
+            start = place.saturating_add(1);
+        }
+        quoting = quoting.behind(byte);
+    }
+    parts.push(text.get(start..).unwrap_or(""));
     parts
 }
 
 /// The weight of a parameter `q=0.8`, or `None` for any other parameter. A weight without that form counts as 0, since
 /// nothing says that the client wants it.
 #[total]
-fn parse_weight(parameter: &str) -> Option<Weight> {
+fn parse_weight(parameter: &str) -> Option<Weight>
+    ensures { result ≡ specs.accept.weight_of parameter.now }
+    ensures at_most_full { elim result [ Some weight ↦ weight ≤ 1000 | None ↦ ⊤ ] }
+{
     let (name, value) = parameter.split_once('=')?;
-    if !name.trim().eq_ignore_ascii_case("q") {
+    if !trim_blanks(name).eq_ignore_ascii_case("q") {
         return None;
     }
-    let (whole, fraction) = value.trim().split_once('.').unwrap_or((value.trim(), ""));
-    // At most three digits, filled up with zeros at their end, are the thousandths.
-    let thousandths = if fraction.len() > 3 { None } else { parse_digits(&format!("{:0<3}", fraction)) };
-    match (whole, thousandths) {
-        ("0", Some(thousandths)) => Some(thousandths),
-        ("1", Some(0)) => Some(FULL_WEIGHT),
-        _ => Some(0),
+    Some(parse_thousandths(trim_blanks(value)).unwrap_or(0))
+}
+
+/// The thousandths of a weight such as `0.8`, or `None` for a text that is no weight of RFC 9110, section 12.4.2.
+#[total]
+fn parse_thousandths(weight: &str) -> Option<Weight>
+    ensures { result ≡ specs.accept.thousandths weight.now }
+{
+    let (whole, fraction) = weight.split_once('.').unwrap_or((weight, ""));
+    match (whole, parse_fraction(fraction)?) {
+        ("0", thousandths) => Some(thousandths),
+        ("1", 0) => Some(FULL_WEIGHT),
+        _ => None,
     }
+}
+
+/// The thousandths of at most three digits behind the dot, where each digit that is missing counts as a zero.
+#[total]
+fn parse_fraction(digits: &str) -> Option<Weight>
+    ensures { result ≡ specs.accept.fraction digits.now }
+{
+    let scale: Weight = match digits.len() {
+        0 => return Some(0),
+        1 => 100,
+        2 => 10,
+        3 => 1,
+        _ => return None,
+    };
+    parse_digits::<Weight>(digits).map(|number| number.saturating_mul(scale))
 }
 
 /// The weight of a media type: that of the entry that names it most closely.
 #[total]
-fn weigh(ranges: &[Range], kind: &str, subkind: &str) -> Weight {
-    let find = |kind: &str, subkind: &str| {
-        let named = ranges.iter().filter(|range| range.kind == kind && range.subkind == subkind);
-        // `reduce` here and `fold` below, since the `max` of an iterator is not `#[total]`.
-        named.map(|range| range.weight).reduce(Weight::max)
-    };
-    find(kind, subkind).or_else(|| find(kind, "*")).or_else(|| find("*", "*")).unwrap_or(0)
+fn weigh(ranges: &[Range], kind: &str, subkind: &str) -> Weight
+    ensures { result ≡ specs.accept.weight_for kind.now subkind.now ranges.now }
+{
+    find_weight(ranges, kind, subkind)
+        .or_else(|| find_weight(ranges, kind, "*"))
+        .or_else(|| find_weight(ranges, "*", "*"))
+        .unwrap_or(0)
+}
+
+/// The greatest weight of the entries with exactly these names.
+#[total]
+fn find_weight(ranges: &[Range], kind: &str, subkind: &str) -> Option<Weight>
+    ensures { result ≡ specs.accept.weight_named kind.now subkind.now ranges.now }
+{
+    // The `==` of two texts states nothing of its result.
+    let named = ranges.iter().filter(|range| {
+        PartialEq::eq(range.kind.as_str(), kind) && PartialEq::eq(range.subkind.as_str(), subkind)
+    });
+    // `reduce` here and below, since the `max` of an iterator is not `#[total]`.
+    named.map(|range| range.weight).reduce(Weight::max)
 }
 
 /// The weight of a type such as `application/problem+json`, which only a client that reads JSON names.
 #[total]
-fn weigh_json_suffix(ranges: &[Range]) -> Weight {
-    let named = ranges.iter().filter(|range| range.subkind.ends_with("+json"));
-    named.map(|range| range.weight).fold(0, Weight::max)
+fn weigh_json_suffix(ranges: &[Range]) -> Weight
+    ensures { result ≡ specs.accept.weight_of_suffix ranges.now }
+{
+    let named = ranges.iter().filter(|range| has_json_suffix(&range.subkind));
+    named.map(|range| range.weight).reduce(Weight::max).unwrap_or(0)
 }
 
-/// The kind of body an extractor reads.
-#[derive(Clone, Copy)]
-pub(crate) enum BodyKind {
-    /// `application/json`, or a type that ends in `+json`.
-    Json,
-    /// `application/x-www-form-urlencoded`.
-    Form,
-    /// Any type, or none.
-    Any,
-}
-
-impl BodyKind {
-    /// Whether the value of a `Content-Type` header names a body of this kind. Its parameters do not count.
-    #[total]
-    pub(crate) fn admits(self, content_type: Option<&str>) -> bool {
-        let media_type = name_media_type(content_type.unwrap_or(""));
-        match self {
-            BodyKind::Json => {
-                media_type == "application/json"
-                    || (media_type.starts_with("application/") && media_type.ends_with("+json"))
-            }
-            BodyKind::Form => media_type == "application/x-www-form-urlencoded",
-            BodyKind::Any => true,
-        }
-    }
-}
-
-/// The media type of a `Content-Type` header in lower case, without its parameters. For the packages of this
-/// repository.
+/// The media type of a `Content-Type` header in lower case, without its parameters and the blanks around it. For the
+/// packages of this repository.
 #[total]
-pub fn name_media_type(content_type: &str) -> String {
-    content_type.split(';').next().unwrap_or("").trim().to_ascii_lowercase()
+pub fn name_media_type(content_type: &str) -> String
+    ensures { result ≡ specs.accept.media_type content_type.now }
+{
+    let named = content_type.split_once(';').map_or(content_type, |(named, _)| named);
+    trim_blanks(named).to_ascii_lowercase()
 }
 
 /// Where a request holds its input.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum InputSource {
     Query,
+    /// A body of `application/json`, or of a type of any kind whose subtype ends in `+json`.
     Json,
+    /// A body of `application/x-www-form-urlencoded`.
     Form,
+    /// A body of `multipart/form-data`.
     Multipart,
     /// The request names no body, so it sends an input without a field, as a `DELETE` does.
     Nothing,
@@ -186,15 +238,47 @@ pub(crate) enum InputSource {
 /// The one source of the input of a request. A request that carries a body never has its query read, so a link cannot
 /// fill in what the form left out.
 #[total]
-pub(crate) fn choose_source(method: &Method, content_type: Option<&str>) -> InputSource {
+pub(crate) fn choose_source(method: &Method, content_type: Option<&str>) -> InputSource
+    ensures { result ≡ specs.accept.source method.now (specs.seen content_type) }
+    ensures query_alone { specs.accept.is_query result ≡ specs.accept.is_get_or_head method.now }
+{
     if matches!(method, Method::Get | Method::Head) {
         return InputSource::Query;
     }
-    match content_type {
-        None => InputSource::Nothing,
-        Some(_) if BodyKind::Json.admits(content_type) => InputSource::Json,
-        Some(_) if BodyKind::Form.admits(content_type) => InputSource::Form,
-        Some(named) if name_media_type(named) == "multipart/form-data" => InputSource::Multipart,
-        Some(_) => InputSource::Unknown,
+    source_of_body(content_type)
+}
+
+/// The source that the body of a request is, by its `Content-Type`, whose parameters do not count.
+#[total]
+pub(crate) fn source_of_body(content_type: Option<&str>) -> InputSource
+    ensures { result ≡ specs.accept.source_of_body (specs.seen content_type) }
+{
+    let Some(content_type) = content_type else {
+        return InputSource::Nothing;
+    };
+    match name_media_type(content_type).as_str() {
+        "application/x-www-form-urlencoded" => InputSource::Form,
+        "multipart/form-data" => InputSource::Multipart,
+        named if is_json(named) => InputSource::Json,
+        _ => InputSource::Unknown,
     }
+}
+
+#[total]
+fn is_json(media_type: &str) -> bool
+    ensures { result ≡ specs.accept.is_json media_type.now }
+{
+    let Some((kind, subkind)) = media_type.split_once('/') else {
+        return false;
+    };
+    has_json_suffix(subkind) || (PartialEq::eq(kind, "application") && PartialEq::eq(subkind, "json"))
+}
+
+/// Whether the subtype in lower case says that the type is written in JSON, below whatever type it stands, as RFC 6839,
+/// section 3.1, has it.
+#[total]
+fn has_json_suffix(subkind: &str) -> bool
+    ensures { result ≡ specs.accept.has_json_suffix subkind.now }
+{
+    subkind.ends_with("+json")
 }
