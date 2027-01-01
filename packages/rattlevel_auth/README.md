@@ -5,9 +5,9 @@ sessions, protection against forged forms, the sign in of users and of programs,
 and encryption under a key of the application. It builds on [`rattlevel_app`][rattlevel_app], whose services it takes.
 
 All of its public functions are partial, so a `#[total]` caller cannot call them yet, but for `UnixMillis::new`,
-`UnixMillis::as_u64`, `AppKeys::new`, `AppKeys::with_retired`, `AppKeys::decrypt`, `Decrypted::value`,
-`Decrypted::into_value`, and `Decrypted::is_by_current_key`. [What is proven](#what-is-proven) says what holds inside.
-Under 0.x a minor version may break the API.
+`UnixMillis::as_u64`, `AppKeys::new`, `AppKeys::with_retired`, `AppKeys::url_signer`, `AppKeys::decrypt`,
+`Decrypted::value`, `Decrypted::into_value`, and `Decrypted::is_by_current_key`. [What is proven](#what-is-proven) says
+what holds inside. Under 0.x a minor version may break the API.
 
 ## Example
 
@@ -639,6 +639,9 @@ always ends and never panics:
   It tries the current key before the older ones, gives the bytes that the first of them sealed into the text, and says
   whether that was the current one. What the current key sealed opens to the same bytes, always. How a key seals follows
   HKDF of RFC 5869 and ChaCha20-Poly1305 of RFC 8439.
+- **`AppKeys::url_signer` always gives a signer, and it has the keys for signed URLs.** It signs with the one derived
+  from the current key of the application, and also takes what those of the older keys signed. `rattlevel_http` proves
+  what its `UrlSigner` does with them.
 - **No two purposes are derived alike.** The text that a derivation is bound to differs wherever two purposes or two
   seeds do, for names of less than 2^64 bytes, as every one in a real machine has. So a purpose of an application is
   never one of this package, and the cookies, the signed URLs, and the counted tries have uses of their own.
@@ -682,12 +685,10 @@ What it does not show:
 - That `AppKeys::encrypt`, `ProtectedCookie::write`, and `CsrfToken` draw good random bytes, what JSON makes of a value,
   and that `Cookies::get` of `rattlevel_http` gives the cookie of the name. The proofs hold what is made of the bytes
   once they are there, and the tests that a value comes back.
-- What the `UrlSigner` of `rattlevel_http` does with its keys. That `AppKeys::url_signer` takes those of the signed URLs
-  stands in the code alone.
 - That the id of a record is the SHA-256 of its kind and the secret that opens it. The function that makes it states no
   contract.
-- What `Redirect::to` of `rattlevel_http` takes for a path of this site. It judges a text by a rule of its own, and a
-  test holds both to the same answers.
+- That `Redirect::to` of `rattlevel_http` takes the same texts for a path of this site. Both follow one spec, but
+  `Redirect::to` promises it to no caller, so a test holds both to the same answers.
 - What a store keeps, and what two requests at once leave there. The tests cover both. Two requests for one page at once
   may both get what waits for it.
 - That what waits for a page reads back from the session as it was written. The claims speak of the lists between the
