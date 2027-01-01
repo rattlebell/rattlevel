@@ -50,17 +50,14 @@ use crate::pattern::{ChannelPattern, PatternFault};
 /// `SocketServer` both take.
 #[derive(Clone)]
 pub struct Channels {
-    rules: Arc<Vec<Rule>>,
+    rules: Arc<[Rule]>,
+    ghost is_apart: { specs.channels.IsApart rules },
 }
 
-/// A pattern of the list that holds, with its function.
+/// An entry of the list whose pattern holds.
 struct Rule {
-    kind: ChannelKind,
-    text: String,
+    entry: ChannelEntry,
     pattern: ChannelPattern,
-    parameters: Vec<String>,
-    judge: Box<dyn Judge>,
-    has_client_events: bool,
 }
 
 /// What `Channels::new` fills.
@@ -118,24 +115,34 @@ impl Channels {
         let mut list = ChannelList { entries: Vec::new() };
         define(&mut list);
         let mut rules: Vec<Rule> = Vec::new();
+        // Each later rule is held against these too, so that one start tells every overlap.
+        let mut refused: Vec<Rule> = Vec::new();
         let mut faults = Vec::new();
         for entry in list.entries {
-            match entry.into_rule() {
-                Ok(rule) => {
-                    let met = rules.iter().filter(|earlier| earlier.meets(&rule));
-                    faults.extend(met.map(|earlier| ChannelsFault::Overlap { first: earlier.show(), second: rule.show() }));
-                    rules.push(rule);
+            match entry.read_pattern() {
+                Ok(pattern) => {
+                    let rule = Rule { entry, pattern };
+                    let overlaps = find_overlaps(&rules, &rule);
+                    let is_apart = overlaps.is_empty();
+                    faults.extend(overlaps);
+                    faults.extend(find_overlaps(&refused, &rule));
+                    if is_apart {
+                        rules.push(rule);
+                    } else {
+                        refused.push(rule);
+                    }
                 }
                 Err(fault) => faults.push(fault),
             }
         }
         Faults::check(faults)?;
-        Ok(Channels { rules: Arc::new(rules) })
+        Ok(Channels { rules: Arc::from(rules) })
     }
 
     /// Why a function of the list can never be asked at this place of a route, each fault with its pattern.
     pub(crate) fn check(&self, facts: &mut RouteFacts<'_>) -> Vec<String> {
-        let names = self.rules.iter().map(|rule| (rule.parameters.as_slice(), rule));
+        let parameters: Vec<Vec<String>> = self.rules.iter().map(|rule| rule.pattern.parameters()).collect();
+        let names = parameters.iter().map(Vec::as_slice).zip(self.rules.iter());
         facts.with_parameters(names, |rule, facts| rule.check(facts))
     }
 
@@ -143,24 +150,35 @@ impl Channels {
     /// those of its route. It gives who enters, for a presence channel, or a 403.
     #[unconfined]
     pub(crate) async fn admit(&self, channel: &Channel, request: &mut Request) -> HttpResult<Option<Member>> {
-        let found = self.find(channel).and_then(|rule| Some((rule, rule.pattern.find(channel.name())?)));
-        let Some((rule, parameters)) = found else {
+        let Some((rule, parameters)) = self.find(channel) else {
             return Err(Error::of(Status::FORBIDDEN).with_detail("no pattern of the channels takes the name"));
         };
         request.set_parameters(parameters);
-        match rule.judge.judge(request).await? {
+        match rule.entry.judge.judge(request).await? {
             Admission::Admitted(member) => Ok(member),
             Admission::Refused => Err(Error::of(Status::FORBIDDEN)),
         }
     }
 
     /// Whether the pages on the channel may send each other events.
-    pub(crate) fn has_client_events(&self, channel: &Channel) -> bool {
-        self.find(channel).is_some_and(|rule| rule.has_client_events)
+    #[total]
+    pub(crate) fn has_client_events(&self, channel: &Channel) -> bool
+        ensures { result ≡ specs.channels.has_client_events self.now.rules channel.now }
+    {
+        self.find(channel).is_some_and(|(rule, _)| rule.entry.has_client_events)
     }
 
-    fn find(&self, channel: &Channel) -> Option<&Rule> {
-        self.rules.iter().find(|rule| rule.kind == channel.kind() && rule.pattern.find(channel.name()).is_some())
+    /// The one rule that takes the channel, with the parameters of its name.
+    #[total]
+    fn find(&self, channel: &Channel) -> Option<(&Rule, Vec<(String, Option<String>)>)>
+        ensures { specs.channels.Finds self.now.rules channel.now result }
+    {
+        for rule in self.rules.iter() {
+            if let Some(parameters) = rule.find(channel) {
+                return Some((rule, parameters));
+            }
+        }
+        None
     }
 }
 
@@ -198,36 +216,65 @@ impl ChannelEntry {
         self
     }
 
-    fn into_rule(self) -> Result<Rule, ChannelsFault> {
-        let ChannelEntry { kind, text, judge, has_client_events } = self;
-        let shown = || show(kind, &text);
-        let pattern =
-            ChannelPattern::parse(&text).map_err(|fault| ChannelsFault::Pattern { pattern: shown(), fault })?;
-        Channel::of(kind, &pattern.shortest_name())
-            .map_err(|fault| ChannelsFault::Name { pattern: shown(), fault })?;
-        let parameters = pattern.parameters();
-        Ok(Rule { kind, text, pattern, parameters, judge, has_client_events })
+    /// The pattern of the entry, where it holds and takes the name of a channel.
+    #[total]
+    fn read_pattern(&self) -> Result<ChannelPattern, ChannelsFault>
+        ensures { specs.channels.ReadsPattern self.now result }
+    {
+        let pattern = ChannelPattern::parse(&self.text)
+            .map_err(|fault| ChannelsFault::Pattern { pattern: self.show(), fault })?;
+        Channel::of(self.kind, &pattern.shortest_name())
+            .map_err(|fault| ChannelsFault::Name { pattern: self.show(), fault })?;
+        Ok(pattern)
+    }
+
+    /// The pattern as a page writes its channels.
+    #[total]
+    fn show(&self) -> String
+        ensures { result ≡ specs.channels.shown self.now }
+    {
+        format!("{}{}", self.kind.prefix(), self.text)
     }
 }
 
 impl Rule {
-    fn show(&self) -> String {
-        show(self.kind, &self.text)
+    /// Whether there is a channel that both take.
+    #[total]
+    fn meets(&self, other: &Rule) -> bool
+        ensures { specs.channels.Meets self.now other.now result }
+    {
+        self.entry.kind.is_same(other.entry.kind) && self.pattern.meets(&other.pattern)
     }
 
-    fn meets(&self, other: &Rule) -> bool {
-        self.kind == other.kind && self.pattern.meets(&other.pattern)
+    /// The parameters of the channel, where the rule takes it.
+    #[total]
+    fn find(&self, channel: &Channel) -> Option<Vec<(String, Option<String>)>>
+        ensures { result ≡ specs.channels.parameters self.now channel.now }
+    {
+        if !self.entry.kind.is_same(channel.kind()) {
+            return None;
+        }
+        self.pattern.find(channel.name())
     }
 
     fn check(&self, facts: &mut RouteFacts<'_>) -> Vec<String> {
-        let faults = self.judge.check(facts);
-        faults.iter().map(|fault| format!("the function of the channel {:?}: {}", self.show(), fault)).collect()
+        let faults = self.entry.judge.check(facts);
+        faults.iter().map(|fault| format!("the function of the channel {:?}: {}", self.entry.show(), fault)).collect()
     }
 }
 
-/// The pattern as a page writes its channels.
-fn show(kind: ChannelKind, text: &str) -> String {
-    format!("{}{}", kind.prefix(), text)
+/// A fault for each of the rules that takes a name which the new one takes too.
+#[total]
+fn find_overlaps(rules: &[Rule], new: &Rule) -> Vec<ChannelsFault>
+    ensures { specs.channels.IsApartFrom rules.now new.now ↔ result ≡ [] }
+{
+    let mut overlaps = Vec::new();
+    for rule in rules {
+        if rule.meets(new) {
+            overlaps.push(ChannelsFault::Overlap { first: rule.entry.show(), second: new.entry.show() });
+        }
+    }
+    overlaps
 }
 
 /// What a function says of who wants to hear a channel.
