@@ -612,20 +612,24 @@ for each connect, each read, and each write.
   nothing. `escape_html` is `#[total]`.
 - **Which form an error takes.** Each entry of an `accept` is read as RFC 9110 writes it, and no comma or semicolon
   within a quoted string cuts it. Of the entries that take a form the closest one decides, `text/html` before `text/*`
-  before `*/*`, and the greatest weight among equals. An entry such as `application/problem+json` counts for JSON too.
-  The form with the greatest weight wins, JSON before the page before the text among equals. A client that names nothing
-  gets JSON, and one that takes none of the three the text. A weight without the form of the RFC counts as 0, and none
-  is above 1. A blank is a space or a tab, so any other, such as U+00A0, belongs to the name or the value beside it.
+  before `*/*`, and the greatest weight among equals. An entry whose subtype ends in `+json`, such as
+  `application/problem+json`, counts for JSON too. The form with the greatest weight wins, JSON before the page before
+  the text among equals. A client that names nothing gets JSON, and one that takes none of the three the text. A weight
+  without the form of the RFC counts as 0, and none is above 1. A blank is a space or a tab, so any other, such as
+  U+00A0, belongs to the name or the value beside it.
 - **Where an input is read from.** A `Valid<T>` reads the query exactly for a `GET` and a `HEAD`, so no link fills in
   what a form left out. For any other method the `content-type` names one source: JSON, a form, a form with files, none
-  where the header is missing, and a refusal for every other type. `Form`, `Json`, and `RequestParts::is_form` go by the
-  same reading. `name_media_type` gives the text before the first `;` without the spaces and tabs around it, in lower
-  case.
-- **What a file is.** `FileKind::of` gives a kind exactly for a content that has one of the marks the spec lists, of any
-  length down to none. Where two of them stand in one content, the first of the list counts: a mark at the start comes
-  before the brand of an MP4 or an AVIF behind it. The ending, the type, and `is_image` of each kind are stated, and no
-  image is an SVG. `media_type_of` goes by the text behind the last dot of a name, in either case, and gives
-  `application/octet-stream` for each that its table does not list. All of them are `#[total]`.
+  where the header is missing, and a refusal for every other type. JSON is `application/json` and each type whose
+  subtype ends in `+json`, such as `model/gltf+json`. `Form`, `Json`, and `RequestParts::is_form` go by the same
+  reading. `name_media_type` gives the text before the first `;` without the spaces and tabs around it, in lower case.
+- **What a file is.** `FileKind::of` answers for a content of any length down to none, and gives a kind exactly where the
+  content has the mark of its format: the first bytes it prescribes, for an MP4 and an AVIF the main brand behind
+  `ftyp`, such as `isom` or `avif`, for a BMP its two letters with the four null bytes and the size of its second
+  header, and for an MP3 its ID3 tag or, where no other mark stands, the header of a frame. Where two marks stand in one
+  content, one at the start comes before the brand behind it. Each kind has the usual ending and the content type of its
+  format, and `is_image` holds exactly for JPEG, PNG, GIF, WebP, BMP, and AVIF, so never for an SVG. `media_type_of`
+  goes by the text behind the last dot of a name, in either case, and gives `application/octet-stream` for each that its
+  table does not list. All of them are `#[total]`.
 - **What the path of a request reads as.** Each path has one right reading: its segments with what each decodes to, or
   the fault it is refused with. The first segment with a fault decides, and of its faults the first in the order of
   `PathFault`. The reading always ends and never panics, whatever a client sent.
