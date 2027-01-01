@@ -2,10 +2,11 @@
 
 //! Which migrations a command moves, from the list of the application and the record of the database.
 
+use std::cmp::Ordering;
 use std::lang::rust::native::{Eq, Hash, Ord, PartialEq, PartialOrd};
 
 use crate::migrations::error::MigrationFault;
-use crate::migrations::migration::{Declare, Direction, Migration, MigrationMove};
+use crate::migrations::migration::{Direction, Entry, MigrationMove};
 use crate::migrations::record::RanMigration;
 
 /// What a `Migrator` is asked to do.
@@ -87,34 +88,29 @@ impl MigrationStatus {
 }
 
 /// A migration that is to run or to be taken back, with what does so.
-pub(crate) struct Move {
+pub(crate) struct Move<D> {
     pub(crate) migration: MigrationMove,
-    pub(crate) declare: Declare,
+    pub(crate) declare: D,
     pub(crate) is_in_transaction: bool,
 }
 
 /// The moves of the command, in their order. An error says why one of them cannot be made, before any is.
-pub(crate) fn plan_moves(
-    migrations: &[Migration],
+#[total]
+pub(crate) fn plan_moves<D: Copy>(
+    migrations: &[Entry<D>],
     ran: &[RanMigration],
     command: MigrationCommand,
-) -> Result<Vec<Move>, MigrationFault> {
-    let last_batch = ran.iter().map(|ran| ran.batch).max().unwrap_or(0);
+) -> Result<Vec<Move<D>>, MigrationFault>
+    ensures { result ≡ specs.migrations_plan.plan command migrations.now ran.now }
+{
+    let last = sort_last_first(migrations, ran);
     match command {
-        MigrationCommand::Run => plan_batch(&find_pending(migrations, ran), last_batch),
-        MigrationCommand::RunStepwise => plan_batches(&find_pending(migrations, ran), last_batch),
-        MigrationCommand::RollBack(which) => {
-            let mut last = sort_last_first(migrations, ran);
-            match which {
-                RollBack::LastBatch => last.retain(|ran| ran.batch == last_batch),
-                RollBack::Steps(count) => last.truncate(count),
-                RollBack::Batch(batch) => last.retain(|ran| ran.batch == batch),
-            }
-            plan_downs(migrations, &last)
-        }
-        MigrationCommand::Reset => plan_downs(migrations, &sort_last_first(migrations, ran)),
+        MigrationCommand::Run => plan_batch(&find_pending(migrations, ran), first_batch(&last)),
+        MigrationCommand::RunStepwise => plan_batches(&find_pending(migrations, ran), first_batch(&last)),
+        MigrationCommand::RollBack(which) => plan_downs(migrations, &find_taken(migrations, ran, which)),
+        MigrationCommand::Reset => plan_downs(migrations, &last),
         MigrationCommand::Refresh => {
-            let mut moves = plan_downs(migrations, &sort_last_first(migrations, ran))?;
+            let mut moves = plan_downs(migrations, &last)?;
             moves.append(&mut plan_batch(&find_pending(migrations, &[]), 0)?);
             Ok(moves)
         }
@@ -123,62 +119,176 @@ pub(crate) fn plan_moves(
 }
 
 /// Where each migration of the list stands, and behind them those that the record alone has.
-pub(crate) fn find_status(migrations: &[Migration], ran: &[RanMigration]) -> Vec<MigrationStatus> {
-    let last_ran = migrations.iter().rposition(|migration| find_ran(ran, migration.name()).is_some());
-    let registered = migrations.iter().enumerate().map(|(index, migration)| {
-        let state = match find_ran(ran, migration.name()) {
+#[total]
+pub(crate) fn find_status<D>(migrations: &[Entry<D>], ran: &[RanMigration]) -> Vec<MigrationStatus>
+    ensures { result ≡ specs.migrations_plan.status migrations.now ran.now }
+{
+    let mut statuses = find_registered(migrations, ran);
+    statuses.append(&mut find_unregistered(migrations, ran));
+    statuses
+}
+
+/// Where each migration of the list stands.
+#[total]
+fn find_registered<D>(migrations: &[Entry<D>], ran: &[RanMigration]) -> Vec<MigrationStatus>
+    ensures { result ≡ specs.migrations_plan.registered migrations.now ran.now }
+{
+    let mut statuses = Vec::new();
+    let mut has_one_behind = false;
+    for migration in migrations.iter().rev() {
+        let found = find_ran(ran, &migration.name);
+        let state = match found {
             Some(ran) => MigrationState::Ran { batch: ran.batch },
-            None if last_ran.is_some_and(|last| index < last) => MigrationState::PendingBehind,
+            None if has_one_behind => MigrationState::PendingBehind,
             None => MigrationState::Pending,
         };
-        MigrationStatus { name: migration.name().to_string(), state }
-    });
-    let mut others: Vec<&RanMigration> =
-        ran.iter().filter(|ran| find_position(migrations, &ran.name).is_none()).collect();
-    others.sort_by(|left, right| (left.batch, &left.name).cmp(&(right.batch, &right.name)));
-    let unregistered = others.into_iter().map(|ran| MigrationStatus {
-        name: ran.name.clone(),
-        state: MigrationState::Unregistered { batch: ran.batch },
-    });
-    registered.chain(unregistered).collect()
+        has_one_behind = has_one_behind || found.is_some();
+        statuses.push(MigrationStatus { name: migration.name.clone(), state });
+    }
+    statuses.reverse();
+    statuses
 }
 
-fn find_ran<'a>(ran: &'a [RanMigration], name: &str) -> Option<&'a RanMigration> {
-    ran.iter().find(|ran| ran.name == name)
+/// The migrations that the record alone has, as they ran.
+#[total]
+fn find_unregistered<D>(migrations: &[Entry<D>], ran: &[RanMigration]) -> Vec<MigrationStatus>
+    ensures { result ≡ specs.migrations_plan.unregistered migrations.now ran.now }
+{
+    let sorted = sort_ran(migrations, ran);
+    let others = sorted.iter().filter(|ran| find_position(migrations, &ran.name).is_none());
+    others
+        .map(|ran| MigrationStatus {
+            name: ran.name.clone(),
+            state: MigrationState::Unregistered { batch: ran.batch },
+        })
+        .collect()
 }
 
-fn find_position(migrations: &[Migration], name: &str) -> Option<usize> {
-    migrations.iter().position(|migration| migration.name() == name)
+/// The first migration of this name in the list.
+#[total]
+fn find_migration<'a, D>(migrations: &'a [Entry<D>], name: &str) -> Option<&'a Entry<D>>
+    ensures { specs.map (λ found. found.now) result ≡ specs.migrations_plan.entry_of name.now migrations.now }
+{
+    migrations.iter().find(|migration| PartialEq::eq(migration.name.as_str(), name))
 }
 
-fn find_pending<'a>(migrations: &'a [Migration], ran: &[RanMigration]) -> Vec<&'a Migration> {
-    migrations.iter().filter(|migration| find_ran(ran, migration.name()).is_none()).collect()
+/// Where that one stands in the list.
+#[total]
+fn find_position<D>(migrations: &[Entry<D>], name: &str) -> Option<usize>
+    ensures { result ≡ specs.migrations_plan.place_of name.now migrations.now }
+{
+    migrations.iter().position(|migration| PartialEq::eq(migration.name.as_str(), name))
 }
 
-/// The rows of the record from the one that ran last. The migrations of a batch ran in the order of the list. One that
-/// the list does not have counts as the last of its batch, so that a command that may have to take it back says so.
-fn sort_last_first<'a>(migrations: &[Migration], ran: &'a [RanMigration]) -> Vec<&'a RanMigration> {
-    let place = |ran: &RanMigration| (ran.batch, find_position(migrations, &ran.name).unwrap_or(usize::MAX));
-    let mut last: Vec<&RanMigration> = ran.iter().collect();
-    last.sort_by(|left, right| place(right).cmp(&place(left)));
+/// The row of this name in the record, whose key is the name.
+#[total]
+fn find_ran<'a>(ran: &'a [RanMigration], name: &str) -> Option<&'a RanMigration>
+    ensures { specs.map (λ found. found.now) result ≡ specs.migrations_plan.row_of name.now ran.now }
+{
+    ran.iter().find(|ran| PartialEq::eq(ran.name.as_str(), name))
+}
+
+/// The migrations of the list that did not run, in its order.
+#[total]
+fn find_pending<'a, D>(migrations: &'a [Entry<D>], ran: &[RanMigration]) -> Vec<&'a Entry<D>>
+    ensures { specs.migrations_plan.seen_all result ≡ specs.migrations_plan.pending migrations.now ran.now }
+{
+    migrations.iter().filter(|migration| find_ran(ran, &migration.name).is_none()).collect()
+}
+
+/// How one row of the record stands to another by when they ran. The migrations of a batch ran in the order of the
+/// list. One that the list does not have counts as the last of its batch, so that a command that may have to take it
+/// back says so. Two of these go by their names.
+#[total]
+fn compare_ran<D>(migrations: &[Entry<D>], left: &RanMigration, right: &RanMigration) -> Ordering
+    ensures { result ≡ specs.migrations_plan.ran_cmp migrations.now left.now right.now }
+{
+    let place = |ran: &RanMigration| find_position(migrations, &ran.name).unwrap_or(migrations.len());
+    (left.batch, place(left), left.name.as_str()).cmp(&(right.batch, place(right), right.name.as_str()))
+}
+
+/// The rows of the record as they ran.
+#[total]
+fn sort_ran<'a, D>(migrations: &[Entry<D>], ran: &'a [RanMigration]) -> Vec<&'a RanMigration>
+    ensures { specs.migrations_plan.seen_all result ≡ specs.migrations_plan.as_ran migrations.now ran.now }
+{
+    let mut sorted: Vec<&RanMigration> = ran.iter().collect();
+    sorted.sort_by(|left, right| compare_ran(migrations, left, right));
+    sorted
+}
+
+/// The same from the one that ran last.
+#[total]
+fn sort_last_first<'a, D>(migrations: &[Entry<D>], ran: &'a [RanMigration]) -> Vec<&'a RanMigration>
+    ensures { specs.migrations_plan.seen_all result ≡ specs.migrations_plan.last_first migrations.now ran.now }
+{
+    let mut last = sort_ran(migrations, ran);
+    last.reverse();
     last
 }
 
+/// The batch of the first of these rows, or 0 where there is none.
+#[total]
+fn first_batch(last: &[&RanMigration]) -> i64
+    ensures { result ≡ specs.migrations_plan.first_batch (specs.migrations_plan.seen_all last.now) }
+{
+    match last.first() {
+        Some(ran) => ran.batch,
+        None => 0,
+    }
+}
+
+/// Those of the rows that ran in the batch.
+#[total]
+fn keep_batch<'a>(last: &[&'a RanMigration], batch: i64) -> Vec<&'a RanMigration>
+    ensures {
+        specs.migrations_plan.seen_all result
+            ≡ specs.migrations_plan.of_batch batch (specs.migrations_plan.seen_all last.now)
+    }
+{
+    last.iter().filter(|ran| ran.batch == batch).copied().collect()
+}
+
+/// The rows that the roll back takes, from the one that ran last.
+#[total]
+fn find_taken<'a, D>(migrations: &[Entry<D>], ran: &'a [RanMigration], which: RollBack) -> Vec<&'a RanMigration>
+    ensures { specs.migrations_plan.seen_all result ≡ specs.migrations_plan.taken which migrations.now ran.now }
+{
+    let mut last = sort_last_first(migrations, ran);
+    match which {
+        RollBack::LastBatch => keep_batch(&last, first_batch(&last)),
+        RollBack::Steps(count) => {
+            last.truncate(count);
+            last
+        }
+        RollBack::Batch(batch) => keep_batch(&last, batch),
+    }
+}
+
 /// The number of the batch behind `last`.
-fn next_batch(last: i64) -> Result<i64, MigrationFault> {
+#[total]
+fn next_batch(last: i64) -> Result<i64, MigrationFault>
+    ensures { result ≡ specs.migrations_plan.next_batch last }
+{
     last.checked_add(1).ok_or(MigrationFault::NoBatchLeft)
 }
 
-fn plan_up(migration: &Migration, batch: i64) -> Move {
+#[total]
+fn plan_up<D: Copy>(migration: &Entry<D>, batch: i64) -> Move<D>
+    ensures { result ≡ specs.migrations_plan.up_of batch migration.now }
+{
     Move {
-        migration: MigrationMove::new(migration.name(), Direction::Up, batch),
-        declare: migration.up(),
-        is_in_transaction: migration.is_in_transaction(),
+        migration: MigrationMove::new(&migration.name, Direction::Up, batch),
+        declare: migration.up,
+        is_in_transaction: migration.is_in_transaction,
     }
 }
 
 /// The moves that run the migrations as the one batch behind `last`. Where there are none, no number has to be left.
-fn plan_batch(pending: &[&Migration], last: i64) -> Result<Vec<Move>, MigrationFault> {
+#[total]
+fn plan_batch<D: Copy>(pending: &[&Entry<D>], last: i64) -> Result<Vec<Move<D>>, MigrationFault>
+    ensures { result ≡ specs.migrations_plan.as_one (specs.migrations_plan.seen_all pending.now) last }
+{
     if pending.is_empty() {
         return Ok(Vec::new());
     }
@@ -187,7 +297,10 @@ fn plan_batch(pending: &[&Migration], last: i64) -> Result<Vec<Move>, MigrationF
 }
 
 /// The moves that run each of the migrations as a batch of its own, the first as the one behind `last`.
-fn plan_batches(pending: &[&Migration], mut last: i64) -> Result<Vec<Move>, MigrationFault> {
+#[total]
+fn plan_batches<D: Copy>(pending: &[&Entry<D>], mut last: i64) -> Result<Vec<Move<D>>, MigrationFault>
+    ensures { result ≡ specs.migrations_plan.one_by_one (specs.migrations_plan.seen_all pending.now) last }
+{
     let mut moves = Vec::new();
     for migration in pending {
         last = next_batch(last)?;
@@ -196,20 +309,28 @@ fn plan_batches(pending: &[&Migration], mut last: i64) -> Result<Vec<Move>, Migr
     Ok(moves)
 }
 
-fn plan_downs(migrations: &[Migration], ran: &[&RanMigration]) -> Result<Vec<Move>, MigrationFault> {
-    let mut moves = Vec::new();
-    for ran in ran {
-        let Some(migration) = migrations.iter().find(|migration| migration.name() == ran.name) else {
-            return Err(MigrationFault::Unregistered { name: ran.name.clone() });
-        };
-        let Some(declare) = migration.down() else {
-            return Err(MigrationFault::OneWay { name: ran.name.clone() });
-        };
-        moves.push(Move {
-            migration: MigrationMove::new(migration.name(), Direction::Down, ran.batch),
-            declare,
-            is_in_transaction: migration.is_in_transaction(),
-        });
-    }
-    Ok(moves)
+/// The move that takes the migration of the row back.
+#[total]
+fn plan_down<D: Copy>(migrations: &[Entry<D>], ran: &RanMigration) -> Result<Move<D>, MigrationFault>
+    ensures { result ≡ specs.migrations_plan.down_of migrations.now ran.now }
+{
+    let Some(migration) = find_migration(migrations, &ran.name) else {
+        return Err(MigrationFault::Unregistered { name: ran.name.clone() });
+    };
+    let Some(declare) = migration.down else {
+        return Err(MigrationFault::OneWay { name: ran.name.clone() });
+    };
+    Ok(Move {
+        migration: MigrationMove::new(&migration.name, Direction::Down, ran.batch),
+        declare,
+        is_in_transaction: migration.is_in_transaction,
+    })
+}
+
+/// The moves that take the rows back, in their order, or why there is none for the first that has none.
+#[total]
+fn plan_downs<D: Copy>(migrations: &[Entry<D>], ran: &[&RanMigration]) -> Result<Vec<Move<D>>, MigrationFault>
+    ensures { result ≡ specs.migrations_plan.downs_of migrations.now (specs.migrations_plan.seen_all ran.now) }
+{
+    ran.iter().map(|ran| plan_down(migrations, ran)).collect()
 }
