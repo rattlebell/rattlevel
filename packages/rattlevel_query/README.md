@@ -10,8 +10,8 @@ That a value is bound, that each placeholder reads the value of its place, that 
 quotes, that the text of a user holds no wildcard, and that no row is lost between two pages is proven, as "What is
 proven" says. Of the public functions these alone are total so far: `quote_text`; `dialect`, `text`, `parameters`, and
 `into_parts` of a `Statement`; `len` and `is_empty` of its `Parameters`; `items` and `has_more` of a `Page`, and
-`last_page` of one with a count; `Columns::new` and `Row::value`; and `new`, `any`, and `one` of a `Pattern`. A
-`#[total]` caller cannot call the others yet.
+`last_page` of one with a count; `Columns::new` and `Row::value`; `new`, `any`, and `one` of a `Pattern`; and `parts` of
+a `Name`. A `#[total]` caller cannot call the others yet.
 
 ## Example
 
@@ -312,11 +312,12 @@ with them.
 
 `Keyset::new().descending(Users::created_at()).ascending(Users::id())` names the columns of the order. They have to
 be typed columns, not `col(..)`, since the type is what a token is held to. Together they have to tell each two rows
-apart, and none may be NULL. None may be an `enum` column of MySQL or MariaDB: those order it by the place of its
-variants and compare it as a text. A query with an order or a limit of its own is a `PageError`. So is one whose rows
-or keys are computed, by groups, `distinct_on`, an aggregate, a window function, or an alias with the name of a key,
-since the condition of a cursor would change what is computed. Read such a query as a table,
-`table(query.named("totals"))`. What raw SQL computes nobody checks.
+apart, and none may be NULL or bytes, such as a UUID that its column holds as 16 bytes: `finish` answers `UnfitKey`
+there. None may be an `enum` column of MySQL or MariaDB: those order it by the place of its variants and compare it as
+a text. A query with an order or a limit of its own is a `PageError`. So is one whose rows or keys are computed, by
+groups, `distinct_on`, an aggregate, a window function, or an alias with the name of a key, since the condition of a
+cursor would change what is computed. Read such a query as a table, `table(query.named("totals"))`. A union is read as
+one by itself. What raw SQL computes nobody checks.
 
 A token comes from a client, so nothing trusts it: its length is bounded, it has to be one for these columns and this
 order, and each value in it is read as one of the type of its column and then bound. SQLite, which holds one value in
@@ -568,11 +569,14 @@ And of the names and the texts in quotes:
 Of the pages:
 
 - **A token from a request becomes typed values or `InvalidToken`, and nothing else.** One that is read has 4,096 bytes
-  at most, has the mark of these columns in this order and these directions, and holds one value for each key. Each is
-  bound, and never a name or SQL. Whatever the text is, taking it apart ends, and without a panic.
-- **A token gives back what was written into it**: the way it leads, and for each key what the token holds of its value,
-  which is the integer or the text itself where the database answered one. No other keys have the text that the mark in
-  a token is the CRC-32 of.
+  at most, has the fingerprint of these columns in this order and these directions, and holds one value for each key.
+  Each is bound, and never a name or SQL. Whatever the text is, taking it apart ends, and without a panic.
+- **The tokens of a page come from its own rows.** `next()` holds what the last item of the page has in the keys, and
+  `previous()` what the first one has, each exactly where there is such a page. `finish` fails only where such a row
+  has no one value for a key, with `Row` or `UnfitKey`, or where its token is `TokenTooLong`.
+- **A token gives back what was written into it**: the way it leads, and the value of each key. A boolean and a text
+  come back as the database answered them, and an integer as one of the same number. The fingerprint is the CRC-32 of a
+  text that no other keys have.
 - **The condition behind a token holds for exactly the rows that come later** in the order of the keys, each with its
   direction. The bound on the first key, by which an index finds the page, takes no row away. So two pages by a cursor
   share no row and none is lost between them, in both ways, where the keys tell each two rows apart and none is NULL.
@@ -607,10 +611,13 @@ The contracts stand beside the functions in `src/`, in the words of `specs/`: wh
   the SQL between them;
 - `behind_apart`, `placeholder_apart`, `number_ends`, and `quotes_end` of what stands beside a piece;
 - `name_reads_back`, `column_alias_reads_back`, and `text_reads_back` of what stands in quotes;
-- `like_finds_held` and `glob_finds_held` of `containing`, `like_means_its_parts` and `glob_means_its_parts` of each
-  pattern, and `all_means`, `one_means`, and `among_means` of a list;
-- `behind_means` of the condition behind a token, `next_page` and `previous_page` of the rows on both sides of it, and
-  `reads_what_was_written` and `same_keys` of the token.
+- `like_finds_held` and `glob_finds_held` of `Pattern::containing`, and `like_means_its_parts` and
+  `glob_means_its_parts` of each pattern.
+
+The other laws there are for a reader alone. They speak of types that are private to the package, and can change with
+them: `all_means`, `one_means`, and `among_means` of a list, `behind_means` of the condition behind a token, `next_page`
+and `previous_page` of the rows on both sides of it, `next_goes_on` and `previous_goes_back` of the row that the token
+of a page comes from, and `reads_what_was_written` and `same_keys` of the token.
 
 Not proven:
 
@@ -621,7 +628,8 @@ Not proven:
   behind it as a part of that text.
 - That each method hands a value on as a value, and that a query asks what its methods say: which SQL, which name, and
   which text in quotes stands at a place. The only texts in quotes that a query takes are the path into a document and
-  the language of a search.
+  the language of a search. So `cursor_paginate` states nothing either: that its query has the condition behind the
+  token, the order of the keys, and a limit of one row more than the page has, the tests hold.
 - That the server reads the statement as UTF-8. In another character set of the connection, such as GBK, a byte of a
   character can be a quote or a backslash.
 - What a literal means beside another one. PostgreSQL, MySQL, and MariaDB join two that follow each other, so SQL behind
@@ -631,10 +639,10 @@ Not proven:
 - The literal of a float in a definition on MySQL, MariaDB, and SQLite, which has no quotes, since std states nothing of
   the text of a float.
 - Which text a date, a time, or a UUID becomes, how a time is cut to microseconds, and which number a decimal becomes on
-  SQLite. So for these and a decimal in a token only the text comes back by proof, and that it is read as the same value
-  by test. Tests hold these and the literal of a float.
-- That `FromValue` of the type of a column, which reads each value of a token, ends and does not panic. All that takes
-  the token apart before it is total.
+  SQLite. So of these, a decimal, and a float in a token the proofs say only how each is written, and that it is read as
+  the same value the tests hold, as they do the literal of a float.
+- What `FromValue` and `ToValue` of the type of a column make of a value, such as the ones they refuse, and that they
+  end and do not panic. Each value of a token goes through them. All that takes the token apart before them is total.
 - That a database answers the rows of a page in the order of the keys, that its comparison of two values turns around
   where they change places, and that its `order by` and its `<` agree, which they do not for an `enum` column of MySQL
   and MariaDB. The laws on two pages start from there. What a collation takes for the same character, they leave to it.
