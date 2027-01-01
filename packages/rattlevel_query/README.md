@@ -6,9 +6,11 @@ statements that make it. It runs nothing: it does no IO, knows no driver, and aw
 part of the text of a query, a name is always quoted, and what a database cannot do is an `Err`, never a statement
 that does something else.
 
-That a value is bound, that each placeholder reads the value of its place, and that a name and a text cannot leave their
-quotes is proven, as "What is proven" says. Of the public functions these alone are total so far: `quote_text`;
-`dialect`, `text`, `parameters`, and `into_parts` of a `Statement`; and `len` and `is_empty` of its `Parameters`. A
+That a value is bound, that each placeholder reads the value of its place, that a name and a text cannot leave their
+quotes, that the text of a user holds no wildcard, and that no row is lost between two pages is proven, as "What is
+proven" says. Of the public functions these alone are total so far: `quote_text`; `dialect`, `text`, `parameters`, and
+`into_parts` of a `Statement`; `len` and `is_empty` of its `Parameters`; `items` and `has_more` of a `Page`, and
+`last_page` of one with a count; `Columns::new` and `Row::value`; and `new`, `any`, and `one` of a `Pattern`. A
 `#[total]` caller cannot call the others yet.
 
 ## Example
@@ -322,7 +324,8 @@ several forms, gets it in the form its row had. A forged one leads to another pa
 else, so the filters of the query, not the token, decide what a user may see.
 It is not encrypted: whoever has it can read the values of the keys, so no key may be a secret. A token that is none
 is `PageError::InvalidToken`. One case is left to `build`: a forged number that SQLite alone cannot hold is
-`BuildError::UnfitValue` there, which answers a request as well.
+`BuildError::UnfitValue` there, which answers a request as well. A release of this package can give the tokens another
+form, and one of the form before is `InvalidToken` too: start at the first page again.
 
 ## The schema
 
@@ -562,15 +565,52 @@ And of the names and the texts in quotes:
 - The literal of a text in an expression that MySQL or MariaDB keeps, and that of a text of an `enum`, have exactly the
   form that `specs/Literal.antt` states.
 
+Of the pages:
+
+- **A token from a request becomes typed values or `InvalidToken`, and nothing else.** One that is read has 4,096 bytes
+  at most, has the mark of these columns in this order and these directions, and holds one value for each key. Each is
+  bound, and never a name or SQL. Whatever the text is, taking it apart ends, and without a panic.
+- **A token gives back what was written into it**: the way it leads, and for each key what the token holds of its value,
+  which is the integer or the text itself where the database answered one. No other keys have the text that the mark in
+  a token is the CRC-32 of.
+- **The condition behind a token holds for exactly the rows that come later** in the order of the keys, each with its
+  direction. The bound on the first key, by which an index finds the page, takes no row away. So two pages by a cursor
+  share no row and none is lost between them, in both ways, where the keys tell each two rows apart and none is NULL.
+- **A page by its number starts at the row it should.** `(page - 1) * per_page` rows lie before it, in an `i64`, and
+  every other page is `EmptyPage`, `OwnLimit`, `PageZero`, or `PageTooFar`, the first of them that applies.
+  `last_page()` is the total by the size of a page, rounded up, and 1 at least.
+- **A page holds `per_page` items at most**, by `simple_paginate` and by a cursor: the first of those that were
+  answered, in the order of the keys. `has_more()` says exactly whether there were more, for a count whether a later
+  page exists, and for a page before a token that there is one where the page has an item.
+- **A `Row` has a value for each column.** `value(name)` is the one of this name, `MissingColumn` where there is none,
+  and `AmbiguousColumn` where there are several.
+
+And of the conditions of a query:
+
+- **The text of a user holds no wildcard.** The pattern that is written for `like`, with the escape `!`, and the one for
+  `glob` on SQLite take exactly the texts that the parts of the `Pattern` say. `Pattern::containing(text)` finds each
+  text that holds `text` and no other, whatever signs it has, and `starting_with` and `ending_with` do so too.
+- **`is_in` finds the items of its list**, NULL exactly where the list has a `None`, and nothing where it is empty. In
+  the logic of SQL, a list of conditions under `all` holds where each does, and under `any` where one does. Of no
+  condition `all` holds and `any` does not.
+- **The depth of a tree is its true height**, of an expression and of a query within one, and 256 at most. A deeper one
+  is `TooDeep`. What a loop joins with `&`, `|`, or `concat` gets longer and not deeper.
+
 The contracts stand beside the functions in `src/`, in the words of `specs/`: what a statement is made of in
 `Writer.antt`, what a value becomes in `ValueParameter.antt`, which text a database reads as a parameter in
-`Dialect.antt`, and how it reads a name and a text in quotes in `Lexer.antt`. `lemmas/Laws.antt` holds what follows for
-the proofs of a caller. Import it from `Rattle.rattlebell__rattlevel_query.specs.Lemmas.Laws`:
+`Dialect.antt`, how it reads a name and a text in quotes in `Lexer.antt`, which texts it takes for a pattern in
+`TreePattern.antt`, for which rows a condition holds in `Condition.antt`, and what a token is in `PageToken.antt`.
+`lemmas/Laws.antt` holds what follows for the proofs of a caller. Import it from
+`Rattle.rattlebell__rattlevel_query.specs.Lemmas.Laws`:
 
 - `placeholder_for_each`, `placeholders_in_order`, and `placeholder_stands` of the parameters, and `no_other_mark` of
   the SQL between them;
 - `behind_apart`, `placeholder_apart`, `number_ends`, and `quotes_end` of what stands beside a piece;
-- `name_reads_back`, `column_alias_reads_back`, and `text_reads_back` of what stands in quotes.
+- `name_reads_back`, `column_alias_reads_back`, and `text_reads_back` of what stands in quotes;
+- `like_finds_held` and `glob_finds_held` of `containing`, `like_means_its_parts` and `glob_means_its_parts` of each
+  pattern, and `all_means`, `one_means`, and `among_means` of a list;
+- `behind_means` of the condition behind a token, `next_page` and `previous_page` of the rows on both sides of it, and
+  `reads_what_was_written` and `same_keys` of the token.
 
 Not proven:
 
@@ -591,7 +631,18 @@ Not proven:
 - The literal of a float in a definition on MySQL, MariaDB, and SQLite, which has no quotes, since std states nothing of
   the text of a float.
 - Which text a date, a time, or a UUID becomes, how a time is cut to microseconds, and which number a decimal becomes on
-  SQLite. Tests hold these and the literal of a float.
+  SQLite. So for these and a decimal in a token only the text comes back by proof, and that it is read as the same value
+  by test. Tests hold these and the literal of a float.
+- That `FromValue` of the type of a column, which reads each value of a token, ends and does not panic. All that takes
+  the token apart before it is total.
+- That a database answers the rows of a page in the order of the keys, that its comparison of two values turns around
+  where they change places, and that its `order by` and its `<` agree, which they do not for an `enum` column of MySQL
+  and MariaDB. The laws on two pages start from there. What a collation takes for the same character, they leave to it.
+- Which SQL is written for a tree: the proofs say what its conditions mean and that its values are bound, and the tests
+  hold the text of each.
+- That 256 levels fit the stack, which a test holds.
+- That the columns of a query that is read as a table end up with names of their own, and that finding them ends. Only
+  that it nests the query no deeper is proven.
 
 ## Left out
 
