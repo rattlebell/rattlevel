@@ -585,8 +585,9 @@ Of the pages:
   every other page is `EmptyPage`, `OwnLimit`, `PageZero`, or `PageTooFar`, the first of them that applies.
   `last_page()` is the total by the size of a page, rounded up, and 1 at least.
 - **A page holds `per_page` items at most**, by `simple_paginate` and by a cursor: the first of those that were
-  answered, in the order of the keys. `has_more()` says exactly whether there were more, for a count whether a later
-  page exists, and for a page before a token that there is one where the page has an item.
+  answered, in the order of the keys. `has_more()` says whether a page follows. With a count, that is where a later page
+  exists. Without one, it is where more rows were answered than the page holds, and for a page before a token, where the
+  page has an item.
 - **A `Row` has a value for each column.** `value(name)` is the one of this name, `MissingColumn` where there is none,
   and `AmbiguousColumn` where there are several.
 
@@ -641,8 +642,8 @@ Not proven:
 - The literal of a float in a definition on MySQL, MariaDB, and SQLite, which has no quotes, since std states nothing of
   the text of a float.
 - Which text a date, a time, or a UUID becomes, how a time is cut to microseconds, and which number a decimal becomes on
-  SQLite. So of these, a decimal, and a float in a token the proofs say only how each is written, and that it is read as
-  the same value the tests hold, as they do the literal of a float.
+  SQLite. So for these, and for a decimal or a float in a token, the proofs say only how each is written. The tests hold
+  that it is read as the same value, and the literal of a float.
 - What `FromValue` and `ToValue` of the type of a column make of a value, such as the ones they refuse, and that they
   end and do not panic. Each value of a token goes through them. All that takes the token apart before them is total.
 - That a database answers the rows of a page in the order of the keys, that its comparison of two values turns around
