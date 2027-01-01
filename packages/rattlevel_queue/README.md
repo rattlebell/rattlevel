@@ -6,8 +6,8 @@ workflows that go on over days. A job is a value that a store keeps until a work
 application. The store is a trait: one over the database comes with the package, and so do one in memory for tests and
 one that runs each job at once. One over Redis and Valkey is in `rattlevel_redis`.
 
-Built without proofs so far: its functions are partial, so a `#[total]` caller cannot call them yet. Under 0.x a minor
-version may break the API.
+Its public functions state no contract so far and are partial, so a `#[total]` caller cannot call them yet. "What is
+proven" says what holds inside. Under 0.x a minor version may break the API.
 
 ## Example
 
@@ -634,6 +634,53 @@ dialect of `rattlevel_query`:
   grows.
 - A row has to fit into one answer of the server, which `rattlevel_postgres` reads up to 16 MiB, so keep `max_payload`
   below that. What is larger than a mebibyte belongs into a file, whose name the job holds.
+
+## What is proven
+
+`bell check`, the verified build of bell, proves this, and no proof takes an axiom:
+
+- **When a pause is over**, be it that of a dispatch, behind an error, or of a `sleep`: at the sum of the pause and the
+  time it counts from, in whole microseconds, and at the last microsecond of the year 9999 where the sum lies behind it.
+  So a pause never ends before it began.
+- **How a time that somebody sets is cut**, such as that of `sleep_until`: it loses what is below a microsecond, and
+  nothing else. A job whose time is over by its dispatch, or by the end it waits for, is due at once.
+- **How long it is from one time to another**, by which a worker knows how long it can wait: every nanosecond between
+  them, and none where the other one is not later.
+- **How often a job is tried**, by the counts that its store hands over. Its first attempt begins, however late. A
+  further one begins only where fewer attempts than `attempts` count, fewer errors than `errors`, and where the
+  `window`, which begins with the dispatch, is not over by then. So a job that errs and comes again is within all three
+  when it is due, and one that is claimed behind a limit fails in place of another attempt. A job that fails at a limit
+  tells the first one it reached, in this order.
+- **What becomes of a job by what its attempt gave**, or by the stop that cut it: what counts from then on, whether it
+  is done, comes again, or fails, and when it comes again. A pause that a `Retry` names only ever lengthens that of the
+  options.
+- **How much of an error is kept**: as much from its start as 4000 bytes hold, and no character is cut in two.
+- **What the end of a job brings**: which jobs start behind it, with what each of them carries on, what stays with a
+  failed job for its retry, and how its batch counts it. A job behind it starts with its own id, name, queue, and
+  payload, once its pause is over or its time has come, counted from that end. In a cancelled batch nothing waits: the
+  next job of a chain is due at once, for a claim to drop it, and a job that would come again leaves the store. A job
+  that is done although nobody can read what follows it ends as a failed one, with the reason.
+- **How a batch counts its jobs.** Each one that comes in is open, and each one that ends is not: a done one takes
+  itself out, with the rest of its chain where the store has the next job already, and a failed one takes the rest of
+  its chain along. Each count is exact up to 2^63 - 1 jobs, the most a column holds, and the open and the failed ones
+  are never more than all of them. A batch with an open job has never ended, and a change of its counts ends it exactly
+  where that leaves none open. A failure cancels it exactly where it allows none. Where a database holds counts that do
+  not add up, the open jobs win, and the others are made to fit.
+- **What a batch starts**: `then` once all of its jobs are done and nobody cancelled it, `when_failed` with a failure,
+  and `at_end` once none is open, each of them once.
+
+These are the functions that decide, over values. Left out are:
+
+- how long the pause of the options is after so many errors, which `Backoff` of `rattlevel_app` decides, and how the
+  text and the `Retry` are read from an `Err`;
+- that a worker drops an attempt at its deadline;
+- the stores, those in memory and in a database, so also that they count the attempt of each claim, hand each function
+  what they hold, write what it gives, take nothing from a worker that lost its job, and give the job of a dead one to
+  another;
+- the store in Redis, whose script counts the jobs of a batch by itself;
+- which step of a workflow runs again.
+
+The tests hold those.
 
 ## Not here
 

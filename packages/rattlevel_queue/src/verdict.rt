@@ -2,15 +2,17 @@
 
 //! What becomes of a job after an attempt, over values alone.
 
+use std::lang::rust::native::Ord;
+use std::time::Duration;
+
 use rattlebell__datetime::DateTime;
 use rattlebell__rattlevel_app::Retry;
 use rattlebell__rattlevel_http::Error;
 
 use crate::clock::later;
 use crate::outcome::Outcome;
-use crate::sizes::to_len;
 use crate::store::End;
-use crate::tries::{Counts, Tries};
+use crate::tries::{Counts, Limit, Tries};
 
 /// How much of an error a store keeps, in bytes.
 pub(crate) const MAX_ERROR_BYTES: u32 = 4_000;
@@ -44,38 +46,76 @@ impl From<&Error> for Attempted {
     }
 }
 
+/// What an attempt asks for, before any limit is held against it.
+enum Asked {
+    /// Nothing more. This is the end of the claim.
+    Over(End),
+    /// Another attempt after the pause, as long as the limits allow one after those that count.
+    Another { pause: Duration, counts: Counts, error: Option<String> },
+}
+
 /// The end of a claim whose attempt came out like this. `counts` are those of the claim, this attempt among them.
 ///
 /// Whatever asks for another attempt gets it only where the limits allow one at the time it would be due. An attempt
 /// that was not made is given back, and one that was cut is as if there had been none, so no limit is asked for it.
-pub(crate) fn judge(
-    attempted: Attempted,
-    counts: Counts,
-    dispatched_at: DateTime,
-    tries: &Tries,
-    now: DateTime,
-) -> End {
-    let given_back = Counts { attempts: counts.attempts.saturating_sub(1), ..counts };
-    let erred = Counts { errors: counts.errors.saturating_add(1), ..counts };
-    let (pause, counts, error) = match attempted {
-        Attempted::Ended(Outcome::Done) => return End::Done,
-        Attempted::Ended(Outcome::Again(pause)) => (pause, counts, None),
-        Attempted::Ended(Outcome::GoOn(pause)) => (pause, Counts::default(), None),
-        Attempted::Ended(Outcome::NotNow(pause)) => (pause, given_back, None),
-        Attempted::Cut => return End::Later { due_at: now, counts: given_back, error: None },
+///
+/// The contract speaks of some pause after an error, since `Backoff` states nothing of the one it gives.
+pub(crate) fn judge(attempted: Attempted, counts: Counts, dispatched_at: DateTime, tries: &Tries, now: DateTime) -> End
+    ensures {
+        (own_pause : _) × specs.verdict.Answers tries.now dispatched_at now
+          (specs.verdict.asked own_pause counts now attempted) result
+    }
+{
+    // Only an attempt that erred takes it. It is asked for ahead, so that `ask` is total and its contract names it.
+    let own_pause = tries.pause.pause_after(counts.erred().errors);
+    answer(ask(attempted, counts, own_pause, now), dispatched_at, tries, now)
+}
+
+/// What the attempt asks for, where a job pauses for `own_pause` after an error.
+#[total]
+fn ask(attempted: Attempted, counts: Counts, own_pause: Duration, now: DateTime) -> Asked
+    ensures { result ≡ specs.verdict.asked own_pause counts now attempted }
+{
+    // Written out, since a derived `default` is not total.
+    let anew = Counts { attempts: 0, errors: 0 };
+    match attempted {
+        Attempted::Ended(Outcome::Done) => Asked::Over(End::Done),
+        Attempted::Ended(Outcome::Again(pause)) => Asked::Another { pause, counts, error: None },
+        Attempted::Ended(Outcome::GoOn(pause)) => Asked::Another { pause, counts: anew, error: None },
+        Attempted::Ended(Outcome::NotNow(pause)) => {
+            Asked::Another { pause, counts: counts.given_back(), error: None }
+        }
+        Attempted::Cut => Asked::Over(End::Later { due_at: now, counts: counts.given_back(), error: None }),
         Attempted::Erred { text, retry } => {
-            let own_pause = tries.pause.pause_after(erred.errors);
             let pause = match retry {
-                Some(Retry::Never) => return End::Failed { counts: erred, error: bound(&text) },
+                Some(Retry::Never) => return Asked::Over(End::Failed { counts: counts.erred(), error: bound(&text) }),
                 // A service names the least pause, and a short one that it names each time would use up the attempts.
                 Some(Retry::After(least)) => own_pause.max(least),
                 Some(Retry::Later) | None => own_pause,
             };
-            (pause, erred, Some(text))
+            Asked::Another { pause, counts: counts.erred(), error: Some(text) }
         }
-    };
-    let due_at = later(now, pause);
-    let Some(limit) = tries.find_limit(counts, dispatched_at, due_at) else {
+    }
+}
+
+/// The end of the claim, once the limits were held against what its attempt asks for.
+fn answer(asked: Asked, dispatched_at: DateTime, tries: &Tries, now: DateTime) -> End
+    ensures { specs.verdict.Answers tries.now dispatched_at now asked result }
+{
+    match asked {
+        Asked::Over(end) => end,
+        Asked::Another { pause, counts, error } => {
+            let due_at = later(now, pause);
+            grant(tries.find_limit(counts, dispatched_at, due_at), due_at, counts, error)
+        }
+    }
+}
+
+/// Another attempt at the time, or the failure at the limit that lets none begin.
+fn grant(limit: Option<Limit>, due_at: DateTime, counts: Counts, error: Option<String>) -> End
+    ensures { result ≡ specs.verdict.granted limit due_at counts error }
+{
+    let Some(limit) = limit else {
         return End::Later { due_at, counts, error: error.map(|text| bound(&text)) };
     };
     let error = match error {
@@ -89,18 +129,26 @@ pub(crate) fn judge(
 ///
 /// `judge` let the job come again within its limits. So its worker died before it told an end, no worker had a place
 /// for the job in time, or the program has other limits by now, and nobody knows which of them it was.
-pub(crate) fn refuse(counts: Counts, dispatched_at: DateTime, tries: &Tries, now: DateTime) -> Option<End> {
-    let before = Counts { attempts: counts.attempts.saturating_sub(1), ..counts };
+pub(crate) fn refuse(counts: Counts, dispatched_at: DateTime, tries: &Tries, now: DateTime) -> Option<End>
+    ensures { result ≡ specs.verdict.refusal tries.now counts dispatched_at now }
+{
+    let before = counts.given_back();
     let limit = tries.find_limit(before, dispatched_at, now)?;
     Some(End::Failed { counts: before, error: limit.to_string() })
 }
 
 /// As much of an error as a store keeps.
-pub(crate) fn bound(text: &str) -> String {
-    cut(text, to_len(MAX_ERROR_BYTES)).to_string()
+#[total]
+pub(crate) fn bound(text: &str) -> String
+    ensures { result ≡ specs.verdict.bounded text.now }
+{
+    cut(text, MAX_ERROR_BYTES as usize).to_string()
 }
 
 /// The start of the text, so many bytes at most.
-pub(crate) fn cut(text: &str, max_bytes: usize) -> &str {
+#[total]
+pub(crate) fn cut(text: &str, max_bytes: usize) -> &str
+    ensures { result.now ≡ specs.verdict.start text.now max_bytes }
+{
     text.split_at(text.floor_char_boundary(max_bytes)).0
 }
