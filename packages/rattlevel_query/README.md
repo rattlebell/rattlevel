@@ -611,13 +611,14 @@ The contracts stand beside the functions in `src/`, in the words of `specs/`: wh
   the SQL between them;
 - `behind_apart`, `placeholder_apart`, `number_ends`, and `quotes_end` of what stands beside a piece;
 - `name_reads_back`, `column_alias_reads_back`, and `text_reads_back` of what stands in quotes;
-- `like_finds_held` and `glob_finds_held` of `Pattern::containing`, and `like_means_its_parts` and
-  `glob_means_its_parts` of each pattern.
+- `like_means_its_parts` and `glob_means_its_parts` of each written pattern, `containing_holds`, `starting_with_starts`,
+  and `ending_with_ends` of the texts that the parts of these three take, and `like_finds_held` and `glob_finds_held` of
+  both for `Pattern::containing`.
 
 The other laws there are for a reader alone. They speak of types that are private to the package, and can change with
-them: `all_means`, `one_means`, and `among_means` of a list, `behind_means` of the condition behind a token, `next_page`
-and `previous_page` of the rows on both sides of it, `next_goes_on` and `previous_goes_back` of the row that the token
-of a page comes from, and `reads_what_was_written` and `same_keys` of the token.
+them. The main ones are `all_means`, `one_means`, and `among_means` of a list, `behind_means` of the condition behind a
+token, `next_page` and `previous_page` of the rows on both sides of it, `next_goes_on` and `previous_goes_back` of the
+row that the token of a page comes from, and `reads_what_was_written` and `same_keys` of the token.
 
 Not proven:
 
