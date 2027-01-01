@@ -6,7 +6,9 @@ and `laravel-echo` work with it as they are. The server is a route of the applic
 
 Not affiliated with or endorsed by Pusher or Laravel.
 
-Built without proofs so far: its functions are partial, so a `#[total]` caller cannot call them yet. Under 0.x a minor
+A few public functions are total: `Channel::public`, `private`, `presence`, `parse`, `kind`, and `name`, `Member::id`,
+`Payload::new`, and what reads and writes the text of a `Channel` and a `SocketId`. Every other one is partial, so a
+`#[total]` caller cannot call it yet. [What is proven](#what-is-proven) says what holds inside. Under 0.x a minor
 version may break the API.
 
 ## Example
@@ -420,6 +422,60 @@ protocol as a page does: it connects, subscribes with the proof of the endpoint,
   neither.
 - `rattlebell__http_client_async` and `rattlebell__websocket_async` are given on, since their types stand in the API:
   the `Client` of `PusherApi`, and the ending of a connection in `ClientFault`.
+
+## What is proven
+
+`bell check`, the verified build of bell, proves this, and no proof takes an axiom. Each function that it speaks of
+always ends and never panics, but for `Channels::new`, of which that is not proven:
+
+- **Who hears a private or a presence channel.** The server lets a connection in exactly where it brings the key of the
+  application, a colon, and hexadecimal digits that read as the HMAC-SHA256 under the secret, as RFC 2104 and FIPS 180-4
+  state it, over the id of this connection, this channel, and the data that comes along. For a presence channel that
+  data also has to name a member, and that one is who enters. Every other subscription is refused as unauthorized, and a
+  public channel lets everybody in.
+- **A signature is good for one connection, one channel, and one member.** No two subscriptions have the same signed
+  text, and none has that of a request of the HTTP API. What the endpoint signs, the server takes.
+- **A channel always has a valid name.** The name on the wire reads back as the same channel, and no two channels have
+  one. A name that is refused gets the first of its faults: it is empty, too long, holds another character, starts as
+  another kind does, or asks for a channel that is not here.
+- **Which names a pattern takes**: those with as many segments as it has, where each text is the same and no parameter
+  is empty. Each parameter has a name of its own and gets the segment at its place.
+- **At most one function judges a channel.** Two patterns of one kind are told as an overlap exactly where there is a
+  name that both take, and no list of channels holds such two. So the order of the list decides nothing. A pattern is
+  refused for its shortest name exactly where it takes the name of no channel at all.
+- **An id of a connection reads back from its text**, and no two ids have one text. No other text is an id.
+- **Where the limits are.** A connection is refused exactly where `connections` stand, or `connections_by_client` of its
+  client, and a subscription where the connection hears `channels`, or where a new user would be one more than
+  `members`. A user who is there already takes no place.
+- **Who is there** is told once for each user, in the order of the ids, as the first connection of the user has them in
+  the list that the server hands over.
+- **Every text that a client sends is read or refused, and none makes the server panic.** It is JSON of at most 64
+  levels, names an event of the protocol or one of a page, and the channel where the event needs one. The first of these
+  that is missing is the fault.
+
+`lemmas/Laws.antt` holds what follows for the proofs of a caller. Import it from
+`Rattle.rattlebell__rattlevel_broadcast.specs.Lemmas.Laws`: `channel_reads_back`, `one_channel`, `id_reads_back`, and
+`one_id`. The others, `one_subscription`, `no_request`, and `signs`, speak of what is private to the package and can
+change with it, so they are no promise to the proofs of a caller.
+
+What it does not show:
+
+- **That nobody forges a signature.** That rests on HMAC-SHA256 and on a secret that nobody guesses, as does that two
+  texts never have one signature. Nor does a proof speak of time, such as that of the comparison.
+- That a `BroadcastApp` signs with the secret it was given, since `Secret` of `rattlevel_app` states no contract. The
+  tests hold it with the signatures of the documentation.
+- What the name of a parameter is made of. A pattern that is refused for one has a text in braces at that place, and no
+  contract says more, since the function of `rattlevel_http` that judges it states none.
+- That `Channels::new` tells its faults as an `Err`, each of them, and that it ends. It may drop a function of the
+  application, and no contract says what such a drop does.
+- What the functions of an application say, and that the endpoint signs for nobody whom they refuse.
+- That the server counts right, that it lists the connections of a channel in the order in which they joined, and that a
+  message reaches those who joined its channel and nobody else. The functions above decide over what the server hands
+  them. That it joins nobody whom they did not let in, the types hold: only a judged subscription can join, and it
+  carries the connection that was judged.
+- What the server sends, and how the client for tests reads it.
+
+The tests hold these, but for the first.
 
 ## Not here
 

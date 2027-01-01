@@ -10,6 +10,7 @@ use rattlebell__hmac::Hmac;
 use rattlebell__rattlevel_app::{ConfigErrors, Env, FieldReader, FromEnv, Secret};
 use rattlebell__rattlevel_http::{impl_display, impl_fault, is_word, Faults};
 use rattlebell__sha2::Sha256;
+use rattlebell__tracing as tracing;
 
 use crate::channel::Channel;
 use crate::socket_id::SocketId;
@@ -46,7 +47,8 @@ const SECRET_MIN_BYTES: usize = 16;
 pub struct BroadcastApp {
     id: String,
     key: String,
-    secret: Secret<String>,
+    /// The type that `Secret` of `rattlevel_app` wraps, since this one states what it exposes and that one does not yet.
+    secret: tracing::Secret<String>,
 }
 
 /// Why a `BroadcastApp` is none. It holds none of its texts.
@@ -74,7 +76,12 @@ impl BroadcastApp {
     pub fn new(id: &str, key: &str, secret: Secret<String>) -> Result<BroadcastApp, Faults<BroadcastAppFault>> {
         let judged = [check_id(id), check_key(key), check_secret(&secret)];
         Faults::check(judged.into_iter().filter_map(Result::err).collect())?;
-        Ok(BroadcastApp { id: id.to_string(), key: key.to_string(), secret })
+        Ok(BroadcastApp::of_parts(id.to_string(), key.to_string(), &secret))
+    }
+
+    /// The application of parts that hold.
+    fn of_parts(id: String, key: String, secret: &Secret<String>) -> BroadcastApp {
+        BroadcastApp { id, key, secret: tracing::Secret::new(secret.expose().clone()) }
     }
 
     /// The id, by which a server beside the application knows it.
@@ -89,32 +96,71 @@ impl BroadcastApp {
 
     /// The proof that whoever has this connection may hear the channel: the key and a signature over the id of the
     /// connection, the channel, and the data of the channel as they stand. So it is good for nobody else.
-    pub(crate) fn sign_subscription(&self, socket: SocketId, channel: &Channel, channel_data: Option<&str>) -> String {
-        let signature = self.start(&describe_subscription(socket, channel, channel_data)).finalize();
-        format!("{}:{}", self.key, hex::encode(signature.as_ref()))
+    #[total]
+    pub(crate) fn sign_subscription(&self, socket: SocketId, channel: &Channel, channel_data: Option<&str>) -> String
+        ensures {
+            result ≡ specs.app.auth_of self.now
+              (specs.app.described socket channel.now (specs.seen channel_data))
+        }
+    {
+        format!("{}:{}", self.key, self.sign(&describe_subscription(socket, channel, channel_data)))
     }
 
-    /// Whether `auth` is what `sign_subscription` gives for the same. It is compared in constant time.
+    /// Whether `auth` is the key and the signature that `sign_subscription` gives for the same, with the digits of the
+    /// signature in either case. The signature is compared in constant time.
+    #[total]
     pub(crate) fn is_signed(
         &self,
         auth: &str,
         socket: SocketId,
         channel: &Channel,
         channel_data: Option<&str>,
-    ) -> bool {
-        let signature = auth.strip_prefix(self.key.as_str()).and_then(|rest| rest.strip_prefix(':'));
-        let Some(Ok(signature)) = signature.map(hex::decode) else {
+    ) -> bool
+        ensures {
+            elim result [
+              | true ↦ specs.app.IsSigned self.now
+                  (specs.app.described socket channel.now (specs.seen channel_data)) auth.now
+              | false ↦ ¬ specs.app.IsSigned self.now
+                  (specs.app.described socket channel.now (specs.seen channel_data)) auth.now
+            ]
+        }
+    {
+        let Some(digits) = self.digits_in(auth) else {
+            return false;
+        };
+        let Ok(signature) = hex::decode(digits) else {
             return false;
         };
         self.start(&describe_subscription(socket, channel, channel_data)).verify(&signature).is_ok()
     }
 
-    /// The signature of a request of the HTTP API over what `text` says of it.
-    pub(crate) fn sign_request(&self, text: &str) -> String {
+    /// What stands behind the key and a colon.
+    #[total]
+    fn digits_in<'a>(&self, auth: &'a str) -> Option<&'a str>
+        ensures { specs.seen result ≡ specs.app.digits_in self.now auth.now }
+    {
+        auth.strip_prefix(self.key.as_str())?.strip_prefix(':')
+    }
+
+    /// The signature that a `POST` of the HTTP API to this path with this query carries.
+    #[total]
+    pub(crate) fn sign_request(&self, path: &str, query: &str) -> String
+        ensures { result ≡ specs.app.signature self.now (specs.app.requested path.now query.now) }
+    {
+        self.sign(&describe_request(path, query))
+    }
+
+    #[total]
+    fn sign(&self, text: &str) -> String
+        ensures { result ≡ specs.app.signature self.now text.now }
+    {
         hex::encode(self.start(text).finalize().as_ref())
     }
 
-    fn start(&self, text: &str) -> Hmac<Sha256> {
+    #[total]
+    fn start(&self, text: &str) -> Hmac<Sha256>
+        ensures { specs.app.HasTaken self.now text.now result }
+    {
         let mut state = Hmac::<Sha256>::new(self.secret.expose().as_bytes());
         state.update(text.as_bytes());
         state
@@ -122,11 +168,22 @@ impl BroadcastApp {
 }
 
 /// What a signature covers. Neither an id nor a name holds a colon, so no two subscriptions have one text.
-fn describe_subscription(socket: SocketId, channel: &Channel, channel_data: Option<&str>) -> String {
+#[total]
+fn describe_subscription(socket: SocketId, channel: &Channel, channel_data: Option<&str>) -> String
+    ensures { result ≡ specs.app.described socket channel.now (specs.seen channel_data) }
+{
     match channel_data {
         Some(data) => format!("{}:{}:{}", socket, channel, data),
         None => format!("{}:{}", socket, channel),
     }
+}
+
+/// What the signature of a `POST` covers. It starts with a letter, so it is the text of no subscription.
+#[total]
+fn describe_request(path: &str, query: &str) -> String
+    ensures { result ≡ specs.app.requested path.now query.now }
+{
+    format!("POST\n{}\n{}", path, query)
 }
 
 fn check_id(id: &str) -> Result<(), BroadcastAppFault> {
@@ -158,6 +215,6 @@ impl FromEnv for BroadcastApp {
         let secret: Option<Secret<String>> = reader.keep(env.read(SECRET_VARIABLE));
         let secret = secret.and_then(|secret| reader.accept(SECRET_VARIABLE, check_secret(&secret).map(|()| secret)));
         let whole = id.zip(key).zip(secret);
-        reader.finish(whole.map(|((id, key), secret)| BroadcastApp { id, key, secret }))
+        reader.finish(whole.map(|((id, key), secret)| BroadcastApp::of_parts(id, key, &secret)))
     }
 }
