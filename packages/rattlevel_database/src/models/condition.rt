@@ -6,9 +6,10 @@ use std::ops::{BitAnd, BitOr, Not};
 use std::sync::Arc;
 
 use rattlebell__rattlevel_http::Result as HttpResult;
-use rattlebell__rattlevel_query::{Expr, Operand};
+use rattlebell__rattlevel_query::{all, any, BuildError, Expr, Operand};
 
 use crate::carried::Carried;
+use crate::error::DatabaseError;
 
 /// What gives a condition from the values that the `Database` of a call carries. It asks no database.
 pub(crate) trait Resolve: Send + Sync {
@@ -25,20 +26,63 @@ pub(crate) trait Resolve: Send + Sync {
 #[derive(Clone)]
 pub struct Condition {
     joins: Joins<Expr<bool>, Arc<dyn Resolve>>,
+    /// How many levels `&`, `|`, `!`, and `exists` nest, `MAX_DEPTH` at most. What holds no other condition is one.
+    depth: usize,
 }
+
+/// How deep conditions nest at most, so that none overflows the stack once it is resolved, cloned, or released. It is
+/// the limit that `rattlevel_query` has for an expression, which that package shows nobody.
+const MAX_DEPTH: usize = 256;
 
 impl Condition {
     pub(crate) fn of(resolve: impl Resolve + 'static) -> Condition {
-        Condition { joins: Joins::Later(Arc::new(resolve)) }
+        Condition { joins: Joins::Later(Arc::new(resolve)), depth: 1 }
+    }
+
+    /// The same where `resolve` asks conditions that nest `depth` levels deep.
+    pub(crate) fn around(depth: usize, resolve: impl Resolve + 'static) -> Condition {
+        Condition::of_depth(Joins::Later(Arc::new(resolve)), depth + 1)
+    }
+
+    /// How deep the deepest of `conditions` nests, 0 where there is none.
+    pub(crate) fn depth_among(conditions: &[Condition]) -> usize {
+        conditions.iter().map(|condition| condition.depth).max().unwrap_or(0)
     }
 
     fn joined(left: impl IntoCondition, holds_by: HoldsBy, right: impl IntoCondition) -> Condition {
-        let (left, right) = (left.into_condition().into_joins(), right.into_condition().into_joins());
-        Condition { joins: Joins::Joined(Box::new(left), holds_by, Box::new(right)) }
+        let (left, right) = (left.into_condition().into_unknown(), right.into_condition().into_unknown());
+        let depth = left.depth_of_parts(holds_by).max(right.depth_of_parts(holds_by)) + 1;
+        Condition::of_depth(left.joins.join(holds_by, right.joins), depth)
+    }
+
+    /// The condition of `joins` where its depth is `depth`, and one that fails where that is too deep.
+    fn of_depth(joins: Joins<Expr<bool>, Arc<dyn Resolve>>, depth: usize) -> Condition {
+        if depth > MAX_DEPTH { Condition::of(NestsTooDeep) } else { Condition { joins, depth } }
+    }
+
+    /// The depth of the parts that it gives to a join by `holds_by`.
+    fn depth_of_parts(&self, holds_by: HoldsBy) -> usize {
+        match (holds_by, &self.joins) {
+            // The parts lie one level below their join.
+            (HoldsBy::All, Joins::Joined(HoldsBy::All, _)) | (HoldsBy::Any, Joins::Joined(HoldsBy::Any, _)) => {
+                self.depth - 1
+            }
+            _ => self.depth,
+        }
     }
 
     pub(crate) fn resolve(&self, carried: &Carried) -> HttpResult<Expr<bool>> {
-        self.joins.resolve(&|later: &Arc<dyn Resolve>| later.resolve(carried))
+        let ask = |later: &Arc<dyn Resolve>| later.resolve(carried);
+        self.joins.resolve(&ask, &|parts: Vec<Expr<bool>>| all(parts), &|parts: Vec<Expr<bool>>| any(parts))
+    }
+}
+
+/// What stands in the place of a condition that would nest deeper than `MAX_DEPTH`.
+struct NestsTooDeep;
+
+impl Resolve for NestsTooDeep {
+    fn resolve(&self, _carried: &Carried) -> HttpResult<Expr<bool>> {
+        Err(DatabaseError::from(BuildError::TooDeep).into())
     }
 }
 
@@ -59,10 +103,10 @@ pub enum KnownOrNot {
 }
 
 impl KnownOrNot {
-    fn into_joins(self) -> Joins<Expr<bool>, Arc<dyn Resolve>> {
+    fn into_unknown(self) -> Condition {
         match self {
-            KnownOrNot::Known(condition) => Joins::Known(condition),
-            KnownOrNot::Unknown(condition) => condition.joins,
+            KnownOrNot::Known(condition) => Condition { joins: Joins::Known(condition), depth: 1 },
+            KnownOrNot::Unknown(condition) => condition,
         }
     }
 }
@@ -79,48 +123,99 @@ impl IntoCondition for Condition {
     }
 }
 
-/// Which of two conditions have to hold.
+/// Which of the conditions in a join have to hold.
 #[derive(Clone, Copy)]
 enum HoldsBy {
-    Both,
-    Either,
+    All,
+    Any,
 }
 
 /// How conditions are joined. A `C` is a condition that is known, and an `L` is what gives one later.
 ///
-/// A join stands in a `Box`, which the proof of `resolve` sees through, as it does not through an `Arc`.
+/// What is negated stands in a `Box`, which the proof of `resolve` sees through, as it does not through an `Arc`.
 #[derive(Clone)]
 enum Joins<C, L> {
     Known(C),
     Later(L),
-    Joined(Box<Joins<C, L>>, HoldsBy, Box<Joins<C, L>>),
+    /// The conditions that one chain of `&` or of `|` joins, in the order in which they were written.
+    Joined(HoldsBy, Vec<Joins<C, L>>),
     Negated(Box<Joins<C, L>>),
 }
 
-impl<C: Clone + BitAnd<Output = C> + BitOr<Output = C> + Not<Output = C>, L> Joins<C, L> {
+impl<C, L> Joins<C, L> {
+    /// This condition and `other` in one join: the parts of this one, and behind them those of `other`. So a loop that
+    /// adds to a join makes it longer and not deeper.
+    #[total]
+    fn join(self, holds_by: HoldsBy, other: Joins<C, L>) -> Joins<C, L>
+        ensures {
+            result ≡ specs.models_condition.join_of holds_by
+                (specs.models_condition.parts holds_by self ++ specs.models_condition.parts holds_by other)
+        }
+    {
+        // Those of this one stay where they are, since a loop that adds behind a long join would else be quadratic. One
+        // that adds in front of it is, as it is for an `Expr`.
+        let mut parts = self.into_parts(holds_by);
+        parts.append(&mut other.into_parts(holds_by));
+        Joins::Joined(holds_by, parts)
+    }
+
+    /// What it gives to a join by `holds_by`: its parts where it is such a join itself, else the whole of it.
+    #[total]
+    fn into_parts(self, holds_by: HoldsBy) -> Vec<Joins<C, L>>
+        ensures { result ≡ specs.models_condition.parts holds_by self }
+    {
+        match (holds_by, self) {
+            (HoldsBy::All, Joins::Joined(HoldsBy::All, parts)) | (HoldsBy::Any, Joins::Joined(HoldsBy::Any, parts)) => {
+                parts
+            }
+            (_, whole) => vec![whole],
+        }
+    }
+}
+
+impl<C: Clone + Not<Output = C>, L> Joins<C, L> {
     /// The whole condition, once `ask` gave each that comes later, from the left. The first that fails is the error of
-    /// the whole, also where the other side of an `|` is known.
+    /// the whole, also where another part of an `|` is known. `all` and `any` make one of the parts of a join.
     #[partial]
-    fn resolve<E, F: Fn(&L) -> Result<C, E>>(&self, ask: &F) -> Result<C, E>
-        requires { (it : L) → F-Fn.pre ask.now (record { now = it }) }
+    fn resolve<E, F, A, O>(&self, ask: &F, all: &A, any: &O) -> Result<C, E>
+    where
+        F: Fn(&L) -> Result<C, E>,
+        A: Fn(Vec<C>) -> C,
+        O: Fn(Vec<C>) -> C,
         ensures {
             specs.models_condition.Resolves (λ it answer. F-Fn.post ask.now (record { now = it }) answer)
-                C-Clone.is_clone (specs.models_condition.joined C-BitAnd.gives C-BitOr.gives) C-Not.gives
+                C-Clone.is_clone (specs.models_condition.joined (A-Fn.post all.now) (O-Fn.post any.now)) C-Not.gives
                 self.now result
         }
     {
         match self {
             Joins::Known(condition) => Ok(condition.clone()),
             Joins::Later(later) => ask(later),
-            Joins::Joined(left, holds_by, right) => {
-                let (left, right) = (left.resolve(ask)?, right.resolve(ask)?);
+            Joins::Joined(holds_by, parts) => {
+                let parts = Joins::resolve_each(parts, ask, all, any)?;
                 Ok(match holds_by {
-                    HoldsBy::Both => left & right,
-                    HoldsBy::Either => left | right,
+                    HoldsBy::All => all(parts),
+                    HoldsBy::Any => any(parts),
                 })
             }
-            Joins::Negated(inner) => Ok(!inner.resolve(ask)?),
+            Joins::Negated(inner) => Ok(!inner.resolve(ask, all, any)?),
         }
+    }
+
+    /// Each of `parts` as `resolve` gives it, in their order, or the error of the first that fails.
+    #[partial]
+    fn resolve_each<E, F, A, O>(parts: &[Joins<C, L>], ask: &F, all: &A, any: &O) -> Result<Vec<C>, E>
+    where
+        F: Fn(&L) -> Result<C, E>,
+        A: Fn(Vec<C>) -> C,
+        O: Fn(Vec<C>) -> C,
+        ensures {
+            specs.models_condition.AllResolve (λ it answer. F-Fn.post ask.now (record { now = it }) answer)
+                C-Clone.is_clone (specs.models_condition.joined (A-Fn.post all.now) (O-Fn.post any.now)) C-Not.gives
+                parts.now result
+        }
+    {
+        parts.iter().map(|part| part.resolve(ask, all, any)).collect()
     }
 }
 
@@ -128,7 +223,7 @@ impl<C: IntoCondition> BitAnd<C> for Condition {
     type Output = Condition;
 
     fn bitand(self, other: C) -> Condition {
-        Condition::joined(self, HoldsBy::Both, other)
+        Condition::joined(self, HoldsBy::All, other)
     }
 }
 
@@ -136,7 +231,7 @@ impl<C: IntoCondition> BitOr<C> for Condition {
     type Output = Condition;
 
     fn bitor(self, other: C) -> Condition {
-        Condition::joined(self, HoldsBy::Either, other)
+        Condition::joined(self, HoldsBy::Any, other)
     }
 }
 
@@ -144,7 +239,7 @@ impl BitAnd<Condition> for Expr<bool> {
     type Output = Condition;
 
     fn bitand(self, other: Condition) -> Condition {
-        Condition::joined(self, HoldsBy::Both, other)
+        Condition::joined(self, HoldsBy::All, other)
     }
 }
 
@@ -152,7 +247,7 @@ impl BitOr<Condition> for Expr<bool> {
     type Output = Condition;
 
     fn bitor(self, other: Condition) -> Condition {
-        Condition::joined(self, HoldsBy::Either, other)
+        Condition::joined(self, HoldsBy::Any, other)
     }
 }
 
@@ -160,6 +255,6 @@ impl Not for Condition {
     type Output = Condition;
 
     fn not(self) -> Condition {
-        Condition { joins: Joins::Negated(Box::new(self.joins)) }
+        Condition::of_depth(Joins::Negated(Box::new(self.joins)), self.depth + 1)
     }
 }

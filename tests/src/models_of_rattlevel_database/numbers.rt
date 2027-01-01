@@ -3,9 +3,9 @@
 use rattlebell__rattlevel_database::driver::{Answer, DriverError};
 use rattlebell__rattlevel_database::{
     belongs_to, has_many, load, many_to_many, through, BelongsTo, Cardinality, Condition, Database, HasMany,
-    HasManyThrough, ManyToMany, Model, NumberOf, Relation,
+    HasManyThrough, ManyToMany, Model, ModelQuery, NumberOf, Relation,
 };
-use rattlebell__rattlevel_query::{Decimal, Dialect, PostgresParameter, ToValue, Value};
+use rattlebell__rattlevel_query::{BuildError, Decimal, Dialect, PostgresParameter, ToValue, Value};
 
 use crate::database_tests::{changed, quote, DIALECTS};
 use crate::fake_database::{detail_of, on_bench, Bench};
@@ -23,6 +23,9 @@ pub fn run() {
     a_model_related_to_itself();
     changes_of_a_table_that_the_condition_reads();
     scopes_in_a_condition();
+    a_condition_from_a_loop();
+    a_condition_that_nests_too_deep();
+    a_condition_as_deep_as_a_query_takes();
     orders_and_a_limit_that_go();
     columns_of_another_table();
     a_count_of_each_parent();
@@ -220,6 +223,75 @@ fn scopes_in_a_condition() {
             assert_eq!(asked, quote(Dialect::Postgres, &among("`countries`.`code`", "`notes`.`text`", &rest)));
         }
     });
+}
+
+/// A loop that adds to a condition makes it longer and not deeper, from either side.
+fn a_condition_from_a_loop() {
+    on_bench(Dialect::MySql, |bench| async move {
+        let database = bench.database();
+        let exists = || notes().without::<OfTenant>().with_deleted().exists();
+        let named = || Country::name().eq("x");
+        // A long chain stands in groups, whose parentheses say nothing here.
+        let plain = |text: String| text.replace(['(', ')'], "");
+        let has = among("`countries`.`code`", "`notes`.`text`", "`notes` where `notes`.`text` is not null");
+
+        let behind = (0..50_000).fold(exists(), |found, _| found | named());
+        let asked = condition_of::<Country>(&bench, &database, behind.clone()).await;
+        assert!(plain(asked.clone()) == plain(format!("{}{}", has, " or `countries`.`name` = ?".repeat(50_000))));
+        assert!(condition_of::<Country>(&bench, &database, behind).await == asked);
+
+        // Each turn moves what is there, so this one is shorter.
+        let before = (0..5_000).fold(exists(), |found, _| named() & found);
+        let asked = condition_of::<Country>(&bench, &database, before.clone()).await;
+        assert!(plain(asked.clone()) == plain(format!("{}{}", "`countries`.`name` = ? and ".repeat(5_000), has)));
+        assert!(condition_of::<Country>(&bench, &database, before).await == asked);
+    });
+}
+
+/// It is an error of the call and ends no program.
+fn a_condition_that_nests_too_deep() {
+    on_bench(Dialect::Postgres, |bench| async move {
+        let database = bench.database();
+        let denied = (0..1_000_000).fold(Post::comments().exists(), |found, _| !found);
+        // `&` and `|` in turns nest as `!` does.
+        let in_turns = (0..100_000).fold(Post::comments().exists(), |found, _| {
+            (found | Post::votes().lt(1)) & Post::votes().gt(3)
+        });
+        // So does a relationship in the condition of another.
+        let related = Post::comments().filter(replies_within_replies(100_000)).exists();
+        for condition in [denied, in_turns, related] {
+            let refused = Post::query().filter(condition.clone()).all(&database).await;
+            assert!(detail_of(refused.err().unwrap()).contains(&BuildError::TooDeep.to_string()));
+        }
+        assert!(bench.fake.asked().is_empty());
+    });
+}
+
+/// A scope of the model takes no level from a condition beside it.
+fn a_condition_as_deep_as_a_query_takes() {
+    on_bench(Dialect::Postgres, |bench| async move {
+        let database = bench.database();
+        let is_built = |query: ModelQuery<Post>| {
+            query.to_query(&database).is_ok_and(|query| query.build(Dialect::Postgres).is_ok())
+        };
+        let mut built = Vec::new();
+        for count in 200..=260 {
+            let condition = (0..count).fold(Post::comments().exists(), |found, _| !found);
+            let alone = is_built(Post::query().with_deleted().filter(condition.clone()));
+            assert_eq!(is_built(Post::query().filter(condition)), alone, "{} times", count);
+            built.push(alone);
+        }
+        assert!(built.contains(&true) && built.contains(&false));
+
+        // A relationship takes several levels of the query, so that one refuses it long before the condition does.
+        let related = Comment::query().filter(replies_within_replies(200)).to_query(&database).unwrap();
+        assert!(matches!(related.build(Dialect::Postgres), Err(BuildError::TooDeep)));
+    });
+}
+
+/// Whether a comment has replies that have replies, `count` times.
+fn replies_within_replies(count: usize) -> Condition {
+    (1..count).fold(Comment::replies().exists(), |found, _| Comment::replies().filter(found).exists())
 }
 
 fn orders_and_a_limit_that_go() {
