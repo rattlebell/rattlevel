@@ -9,8 +9,9 @@ What changed for a user of `rattlebell__rattlevel` in each release, the newest f
 - tell a new project where it runs, and guide by the released bell (#123)
 - take the fixes of the packages below this one at 0.2.1, which their changelogs name
 
-So `cache:clear` of a new project asks for a confirmation in production alone. A project made before adds
-`.environment(config.environment)` to the `Application` in its `src/main.rt`.
+A new project now tells its `Application` the environment it runs in, so `cache:clear` asks for a confirmation in
+production alone. A project made before does the same once its `src/main.rt` calls `.environment(config.environment)` on
+the `Application`.
 
 ## 0.2.0
 
