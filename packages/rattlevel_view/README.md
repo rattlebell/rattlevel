@@ -345,9 +345,10 @@ async fn add_tea(Service(teas): Service<Teas>, session: Session, Valid(tea): Val
 - **Which props a visit gets.** Each prop goes one way: it is sent, it stays with the client that keeps it, it is
   announced as deferred, or it is left out, as the table of props says. An `optional` prop is sent only on a partial
   reload that asks for it, a deferred one never on a full visit, and a `once` prop not on a full visit while the client
-  keeps it, unless it is `refreshed`. An `always` prop is sent on every visit, but for a full one where it is such a
-  `once` prop too. Only what loads those that are sent goes on to be loaded. The errors stand before the props of the
-  application, as an `always` prop. The head stands behind them, and an empty one is left out of a full visit.
+  keeps it, unless it is `refreshed`. An `always` prop is sent on every visit, but one that is `once` too is left out of
+  a full visit as any other `once` prop is. Only what loads those that are sent goes on to be loaded. The errors stand
+  before the props of the application, as an `always` prop. The head stands behind them, and an empty one is left out of
+  a full visit.
 - **What the client is told of them:** the paths of each merge but for those it resets, the groups of the deferred props
   in their order, and for how long it keeps a prop.
 - **What a partial reload leaves of a prop.** Of an object each member stays that is asked for, unchanged and in its
