@@ -447,7 +447,8 @@ always ends and never panics, but for `Channels::new`, of which that is not prov
 - **Where the limits are.** A connection is refused exactly where `connections` stand, or `connections_by_client` of its
   client, and a subscription where the connection hears `channels`, or where a new user would be one more than
   `members`. A user who is there already takes no place.
-- **Who is there** is told once for each user, in the order of the ids, as the first of the connections has them.
+- **Who is there** is told once for each user, in the order of the ids, as the first connection of the user has them in
+  the list that the server hands over.
 - **Every text that a client sends is read or refused, and none makes the server panic.** It is JSON of at most 64
   levels, names an event of the protocol or one of a page, and the channel where the event needs one. The first of these
   that is missing is the fault.
@@ -468,9 +469,10 @@ What it does not show:
 - That `Channels::new` tells its faults as an `Err`, each of them, and that it ends. It may drop a function of the
   application, and no contract says what such a drop does.
 - What the functions of an application say, and that the endpoint signs for nobody whom they refuse.
-- That the server counts right, and that a message reaches those who joined its channel and nobody else. The functions
-  above decide over what the server hands them. That it joins nobody whom they did not let in, the types hold: only a
-  judged subscription can join, and it carries the connection that was judged.
+- That the server counts right, that it lists the connections of a channel in the order in which they joined, and that a
+  message reaches those who joined its channel and nobody else. The functions above decide over what the server hands
+  them. That it joins nobody whom they did not let in, the types hold: only a judged subscription can join, and it
+  carries the connection that was judged.
 - What the server sends, and how the client for tests reads it.
 
 The tests hold these, but for the first.
