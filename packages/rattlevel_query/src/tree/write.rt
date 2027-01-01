@@ -5,7 +5,7 @@ use crate::error::BuildError;
 use crate::fixed::FixedSql;
 use crate::tree::query::SubQuery;
 use crate::tree::raw::write_raw;
-use crate::tree::{Arithmetic, Comparison, Division, Level, Node, Tree};
+use crate::tree::{Arithmetic, Chain, Comparison, Division, Level, Node, Tree};
 use crate::value::Value;
 use crate::writer::{Writer, NEW_ROW};
 
@@ -37,22 +37,24 @@ impl Node {
     fn level(&self) -> Level {
         match self {
             // Raw SQL may hold any operator.
-            Node::Raw(_) | Node::Any(_) => Level::Any,
-            Node::All(_) => Level::All,
+            Node::Raw(_) | Node::Chain { chain: Chain::Any, .. } | Node::In { or_null: true, .. } => Level::Any,
+            Node::Chain { chain: Chain::All, .. } => Level::All,
             Node::Not(_) | Node::Distinct { .. } => Level::Not,
             Node::Compare { .. }
             | Node::IsNull(_)
             | Node::Between { .. }
-            | Node::In { .. }
+            | Node::In { or_null: false, .. }
             | Node::InQuery { .. }
             | Node::Like { .. }
             | Node::Matches(_) => Level::Comparison,
             Node::Json(read) => read.level(),
-            Node::Arithmetic { .. } | Node::Negate(_) | Node::Concatenation(_) => Level::Operator,
+            Node::Arithmetic { .. } | Node::Negate(_) | Node::Chain { chain: Chain::Concatenation, .. } => {
+                Level::Operator
+            }
             Node::Column(_)
             | Node::Star(_)
             | Node::Value(_)
-            | Node::Stored { .. }
+            | Node::Stored(_)
             | Node::Fault(_)
             | Node::Exists(_)
             | Node::Query(_)
@@ -91,21 +93,12 @@ impl Tree {
             }
             Node::Star(Some(table)) => writer.push_star_of(table),
             Node::Value(value) => writer.push_value(value),
-            Node::Stored { answered, .. } if writer.dialect() == Dialect::Sqlite => writer.push_value(answered),
-            Node::Stored { typed, .. } => writer.push_value(typed),
+            Node::Stored(value) if writer.dialect() == Dialect::Sqlite => writer.push_value(&value.answered),
+            Node::Stored(value) => writer.push_value(&value.typed),
             Node::Fault(error) => Err(error.clone()),
             Node::Raw(parts) => write_raw(parts, writer),
             Node::Not(tree) => write_not(tree, writer),
-            Node::All(trees) if trees.is_empty() => {
-                writer.push("1 = 1");
-                Ok(())
-            }
-            Node::All(trees) => write_chain(trees, FixedSql::new(" and "), Level::Not, writer),
-            Node::Any(trees) if trees.is_empty() => {
-                writer.push("1 = 0");
-                Ok(())
-            }
-            Node::Any(trees) => write_chain(trees, FixedSql::new(" or "), Level::All, writer),
+            Node::Chain { chain, parts } => write_chain(*chain, parts, writer),
             Node::Compare { operator, left, right } => write_pair(left, operator.text(), right, writer),
             Node::Distinct { left, right } if writer.dialect().is_mysql_like() => {
                 writer.push_enclosed("not (", ")", |writer| write_pair(left, "<=>", right, writer))
@@ -120,7 +113,14 @@ impl Tree {
                 writer.push(" and ");
                 write_operand(high, form, writer)
             }
-            Node::In { value, items } => write_in(value, "in", items, writer),
+            Node::In { value, items, or_null } => {
+                write_in(value, "in", items, writer)?;
+                if *or_null {
+                    writer.push(" or ");
+                    write_is_null(value, "is null", writer)?;
+                }
+                Ok(())
+            }
             Node::InQuery { value, query } => write_in_query(value, "in", query, writer),
             Node::Exists(query) => {
                 writer.push("exists ");
@@ -134,7 +134,6 @@ impl Tree {
                 tree.write_at(Level::Atom, writer)
             }
             Node::Call { function, arguments } => function.write(arguments, writer),
-            Node::Concatenation(texts) => write_concatenation(texts, writer),
             Node::Aggregate(aggregate) => aggregate.write(writer),
             Node::Window(call) => call.write(writer),
             Node::Case { branches, otherwise } => write_case(branches, otherwise.as_deref(), writer),
@@ -163,14 +162,18 @@ impl Comparison {
     }
 }
 
-/// Writes conditions with `operator` between them, each in parentheses if it is looser than `minimum`.
-fn write_chain(
-    trees: &[Tree],
-    operator: FixedSql,
-    minimum: Level,
-    writer: &mut Writer,
-) -> Result<(), BuildError> {
-    writer.push_chain(trees, operator, &|tree: &Tree, writer: &mut Writer| tree.write_at(minimum, writer))
+/// Writes the parts of a chain with its operator between them, each in parentheses if it is looser than that.
+fn write_chain(chain: Chain, parts: &[Tree], writer: &mut Writer) -> Result<(), BuildError> {
+    let (operator, minimum, of_none) = match chain {
+        Chain::All => (FixedSql::new(" and "), Level::Not, "1 = 1"),
+        Chain::Any => (FixedSql::new(" or "), Level::All, "1 = 0"),
+        Chain::Concatenation => return write_concatenation(parts, writer),
+    };
+    if parts.is_empty() {
+        writer.push(of_none);
+        return Ok(());
+    }
+    writer.push_chain(parts, operator, &|tree: &Tree, writer: &mut Writer| tree.write_at(minimum, writer))
 }
 
 /// Writes the two numbers with their operator, or the function a database has in its place.
@@ -212,7 +215,7 @@ fn write_arithmetic(
 fn write_not(tree: &Tree, writer: &mut Writer) -> Result<(), BuildError> {
     match tree.root() {
         Node::IsNull(tree) => write_is_null(tree, "is not null", writer),
-        Node::In { value, items } => write_in(value, "not in", items, writer),
+        Node::In { value, items, or_null: false } => write_in(value, "not in", items, writer),
         Node::InQuery { value, query } => write_in_query(value, "not in", query, writer),
         // The parentheses always stand, because a mode of MySQL lets `not` bind tighter than `=`.
         _ => writer.push_enclosed("not (", ")", |writer| tree.write(writer)),

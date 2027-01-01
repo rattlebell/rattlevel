@@ -3,8 +3,8 @@
 use rattlebell__base64::URL_SAFE_NO_PAD;
 use rattlebell__datetime::parse_rfc3339;
 use rattlebell__rattlevel_query::{
-    col, row_number, set, table, Cursors, Date, Decimal, Dialect, Expr, FromValue, Keyset, Page, PageError, Query, Row,
-    RowError, Statement, Time, ToValue, Uuid, Value, Window,
+    col, row_number, set, sql, table, Cursors, Date, Decimal, Dialect, Expr, FromValue, Keyset, Page, PageError, Query,
+    Row, RowError, Statement, Time, ToValue, Uuid, Value, Window,
 };
 use rattlebell__timezone::LocalDateTime;
 
@@ -111,7 +111,44 @@ pub fn cases() -> Vec<Case> {
              group by `posts`.`user_id`) as `sums` where `likes` < ? order by `likes` desc limit ? [10, 2]",
         )
         .rows("2|0"),
+        // Behind a union a database takes no name with its table in the order, so each page reads it as a table.
+        Case::new("the first page by a cursor over a union", |dialect| {
+            all_users().cursor_paginate(&Keyset::new().ascending(Users::id()), 2, None).unwrap().rows().build(dialect)
+        })
+        .all(
+            "select * from (select `users`.`id` from `users` union select `users`.`id` from `users`) as `users` \
+             order by `users`.`id` asc limit ? [3]",
+        )
+        .rows("1\n2\n3"),
+        Case::new("the page behind a cursor over a union", |dialect| {
+            let keyset = Keyset::new().ascending(Users::id());
+            let rows = [1, 2, 3].map(|id| row(vec![("id", Value::BigInt(id))]));
+            let first = all_users().cursor_paginate(&keyset, 2, None).unwrap();
+            let token = first.finish(rows.into_iter().collect()).unwrap();
+            all_users().cursor_paginate(&keyset, 2, token.next()).unwrap().rows().build(dialect)
+        })
+        .all(
+            "select * from (select `users`.`id` from `users` union select `users`.`id` from `users`) as `users` \
+             where `users`.`id` > ? order by `users`.`id` asc limit ? [2, 3]",
+        )
+        .rows("3"),
+        Case::new("the first page by a cursor over a union that starts with raw SQL", |dialect| {
+            let users = table(sql!("users")).select("id").union(table("users").select("id"));
+            let keyset = Keyset::new().ascending(Expr::<i64>::column("combined.id"));
+            users.cursor_paginate(&keyset, 2, None).unwrap().rows().build(dialect)
+        })
+        .all(
+            "select * from (select `id` from users union select `id` from `users`) as `combined` \
+             order by `combined`.`id` asc limit ? [3]",
+        )
+        .rows("1\n2\n3"),
     ]
+}
+
+/// A union of the users with themselves, whose one column has the table in its name.
+fn all_users() -> Query {
+    let users = || table("users").select(Users::id());
+    users().union(users())
 }
 
 /// The known answer of a page behind a row of the users with this instant.
@@ -234,18 +271,22 @@ fn walk_by_cursor() {
 }
 
 fn keys_of_each_type() {
-    /// Compares the page behind `key`, which the database answers as `answered`, with that of a plain comparison.
-    /// SQLite compares with `held`, the value as its column has it.
-    fn check_held<T: FromValue + ToValue + 'static>(key: T, answered: Value, held: Value) {
+    /// Compares the page behind a key of the type `T`, which the database answers as `answered`, with that of a plain
+    /// comparison with `bound`. SQLite compares with `held`, the value as its column has it.
+    fn check_bound<T: FromValue + ToValue + 'static>(bound: Value, answered: Value, held: Value) {
         let keyset = Keyset::new().ascending(Expr::<T>::column("key"));
         let rows = vec![row(vec![("key", answered)]), row(vec![("key", Value::Null)])];
         let first = table("rows").cursor_paginate(&keyset, 1, None).unwrap().finish(rows).unwrap();
         for dialect in DIALECTS {
             let next = table("rows").cursor_paginate(&keyset, 1, first.next()).unwrap().rows().build(dialect);
-            let value = if dialect == Dialect::Sqlite { held.clone() } else { key.to_value().unwrap() };
+            let value = if dialect == Dialect::Sqlite { held.clone() } else { bound.clone() };
             let same = table("rows").filter(col("key").gt(value)).order_by("key").limit(2).build(dialect);
             assert_eq!(next, same);
         }
+    }
+
+    fn check_held<T: FromValue + ToValue + 'static>(key: T, answered: Value, held: Value) {
+        check_bound::<T>(key.to_value().unwrap(), answered, held);
     }
 
     fn check<T: FromValue + ToValue + 'static>(key: T) {
@@ -270,23 +311,36 @@ fn keys_of_each_type() {
     let large = u64::MAX - 1;
     check_held(large, Value::Decimal(decimal("18446744073709551614")), Value::UnsignedBigInt(large));
     check_held(decimal("12.50"), Value::Decimal(decimal("12.50")), text("12.50"));
-    // A text of SQLite can have another form than the one this package writes, and a float more digits than the
-    // decimal it is read as.
+    // A text of SQLite can have another form than the one this package writes.
     let instant = parse_rfc3339("2026-02-28T04:05:06.07Z").unwrap();
     let text = text("2026-02-28T04:05:06.070Z");
     check_held(instant, text.clone(), text);
+    // A column that answers a double holds a double, on each database. Where the type of the key rounds it, the rounded
+    // one would stand before or behind the row it came from.
     let sum = Value::Double(0.1 + 0.2);
-    check_held(decimal("0.3"), sum.clone(), sum);
-    // It holds a decimal without a fraction as an integer.
+    check_bound::<Decimal>(sum.clone(), sum.clone(), sum);
+    let narrow_sum = Value::Double(0.300_000_004_470_348_36);
+    check_bound::<f32>(narrow_sum.clone(), narrow_sum.clone(), narrow_sum);
+    // So with every other number that the type rounds, which a database compares with a double as one.
+    check_bound::<f32>(Value::Double(0.3), Value::Decimal(decimal("0.3")), Value::Double(0.3));
+    check_bound::<f32>(Value::Double(16_777_217.0), Value::BigInt(16_777_217), Value::BigInt(16_777_217));
+    let wide_real = Value::Double(f64::from(0.1_f32));
+    check_bound::<Decimal>(wide_real.clone(), Value::Real(0.1), wide_real);
+    // The type holds these as they are: a `real` of PostgreSQL stays one, though the token has it as a double.
+    check_bound::<f32>(Value::Real(0.1), Value::Real(0.1), Value::Real(0.1));
+    check_bound::<f32>(Value::Real(0.5), Value::Double(0.5), Value::Double(0.5));
+    check_bound::<f64>(Value::Double(0.3), Value::Decimal(decimal("0.3")), Value::Double(0.3));
+    // SQLite holds a decimal without a fraction as an integer.
     check_held(decimal("25"), Value::BigInt(25), Value::BigInt(25));
 }
 
 fn refused_keys() {
-    let finish = |key: Value| {
-        let keyset = Keyset::new().ascending(Expr::<Value>::column("key"));
+    fn finish<T: FromValue + ToValue + 'static>(key: Value) -> PageError {
+        let keyset = Keyset::new().ascending(Expr::<T>::column("key"));
         let rows = vec![row(vec![("key", key.clone())]), row(vec![("key", key)])];
         table("rows").cursor_paginate(&keyset, 1, None).unwrap().finish(rows).unwrap_err()
-    };
+    }
+
     let unfit = PageError::UnfitKey { column: String::from("key") };
     let keys = [
         Value::Null,
@@ -297,9 +351,11 @@ fn refused_keys() {
         Value::Decimal(decimal(&"9".repeat(66))),
     ];
     for key in keys {
-        assert_eq!(finish(key), unfit);
+        assert_eq!(finish::<Value>(key), unfit);
     }
-    assert_eq!(finish(Value::Text("a".repeat(5_000))), PageError::TokenTooLong);
+    // No token holds bytes, and a column of them compares in another way with the text of the UUID.
+    assert_eq!(finish::<Uuid>(Value::Bytes(vec![7; 16])), unfit);
+    assert_eq!(finish::<Value>(Value::Text("a".repeat(5_000))), PageError::TokenTooLong);
 
     let pages = table("posts").cursor_paginate(&by_likes(), 1, None).unwrap();
     let rows = vec![row(vec![("id", Value::BigInt(1))]), row(vec![("id", Value::BigInt(2))])];
@@ -328,6 +384,13 @@ fn hostile_tokens() {
     invalid(Keyset::new().descending(Posts::likes()), token);
     invalid(Keyset::new().descending(Expr::<i32>::column("likes")).ascending(Posts::id()), token);
 
+    // What a token holds. Its number is the fingerprint of these keys in this format, so a change of the form of a
+    // token needs a new name of the format, which gives every key another fingerprint.
+    let encode = |document: &str| URL_SAFE_NO_PAD.encode(document.as_bytes());
+    assert_eq!(token, encode("[false,3209734502,[3,1]]"));
+    // The fingerprint of the same keys in the format before, whose tokens are refused.
+    invalid(by_likes(), &encode("[false,3074188900,[3,1]]"));
+
     // A value of another type than the key, as whoever forges a token would put it there.
     let text_keys = Keyset::new().ascending(Expr::<String>::column("id"));
     let number_keys = Keyset::new().ascending(Expr::<i64>::column("id"));
@@ -344,11 +407,14 @@ fn hostile_tokens() {
     // A value of the right type that a database would refuse in the statement.
     let forge = |token: &str, value: &str| {
         let document = String::from_utf8(URL_SAFE_NO_PAD.decode(token).unwrap()).unwrap();
-        URL_SAFE_NO_PAD.encode(document.replace("1 or 1 = 1", value).as_bytes())
+        encode(&document.replace("\"1 or 1 = 1\"", value))
     };
-    assert!(read(text_keys.clone(), &forge(text_token, "2")).is_ok());
-    invalid(text_keys, &forge(text_token, "a\\u0000b"));
+    assert!(read(text_keys.clone(), &forge(text_token, "\"2\"")).is_ok());
+    invalid(text_keys, &forge(text_token, "\"a\\u0000b\""));
     let decimal_keys = Keyset::new().ascending(Expr::<Decimal>::column("id"));
-    assert!(read(decimal_keys.clone(), &forge(text_token, "2")).is_ok());
-    invalid(decimal_keys, &forge(text_token, &"9".repeat(66)));
+    assert!(read(decimal_keys.clone(), &forge(text_token, "\"2\"")).is_ok());
+    assert!(read(decimal_keys.clone(), &forge(text_token, "0.30000000000000004")).is_ok());
+    invalid(decimal_keys.clone(), &forge(text_token, &format!("\"{}\"", "9".repeat(66))));
+    // A float of more digits than a decimal keeps, whose own digits the decimal rounds.
+    invalid(decimal_keys, &forge(text_token, "1.2345678901234567e300"));
 }
