@@ -24,16 +24,21 @@ pub(crate) trait Resolve: Send + Sync {
 /// ```
 #[derive(Clone)]
 pub struct Condition {
-    resolve: Arc<dyn Resolve>,
+    joins: Joins<Expr<bool>, Arc<dyn Resolve>>,
 }
 
 impl Condition {
     pub(crate) fn of(resolve: impl Resolve + 'static) -> Condition {
-        Condition { resolve: Arc::new(resolve) }
+        Condition { joins: Joins::Later(Arc::new(resolve)) }
+    }
+
+    fn joined(left: impl IntoCondition, holds_by: HoldsBy, right: impl IntoCondition) -> Condition {
+        let (left, right) = (left.into_condition().into_joins(), right.into_condition().into_joins());
+        Condition { joins: Joins::Joined(Box::new(left), holds_by, Box::new(right)) }
     }
 
     pub(crate) fn resolve(&self, carried: &Carried) -> HttpResult<Expr<bool>> {
-        self.resolve.resolve(carried)
+        self.joins.resolve(&|later: &Arc<dyn Resolve>| later.resolve(carried))
     }
 }
 
@@ -54,10 +59,10 @@ pub enum KnownOrNot {
 }
 
 impl KnownOrNot {
-    fn resolve(&self, carried: &Carried) -> HttpResult<Expr<bool>> {
+    fn into_joins(self) -> Joins<Expr<bool>, Arc<dyn Resolve>> {
         match self {
-            KnownOrNot::Known(condition) => Ok(condition.clone()),
-            KnownOrNot::Unknown(condition) => condition.resolve(carried),
+            KnownOrNot::Known(condition) => Joins::Known(condition),
+            KnownOrNot::Unknown(condition) => condition.joins,
         }
     }
 }
@@ -74,49 +79,47 @@ impl IntoCondition for Condition {
     }
 }
 
-/// Two conditions, of which one or both have to hold.
-struct Joined {
-    left: KnownOrNot,
-    right: KnownOrNot,
-    holds_by: HoldsBy,
-}
-
 /// Which of two conditions have to hold.
+#[derive(Clone, Copy)]
 enum HoldsBy {
     Both,
     Either,
 }
 
-impl Joined {
-    fn both(left: impl IntoCondition, right: impl IntoCondition) -> Condition {
-        Joined::of(left, right, HoldsBy::Both)
-    }
-
-    fn either(left: impl IntoCondition, right: impl IntoCondition) -> Condition {
-        Joined::of(left, right, HoldsBy::Either)
-    }
-
-    fn of(left: impl IntoCondition, right: impl IntoCondition, holds_by: HoldsBy) -> Condition {
-        Condition::of(Joined { left: left.into_condition(), right: right.into_condition(), holds_by })
-    }
+/// How conditions are joined. A `C` is a condition that is known, and an `L` is what gives one later.
+///
+/// A join stands in a `Box`, which the proof of `resolve` sees through, as it does not through an `Arc`.
+#[derive(Clone)]
+enum Joins<C, L> {
+    Known(C),
+    Later(L),
+    Joined(Box<Joins<C, L>>, HoldsBy, Box<Joins<C, L>>),
+    Negated(Box<Joins<C, L>>),
 }
 
-impl Resolve for Joined {
-    fn resolve(&self, carried: &Carried) -> HttpResult<Expr<bool>> {
-        let (left, right) = (self.left.resolve(carried)?, self.right.resolve(carried)?);
-        Ok(match self.holds_by {
-            HoldsBy::Both => left & right,
-            HoldsBy::Either => left | right,
-        })
-    }
-}
-
-/// A condition that must not hold.
-struct Negated(Condition);
-
-impl Resolve for Negated {
-    fn resolve(&self, carried: &Carried) -> HttpResult<Expr<bool>> {
-        Ok(!self.0.resolve(carried)?)
+impl<C: Clone + BitAnd<Output = C> + BitOr<Output = C> + Not<Output = C>, L> Joins<C, L> {
+    /// The whole condition, once `ask` gave each that comes later, from the left. The first that fails is the error of
+    /// the whole, also where the other side of an `|` is known.
+    #[partial]
+    fn resolve<E, F: Fn(&L) -> Result<C, E>>(&self, ask: &F) -> Result<C, E>
+        requires { (it : L) → F-Fn.pre ask.now (record { now = it }) }
+        ensures {
+            specs.models_condition.Resolves (λ it answer. F-Fn.post ask.now (record { now = it }) answer)
+                C-Clone.is_clone (specs.models_condition.joined C-BitAnd.gives C-BitOr.gives) C-Not.gives self.now result
+        }
+    {
+        match self {
+            Joins::Known(condition) => Ok(condition.clone()),
+            Joins::Later(later) => ask(later),
+            Joins::Joined(left, holds_by, right) => {
+                let (left, right) = (left.resolve(ask)?, right.resolve(ask)?);
+                Ok(match holds_by {
+                    HoldsBy::Both => left & right,
+                    HoldsBy::Either => left | right,
+                })
+            }
+            Joins::Negated(inner) => Ok(!inner.resolve(ask)?),
+        }
     }
 }
 
@@ -124,7 +127,7 @@ impl<C: IntoCondition> BitAnd<C> for Condition {
     type Output = Condition;
 
     fn bitand(self, other: C) -> Condition {
-        Joined::both(self, other)
+        Condition::joined(self, HoldsBy::Both, other)
     }
 }
 
@@ -132,7 +135,7 @@ impl<C: IntoCondition> BitOr<C> for Condition {
     type Output = Condition;
 
     fn bitor(self, other: C) -> Condition {
-        Joined::either(self, other)
+        Condition::joined(self, HoldsBy::Either, other)
     }
 }
 
@@ -140,7 +143,7 @@ impl BitAnd<Condition> for Expr<bool> {
     type Output = Condition;
 
     fn bitand(self, other: Condition) -> Condition {
-        Joined::both(self, other)
+        Condition::joined(self, HoldsBy::Both, other)
     }
 }
 
@@ -148,7 +151,7 @@ impl BitOr<Condition> for Expr<bool> {
     type Output = Condition;
 
     fn bitor(self, other: Condition) -> Condition {
-        Joined::either(self, other)
+        Condition::joined(self, HoldsBy::Either, other)
     }
 }
 
@@ -156,6 +159,6 @@ impl Not for Condition {
     type Output = Condition;
 
     fn not(self) -> Condition {
-        Condition::of(Negated(self))
+        Condition { joins: Joins::Negated(Box::new(self.joins)) }
     }
 }
