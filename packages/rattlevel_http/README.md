@@ -599,6 +599,33 @@ for each connect, each read, and each write.
   - The parameters of a path are a list in the order of its pattern, or a map by their names, which leaves out one that
     the path does not have. A single one is a text to any other type, and null where the path does not have it.
   - A file is of no kind that a type can ask for, so a type gets another kind there, which it refuses.
+- **A list of faults is never empty.** `Faults` holds this as its invariant. `Faults::check` gives `Ok` exactly for an
+  empty list, and else the same faults in the same order, which `faults` gives back. A single fault becomes the list of
+  it alone. `Faults::both` gives both values, or the faults of the first step before those of the second, and loses
+  none. `add_once` puts an entry at the end of a list where none equal to it is there, and else leaves the list as it
+  was. All of them are `#[total]`. What reads a list item by item, such as the hosts of `TrustedHosts::new`, goes by a
+  function that gives one value for each item in order, or the faults of the refused ones in order, the first 100 at
+  most. That one is not `#[total]`, since it takes any iterator and any reader of an item.
+- **No text of a client becomes markup in the page of an error.** `escape_html` writes each `&`, `<`, `>`, `"`, and `'`
+  as a reference, and leaves every other character as it is. The page is stated to the byte: its title, the message, a
+  line for each fault with its path, and the detail all stand escaped in it. So is the plain text, which escapes
+  nothing. `escape_html` is `#[total]`.
+- **Which form an error takes.** Each entry of an `accept` is read as RFC 9110 writes it, and no comma or semicolon
+  within a quoted string cuts it. Of the entries that take a form the closest one decides, `text/html` before `text/*`
+  before `*/*`, and the greatest weight among equals. An entry such as `application/problem+json` counts for JSON too.
+  The form with the greatest weight wins, JSON before the page before the text among equals. A client that names nothing
+  gets JSON, and one that takes none of the three the text. A weight without the form of the RFC counts as 0, and none
+  is above 1. A blank is a space or a tab, so any other, such as U+00A0, belongs to the name or the value beside it.
+- **Where an input is read from.** A `Valid<T>` reads the query exactly for a `GET` and a `HEAD`, so no link fills in
+  what a form left out. For any other method the `content-type` names one source: JSON, a form, a form with files, none
+  where the header is missing, and a refusal for every other type. `Form`, `Json`, and `RequestParts::is_form` go by the
+  same reading. `name_media_type` gives the text before the first `;` without the spaces and tabs around it, in lower
+  case.
+- **What a file is.** `FileKind::of` gives a kind exactly for a content that has one of the marks the spec lists, of any
+  length down to none. Where two of them stand in one content, the first of the list counts: a mark at the start comes
+  before the brand of an MP4 or an AVIF behind it. The ending, the type, and `is_image` of each kind are stated, and no
+  image is an SVG. `media_type_of` goes by the text behind the last dot of a name, in either case, and gives
+  `application/octet-stream` for each that its table does not list. All of them are `#[total]`.
 - **What the path of a request reads as.** Each path has one right reading: its segments with what each decodes to, or
   the fault it is refused with. The first segment with a fault decides, and of its faults the first in the order of
   `PathFault`. The reading always ends and never panics, whatever a client sent.
@@ -622,7 +649,10 @@ for each connect, each read, and each write.
   `Redirect::to`, `Urls::absolute`, and `sign` take, which also starts with one `/` and not with two.
 - **The forms of a text.** `is_word`, `is_atom`, `is_host_label`, and `split_email` answer exactly what they state, with
   the first rule that an address breaks as its fault, and are `#[total]`. `parse_digits` gives `None` for each text with
-  a byte that is no digit, and else what `parse` of the type gives, and is `#[total]` where that `parse` is.
+  a byte that is no digit, and else what `parse` of the type gives, and is `#[total]` where that `parse` is. `parse_day`
+  gives the first instant in UTC of a text `YYYY-MM-DD` that names a day of the calendar, and `None` only for a text
+  that names none. It is `#[total]`, and so are the checks of a UUID, whose digits stand in either case, and of a URL,
+  whose host is not empty and whose scheme counts in any case.
 - **What a parameter of a route takes.** The match of one parameter has one right answer: as many segments as its `?` or
   its `*` lets there be, each one that its constraint admits and that a path can hold. `Urls::path` asks it for each
   value. A constraint such as `int` names a class of texts, and of two classes that share a text, one lies within the
@@ -632,12 +662,15 @@ for each connect, each read, and each write.
   `content-type`, an `origin`, or an `x-forwarded-…`, and what holds a `host` against the trusted ones. Each of these
   functions, `name_media_type` among them, is `#[total]` too, but for those that parse an address of IP out of the text.
   `Network::contains` and `Network::of_client`, which take an address that is parsed, are `#[total]`, and so are
-  `media_type_of`, `is_parameter_name`, and `Scheme::as_str`.
+  `is_parameter_name` and `Scheme::as_str`.
 - **Laws for the proofs of a caller**, in `lemmas/Laws.antt`. Import them from
   `Rattle.rattlebell__rattlevel_http.specs.Lemmas.Laws`: `below_nothing`, `below_shorter`, and `below_each` say what
   lies below a prefix, one segment after another, and `below_no_server` and `below_no_refused` that nothing but
   segments does. So a guard of `/` holds neither the `*` of `OPTIONS` nor a refused path. By `signed_is_taken`, `verify`
   takes what `sign` gave until its end, also by a key that has retired since. By `one_end`, a URL has one end at most.
+  By `no_markup` and `only_references`, an escaped text holds no `<`, `>`, `"`, or `'`, and each `&` in it starts one of
+  the five references, and by `unescaped_escaped` reading these back gives the text. By `image_is_no_svg`, no kind that
+  counts as an image has the type of an SVG.
 
 What it does not show:
 
@@ -656,9 +689,14 @@ What it does not show:
 - **Which of all routes wins.** `Router::build` compiles the routes into a table, sorts those that match one path, and
   finds the collisions. No contract says that the table holds the order that "Routes" names, that it misses no route, or
   that it tells every collision. The tests hold all three.
-- What the readers of a header make of it, such as the weight of a type or the address of a client: their results have
-  no contract. Those that read an address of IP, such as the `parse` of a `Network` or an `Origin`, are called
-  `#[never_panics]` and not `#[total]`, since `std` does not state that its parser of an address ends.
+- **That the page of an error gets every text of it.** The proof starts at the title, the message, the lines of the
+  faults, and the detail. What takes them out of an `Error`, and what leaves the detail out without `debug(true)`, has
+  no contract, and the tests hold both. Nor does a proof cover a renderer of the application.
+- **That a file is whole, or safe to show.** A kind is what the first bytes say, and a file that starts as an image can
+  go on as anything.
+- What the other readers of a header make of it, such as the address of a client or the boundary of a form with files:
+  their results have no contract. Those that read an address of IP, such as the `parse` of a `Network` or an `Origin`,
+  are called `#[never_panics]` and not `#[total]`, since `std` does not state that its parser of an address ends.
 - That nothing on the way to these readers panics. `http_async` reads the head of a request, its `host` among it, and
   states no contract. Nor does the code here that takes the headers out of a request and joins the readers, such as that
   of `TrustedProxies`, or that compares the host of a request, as `Origin::is_site_of` does.
