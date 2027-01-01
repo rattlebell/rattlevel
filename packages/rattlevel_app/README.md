@@ -776,7 +776,7 @@ out:
 - **Which attempt is one too many.** One that was counted is refused exactly where the count, with itself in it, is
   above the limit, and one that would come now exactly where the count has reached it. What is told as left is the rest,
   so it is never more than the limit, and nothing where the attempt is refused. A counter below zero counts as an empty
-  one.
+  one, so a limit that lets none pass holds there too.
 - **How several limits stand together.** An attempt is one too many exactly where it is for one of them, and what is
   left is the fewest that one of them has left. Behind a limit that is exceeded no other changes that, so nothing is
   lost where the count ends there. `admit` is `Ok` exactly where none is exceeded.
