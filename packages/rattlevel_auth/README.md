@@ -684,7 +684,8 @@ Of the following it proves what comes out, and not that each function behind the
 - **A write to the records in memory is made exactly where it read the version that stands there, and has room.** Its
   version is then one more than the one that is stored, or 1 where none is. Every other write is a `false`, or an `Err`
   where the room alone is missing, and both leave all records as they were. So of two writes that read the same version,
-  one at most is made. A removal takes exactly the version that it names, and no other record.
+  one at most is made, unless the record went in between: what is written after that starts again at 1. A removal takes
+  exactly the version that it names, and no other record.
 - **Nobody who is signed in makes room for somebody else.** A write that has no room drives out records without an owner
   alone, those that end soonest first and by their ids where they end at once, and no more than it needs. A record with
   an owner goes only by a write or a removal of its own, or once it is over.
