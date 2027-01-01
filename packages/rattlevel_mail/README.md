@@ -413,9 +413,10 @@ axiom:
 - **A reader finds what the application meant, and nothing else.** `Email::to_bytes` has one right answer for each mail,
   stated to the byte. Who reads these bytes by the RFCs 5322, 2045 to 2047, 2183, and 2231 gets the headers of the mail
   in their order and no other, each with the text or the addresses that went in, then each body and each file once and
-  in its place, with its type, its name, its content id, and its bytes. A line break of any form in a body comes back as
-  CRLF, and the blanks around the `;` of a content type are not told apart. It holds for each mail under the rules of
-  "Messages".
+  in its place, with its type, its name, and its bytes. A file comes back with its content id where the mail has an
+  HTML, which shows it; any other file stands there as an attachment without one. A line break of any form in a body
+  comes back as CRLF, and the blanks around the `;` of a content type are not told apart. It holds for each mail under
+  the rules of "Messages".
 - **No text starts a header of its own.** What one header writes has a line break only before the blank that continues
   it, or at its end, whatever a form put into a name, a subject, a header of the application, or the name of a file.
 - **The bytes name no hidden recipient.** They are made of what the readers of the mail may see, which has no place for
@@ -427,14 +428,14 @@ axiom:
   first rule that the text breaks as its fault. The type holds as its invariant that the address stands in its one form,
   with its domain in lower case, and that the name has at most 255 bytes, no control character, and no blank around it.
   Parsing what `to_text` gives is the same address again.
-- **What always ends and never panics.** `#[total]` are these of an `Address`, `Email::to_bytes` and what it asks the
-  mail for, which is every other getter of an `Email` but `bcc`, `recipients`, `tags`, `option`, `is_of`, and
-  `mailable`, and the getters of an `Attachment`.
+- **What always ends and never panics.** `#[total]` are every public function of an `Address`, its `FromStr` with them,
+  `Email::to_bytes` and what it asks the mail for, which is every other getter of an `Email` but `bcc`, `recipients`,
+  `tags`, `option`, `is_of`, and `mailable`, and the getters of an `Attachment`.
 - **Laws for the proofs of a caller**, in `lemmas/Laws.antt`. Import them from
   `Rattle.rattlebell__rattlevel_mail.specs.Lemmas.Laws`: `mail_back` says that a reader gets the mail back, and
   `hidden_changes_nothing` that the hidden recipients leave no trace. `address_back`, `addresses_back`, `headers_back`,
   `subject_back`, `encoded_back`, `words_are_whole`, `file_name_back`, `text_body_back`, and `file_body_back` say the
-  same of one part each.
+  same of one part each, and `each_fact` says what holds of each line of a body.
 
 What it does not show:
 
