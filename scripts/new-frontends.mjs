@@ -32,7 +32,8 @@ const image = {
   time: new Date('2001-01-01T00:00:00Z'),
   rule: 'main {\n  background: url("photo.png");\n}\n',
 };
-// Vite loses a file that comes into a new folder before it watches that folder, which it does within a millisecond.
+// Vite loses a file that comes into a new folder before it watches that folder. 100 ms between the two lost none, and a
+// busy machine may take longer.
 const NEW_FOLDER_LEAD_MS = 1_000;
 // pnpm and Vite start slowly beside the others on a small machine.
 const DEV_DEADLINE_MS = 60_000;
