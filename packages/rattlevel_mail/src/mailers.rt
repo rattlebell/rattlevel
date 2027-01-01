@@ -42,6 +42,13 @@ enum Definition {
     Failover(Vec<String>),
 }
 
+/// A mailer that holds what its definition names.
+enum Resolved {
+    Single(Arc<dyn Transport>),
+    /// The mailers in their order, each with its name.
+    Failover(Vec<(String, Arc<dyn Transport>)>),
+}
+
 impl Mailers {
     /// No mailers yet. `build` gives the one with the name `default`.
     pub fn new(default: &str) -> Mailers {
@@ -77,20 +84,13 @@ impl Mailers {
     /// warnings to the log.
     #[unconfined]
     pub fn build(self, log: &Log) -> Result<Mailer, Faults<MailerFault>> {
-        Faults::check(self.find_faults())?;
-        let mut transports = BTreeMap::new();
-        for (name, definition) in &self.definitions {
-            if let Definition::Single(transport) = definition {
-                transports.insert(name.clone(), transport.clone());
-            }
-        }
-        for (name, definition) in &self.definitions {
-            if let Definition::Failover(names) = definition {
-                let find = |name: &String| Some((name.clone(), transports.get(name)?.clone()));
-                let mailers = names.iter().filter_map(find).collect();
-                let failover: Arc<dyn Transport> = Arc::new(Failover::new(mailers, log));
-                transports.insert(name.clone(), failover);
-            }
+        let mut transports: BTreeMap<String, Arc<dyn Transport>> = BTreeMap::new();
+        for (name, mailer) in self.resolve()? {
+            let transport = match mailer {
+                Resolved::Single(transport) => transport,
+                Resolved::Failover(mailers) => Arc::new(Failover::new(mailers, log)),
+            };
+            transports.insert(name, transport);
         }
         let templates = match self.templates {
             Some(templates) => templates,
@@ -106,34 +106,48 @@ impl Mailers {
         self
     }
 
-    /// Every fault: that of the default first, then those of the names, then those of each failover.
-    fn find_faults(&self) -> Vec<MailerFault> {
+    /// Each mailer with its name, in the order of the definitions, or every fault: that of the default first, then those
+    /// of the names, then those of each failover.
+    fn resolve(&self) -> Result<Vec<(String, Resolved)>, Faults<MailerFault>> {
         let mut faults = Vec::new();
         if self.find(&self.default).is_none() {
             faults.push(MailerFault::Unknown { name: self.default.clone() });
         }
         let names: Vec<&str> = self.definitions.iter().map(|(name, _)| name.as_str()).collect();
         faults.extend(check_names("mailer", None, &names).into_iter().map(MailerFault::Name));
+        let mut resolved = Vec::new();
         for (name, definition) in &self.definitions {
-            if let Definition::Failover(names) = definition {
-                self.collect_failover_faults(name, names, &mut faults);
-            }
+            let mailer = match definition {
+                Definition::Single(transport) => Resolved::Single(transport.clone()),
+                Definition::Failover(names) => Resolved::Failover(self.find_members(name, names, &mut faults)),
+            };
+            resolved.push((name.clone(), mailer));
         }
-        faults
+        Faults::check(faults)?;
+        Ok(resolved)
     }
 
-    fn collect_failover_faults(&self, failover: &str, names: &[String], faults: &mut Vec<MailerFault>) {
+    /// The mailers that the failover names, each with its name and in their order. A name that leads to none, or to
+    /// another failover, is a fault in place of a mailer.
+    fn find_members(
+        &self,
+        failover: &str,
+        names: &[String],
+        faults: &mut Vec<MailerFault>,
+    ) -> Vec<(String, Arc<dyn Transport>)> {
         if names.is_empty() {
             faults.push(MailerFault::EmptyFailover { name: failover.to_string() });
         }
+        let mut members = Vec::new();
         for name in names {
             let (failover, name) = (failover.to_string(), name.clone());
             match self.find(&name) {
-                None => faults.push(MailerFault::UnknownInFailover { failover, name }),
+                Some(Definition::Single(transport)) => members.push((name, transport.clone())),
                 Some(Definition::Failover(_)) => faults.push(MailerFault::NestedFailover { failover, name }),
-                Some(Definition::Single(_)) => {}
+                None => faults.push(MailerFault::UnknownInFailover { failover, name }),
             }
         }
+        members
     }
 
     fn find(&self, name: &str) -> Option<&Definition> {
