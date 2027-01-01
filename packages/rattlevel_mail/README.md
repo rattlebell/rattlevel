@@ -429,8 +429,8 @@ axiom:
   with its domain in lower case, and that the name has at most 255 bytes, no control character, and no blank around it.
   Parsing what `to_text` gives is the same address again.
 - **What always ends and never panics.** `#[total]` are every public function of an `Address`, its `FromStr` with them,
-  `Email::to_bytes` and what it asks the mail for, which is every other getter of an `Email` but `bcc`, `recipients`,
-  `tags`, `option`, `is_of`, and `mailable`, and the getters of an `Attachment`.
+  the getters of an `Attachment`, and of an `Email` `to_bytes`, `id`, `date`, `from`, `subject`, `reply_to`, `to`, `cc`,
+  `body`, `attachments`, and `headers`.
 - **Laws for the proofs of a caller**, in `lemmas/Laws.antt`. Import them from
   `Rattle.rattlebell__rattlevel_mail.specs.Lemmas.Laws`: `mail_back` says that a reader gets the mail back, and
   `hidden_changes_nothing` that the hidden recipients leave no trace. `address_back`, `addresses_back`, `headers_back`,
