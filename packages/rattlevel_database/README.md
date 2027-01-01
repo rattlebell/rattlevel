@@ -907,6 +907,8 @@ input! {
 - `unique(column)` refuses a value that a row has already, and `exists(column)` one that no row has. The column is a
   typed one, or `col("users.email")` by the names of the table and the column.
 - `filter(condition)` counts only the rows that meet a condition of `rattlevel_query`.
+- **No scope holds**, since a rule knows the column and no model. So the rows of every tenant count, and deleted ones
+  too, unless `filter` leaves them out.
 - `except_in_path(column, "id")` leaves out the row whose key is the parameter of the path, so that the row that is
   edited may keep its value. `except(column, key)` takes the key as a value, such as that of another field by
   `id.value()`. A client that sends the key chooses there which row does not count.
@@ -1020,9 +1022,11 @@ let moved = migrator.run(MigrationCommand::Run).await?;
   also in another schema, such as a view or the column of a type. What stays is an extension with all that belongs to
   it, each schema itself, and what else lies in one that is not on the search path. A migration that makes something
   there has to clear it away itself first, such as by `drop schema if exists audit cascade`.
-- `status()` says of each migration whether it ran and in which batch, is pending, is pending behind one that ran later,
-  or ran and is not in the list. `preview(command)` gives the statements that a command would run. Both take no lock and
-  only read, also on a database without a record.
+- A migration that ran and is not in the list counts as the last of its batch, so a command that takes back the last one
+  meets it first. `Batch(n)` of a number that no migration ran in takes back none, and is no fault.
+- `status()` says of each migration whether it ran and in which batch, is pending, is pending while one further down the
+  list ran, or ran and is not in the list. `preview(command)` gives the statements that a command would run. Both take
+  no lock and only read, also on a database without a record.
 - On SQLite a preview has `PlannedStep::DependsOnTable` for a table that is built anew after a step that may have
   changed it, since the statements follow from the table as it is by then.
 - **The record** is the table `migrations` with the columns `migration` and `batch`, or the one of `Migrator::table`,
@@ -1043,8 +1047,10 @@ let moved = migrator.run(MigrationCommand::Run).await?;
 - On SQLite a migration that drops a table or builds one anew runs with the foreign keys off, and the whole schema is
   checked at its end. A row that pointed nowhere before is a `BrokenForeignKey` there too.
 - `MigrationError` has what went wrong, `fault()`, and what had run before it, `moved()`, which stays. What fails in a
-  migration is a `MigrationFault::Failed` with its name and the `StepFault`. A command that meets a migration without a
-  way back, or one that ran and is not in the list, is refused before it changes anything.
+  migration is a `MigrationFault::Failed` with its name and the `StepFault`.
+- **A command that cannot be done to its end is refused before it changes anything**: one that takes back a migration
+  without a way back is `OneWay`, one that takes back a migration that is not in the list is `Unregistered`, and one
+  that runs is `NoBatchLeft` where the record has the greatest number of a batch that there is.
 - The statements have no deadline.
 - `run` refuses a `Database` in a transaction by `DatabaseError::InTransaction`, the one of `in_test_transaction` too,
   since the lock and the transactions of the migrations stand outside of any.
@@ -1478,8 +1484,8 @@ leaves its text out, which came from a client.
 
 ## What is proven
 
-`bell check`, the verified build of bell, proves what the text of a statement tells and what a session decides, and no
-proof takes an axiom.
+`bell check`, the verified build of bell, proves what the text of a statement tells, what a session decides, what a
+command of the migrations does, and what a query of a model asks for, and no proof takes an axiom.
 
 ### What the text of a statement tells
 
@@ -1528,6 +1534,56 @@ The private functions that decide all of this always end and never panic.
 
 **Nothing is stated of the way to the server**: that each step is sent where the session says so, that calls take turns,
 and that a server does what the statement says. The tests hold the first two, and run the statements on each server.
+
+### What a command of the migrations does
+
+Every command is planned before it changes anything, from the list of the application and the rows of the record. The
+plan is exact: for each command one equation gives its moves in their order, or the fault.
+
+- **What runs** is what the record does not name, in the order of the list. `Run` puts it into one batch above every
+  batch of the record, and `RunStepwise` gives each the batch above the one before it. None runs twice where no name
+  stands twice in the list, and once the record has the moves, a second run plans none.
+- **What is taken back** is what the command names and no other, from the one that ran last: by the batch, and within a
+  batch against the order of the list. Those that are not in the list are the last of their batch, by their names.
+- **A command is planned whole or refused.** The fault of one that takes back names the first migration on its way that
+  the list does not have or that has no way back. One that runs fails where the batches of an `i64` do not suffice, and
+  for no other cause, and `Fresh` never fails.
+- **`Refresh` is `Reset`**, and then a `Run` on an empty record.
+- **`status()`** has each migration of the list in its order, pending behind another one exactly where one further down
+  the list ran, and behind them those that the record alone has.
+- **Which table a preview of `Fresh` takes for the record**: the only one of exactly its name, or else the only one
+  whose name differs in the case of letters alone. Where several fit it takes none.
+- **Who has the lock**: another process has it where the server says `FailureKind::LockUnavailable`. Every other failure
+  stays one.
+- **What a preview leaves open**: a table that may have changed stays one in all that follows, and behind a statement or
+  a function every table may have.
+
+The private functions that plan always end and never panic.
+
+**What becomes of the plan is not proven**: that the migrator carries it out, and that the server keeps it. Neither is
+that no name stands twice in the list, which `Migrator::new` refuses, or in the record, whose key it is. Of a preview
+nothing is stated of which table a change touches, and of which statements follow from the table as it is. The tests
+hold all of these.
+
+### What a query of a model asks for
+
+- **No scope is lost on the way.** A query asks each scope that it is given and did not leave out, and behind them each
+  condition that waits for the `Database`, such as `exists` of a relationship. Where all are known, it has the condition
+  of each, in this order, and no other. The first one that fails is the error of the call, so there is no query then.
+- **`without` leaves out one scope more**, and so do `with_deleted` and `only_deleted`, which call it. After every other
+  call that builds a query the same ones are left out, and no condition that waits is lost. `when` runs a function of
+  the caller, so nothing is stated of it.
+- **A joined condition asks both of its sides**, by `|` as by `&`, and it is known only where both are. So a scope
+  whose value is missing on one side is an error, whatever the other side says.
+
+**What stands around this is not proven**, since the packages and the library below state nothing of it:
+
+- that a query is given the scopes of its model and the one of the soft deletion,
+- that two scopes have two `TypeId`s,
+- that `all` of `rattlevel_query` keeps each condition, and that `filter` adds it to the statement,
+- that `carried.get()` finds what `with` was given.
+
+The tests hold these too. What an application writes in a `Scope` is up to it.
 
 ## Not here
 
