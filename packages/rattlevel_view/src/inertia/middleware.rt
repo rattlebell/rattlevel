@@ -8,7 +8,13 @@ use rattlebell__rattlevel_http::{
 };
 
 use crate::inertia::app::InertiaApp;
+use crate::inertia::redirect::{escape_target, read_target, turn_of, Turn};
 use crate::inertia::visit::{own_address, ReadVisit, Visit};
+
+/// Stands in for a target that neither `Redirect::to` nor `Redirect::away` takes, such as one of another scheme, one
+/// with a `\` in its path, or the address of a page that is loaded anew, where its query holds a `\`. The client gets
+/// the target itself. A session knows no page at this address, so what waits is for the next one, whichever that is.
+const ELSEWHERE: &str = "http://elsewhere.invalid/";
 
 /// Speaks the protocol of Inertia around every route, so that a handler thinks of nothing but its page.
 ///
@@ -45,7 +51,7 @@ impl HandleInertia {
         let version = self.app.settings().version.as_str();
         let page = own_address(&request);
         if let Some(visit) = &visit {
-            if *request.method() == Method::Get && visit.version != version {
+            if visit.is_outdated(request.method(), version) {
                 let response = Response::new(Status::CONFLICT, Body::empty());
                 let response = hand_to_client(response, "x-inertia-location", &page)?;
                 return Ok(response.with_header("x-inertia-version", version)?);
@@ -98,49 +104,26 @@ fn is_plain_page(response: &Response) -> bool {
 /// The redirect of the page as the client of Inertia can follow it. Its other headers stay, such as the cookie of a
 /// session.
 fn turn_redirect(response: Response, page: &str, method: &Method, is_prefetch: bool) -> Result<Response> {
-    let Some(target) = response.redirect_location().map(|location| read_target(page, location)) else {
+    let Some(target) = response.redirect_location().map(|location| escape_target(&read_target(page, location))) else {
         return Ok(response);
     };
-    if Redirect::to(&target).is_err() {
-        // It is no path of the own site, for a browser too.
-        return hand_to_client(response, "x-inertia-location", &target);
+    // What no `Redirect` takes is no path of the own site, for a browser too.
+    let is_own = Redirect::to(&target).is_ok();
+    match turn_of(response.status().code(), method, is_own, target.contains('#'), is_prefetch) {
+        Turn::Pass => Ok(response),
+        Turn::SeeOther => Ok(response.with_status(Status::SEE_OTHER)),
+        Turn::Leave => hand_to_client(response, "x-inertia-location", &target),
+        Turn::Fragment => hand_to_client(response, "x-inertia-redirect", &target),
     }
-    if target.contains('#') && !is_prefetch {
-        return hand_to_client(response, "x-inertia-redirect", &target);
-    }
-    // A browser changes the method of a `POST` by itself.
-    let is_changed = response.status() == Status::FOUND && !matches!(method, Method::Get | Method::Head | Method::Post);
-    Ok(if is_changed { response.with_status(Status::SEE_OTHER) } else { response })
 }
 
-/// Where a `location` leads. One that names no site and starts with no `/`, such as `?page=2`, counts from the page that
-/// gave it, where the client would read it from the page that it shows. The browser itself takes a `..` out of it, so
-/// the text is put together and not parsed: a query such as `?filter[city]=Bonn` is one for every browser, and no URL by
-/// the letter.
-fn read_target(page: &str, location: &str) -> String {
-    let path = page.split_once('?').map_or(page, |(path, _)| path);
-    let start = location.split(['/', '?', '#']).next().unwrap_or_default();
-    let base = if location.is_empty() || location.starts_with('#') {
-        page
-    } else if location.starts_with('?') {
-        path
-    } else if location.starts_with(['/', '\\']) || start.contains(':') {
-        // It starts at the root of the own site, or it names another one.
-        ""
-    } else {
-        path.trim_end_matches(|character: char| character != '/')
-    };
-    [base, location].concat()
-}
-
-/// The 409 on which the client goes to the target by itself. The `Redirect` in its extensions tells those around where
-/// that is, such as a session, which else takes the answer for the page that its flash data waited for.
+/// The 409 on which the client goes to the target by itself. The `Redirect` in its extensions tells those around that
+/// it does, such as a session, which else takes the answer for the page that its flash data waited for. It tells them
+/// where too, but for a target that no `Redirect` takes, for which `ELSEWHERE` stands there.
 fn hand_to_client(response: Response, header: &str, target: &str) -> Result<Response> {
     let mut response = response.with_status(Status::CONFLICT).with_header(header, target)?.with_body(Body::empty());
     response.headers_mut().remove("location");
-    // A target that no `Redirect` takes is no page that a session knows either.
-    if let Ok(redirect) = Redirect::to(target).or_else(|_| Redirect::away(target)) {
-        response.extensions_mut().insert(redirect);
-    }
+    let redirect = Redirect::to(target).or_else(|_| Redirect::away(target)).or_else(|_| Redirect::away(ELSEWHERE))?;
+    response.extensions_mut().insert(redirect);
     Ok(response)
 }

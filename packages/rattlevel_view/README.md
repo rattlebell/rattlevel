@@ -7,8 +7,9 @@ its place.
 
 An independent implementation of the Inertia protocol, not affiliated with or endorsed by Inertia or Laravel.
 
-Its public functions state no contract so far and are partial, so a `#[total]` caller cannot call them yet. "What is
-proven" says what holds inside. Under 0.x a minor version may break the API.
+The functions of `Prop` state a contract, and all but `Prop::of` and `Prop::lazy` are total. The other public functions
+state none so far and are partial, so a `#[total]` caller cannot call them yet. "What is proven" says what holds inside.
+Under 0.x a minor version may break the API.
 
 ## Example
 
@@ -338,14 +339,55 @@ async fn add_tea(Service(teas): Service<Teas>, session: Session, Valid(tea): Val
 
 `bell check`, the verified build of bell, proves this, and no proof takes an axiom:
 
+- **What a function of `Prop` says.** A new prop is what the first line of the table of props says, and each function
+  below it changes that one thing alone, and never the value or the future that loads it. `once_for`, `once_as`, and
+  `refreshed` each keep what the others said.
+- **Which props a visit gets.** Each prop goes one way: it is sent, it stays with the client that keeps it, it is
+  announced as deferred, or it is left out, as the table of props says. An `optional` prop is sent only on a partial
+  reload that asks for it, a deferred one never on a full visit, and a `once` prop not on a full visit while the client
+  keeps it, unless it is `refreshed`. An `always` prop is sent on every visit, but one that is `once` too is left out of
+  a full visit as any other `once` prop is. Only what loads those that are sent goes on to be loaded. The errors stand
+  before the props of the application, as an `always` prop. The head stands behind them, and an empty one is left out of
+  a full visit.
+- **What the client is told of them:** the paths of each merge but for those it resets, the groups of the deferred props
+  in their order, and for how long it keeps a prop.
 - **What a partial reload leaves of a prop.** Of an object each member stays that is asked for, unchanged and in its
   order, and so at each depth. A member that a path of `X-Inertia-Partial-Except` leads to is gone, whatever
   `X-Inertia-Partial-Data` says, and where that header is missing, a member that no path leads to is whole. A value
-  without members is whole, and nothing nests deeper than before. The functions that decide it always end and never
-  panic.
+  without members is whole, and nothing nests deeper than before.
+- **What the page object holds.** `component`, `props`, `url`, and `version` are always there, and every other field
+  exactly where it says something, so never null, false, or empty. The props are those that were sent and loaded, and
+  nothing else. The first one that fails is the error of the page, and a partial reload alone passes over one that is
+  `rescued`.
+- **What a header of the client says.** Its value is read as UTF-8 where it is that, and else each byte is a character
+  of Latin-1. A list of names is cut at its commas, each name without the space around it and an empty one left out. A
+  header with more than 256 names, and only such a one, gives no list, for which the request is a 400. A partial reload
+  counts for a page of the component that it names alone.
+- **How the client follows a redirect.** It leaves for a target that is not of the own site, and makes the visit to one
+  with a fragment itself, but for a prefetch. Of the others a 302 becomes a 303 exactly after a method that is none of
+  `GET`, `HEAD`, and `POST`. A location that starts with no `/`, no `\`, and no scheme of section 3.1 of RFC 3986 is
+  merged with the page as section 5.2.3 merges paths, and a `..` in it is left to the browser. So `12:30` is a path,
+  since no scheme starts with a digit. Before a target is judged, each blank and each byte beyond ASCII in it is
+  escaped, and a `\` behind its path, and nothing else of it changes.
+- **Which page the client loads anew.** The check of its assets has it do so exactly for a `GET` whose version is
+  another one. The address of that page starts with one `/` and no second one.
 
-**It speaks of a value that is a JSON text of at most 128 levels.** Each value of a prop is one, since it was read from
-such a text, but no contract says so. Nothing is stated of the headers themselves: the tests send what a client sends.
+Each function with a contract always ends and never panics, but for seven of which that is not proven: `Prop::of` and
+`Prop::lazy`, the one that takes the address of a page out of its request, the one that sorts the props, the one that
+adds the errors and the head to them, and the two that write the page. Each of the last four may drop a future or an
+error of the application, and no contract says what such a drop does. The functions around these that take the headers
+out of a request and write an answer have no contract, and nothing is proven of them.
+
+**The part on a partial reload speaks of a value that is a JSON text of at most 128 levels.** Each value of a prop is
+one, since it was read from such a text, but no contract says so.
+
+**What stands between `rattlevel_http` and the functions above is tested and not proven**, since what they call there
+states no contract: the headers and the path of a request, a response, and `Redirect::to`, whose check alone is proven
+in that package. So no proof says which header is read for what, which answer a decision becomes, or that a target of
+the own site is one. It is tested too that a page whose path `Redirect::to` refuses, such as one with a `\`, is loaded
+anew by the address `/`, and any other one by its own with one `/` in place of those at its start. The same holds for
+the few lines that load the props between the plan and the page. The merge of paths is stated in words of this package,
+and no law compares it with the package `url`.
 
 ## Not here
 
