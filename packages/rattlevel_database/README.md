@@ -7,8 +7,8 @@ rows, and changes the schema by migrations. It opens no database and no socket: 
 this one holds the traits it implements. There are [`rattlevel_postgres`][rattlevel_postgres] for PostgreSQL,
 [`rattlevel_mysql`][rattlevel_mysql] for MySQL and MariaDB, and [`rattlevel_sqlite`][rattlevel_sqlite] for SQLite.
 
-Built without proofs so far: its functions are partial, so a `#[total]` caller cannot call them yet. Under 0.x a minor
-version may break the API.
+A public function is `#[total]` only where "What is proven" says so. Every other one is partial, even if that section
+names it, and a `#[total]` caller cannot call it yet. Under 0.x a minor version may break the API.
 
 ## Example
 
@@ -1309,9 +1309,12 @@ wrong. Their docs say what each method owes. What they rest on:
   run and `succeed` once all of them did. Its `state` is `Unsure` where only the server knows, and `settle` takes what
   that one said. Where it said that none is open, the server ended the transaction by itself, and `is_gone` tells so
   until the next one is open. So a driver that has to ask its server answers `is_transaction_gone` by it.
+- **A text tells nothing of what a server ends by itself**, such as MySQL at a change of the schema, so the driver tells
+  the watch by `doubt`. `of` reads one statement, and promises nothing for several in one text. A watch is not for
+  SQLite, where a savepoint can begin a transaction and its release can commit it.
 - **What a statement changed is 0 where it only reads.** A server such as PostgreSQL counts the rows of a query too, and
   the driver leaves that out. `split_verb` gives the first word that tells it, past brackets and the comments of the
-  dialect. It gives an empty one where none stands there, such as at a comment that MySQL runs.
+  dialect. It gives an empty one where no verb stands there, such as at a comment that MySQL runs, or at `select1`.
 - **A driver prepares and keeps statements beneath `run`**, within a bound of its own, so nothing above it asks for
   that. A driver for MySQL sends one that makes or drops a function, a procedure, or an event as a query, since the
   server prepares none of these and `MigrationCommand::Fresh` drops them.
@@ -1472,6 +1475,59 @@ Of the search, `Search` holds an engine and `MemorySearch` what it was told, so 
 comparison nor a `Debug`. A `Document` holds values of rows, so its comparison is only loose, and its `Debug` names the
 kind of each value alone. `Lookup` and `Hits` hold expressions, so they have no comparison. The `Debug` of a `Lookup`
 leaves its text out, which came from a client.
+
+## What is proven
+
+`bell check`, the verified build of bell, proves what the text of a statement tells and what a session decides, and no
+proof takes an axiom.
+
+### What the text of a statement tells
+
+The package of a driver can build on the first three, whose functions are public. What follows from their contracts
+stands in `lemmas/Laws.antt`.
+
+- **`TransactionEffect::of` answers by one table of words**, written after the grammars of the four servers. A text that
+  begins with `commit`, `end`, `rollback`, or `abort` has an effect, unless it ends a transaction that was prepared.
+- **`split_verb` passes over blanks, brackets, and what the server of the dialect takes for a comment, and over no
+  more.** The verb is of lower-case letters of ASCII or empty, and the text ends with what stands behind it.
+- **Each method of `TransactionWatch` leaves the state that its documentation names.** A transaction is gone by the word
+  of the server alone and stays so until another one is open, and behind an unclear statement the state is `Unsure`.
+- **The last statement of each step that this package writes reads back as what the step does**, at every depth, with
+  all options, and in every dialect. Two depths have two names of savepoints, and none of them needs a quote.
+
+All of these are `#[total]`, so they always end and never panic, but for `begin` and `succeed` of the watch, which run
+an iterator of the caller.
+
+**Whether the servers do as their documentation says is not proven.** The tests run the steps on each of them.
+
+### What a session decides
+
+A session is one connection for several calls: that of a transaction, one of `hold`, or that of a test.
+
+- **Which call passes**: one in the innermost open transaction, and one outside of any where none is open, or in a test
+  whatever is open. Where the session or the transaction of the call has ended it is `Ended`, where another one is open
+  within it `InnerTransactionOpen`, and beside a stream or a raw connection that is not over `ConnectionBusy`, in this
+  order.
+- **What a dropped transaction leaves**: those further out as they were, and one rollback that is owed, that of the
+  transaction right above them. A commit or a begin above them that was under way does not count as done.
+- **What holds while a commit is under way**: the transaction is over before the server is asked, and its rollback is
+  owed until the server has answered. So a commit that fails leaves nothing else to do, and one of the server that goes
+  through stands, even where the session ended meanwhile.
+- **Of which kind a step is**: a begin, a commit, and a rollback go to the transaction of the server at depth 1 outside
+  of a test, and to the savepoint of their depth everywhere else. Outside of a test the commit of an outermost
+  transaction is that of the server, and no other is.
+- **Where the work of `after_commit` goes**: the commit of an outermost transaction hands it out, and any other gives it
+  to the transaction around it, behind the work that waits there. None is lost, none is handed out twice, and the order
+  stays.
+- **That no transaction comes back**: one that was dropped, that was sent to be committed, or that ended with the
+  session is not open again and starts no commit, whatever calls follow.
+- **Which failure stays kept** of a transaction: the first one, where those behind it are refused for it alone. So a
+  deadlock is still worth another attempt.
+
+The private functions that decide all of this always end and never panic.
+
+**Nothing is stated of the way to the server**: that each step is sent where the session says so, that calls take turns,
+and that a server does what the statement says. The tests hold the first two, and run the statements on each server.
 
 ## Not here
 

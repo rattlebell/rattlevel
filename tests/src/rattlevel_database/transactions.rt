@@ -41,11 +41,13 @@ pub fn run() {
     cut_calls();
     outer_dropped_beside_the_inner();
     outer_dropped_beside_a_rollback();
+    ended_beside_a_begin();
     calls_at_the_same_time();
     held_connections();
     ground_of_a_test();
     failures_on_the_ground();
     overlapping_on_the_ground();
+    failures_beside_a_transaction();
     ground_of_each_connection();
     end_of_the_ground();
     laws();
@@ -345,7 +347,13 @@ fn further_attempts() {
 }
 
 fn no_further_attempt() {
-    for kind in [FailureKind::UniqueViolation, FailureKind::LockUnavailable, FailureKind::ConnectionLost] {
+    let kinds = [
+        FailureKind::UniqueViolation,
+        FailureKind::LockUnavailable,
+        FailureKind::ConnectionLost,
+        FailureKind::TransactionFailed,
+    ];
+    for kind in kinds {
         on_bench(Dialect::Postgres, |bench| async move {
             bench.fake.reply(failed(kind));
             assert!(!retry(&bench.database(), 3).await);
@@ -422,7 +430,7 @@ fn ended_by_mysql() {
             bench.fake.reply(changed(0));
             let work = async move { inside.run(&raw("create table a (id int)")).await };
             let (dropped, _other) = if is_outermost { (outer, inner) } else { (inner, outer) };
-            assert_eq!(bench.during(&gate, work, || drop(dropped)).await, Ok(0));
+            assert_eq!(bench.during(&gate, work, async move { drop(dropped) }).await, Ok(0));
             change(&bench, &held, "c").await;
             assert_eq!(bench.fake.texts()[2..], ["create table a (id int)", "c"]);
         });
@@ -638,7 +646,8 @@ fn outer_dropped_beside_the_inner() {
                 let inside: Database = (*outer).clone();
                 let held = bench.gated.hold(step);
                 let work = async move { inside.begin().await?.commit().await };
-                assert_eq!(bench.during(&held, work, || drop(outer)).await, Err(DatabaseError::Ended));
+                let ended = bench.during(&held, work, async move { drop(outer) }).await;
+                assert_eq!(ended, Err(DatabaseError::Ended));
                 change(&bench, &ground, "a").await;
                 drop(ground);
                 let calls = bench.close().await;
@@ -649,6 +658,18 @@ fn outer_dropped_beside_the_inner() {
             });
         }
     }
+    // On the ground of a test it takes along one that begins beside it.
+    on_bench(Dialect::MySql, |bench| async move {
+        let database = bench.databases.in_test_transaction().database();
+        let other = database.clone();
+        let outer = begin(&database).await;
+        let held = bench.gated.hold("savepoint rattlevel_2");
+        let begun = bench.during(&held, async move { other.begin().await.err() }, async move { drop(outer) }).await;
+        assert_eq!(begun, Some(DatabaseError::Ended));
+        change(&bench, &database, "a").await;
+        let back = "rollback to savepoint rattlevel_1; release savepoint rattlevel_1";
+        assert_eq!(calls(&bench.fake)[2..], ["savepoint rattlevel_1", "savepoint rattlevel_2", back, "a"]);
+    });
 }
 
 /// The same while the rollback of an earlier one still runs, which is due before the step. A step that counted the open
@@ -660,7 +681,7 @@ fn outer_dropped_beside_a_rollback() {
         let middle = begin(&outer).await;
         drop(begin(&middle).await);
         let held = bench.gated.hold("rollback to savepoint rattlevel_3; release savepoint rattlevel_3");
-        let ended = bench.during(&held, middle.commit(), || drop(outer)).await;
+        let ended = bench.during(&held, middle.commit(), async move { drop(outer) }).await;
         assert_eq!(ended, Err(DatabaseError::Ended));
         change(&bench, &ground, "a").await;
         assert_eq!(calls(&bench.fake)[5..], ["rollback", "a"]);
@@ -671,7 +692,7 @@ fn outer_dropped_beside_a_rollback() {
         drop(begin(&outer).await);
         let inside: Database = (*outer).clone();
         let held = bench.gated.hold("rollback to savepoint rattlevel_2; release savepoint rattlevel_2");
-        let begun = bench.during(&held, async move { inside.begin().await.err() }, || drop(outer)).await;
+        let begun = bench.during(&held, async move { inside.begin().await.err() }, async move { drop(outer) }).await;
         assert_eq!(begun, Some(DatabaseError::Ended));
         change(&bench, &ground, "a").await;
         assert_eq!(calls(&bench.fake)[4..], ["rollback", "a"]);
@@ -683,7 +704,7 @@ fn outer_dropped_beside_a_rollback() {
         drop(begin(&outer).await);
         let held = bench.gated.hold("rollback to savepoint rattlevel_2; release savepoint rattlevel_2");
         let other = database.clone();
-        let begun = bench.during(&held, async move { other.begin().await }, || drop(outer)).await;
+        let begun = bench.during(&held, async move { other.begin().await }, async move { drop(outer) }).await;
         begun.unwrap().commit().await.unwrap();
         let due = [
             "rollback to savepoint rattlevel_1; release savepoint rattlevel_1",
@@ -691,6 +712,19 @@ fn outer_dropped_beside_a_rollback() {
             "release savepoint rattlevel_1",
         ];
         assert_eq!(calls(&bench.fake)[5..], due);
+    });
+}
+
+/// A session that ends while it begins a transaction has none, so nothing runs in it.
+fn ended_beside_a_begin() {
+    on_bench(Dialect::MySql, |bench| async move {
+        let test = bench.databases.in_test_transaction();
+        let database = test.database();
+        let held = bench.gated.hold("savepoint rattlevel_1");
+        let begun = bench.during(&held, async move { database.begin().await.err() }, test.close()).await;
+        assert_eq!(begun, Some(DatabaseError::Ended));
+        let due = ["connect", "start transaction", "savepoint rattlevel_1", "reset", "close"];
+        assert_eq!(bench.close().await, due);
     });
 }
 
@@ -841,6 +875,68 @@ fn overlapping_on_the_ground() {
             "release savepoint rattlevel_1",
         ];
         assert_eq!(bench.fake.texts(), due);
+    });
+    // One that begins while another is rolled back stands beside that one too, not in its way, also where that one is a
+    // savepoint within the first.
+    for is_within in [false, true] {
+        on_bench(Dialect::MySql, |bench| async move {
+            let database = bench.databases.in_test_transaction().database();
+            let first = begin(&database).await;
+            let second = begin(if is_within { &first } else { &database }).await;
+            let held = bench.gated.hold("a");
+            bench.fake.reply(changed(1));
+            // They are polled in this order, so the begin goes before the rollback once the call is through.
+            let work = async move {
+                join(database.run(&raw("a")), join(database.begin(), second.roll_back())).await.1
+            };
+            let (begun, ended) = bench.during(&held, work, async {}).await;
+            assert_eq!(ended, Ok(()), "{}", is_within);
+            assert!(begun.is_ok());
+            // The begin has paid the rollback, which runs once.
+            let due = [
+                "a",
+                "rollback to savepoint rattlevel_2",
+                "release savepoint rattlevel_2",
+                "savepoint rattlevel_2",
+            ];
+            assert_eq!(bench.fake.texts()[3..7], due);
+        });
+    }
+}
+
+/// Why a statement failed belongs to the outermost transaction it ran in, and nothing beside that one changes it.
+fn failures_beside_a_transaction() {
+    // What goes through beside it leaves the deadlock, by which it is worth another attempt.
+    on_bench(Dialect::Sqlite, |bench| async move {
+        let database = bench.databases.in_test_transaction().database();
+        bench.fake.reply(failed(FailureKind::Deadlock));
+        for _ in 0..3 {
+            bench.fake.reply(changed(1));
+        }
+        let beside = &database;
+        let work = move |inside: Database| async move {
+            let outcome = inside.run(&raw("a")).await;
+            beside.run(&raw("b")).await?;
+            beside.begin().await?.commit().await?;
+            Ok(outcome?)
+        };
+        assert!(database.retry_transaction(TransactionOptions::new(), 2, work).await.is_ok());
+        assert_eq!(bench.fake.texts().iter().filter(|text| *text == "a").count(), 2);
+    });
+    // What fails beside it is no reason for one.
+    on_bench(Dialect::Sqlite, |bench| async move {
+        let database = bench.databases.in_test_transaction().database();
+        for _ in 0..2 {
+            bench.fake.reply(failed(FailureKind::SerializationFailure));
+        }
+        let beside = &database;
+        let work = move |_: Database| async move {
+            assert!(beside.run(&raw("a")).await.is_err());
+            assert!(beside.begin().await?.run(&raw("b")).await.is_err());
+            Err::<(), Error>(Error::internal("no"))
+        };
+        assert!(database.retry_transaction(TransactionOptions::new(), 2, work).await.is_err());
+        assert_eq!(bench.fake.texts().iter().filter(|text| *text == "a").count(), 1);
     });
 }
 

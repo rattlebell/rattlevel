@@ -11,10 +11,14 @@ use crate::driver::effect::TransactionEffect;
 ///
 /// It reads each text by `TransactionEffect::of`, and hears nothing of what a server does by itself: a driver whose
 /// server ends a transaction at an error or at a change of the schema says so by `doubt`, asks the server where the
-/// state is `Unsure`, and hands its answer to `settle`.
+/// state is `Unsure`, and hands its answer to `settle`. It is not for SQLite, where a savepoint can begin a transaction
+/// and its release can commit it.
 #[derive(Debug, Clone, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct TransactionWatch {
-    known: Known,
+    state: TransactionState,
+    /// Whether the server ended the last transaction by itself.
+    is_gone: bool,
+    ghost is_not_open_when_gone: { is_gone ≡ true → state ≢ types.driver-watch-TransactionState.Open },
 }
 
 /// What a `TransactionWatch` knows.
@@ -29,96 +33,98 @@ pub enum TransactionState {
     Unsure,
 }
 
-/// The state, and whether the server ended the last transaction by itself. No open one is gone, so only the other two
-/// say it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-enum Known {
-    None { is_gone: bool },
-    Open,
-    Unsure { is_gone: bool },
-}
-
-impl Default for Known {
-    fn default() -> Known {
-        Known::None { is_gone: false }
-    }
-}
-
 impl TransactionWatch {
     /// What the statements so far tell.
-    pub fn state(&self) -> TransactionState {
-        match self.known {
-            Known::None { .. } => TransactionState::None,
-            Known::Open => TransactionState::Open,
-            Known::Unsure { .. } => TransactionState::Unsure,
-        }
+    #[total]
+    pub fn state(&self) -> TransactionState
+        ensures { result ≡ self.now.state }
+    {
+        self.state
     }
 
     /// Whether the server said by `settle` that no transaction is open, and none has begun since. A commit or a
     /// rollback behind it ends nothing, so it stays so. In `Unsure` it is the last that is known.
-    pub fn is_gone(&self) -> bool {
-        match self.known {
-            Known::None { is_gone } | Known::Unsure { is_gone } => is_gone,
-            Known::Open => false,
-        }
+    #[total]
+    pub fn is_gone(&self) -> bool
+        ensures { result ≡ self.now.is_gone }
+    {
+        self.is_gone
     }
 
     /// Notes what is about to run. A text with any effect but a savepoint makes it `Unsure`, since one of them may fail
     /// and no answer may come.
-    pub fn begin<'a>(&mut self, texts: impl Iterator<Item = &'a str>) {
-        if last_state(texts).is_some() {
-            self.go_to(TransactionState::Unsure);
+    pub fn begin<'a, I: Iterator<Item = &'a str>>(&mut self, texts: I)
+        ensures {
+            specs.driver_watch.Follows I-Iterator.next_gives specs.driver_watch.begun texts self.old self.new
+        }
+    {
+        for text in texts {
+            if state_after(text).is_some() {
+                self.lose_sight();
+            }
         }
     }
 
-    /// Notes that all of them ran, by the last effect among them: one that ends the transaction gives `None`, an
-    /// unclear one `Unsure`, and each other one `Open`, since a server refuses it where none is open then.
+    /// Notes that all of them ran, one after the other: one that ends the transaction gives `None`, an unclear one
+    /// `Unsure`, and each other one `Open`, since a server refuses it where none is open then.
     ///
-    /// A savepoint is passed over. It opens and ends nothing, and MySQL takes one outside of a transaction too, so it
-    /// proves nothing.
-    pub fn succeed<'a>(&mut self, texts: impl Iterator<Item = &'a str>) {
-        if let Some(state) = last_state(texts) {
-            self.go_to(state);
+    /// A savepoint is passed over, since it proves nothing: MySQL takes one outside of a transaction too.
+    pub fn succeed<'a, I: Iterator<Item = &'a str>>(&mut self, texts: I)
+        ensures {
+            specs.driver_watch.Follows I-Iterator.next_gives specs.driver_watch.succeeded texts self.old self.new
+        }
+    {
+        for text in texts {
+            if let Some(state) = state_after(text) {
+                self.go_to(state);
+            }
         }
     }
 
     /// Notes that nobody sees what runs from here on, such as on a connection that was given out.
-    pub fn lose_sight(&mut self) {
+    #[total]
+    pub fn lose_sight(&mut self)
+        ensures { self.new ≡ specs.driver_watch.gone_to types.driver-watch-TransactionState.Unsure self.old }
+    {
         self.go_to(TransactionState::Unsure);
     }
 
     /// Notes that something ran that may have ended an open transaction, and has begun none.
-    pub fn doubt(&mut self) {
-        if self.state() == TransactionState::Open {
+    #[total]
+    pub fn doubt(&mut self)
+        ensures { self.new ≡ specs.driver_watch.doubted self.old }
+    {
+        if matches!(self.state, TransactionState::Open) {
             self.go_to(TransactionState::Unsure);
         }
     }
 
     /// Notes what the server said, which is asked where no statement was seen to end the transaction. So where none is
     /// open, the last one `is_gone`.
-    pub fn settle(&mut self, is_open: bool) {
-        self.known = if is_open { Known::Open } else { Known::None { is_gone: true } };
+    #[total]
+    pub fn settle(&mut self, is_open: bool)
+        ensures { self.new ≡ specs.driver_watch.settled is_open }
+    {
+        let state = if is_open { TransactionState::Open } else { TransactionState::None };
+        *self = TransactionWatch { state, is_gone: !is_open };
     }
 
     /// Goes to the state. Only an open transaction takes away that the one before it is gone.
-    fn go_to(&mut self, state: TransactionState) {
-        let is_gone = self.is_gone();
-        self.known = match state {
-            TransactionState::None => Known::None { is_gone },
-            TransactionState::Open => Known::Open,
-            TransactionState::Unsure => Known::Unsure { is_gone },
-        };
+    #[total]
+    fn go_to(&mut self, state: TransactionState)
+        ensures { self.new ≡ specs.driver_watch.gone_to state self.old }
+    {
+        let is_gone = self.is_gone && !matches!(state, TransactionState::Open);
+        *self = TransactionWatch { state, is_gone };
     }
 }
 
-/// The state that the texts leave, or `None` where they leave it as it is.
-fn last_state<'a>(texts: impl Iterator<Item = &'a str>) -> Option<TransactionState> {
-    texts.filter_map(TransactionEffect::of).filter_map(state_after).last()
-}
-
-/// The state behind the effect, or `None` for a savepoint, which proves nothing.
-fn state_after(effect: TransactionEffect) -> Option<TransactionState> {
-    match effect {
+/// The state behind the text, or `None` where it leaves it as it is, as a savepoint does, which proves nothing.
+#[total]
+fn state_after(text: &str) -> Option<TransactionState>
+    ensures { result ≡ specs.driver_watch.state_after text.now }
+{
+    match TransactionEffect::of(text)? {
         TransactionEffect::Commit { is_chained: false } | TransactionEffect::RollBack { is_chained: false } => {
             Some(TransactionState::None)
         }
