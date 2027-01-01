@@ -30,14 +30,14 @@ pub(crate) use json::{JsonContent, JsonQuestion, JsonRead};
 pub(crate) use json_path::JsonPath;
 pub(crate) use order::{Direction, NullOrder};
 pub(crate) use query::{
-    CommonTable, Distinct, Join, JoinKind, LockStrength, LockWait, Origin, SetOperator, SubQuery,
+    Clause, CommonTable, Distinct, Join, JoinKind, LockStrength, LockWait, Origin, SetOperator, SubQuery,
 };
 pub(crate) use query::{write_common_tables, write_filters, write_limit, write_orders, write_selected};
 pub(crate) use raw::{write_raw, RawPart};
 pub(crate) use search::{write_text_vector, SearchMode};
 
-/// How deep expressions and queries nest at most, so that neither a statement nor the release of a tree
-/// overflows the stack.
+/// How deep expressions and queries nest at most, so that no input decides how much of the stack a statement and the
+/// release of a tree take. That a stack has room for so many levels is tested and not proven.
 const MAX_DEPTH: usize = 256;
 
 /// How tightly an expression holds together: one inside another gets parentheses where it is looser than
@@ -74,22 +74,20 @@ pub(crate) enum Node {
     Value(Value),
     /// A value as the database answered it, and as one of the type of its column. SQLite compares what it stores
     /// in the form it has, so it gets the first, and the others get the second.
-    Stored { answered: Value, typed: Value },
+    Stored(Stored),
     /// What went wrong while the expression was put together, which the build answers.
     Fault(BuildError),
     Raw(Vec<RawPart>),
     Not(Box<Tree>),
-    /// Whether all hold. An empty list does.
-    All(Vec<Tree>),
-    /// Whether one holds. An empty list does not.
-    Any(Vec<Tree>),
+    /// As many expressions as it gets, in a row.
+    Chain { chain: Chain, parts: Vec<Tree> },
     Compare { operator: Comparison, left: Box<Tree>, right: Box<Tree> },
     /// Whether the two differ, where NULL equals NULL.
     Distinct { left: Box<Tree>, right: Box<Tree> },
     IsNull(Box<Tree>),
     Between { value: Box<Tree>, low: Box<Tree>, high: Box<Tree> },
-    /// Whether the value is one of the items, of which there is one at least.
-    In { value: Box<Tree>, items: Vec<Tree> },
+    /// Whether the value is one of the items, of which there is one at least, or also where it is NULL.
+    In { value: Box<Tree>, items: Vec<Tree>, or_null: bool },
     InQuery { value: Box<Tree>, query: SubQuery },
     Exists(SubQuery),
     /// The one value a query answers.
@@ -98,8 +96,6 @@ pub(crate) enum Node {
     Arithmetic { operator: Arithmetic, left: Box<Tree>, right: Box<Tree> },
     Negate(Box<Tree>),
     Call { function: Function, arguments: Vec<Tree> },
-    /// The texts of all arguments in a row, NULL where one is.
-    Concatenation(Vec<Tree>),
     Aggregate(Box<Aggregate>),
     Window(Box<WindowCall>),
     /// The conditions with their results, and the result where none holds.
@@ -112,6 +108,13 @@ pub(crate) enum Node {
     Relevance(Box<TextSearch>),
     /// The value an insert would have written into a column, in the update of an upsert.
     Incoming(String),
+}
+
+/// A value as the database answered it, and as one of the type of its column.
+#[derive(Debug, Clone)]
+pub(crate) struct Stored {
+    pub(crate) answered: Value,
+    pub(crate) typed: Value,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -163,40 +166,23 @@ impl<T> fmt::Debug for Hidden<T> {
 }
 
 impl Tree {
-    pub(crate) fn new(root: Node) -> Tree {
+    pub(crate) fn new(root: Node) -> Tree
+        ensures { result ≡ specs.tree.made root }
+    {
         let depth = depth_over(&root.parts());
         Tree::of_depth(root, depth)
     }
 
-    pub(crate) fn fault(error: BuildError) -> Tree {
+    pub(crate) fn fault(error: BuildError) -> Tree
+        ensures { result ≡ specs.tree.fault_of error }
+    {
         Tree { root: Node::Fault(error), depth: 1 }
     }
 
-    /// Whether all of `conditions` hold.
-    pub(crate) fn all(conditions: impl IntoIterator<Item = Tree>) -> Tree {
-        Tree::chain(conditions, Node::All, |root| match root {
-            Node::All(parts) => Ok(parts),
-            root => Err(root),
-        })
-    }
-
-    /// Whether one of `conditions` holds.
-    pub(crate) fn any(conditions: impl IntoIterator<Item = Tree>) -> Tree {
-        Tree::chain(conditions, Node::Any, |root| match root {
-            Node::Any(parts) => Ok(parts),
-            root => Err(root),
-        })
-    }
-
-    /// The texts of `parts` in a row.
-    pub(crate) fn concatenation(parts: impl IntoIterator<Item = Tree>) -> Tree {
-        Tree::chain(parts, Node::Concatenation, |root| match root {
-            Node::Concatenation(parts) => Ok(parts),
-            root => Err(root),
-        })
-    }
-
-    pub(crate) fn root(&self) -> &Node {
+    #[total]
+    pub(crate) fn root(&self) -> &Node
+        ensures { result.now ≡ specs.tree.root_of self.now }
+    {
         &self.root
     }
 
@@ -250,45 +236,73 @@ impl Tree {
     }
 
     /// The tree of `root` where its depth is `depth`.
-    fn of_depth(root: Node, depth: usize) -> Tree {
+    fn of_depth(root: Node, depth: usize) -> Tree
+        ensures { result ≡ specs.tree.of_depth root depth }
+    {
         if depth > MAX_DEPTH {
             return Tree::fault(BuildError::TooDeep);
         }
         Tree { root, depth }
     }
 
-    /// `trees` under the one node that `join` makes of them. One that is such a node itself gives its parts, by
-    /// `split`, so that a loop that adds to a chain makes it longer and not deeper.
-    fn chain(
-        trees: impl IntoIterator<Item = Tree>,
-        join: fn(Vec<Tree>) -> Node,
-        split: fn(Node) -> Result<Vec<Tree>, Node>,
-    ) -> Tree {
+    /// `trees` under the one node of `chain`. One that is such a node itself gives its parts, so that a loop that adds
+    /// to a chain makes it longer and not deeper.
+    pub(crate) fn chain(chain: Chain, trees: Vec<Tree>) -> Tree
+        ensures { result ≡ specs.tree.chained chain trees }
+    {
         let mut parts: Vec<Tree> = Vec::new();
         let mut depth = 0;
-        for Tree { root, depth: own_depth } in trees {
-            match split(root) {
-                Ok(inner) => {
-                    // The parts lie one level below their node.
-                    depth = depth.max(own_depth.saturating_sub(1));
-                    // Moving the parts would make a loop over a long chain quadratic.
-                    if parts.is_empty() { parts = inner } else { parts.extend(inner) }
-                }
-                Err(root) => {
-                    depth = depth.max(own_depth);
-                    parts.push(Tree { root, depth: own_depth });
-                }
-            }
+        for tree in trees {
+            depth = chain.depth_within(&tree).max(depth);
+            let mut more = chain.parts_of(tree);
+            // Moving the parts would make a loop over a long chain quadratic.
+            if parts.is_empty() { parts = more } else { parts.append(&mut more) }
         }
         match single(parts) {
             Ok(tree) => tree,
-            Err(parts) => Tree::of_depth(join(parts), depth + 1),
+            Err(parts) => Tree::of_depth(Node::Chain { chain, parts }, depth + 1),
+        }
+    }
+}
+
+/// What a chain of expressions is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Chain {
+    /// Whether all hold. No expression does.
+    All,
+    /// Whether one holds. No expression does not.
+    Any,
+    /// The texts of all in a row, NULL where one is.
+    Concatenation,
+}
+
+impl Chain {
+    /// How deep the deepest of the parts is that `tree` gives to such a chain.
+    fn depth_within(self, tree: &Tree) -> usize
+        ensures { result ≡ specs.tree.depth_within self tree.now }
+    {
+        match &tree.root {
+            // The parts lie one level below their node.
+            Node::Chain { chain, .. } if PartialEq::eq(chain, &self) => tree.depth.saturating_sub(1),
+            _ => tree.depth,
+        }
+    }
+
+    /// The parts of `tree` where it is such a chain itself, or else it alone.
+    pub(crate) fn parts_of(self, tree: Tree) -> Vec<Tree>
+        ensures { result ≡ specs.tree.parts_in self tree }
+    {
+        match tree {
+            Tree { root: Node::Chain { chain, parts }, .. } if PartialEq::eq(&chain, &self) => parts,
+            tree => vec![tree],
         }
     }
 }
 
 impl Part<'_> {
-    fn depth(&self) -> usize {
+    fn depth(&self) -> usize
+        ensures { result ≡ specs.tree.depth_in self.now }
+    {
         match self {
             Part::Expression(tree) => tree.depth,
             Part::Query(query) => query.depth(),
@@ -297,8 +311,14 @@ impl Part<'_> {
 }
 
 /// How deep it is that holds `parts`.
-fn depth_over(parts: &[Part<'_>]) -> usize {
-    parts.iter().map(Part::depth).max().unwrap_or(0) + 1
+fn depth_over(parts: &[Part<'_>]) -> usize
+    ensures { result ≡ specs.tree.height_over (specs.tree.depths parts.now) }
+{
+    let mut deepest = 0;
+    for part in parts {
+        deepest = part.depth().max(deepest);
+    }
+    deepest + 1
 }
 
 impl Node {
@@ -310,58 +330,107 @@ impl Node {
         }
     }
 
-    fn parts(&self) -> Vec<Part<'_>> {
+    fn parts(&self) -> Vec<Part<'_>>
+        ensures { specs.tree.depths result ≡ specs.tree.depths_in self.now }
+    {
         match self {
             Node::Column(_)
             | Node::Star(_)
             | Node::Value(_)
-            | Node::Stored { .. }
+            | Node::Stored(_)
             | Node::Fault(_)
             | Node::Incoming(_) => Vec::new(),
-            Node::Raw(parts) => parts.iter().flat_map(RawPart::parts).collect(),
+            Node::Raw(parts) => parts_of_raw(parts),
             Node::Not(tree)
             | Node::IsNull(tree)
             | Node::Negate(tree)
             | Node::Like { text: tree, .. }
             | Node::DatePart { instant: tree, .. } => vec![Part::Expression(tree)],
-            Node::All(trees) | Node::Any(trees) | Node::Concatenation(trees) => expressions(trees).collect(),
-            Node::Call { arguments, .. } => expressions(arguments).collect(),
+            Node::Chain { parts: trees, .. } | Node::Call { arguments: trees, .. } => expressions(trees),
             Node::Compare { left, right, .. }
             | Node::Distinct { left, right }
             | Node::Arithmetic { left, right, .. } => vec![Part::Expression(left), Part::Expression(right)],
             Node::Between { value, low, high } => {
                 vec![Part::Expression(value), Part::Expression(low), Part::Expression(high)]
             }
-            Node::In { value, items } => {
-                std::iter::once(Part::Expression(value)).chain(expressions(items)).collect()
-            }
+            Node::In { value, items, .. } => joined(vec![Part::Expression(value)], expressions(items)),
             Node::InQuery { value, query } => vec![Part::Expression(value), Part::Query(query)],
             Node::Exists(query) | Node::Query(query) => vec![Part::Query(query)],
             Node::Aggregate(aggregate) => aggregate.parts(),
             Node::Window(call) => call.parts(),
-            Node::Case { branches, otherwise } => {
-                let results = branches.iter().map(|(_, result)| result).chain(otherwise.as_deref());
-                let conditions = branches.iter().map(|(condition, _)| condition);
-                conditions.chain(results).map(Part::Expression).collect()
-            }
+            Node::Case { branches, otherwise } => joined(parts_of_branches(branches), maybe(otherwise.as_deref())),
             Node::Json(read) => vec![Part::Expression(&read.document)],
-            Node::Matches(search) | Node::Relevance(search) => expressions(&search.columns).collect(),
+            Node::Matches(search) | Node::Relevance(search) => expressions(&search.columns),
         }
     }
 }
 
-fn expressions(trees: &[Tree]) -> impl Iterator<Item = Part<'_>> {
-    trees.iter().map(Part::Expression)
+#[total]
+fn joined<'a>(mut first: Vec<Part<'a>>, mut second: Vec<Part<'a>>) -> Vec<Part<'a>>
+    ensures { result ≡ first ++ second }
+{
+    first.append(&mut second);
+    first
+}
+
+fn maybe(tree: Option<&Tree>) -> Vec<Part<'_>>
+    ensures {
+        specs.tree.depths result ≡ specs.tree.depths_of (elim tree [ Some it ↦ [ it.now ] | None ↦ [] ])
+    }
+{
+    match tree {
+        Some(tree) => vec![Part::Expression(tree)],
+        None => Vec::new(),
+    }
+}
+
+fn parts_of_raw(parts: &[RawPart]) -> Vec<Part<'_>>
+    ensures { specs.tree.depths result ≡ specs.tree.depths_of_raw parts.now }
+{
+    parts_of_each(parts, |part| part.parts())
+}
+
+/// The conditions, and then the results.
+fn parts_of_branches(branches: &[(Tree, Tree)]) -> Vec<Part<'_>>
+    ensures { specs.tree.depths result ≡ specs.tree.depths_of_branches branches.now }
+{
+    let conditions = parts_of_each(branches, |branch| vec![Part::Expression(&branch.0)]);
+    let results = parts_of_each(branches, |branch| vec![Part::Expression(&branch.1)]);
+    joined(conditions, results)
+}
+
+/// The parts of all of `items`, in their order, where `parts_of` gives those of one.
+fn parts_of_each<'a, T, F: Fn(&'a T) -> Vec<Part<'a>>>(items: &'a [T], parts_of: F) -> Vec<Part<'a>>
+    requires { (it : T) → F-Fn.pre parts_of (record { now = it }) }
+    ensures { specs.tree.PartsOfEach (λ it parts. F-Fn.post parts_of (record { now = it }) parts) items.now result }
+{
+    let mut all = Vec::new();
+    for item in items {
+        all.append(&mut parts_of(item));
+    }
+    all
+}
+
+fn expressions(trees: &[Tree]) -> Vec<Part<'_>>
+    ensures { specs.tree.depths result ≡ specs.tree.depths_of trees.now }
+{
+    parts_of_each(trees, |tree| vec![Part::Expression(tree)])
+}
+
+fn parts_of_orders(orders: &[Order]) -> Vec<Part<'_>>
+    ensures { specs.tree.depths result ≡ specs.tree.depths_of_orders orders.now }
+{
+    parts_of_each(orders, |order| vec![Part::Expression(&order.expression)])
 }
 
 /// The one item of `items`, or `items` where there is another count of them.
-fn single(mut items: Vec<Tree>) -> Result<Tree, Vec<Tree>> {
-    match items.pop() {
-        Some(item) if items.is_empty() => Ok(item),
-        Some(item) => {
-            items.push(item);
-            Err(items)
+fn single(mut items: Vec<Tree>) -> Result<Tree, Vec<Tree>>
+    ensures { result ≡ specs.tree.single_of items }
+{
+    if items.len() == 1 {
+        if let Some(item) = items.pop() {
+            return Ok(item);
         }
-        None => Err(items),
     }
+    Err(items)
 }
