@@ -631,6 +631,10 @@ let liked = Post::query().filter(Post::comments().filter(Comment::votes().gt(3))
 let quiet = Post::query().filter(!Post::comments().exists() | Post::votes().lt(1));
 ```
 
+A loop that adds to such a condition by `&` or by `|` makes it longer and not deeper. One that nests deeper than 256
+levels, by `!`, by `&` and `|` in turns, or by `exists()` within `exists()`, is the error `BuildError::TooDeep` of the
+call.
+
 **The links of many to many** are written by the relationship, each call in one transaction:
 
 ```rust
@@ -1050,7 +1054,7 @@ let moved = migrator.run(MigrationCommand::Run).await?;
   migration is a `MigrationFault::Failed` with its name and the `StepFault`.
 - **A command that cannot be done to its end is refused before it changes anything**: one that takes back a migration
   without a way back is `OneWay`, one that takes back a migration that is not in the list is `Unregistered`, and one
-  that runs is `NoBatchLeft` where the record has the greatest number of a batch that there is.
+  that runs is `NoBatchLeft` where too few numbers are left above the greatest batch of the record for what is pending.
 - The statements have no deadline.
 - `run` refuses a `Database` in a transaction by `DatabaseError::InTransaction`, the one of `in_test_transaction` too,
   since the lock and the transactions of the migrations stand outside of any.
@@ -1554,16 +1558,17 @@ plan is exact: for each command one equation gives its moves in their order, or 
 - **Which table a preview of `Fresh` takes for the record**: the only one of exactly its name, or else the only one
   whose name differs in the case of letters alone. Where several fit it takes none.
 - **Who has the lock**: another process has it where the server says `FailureKind::LockUnavailable`. Every other failure
-  stays one.
+  stays one. The `kind` of a `DatabaseError` is that of the error of its driver, or `None` where the driver gave none.
 - **What a preview leaves open**: a table that may have changed stays one in all that follows, and behind a statement or
   a function every table may have.
 
-The private functions that plan always end and never panic.
+The private functions that plan always end and never panic. Of the public ones `DatabaseError::kind`,
+`DriverError::kind`, and `ConnectionFault::cause` are `#[total]`, and the last two give what the value holds.
 
-**What becomes of the plan is not proven**: that the migrator carries it out, and that the server keeps it. Neither is
-that no name stands twice in the list, which `Migrator::new` refuses, or in the record, whose key it is. Of a preview
-nothing is stated of which table a change touches, and of which statements follow from the table as it is. The tests
-hold all of these.
+**What becomes of the plan is not proven**: that the migrator carries it out, that the server keeps it, and that no two
+migrators run at once. Neither is that no name stands twice in the list, which `Migrator::new` refuses, or in the
+record, whose key it is. Of a preview nothing is stated of which table a change touches, of which statements follow from
+the table as it is, and of what `rattlevel_query` tells of an object of the database. The tests hold all of these.
 
 ### What a query of a model asks for
 
@@ -1573,17 +1578,20 @@ hold all of these.
 - **`without` leaves out one scope more**, and so do `with_deleted` and `only_deleted`, which call it. After every other
   call that builds a query the same ones are left out, and no condition that waits is lost. `when` runs a function of
   the caller, so nothing is stated of it.
-- **A joined condition asks both of its sides**, by `|` as by `&`, and it is known only where both are. So a scope
-  whose value is missing on one side is an error, whatever the other side says.
+- **A joined condition asks each of its parts**, by `|` as by `&`, from the left. It is known only where every part is,
+  and the first that fails is its error, so a scope whose value is missing is an error, whatever stands beside it. To
+  join two conditions loses no part of either and keeps their order.
 
 **What stands around this is not proven**, since the packages and the library below state nothing of it:
 
 - that a query is given the scopes of its model and the one of the soft deletion,
 - that two scopes have two `TypeId`s,
-- that `all` of `rattlevel_query` keeps each condition, and that `filter` adds it to the statement,
+- that `filter` of `rattlevel_query` adds each condition to the statement, and that its `all` and `any` keep the parts of
+  a joined one,
 - that `carried.get()` finds what `with` was given.
 
-The tests hold these too. What an application writes in a `Scope` is up to it.
+The tests hold these too. What an application writes in a `Scope` is up to it. The rules `unique` and `exists` ask a
+table and no model, so no scope holds there.
 
 ## Not here
 
