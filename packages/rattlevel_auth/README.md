@@ -637,7 +637,8 @@ always ends and never panics:
 - **A `RecordId`, a `RecordKind`, and an `Owner` are read from exactly the texts that their docs name.** Every other
   text is refused with the one `RecordFault` of that type, and the text of a value reads back as that value. An `Owner`
   that is made of the users and an id gives both back, also where the id holds a colon. The name that an application
-  chose for a kind passes the start exactly where it makes a `RecordKind`.
+  chose for a kind passes the start exactly where it is not empty and makes a `RecordKind` behind the prefix that the
+  package puts before it.
 - **An end is never too early.** It comes less than a millisecond after the time that was asked for, unless that lies
   beyond the last number of 64 bits, at which every later end stands. It is never before its start, and after it for
   every duration above zero, unless the start is that last number. The seconds until an end are rounded up, so there is
@@ -695,7 +696,8 @@ Of the following it proves what comes out, and not that each function behind the
 
 `lemmas/Laws.antt` lists the laws. Those of a sealed text hold for each answer of `AppKeys::decrypt`, and those of the
 text of an id, a kind, and an owner for each `parse` and for `Owner::new`. The others speak of types that are private to
-the package and can change with these, so they are no promise to the proofs of a caller.
+the package, or of what its private functions do, such as a write to the records in memory. They can change with these,
+so they are no promise to the proofs of a caller.
 
 What it does not show:
 
@@ -715,7 +717,8 @@ What it does not show:
   That stands in the code alone, since a contract says nothing of the future that a `RecordStore` gives. What another
   store does is held by its tests.
 - That the package writes a record as the version after the one that it read, and takes none that is over or of another
-  kind. Both stand in the code alone. Two requests for one page at once may both get what waits for it.
+  kind. Both stand in the code alone.
+- That one request alone gets what waits for a page. Two for the same page at once may both get it.
 - That what waits for a page reads back from the session as it was written. The claims speak of the lists between the
   read and the write.
 - That what a request leaves goes behind what waits already, and that of a form the errors with the old input are the
