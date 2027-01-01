@@ -779,7 +779,7 @@ out:
   one, so a limit that lets none pass holds there too.
 - **How several limits stand together.** An attempt is one too many exactly where it is for one of them, and what is
   left is the fewest that one of them has left. Behind a limit that is exceeded no other changes that, so nothing is
-  lost where the count ends there. `admit` is `Ok` exactly where none is exceeded.
+  lost where `take` and `look` ask no limit behind it. `admit` is `Ok` exactly where none is exceeded.
 - **How long a client waits.** `wait` is the time that the store gives for the window of the limit that decides. It is
   zero where no limit was asked, and where an attempt would be the first one of a window, unless the limit lets none
   pass: then it is the whole window.
