@@ -5,8 +5,11 @@ It reads the configuration, builds the services, opens the socket, writes a line
 and ends in order when the process is told to end. Its cache and its locks keep what many requests share, and its rate
 limit refuses those who ask too often. The same binary runs the commands of the application.
 
-Built without proofs so far: its functions are partial, so a `#[total]` caller cannot call them yet. Under 0.x a minor
-version may break the API.
+All of its public functions are partial, so a `#[total]` caller cannot call them yet, but for `Limit::new`, `Limit::by`,
+`Standing::is_exceeded`, `Standing::limit`, `Standing::remaining`, `Standing::wait`, `Backoff::fixed`,
+`Backoff::doubling`, `Backoff::steps`, `Backoff::pause_after`, `Retry::of_answer`, `Retry::after_pause`, `Lottery::new`,
+`Lottery::always`, `Lottery::never`, `Exit::new`, and `Exit::code`. [What is proven](#what-is-proven) says what holds
+inside. Under 0.x a minor version may break the API.
 
 ## Example
 
@@ -765,6 +768,54 @@ let application = build_application(&config).replace(mailer);
   added to it. `ServiceKey` has no order, since the id of a type has none. The types that hold tasks, closures, a store,
   the end of a relay, or an output are no values, so they have neither. `FieldReader` is none either: it lives for one
   reading of an `Env`.
+
+## What is proven
+
+`bell check`, the verified build of bell, proves this, and no proof takes an axiom. Each function that it speaks of
+always ends and never panics, but for `admit` of a `Standing` and `draw` of a `Lottery`, of which it proves what comes
+out:
+
+- **Which attempt is one too many.** One that was counted is refused exactly where the count, with itself in it, is
+  above the limit, and one that would come now exactly where the count has reached it. What is told as left is the rest,
+  so it is never more than the limit, and nothing where the attempt is refused. A counter below zero counts as an empty
+  one.
+- **How several limits stand together.** An attempt is one too many exactly where it is for one of them, and what is
+  left is the fewest that one of them has left. Behind a limit that is exceeded no other changes that, so nothing is
+  lost where the count ends there. `admit` is `Ok` exactly where none is exceeded.
+- **Whose attempts count together.** Limits of one name and one window share a counter only where they were given the
+  same keys in the same order. So no key that a client picks counts for another one, and none but a limit without a key
+  is that for all. Limits of two names, or of two windows that differ in whole milliseconds, never share one.
+- **How long a pause is.** `Backoff::doubling` gives the first pause, twice as long for each further try, or the longest
+  one where that is shorter. So no pause is above the longest, none is shorter than the one before it, and a first pause
+  of zero stays zero, however many tries there were. `steps` gives the pause at the place of the try, the last one
+  behind them all, and zero for an empty list.
+- **When another try makes sense.** `Retry::of_answer` says that it can succeed exactly after a 408, a 425, a 429, and
+  each status from 500 to 599. A `retry-after` of digits alone is the pause in seconds, and a day where it asks for
+  more, however many digits it has. Every other text gives `Later`.
+- **When a lottery needs no chance.** No wins never win, and any other number of them that is not below `out_of` always
+  does. `draw` is never an `Err` there.
+- **The exit code after a signal** is 128 and the number of the signal, which fits for every signal.
+
+`lemmas/Laws.antt` holds what follows for the proofs of a caller. Import it from
+`Rattle.rattlebell__rattlevel_app.specs.Lemmas.Laws`: `never_above_longest`, `never_falls`, `zero_stays`,
+`cap_is_unseen`, and `one_for_all` speak of the pauses, and `one_list` and `one_more_key` of the keys of a limit. The
+others, `own_counters`, `exceeded_by_any`, `fewest_left`, and `exceeded_stays`, speak of what is private to the package
+and can change with it, so they are no promise to the proofs of a caller.
+
+What it does not show:
+
+- **That a store counts right.** What a counter holds is the word of the store, and one that it loses opens a new
+  window. Nor does a contract say that `take` and `look` ask the limits in their order, or that `take` stops at the
+  first that is exceeded. The tests hold both.
+- That no more attempts pass within any time of that length. Around the end of a window it is up to twice as many, as
+  "What is exact with several processes" says.
+- What a client gets that is refused: that the `Err` of `admit` is a 429 with its `retry-after`. The functions of
+  `rattlevel_http` that make it state no contract, and the tests hold it.
+- Which clients `by_client` takes for one. The text of a `Network` states no contract either.
+- **That a lottery is fair.** One with a chance draws a ticket and wins exactly with one below its wins, but that the
+  ticket is one of `out_of`, and each as likely, rests on `secure_random` and the kernel.
+- That the process ends with the code of an `Exit`, and that whoever tries again pauses as long as it was told.
+- Anything of the other functions, which state no contract so far.
 
 ## Not here
 
