@@ -597,6 +597,8 @@ match passwords.verify(&password, &hash).await? {
 ## What an application has to know
 
 - **A panic ends the process**, as `rattlevel_http` says. A function that `update` takes is no exception.
+- **A function that `update` takes makes the value and changes nothing.** Where it changes that value through the session
+  each time it runs, the update gives up with a `SessionFault::Unsettled`.
 - Every end is judged by the clock of the machine. A machine whose clock cannot be read answers with a 500 rather than
   taking something for valid.
 - A `ProtectedCookie` is good for whoever has it until its end, any number of times. What must end earlier belongs into
