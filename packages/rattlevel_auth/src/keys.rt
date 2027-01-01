@@ -16,6 +16,8 @@ use rattlebell__sha2::Sha256;
 use crate::secret::SecretBytes;
 
 /// The length of a derived key in bytes.
+///
+/// The contracts below state the number itself, so that `bell check` refuses another one here alone.
 pub(crate) const KEY_LEN: usize = 32;
 
 /// A key of an application: 32 random bytes, from which every other key is derived.
@@ -72,18 +74,23 @@ impl AppKey {
         self.secret.to_text()
     }
 
-    /// A key for the purpose, another one for each `seed`: the first bytes of what `derive` gives.
-    pub(crate) fn derive_key(&self, purpose: Purpose<'_>, seed: &[u8]) -> [u8; KEY_LEN] {
-        self.derivation().derive_key(&purpose.describe(seed))
+    /// A key for the purpose, another one for each `seed`: the first bytes of what `derive` gives. It stands beside
+    /// `derive` since a key of this length cannot fail, so its callers have no such case.
+    #[total]
+    pub(crate) fn derive_key(&self, purpose: Purpose<'_>, seed: &[u8]) -> [u8; KEY_LEN]
+        ensures { result ≡ specs.keys.derived self.now.secret.bytes purpose seed.now 32 }
+    {
+        <Hkdf<Sha256>>::from_pseudorandom_key(self.secret.as_bytes()).derive_key(&purpose.describe(seed))
     }
 
-    /// `N` bytes for the purpose, other ones for each `seed`.
-    pub(crate) fn derive<const N: usize>(&self, purpose: Purpose<'_>, seed: &[u8]) -> Option<[u8; N]> {
-        self.derivation().expand(&purpose.describe(seed), N).ok()?.try_into().ok()
-    }
-
-    fn derivation(&self) -> Hkdf<Sha256> {
-        <Hkdf<Sha256>>::from_pseudorandom_key(self.secret.as_bytes())
+    /// `N` bytes for the purpose, other ones for each `seed`. The `None` never comes.
+    #[total]
+    pub(crate) fn derive<const N: usize>(&self, purpose: Purpose<'_>, seed: &[u8]) -> Option<[u8; N]>
+        requires { specs.keys.IsLength 32 N }
+        ensures { result ≡ Some (specs.keys.derived self.now.secret.bytes purpose seed.now N) }
+    {
+        let state = <Hkdf<Sha256>>::from_pseudorandom_key(self.secret.as_bytes());
+        state.expand(&purpose.describe(seed), N).ok()?.try_into().ok()
     }
 }
 
@@ -98,12 +105,17 @@ impl FromStr for AppKey {
 // It is never written, since whoever reads it has every key.
 impl_text_form!(read AppKey);
 
-/// What a key is derived for. The two domains never meet, so what the package encrypted opens for no purpose of an
-/// application.
+/// What a key is derived for. `describe` binds each to a domain and a name of its own, so what the package encrypted
+/// opens for no purpose of an application.
 #[derive(Clone, Copy)]
 pub(crate) enum Purpose<'a> {
-    /// One of this package, by a name that is written out in it.
-    Package(&'a str),
+    /// The encrypted cookie of that whole name.
+    Cookie(&'a str),
+    /// All signed cookies. A signature is bound to the name of its cookie by itself.
+    SignedCookies,
+    SignedUrls,
+    /// The account of a try at a password.
+    Account,
     /// One that an application named.
     Application(&'a str),
 }
@@ -111,13 +123,22 @@ pub(crate) enum Purpose<'a> {
 impl Purpose<'_> {
     /// The text that a derivation is bound to. The length of the name stands before it, so that no name and seed read
     /// as another name with another seed.
-    fn describe(&self, seed: &[u8]) -> Vec<u8> {
+    ///
+    /// What is out in the world opens only while the names stay as they are. `specs/Keys.antt` states them itself, so
+    /// that `bell check` refuses another one here alone.
+    #[total]
+    fn describe(&self, seed: &[u8]) -> Vec<u8>
+        ensures { result ≡ specs.keys.described self.now seed.now }
+    {
         let (domain, name) = match self {
-            Purpose::Package(name) => (0, name.as_bytes()),
-            Purpose::Application(name) => (1, name.as_bytes()),
+            Purpose::Cookie(name) => (0, ["cookie ", name].concat()),
+            Purpose::SignedCookies => (0, "signed cookies".to_string()),
+            Purpose::SignedUrls => (0, "signed urls".to_string()),
+            Purpose::Account => (0, "account of a try".to_string()),
+            Purpose::Application(name) => (1, name.to_string()),
         };
         let length = name.len() as u64;
-        [[domain].as_slice(), length.to_be_bytes().as_slice(), name, seed].concat()
+        [[domain].as_slice(), length.to_be_bytes().as_slice(), name.as_bytes(), seed].concat()
     }
 }
 
@@ -146,25 +167,38 @@ pub struct AppKeys {
 
 impl AppKeys {
     /// The keys of an application that never had another key.
-    pub fn new(current: AppKey) -> AppKeys {
+    #[total]
+    pub fn new(current: AppKey) -> AppKeys
+        ensures { (result.current ≡ current) × (result.retired ≡ []) }
+    {
         AppKeys { current, retired: Vec::new() }
     }
 
     /// The same keys with an older one, which reads and never writes. Call it once for each.
-    pub fn with_retired(mut self, key: AppKey) -> AppKeys {
+    #[total]
+    pub fn with_retired(mut self, key: AppKey) -> AppKeys
+        ensures { (result.current ≡ self.current) × (result.retired ≡ self.retired ++ [ key ]) }
+    {
         self.retired.push(key);
         self
     }
 
     /// The signer for the URLs of the application, under keys that are derived for it alone. The `Err` never comes,
     /// since a derived key is long enough.
-    pub fn url_signer(&self) -> Result<UrlSigner, UrlSignerFault> {
-        self.signer("signed urls").map(UrlSigner::new).map_err(|error| UrlSignerFault { error })
+    #[total]
+    pub fn url_signer(&self) -> Result<UrlSigner, UrlSignerFault>
+        ensures {
+            elim result [ Ok signer ↦ specs.keys.SignsFor types.SignedUrls self.now signer.signer | Err _ ↦ ⊥ ]
+        }
+    {
+        self.signer(Purpose::SignedUrls).map(UrlSigner::new).map_err(|error| UrlSignerFault { error })
     }
 
-    /// A signer under keys that are derived for the one use, whose name is written out in this package.
-    pub(crate) fn signer(&self, name: &'static str) -> Result<Signer, KeyTooShort> {
-        let purpose = Purpose::Package(name);
+    /// A signer under keys that are derived for the purpose. The `Err` never comes, as in `url_signer`.
+    #[total]
+    pub(crate) fn signer(&self, purpose: Purpose<'_>) -> Result<Signer, KeyTooShort>
+        ensures { elim result [ Ok signer ↦ specs.keys.SignsFor purpose self.now signer | Err _ ↦ ⊥ ] }
+    {
         let mut signer = Signer::new(&self.current.derive_key(purpose, b""))?;
         for key in &self.retired {
             signer = signer.with_retired_key(&key.derive_key(purpose, b""))?;
@@ -172,14 +206,20 @@ impl AppKeys {
         Ok(signer)
     }
 
-    /// The key that writes.
-    pub(crate) fn current(&self) -> &AppKey {
+    /// The key that writes. It reads before every other one.
+    #[total]
+    pub(crate) fn current(&self) -> &AppKey
+        ensures { result.now ≡ self.now.current }
+    {
         &self.current
     }
 
-    /// Every key that reads, the one that writes first.
-    pub(crate) fn all(&self) -> impl Iterator<Item = &AppKey> {
-        std::iter::once(&self.current).chain(&self.retired)
+    /// The keys that only read, in the order in which they are tried.
+    #[total]
+    pub(crate) fn retired(&self) -> &[AppKey]
+        ensures { result.now ≡ self.now.retired }
+    {
+        &self.retired
     }
 }
 

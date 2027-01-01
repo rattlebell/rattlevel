@@ -20,6 +20,9 @@ const VERSION: u8 = 1;
 const SEED_LEN: usize = 24;
 
 /// The bytes that a derivation gives for one text.
+///
+/// `specs/Encryption.antt` states this number and the two above itself, so that `bell check` refuses another one here
+/// alone.
 const DERIVED_LEN: usize = KEY_LEN + NONCE_LEN;
 
 /// Encryption with ChaCha20-Poly1305 under a key that is derived for each text.
@@ -36,7 +39,12 @@ impl AppKeys {
     }
 
     /// The bytes that `encrypt` took, by the current key or an older one.
-    pub fn decrypt(&self, purpose: &str, text: &str) -> Result<Decrypted<Vec<u8>>, DecryptFault> {
+    #[total]
+    pub fn decrypt(&self, purpose: &str, text: &str) -> Result<Decrypted<Vec<u8>>, DecryptFault>
+        ensures {
+            specs.encryption.Opens (specs.keys.secrets_of self.now) (types.Application purpose) text.now result
+        }
+    {
         self.open(Purpose::Application(purpose), text)
     }
 
@@ -58,8 +66,14 @@ impl AppKeys {
         self.seal_with(purpose, &array()?, plaintext)
     }
 
-    /// The text of the bytes whose key and nonce come from `seed`.
-    fn seal_with(&self, purpose: Purpose<'_>, seed: &[u8; SEED_LEN], plaintext: &[u8]) -> Result<String> {
+    /// The text of the bytes whose key and nonce come from `seed`. The `Err` says that the cipher takes no plaintext of
+    /// that length.
+    fn seal_with(&self, purpose: Purpose<'_>, seed: &[u8; SEED_LEN], plaintext: &[u8]) -> Result<String>
+        ensures {
+            let answer = specs.encryption.sealed self.now.current.secret.bytes purpose seed.now plaintext.now in
+            elim result [ Ok text ↦ answer ≡ Ok text | Err _ ↦ (text : List ℕ) → answer ≢ Ok text ]
+        }
+    {
         let Some((cipher, nonce)) = derive_cipher(self.current(), purpose, seed) else {
             return Err(Error::internal("no key can be derived for an encryption"));
         };
@@ -68,24 +82,61 @@ impl AppKeys {
     }
 
     /// The bytes that `seal` took for the purpose, by the first key that opens the text.
-    pub(crate) fn open(&self, purpose: Purpose<'_>, text: &str) -> Result<Decrypted<Vec<u8>>, DecryptFault> {
-        let bytes = URL_SAFE_NO_PAD.decode(text).map_err(|_| DecryptFault)?;
-        let Some((&VERSION, rest)) = bytes.split_first() else {
+    #[total]
+    pub(crate) fn open(&self, purpose: Purpose<'_>, text: &str) -> Result<Decrypted<Vec<u8>>, DecryptFault>
+        ensures { specs.encryption.Opens (specs.keys.secrets_of self.now) purpose text.now result }
+    {
+        let Ok(bytes) = URL_SAFE_NO_PAD.decode(text) else {
             return Err(DecryptFault);
         };
-        let (seed, sealed) = rest.split_at_checked(SEED_LEN).ok_or(DecryptFault)?;
-        for (index, key) in self.all().enumerate() {
-            let (cipher, nonce) = derive_cipher(key, purpose, seed).ok_or(DecryptFault)?;
-            if let Ok(value) = cipher.open(&nonce, &[VERSION], sealed) {
-                return Ok(Decrypted { value, is_by_current_key: index == 0 });
-            }
+        let Some((seed, sealed)) = parts(&bytes) else {
+            return Err(DecryptFault);
+        };
+        if let Some(value) = open_with(self.current(), purpose, seed, sealed) {
+            return Ok(Decrypted { value, is_by_current_key: true });
         }
-        Err(DecryptFault)
+        let value = self.retired().iter().find_map(|key| open_with(key, purpose, seed, sealed)).ok_or(DecryptFault)?;
+        Ok(Decrypted { value, is_by_current_key: false })
     }
 }
 
-/// The cipher and the nonce for the one text with the random bytes `seed`.
-fn derive_cipher(key: &AppKey, purpose: Purpose<'_>, seed: &[u8]) -> Option<(ChaCha20Poly1305, [u8; NONCE_LEN])> {
+/// The seed and the sealed message of a text with those bytes, or `None` where they are of another form.
+#[total]
+fn parts(bytes: &[u8]) -> Option<(&[u8], &[u8])>
+    ensures {
+        elim result [
+          | Some it ↦ (bytes.now ≡ 1 ∷ it.0.now ++ it.1.now) × (length it.0.now ≡ 24)
+          | None ↦ (seed sealed : List ℕ) → length seed ≡ 24 → bytes.now ≢ 1 ∷ seed ++ sealed
+        ]
+    }
+{
+    match bytes {
+        [VERSION, rest @ ..] => rest.split_at_checked(SEED_LEN),
+        _ => None,
+    }
+}
+
+/// The bytes that the key sealed for the purpose, where it did.
+#[total]
+fn open_with(key: &AppKey, purpose: Purpose<'_>, seed: &[u8], sealed: &[u8]) -> Option<Vec<u8>>
+    ensures {
+        (plaintext : List ℕ)
+        → (result ≡ Some plaintext)
+          ↔ (specs.encryption.message_of key.now.secret.bytes purpose seed.now plaintext ≡ Ok sealed.now)
+    }
+{
+    let (cipher, nonce) = derive_cipher(key, purpose, seed)?;
+    cipher.open(&nonce, &[VERSION], sealed).ok()
+}
+
+/// The cipher and the nonce for the one text with the random bytes `seed`. The `None` never comes.
+#[total]
+fn derive_cipher(key: &AppKey, purpose: Purpose<'_>, seed: &[u8]) -> Option<(ChaCha20Poly1305, [u8; NONCE_LEN])>
+    ensures {
+        let bytes = specs.keys.derived key.now.secret.bytes purpose seed.now 44 in
+        result ≡ Some (take 32 bytes, drop 32 bytes)
+    }
+{
     let derived: [u8; DERIVED_LEN] = key.derive(purpose, seed)?;
     let (key, nonce) = derived.split_at_checked(KEY_LEN)?;
     Some((ChaCha20Poly1305::new(key.try_into().ok()?), nonce.try_into().ok()?))
@@ -105,18 +156,27 @@ pub struct Decrypted<T> {
 
 impl<T> Decrypted<T> {
     /// The value.
-    pub fn value(&self) -> &T {
+    #[total]
+    pub fn value(&self) -> &T
+        ensures { result.now ≡ self.now.value }
+    {
         &self.value
     }
 
     /// The value, by itself.
-    pub fn into_value(self) -> T {
+    #[total]
+    pub fn into_value(self) -> T
+        ensures { result ≡ self.value }
+    {
         self.value
     }
 
     /// Whether the current key encrypted it. Where an older one did, encrypt the value anew and keep that text, so that
     /// the older key can go one day.
-    pub fn is_by_current_key(&self) -> bool {
+    #[total]
+    pub fn is_by_current_key(&self) -> bool
+        ensures { result ≡ self.now.is_by_current_key }
+    {
         self.is_by_current_key
     }
 }

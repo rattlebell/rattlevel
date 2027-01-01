@@ -14,6 +14,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
 use rattlebell__cookie::SetCookie;
+use rattlebell__rattlevel_app::{Seat, Seats};
 use rattlebell__rattlevel_http::{impl_extract_extension, Error, Flash, Result};
 use rattlebell__serialize::{Deserialize, Serialize};
 
@@ -23,6 +24,11 @@ use crate::csrf_token::TokenCookie;
 use crate::secret::SecretBytes;
 use crate::session::draft::{Brought, Draft, Rules, SignIn};
 use crate::session::values::{Change, Entry, Rewrite};
+use crate::users::Stamp;
+
+/// How often an update runs its function before it gives up. Each run is lost to a change that was made meanwhile, and
+/// this is far more of them than the tasks of one request make at once.
+const MAX_ROUNDS: usize = 1_000;
 
 /// The name of a value in a session, and its type. `session_keys!` declares one.
 pub trait SessionKey {
@@ -177,7 +183,9 @@ impl Session {
 
     /// Puts what `change` makes of the value under the key, such as a count that goes up. An end of the value stays.
     ///
-    /// `change` runs again where another request wrote in the meantime, so it does nothing but make the value.
+    /// `change` runs again where another request wrote in the meantime, or where another value took the room of the one
+    /// it made, so it does nothing but make the value. One that changes the value under the key itself, and another way
+    /// each time, ends as a `SessionFault::Unsettled`, and its own changes stay.
     #[unconfined]
     pub fn update<K: SessionKey + 'static>(
         &self,
@@ -194,14 +202,16 @@ impl Session {
     /// The same for what stands under the name together with its end, both of which `rewrite` makes, or takes away.
     #[unconfined]
     pub(crate) fn rewrite(&self, name: &'static str, rewrite: Rewrite) -> Result<(), SessionFault> {
-        loop {
+        for _ in 0..MAX_ROUNDS {
             // The lock is open while the function runs, since it may use this session itself.
             let before = self.entry_of(name);
-            let entry = rewrite(before.as_ref(), self.room_for(name)?)?;
-            if self.open_state()?.draft.update(name, before.as_ref(), entry, &rewrite)? {
+            let room = self.room_for(name)?;
+            let entry = rewrite(before.as_ref(), room)?;
+            if self.open_state()?.draft.update(name, before.as_ref(), room, entry, &rewrite)? {
                 return Ok(());
             }
         }
+        Err(SessionFault::Unsettled)
     }
 
     /// Leaves the value for the page that the browser shows next, which takes it as a `Flash`:
@@ -226,20 +236,27 @@ impl Session {
     #[unconfined]
     pub fn flash<T: Serialize>(&self, name: &str, value: &T) -> Result<()> {
         let mut state = self.open_state()?;
-        state.draft.flash = state.draft.flash.clone().with(name, value)?;
+        let flash = state.draft.flash.clone().with(name, value)?;
+        state.draft.set_flash(flash);
         Ok(())
     }
 
     /// Takes what the request has flashed so far.
     #[unconfined]
     pub(crate) fn take_flash(&self) -> Result<Flash, SessionFault> {
-        Ok(std::mem::take(&mut self.open_state()?.draft.flash))
+        Ok(self.open_state()?.draft.take_flash())
+    }
+
+    /// Whether the request has changed a value so far.
+    #[unconfined]
+    pub(crate) fn is_changed(&self) -> Result<bool, SessionFault> {
+        self.open_state().map(|state| !state.draft.changes.is_empty())
     }
 
     /// Whether the request has ended the session that it brought, or goes on without it.
     #[unconfined]
     pub(crate) fn is_emptied(&self) -> Result<bool, SessionFault> {
-        self.open_state().map(|state| state.draft.is_emptied())
+        self.open_state().map(|state| state.draft.course.is_emptied())
     }
 
     /// Gives the session a new id and keeps the rest, so that whoever knew the one before has nothing. Call it where a
@@ -269,21 +286,27 @@ impl Session {
         Ok(())
     }
 
-    /// Gives the session a new id, with another stamp or another proof of whoever is signed in. Where the session has
-    /// ended in the meantime, nobody is.
+    /// `Draft::prove` with an id that it draws, from the time `proven_at`.
     #[unconfined]
-    pub(crate) fn renew_with(&self, sign_in: SignIn) -> Result<()> {
+    pub(crate) fn prove(&self, judged: &SignIn, proven_at: UnixMillis) -> Result<()> {
         let secret = SecretBytes::draw()?;
-        self.open_state()?.draft.renew_with(secret, sign_in);
+        self.open_state()?.draft.prove(secret, judged, proven_at);
         Ok(())
     }
 
-    /// Goes on as a new guest, and leaves the session that the request brought as it is, since the sign in it holds is
-    /// good no more. So is the cookie of the browser, which may be a newer one by now.
+    /// `Draft::restamp` with an id that it draws.
     #[unconfined]
-    pub(crate) fn drop_session(&self) -> Result<()> {
+    pub(crate) fn restamp(&self, before: &SignIn, stamp: Stamp) -> Result<()> {
         let secret = SecretBytes::draw()?;
-        self.open_state()?.draft.drop_session(secret);
+        self.open_state()?.draft.restamp(secret, before, stamp);
+        Ok(())
+    }
+
+    /// `Draft::drop_session` with an id that it draws.
+    #[unconfined]
+    pub(crate) fn drop_session(&self, stale: &SignIn) -> Result<()> {
+        let secret = SecretBytes::draw()?;
+        self.open_state()?.draft.drop_session(secret, stale);
         Ok(())
     }
 
@@ -322,15 +345,14 @@ impl Session {
     /// Sets a cookie beside that of the session, whatever becomes of the session.
     #[unconfined]
     pub(crate) fn set_cookie(&self, cookie: SetCookie) -> Result<(), SessionFault> {
-        self.open_state()?.draft.set_cookie(cookie, false);
+        self.open_state()?.draft.set_cookie(cookie);
         Ok(())
     }
 
-    /// Sets a cookie that is good only as long as the session stands, so the browser gets it only where that does.
+    /// `Draft::set_bound_cookie`.
     #[unconfined]
-    pub(crate) fn set_bound_cookie(&self, cookie: SetCookie) -> Result<(), SessionFault> {
-        self.open_state()?.draft.set_cookie(cookie, true);
-        Ok(())
+    pub(crate) fn set_bound_cookie(&self, sign_in: &SignIn, cookie: SetCookie) -> Result<bool, SessionFault> {
+        Ok(self.open_state()?.draft.set_bound_cookie(sign_in, cookie))
     }
 
     /// Takes back a value for the cookie with that whole name, so that the browser keeps the one that it has. A removal
@@ -359,16 +381,14 @@ impl Session {
     /// The same for a value that leaves the server, so that the session has to stay.
     #[unconfined]
     pub(crate) fn use_secret(&self) -> Result<SecretBytes, SessionFault> {
-        let mut state = self.open_state()?;
-        state.draft.is_id_used = true;
-        Ok(state.draft.standing.secret.clone())
+        Ok(self.open_state()?.draft.use_id())
     }
 
     /// Lets the visitor have the token of the session in its cookie, under the id that the session has in the end. The
     /// request brought `cookie`, which stays where its token is still good.
     #[unconfined]
     pub(crate) fn give_token_cookie(&self, cookie: TokenCookie) -> Result<(), SessionFault> {
-        self.open_state()?.draft.token_cookie = Some(cookie);
+        self.open_state()?.draft.give_token_cookie(cookie);
         Ok(())
     }
 
@@ -395,4 +415,24 @@ impl Session {
 impl_extract_extension! {
     Session: "no `Sessions` before it gives a session" =>
         Err(Error::internal("the request has no session, since no `Sessions` stands before it"));
+}
+
+/// The one seat of the actions of `Auth` in a request, which `Sessions` gives beside the session. A field of `Session`
+/// would make each function that drops one `#[unconfined]`, also in an application, since a dropped `Seats` may do IO.
+#[derive(Clone)]
+pub(crate) struct ActionSeat(Seats);
+
+impl ActionSeat {
+    /// The seat of a request, free.
+    #[unconfined]
+    pub(crate) fn new() -> ActionSeat {
+        ActionSeat(Seats::new(1))
+    }
+
+    /// Waits for the seat, and keeps it until what this gives is dropped. An action reads the sign in, asks the store,
+    /// and writes what it made of both, so two at once would take each other back.
+    #[unconfined]
+    pub(crate) async fn take(&self) -> Seat {
+        self.0.take().await
+    }
 }

@@ -16,7 +16,7 @@ use crate::passwords::{PasswordCheck, PasswordHash, Passwords};
 use crate::records::Records;
 use crate::remember::Remembering;
 use crate::session::draft::SignIn;
-use crate::session::Session;
+use crate::session::{ActionSeat, Session};
 use crate::signed_session::{find_session_user, take_intended, SessionUser};
 use crate::users::{check_name, owner_of, replace_hash, replace_stamp, sign_in_name, Account, Users};
 
@@ -39,12 +39,13 @@ use crate::users::{check_name, owner_of, replace_hash, replace_stamp, sign_in_na
 ///
 /// It is an extractor, and needs the services `U`, `Records`, `Passwords`, `RateLimiter`, and `AppKeys`. Each sign in,
 /// sign out, and confirmation gives the session a new id. What it does shows in `SignedIn` and `Identity` from the next
-/// request on.
+/// request on. Where a handler begins an action while another one runs, it waits for that one.
 pub struct Auth<U: Users> {
     users: U,
     passwords: Passwords,
     tries: Tries,
     session: Session,
+    seat: ActionSeat,
     remembering: Remembering,
     log: Log,
 }
@@ -61,11 +62,12 @@ impl<U: Users> Auth<U> {
     /// client.
     #[unconfined]
     pub async fn attempt(&self, name: &str, password: &str) -> Result<U::User, SignInFailure> {
+        let _seat = self.seat.take().await;
         let account = ["name", <U::User>::NAME, &sign_in_name(name)].join(" ");
         let counted = self.tries.count(&account).await?;
         let found = self.users.find_by_name(name).await?;
         let user = self.judge(counted, found, password).await?;
-        self.sign_in(&user).await?;
+        self.begin(&user).await?;
         Ok(user)
     }
 
@@ -73,10 +75,8 @@ impl<U: Users> Auth<U> {
     /// another site. The values of the guest stay, and those of another user go.
     #[unconfined]
     pub async fn sign_in(&self, user: &U::User) -> Result<()> {
-        let (stamp, now) = (user.credentials().stamp().clone(), now()?);
-        self.session.begin_for(SignIn { owner: owner_of(user)?, stamp, proven_at: Some(now) })?;
-        self.remembering.forget(now).await?;
-        Ok(())
+        let _seat = self.seat.take().await;
+        self.begin(user).await
     }
 
     /// Lets this browser stay signed in after its session has ended, for 30 days from now, and from each time that its
@@ -84,21 +84,27 @@ impl<U: Users> Auth<U> {
     ///
     /// The cookie changes as it is used, at most once a minute. Where one comes back that was changed more than a
     /// minute ago, two hold it, so the user is signed out everywhere, and the log warns.
+    ///
+    /// A guest is not remembered, and neither is a user whose session ends in the meantime, as by `Session::end`. For
+    /// both it is a 401.
     #[unconfined]
     pub async fn remember(&self) -> Result<()> {
+        let _seat = self.seat.take().await;
         let SessionUser { sign_in, .. } = self.require_user().await?;
         let now = now()?;
         let ended = self.remembering.forget(now).await?;
-        if sign_in.proven_at.is_none() && ended.as_ref() != Some(&sign_in.owner) {
-            // The sign in rested on a cookie of before alone, and a sign out has ended that in the meantime.
+        // The sign in rested on a cookie of before alone, and the sign out of another request has ended that by now.
+        let is_over = sign_in.proven_at.is_none() && ended.as_ref() != Some(&sign_in.owner);
+        if is_over || !self.remembering.begin(&sign_in, now).await? {
             return Err(refuse_guest(false));
         }
-        self.remembering.begin(sign_in, now).await
+        Ok(())
     }
 
     /// Signs this browser out. The whole session ends.
     #[unconfined]
     pub async fn sign_out(&self) -> Result<()> {
+        let _seat = self.seat.take().await;
         self.session.end()?;
         self.remembering.forget(now()?).await?;
         Ok(())
@@ -121,19 +127,26 @@ impl<U: Users> Auth<U> {
 
     /// Lets the user who is signed in prove by the password who they are, before something that matters. The tries are
     /// bounded as those of a sign in are, and those for the user count apart from them.
+    ///
+    /// Where the session ends in the meantime, as by `Session::end`, it succeeds and proves nothing: nobody is signed in
+    /// after that.
     #[unconfined]
     pub async fn confirm_password(&self, password: &str) -> Result<(), SignInFailure> {
+        let _seat = self.seat.take().await;
         let SessionUser { user, sign_in } = self.require_user().await?;
         let account = ["owner", sign_in.owner.as_str()].join(" ");
         let counted = self.tries.count(&account).await?;
         self.judge(counted, Some(user), password).await?;
-        Ok(self.renew_proof(sign_in)?)
+        Ok(self.session.prove(&sign_in, now()?)?)
     }
 
-    /// Says that the user who is signed in has just proven in another way who they are, such as by a passkey.
+    /// Says that the user who is signed in has just proven in another way who they are, such as by a passkey. Where the
+    /// session ends in the meantime, it proves nothing, as `confirm_password` does.
     #[unconfined]
     pub async fn confirm(&self) -> Result<()> {
-        self.renew_proof(self.require_user().await?.sign_in)
+        let _seat = self.seat.take().await;
+        let SessionUser { sign_in, .. } = self.require_user().await?;
+        self.session.prove(&sign_in, now()?)
     }
 
     /// The way to the page that a guest asked for before `Authorize::signed_in_or_to` sent them away, once, or to
@@ -144,6 +157,15 @@ impl<U: Users> Auth<U> {
             Some(redirect) => Ok(redirect),
             None => Ok(Redirect::to(path)?),
         }
+    }
+
+    /// Signs in the user, for an action that has the seat of the session already.
+    #[unconfined]
+    async fn begin(&self, user: &U::User) -> Result<()> {
+        let (stamp, now) = (user.credentials().stamp().clone(), now()?);
+        self.session.begin_for(SignIn { owner: owner_of(user)?, stamp, proven_at: Some(now) })?;
+        self.remembering.forget(now).await?;
+        Ok(())
     }
 
     /// The user where the password is the right one. Without a user, or without a hash, it takes the same time.
@@ -185,24 +207,20 @@ impl<U: Users> Auth<U> {
         find_session_user(&self.users, &self.session).await?.ok_or_else(|| refuse_guest(false))
     }
 
-    /// Goes on with a proof from now.
-    #[unconfined]
-    fn renew_proof(&self, sign_in: SignIn) -> Result<()> {
-        self.session.renew_with(SignIn { proven_at: Some(now()?), ..sign_in })
-    }
-
     /// Gives the user a new stamp, by which every other browser is signed out, and lets this one go on under it.
     #[unconfined]
     async fn restamp(&self, password_hash: Option<PasswordHash>) -> Result<()> {
+        let _seat = self.seat.take().await;
         let SessionUser { user, sign_in } = self.require_user().await?;
         let Some(stamp) = replace_stamp(&self.users, &user.id(), &sign_in.stamp, password_hash).await? else {
             return Err(Error::new(Status::CONFLICT, "The account changed at the same time. Sign in again."));
         };
-        let (sign_in, now) = (SignIn { stamp, ..sign_in }, now()?);
-        self.session.renew_with(sign_in.clone())?;
+        let now = now()?;
+        self.session.restamp(&sign_in, stamp.clone())?;
         // What the browser is remembered by holds the stamp from before.
         if self.remembering.forget(now).await?.as_ref() == Some(&sign_in.owner) {
-            self.remembering.begin(sign_in, now).await?;
+            // Where the session ended in the meantime, nobody is remembered any more.
+            self.remembering.begin(&SignIn { stamp, ..sign_in }, now).await?;
         }
         Ok(())
     }
@@ -238,8 +256,9 @@ impl<U: Users> Extract for Auth<U> {
             cookies,
             log,
         ) = <Parts<U>>::take(request).await?;
+        let seat = request.need_given::<ActionSeat>("`Sessions` gave the request no seat for the actions of `Auth`")?;
         let remembering = Remembering::of::<U::User>(records, &session, &cookies)?;
         let tries = Tries::new(limiter, keys, request.client_ip());
-        Ok(Auth { users, passwords, tries, session, remembering, log })
+        Ok(Auth { users, passwords, tries, session, seat, remembering, log })
     }
 }

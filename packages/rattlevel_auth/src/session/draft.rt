@@ -18,6 +18,8 @@ use crate::session::fault::SessionFault;
 use crate::session::values::{Change, Entry, Rewrite, SessionValues};
 use crate::users::Stamp;
 
+ghost { from Rattle.rattlebell__rattlevel_auth.types use Update };
+
 /// What the middleware sets for each of its sessions.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(crate) struct Rules {
@@ -95,7 +97,30 @@ pub(crate) enum Course {
     Dropped,
 }
 
-/// What a request leaves of its session so far.
+impl Course {
+    /// Whether the values that the request brought are none of the session any more.
+    #[total]
+    pub(crate) fn is_emptied(self) -> bool
+        ensures { result ≡ specs.session_draft.is_emptied self }
+    {
+        matches!(self, Course::Ended | Course::Dropped)
+    }
+
+    /// The next course, but for a session that is emptied: that one stays as it is, whoever signs in after that.
+    #[total]
+    fn unless_emptied(self, next: Course) -> Course
+        ensures { result ≡ specs.session_draft.unless_emptied self next }
+    {
+        if self.is_emptied() {
+            self
+        } else {
+            next
+        }
+    }
+}
+
+/// What a request leaves of its session so far. Nothing outside of this file writes its fields, since the laws on a
+/// session hold for the methods below alone.
 #[derive(Clone)]
 pub(crate) struct Draft {
     pub standing: Standing,
@@ -120,7 +145,9 @@ pub(crate) struct Draft {
 
 impl Draft {
     /// The session that the request brought, or one of `secret` that nobody sees until something is put into it.
-    pub(crate) fn new(brought: Brought, secret: SecretBytes, now: UnixMillis, rules: Rules) -> Draft {
+    pub(crate) fn new(brought: Brought, secret: SecretBytes, now: UnixMillis, rules: Rules) -> Draft
+        ensures { result ≡ specs.session_draft.first brought secret now rules }
+    {
         let is_late = matches!(brought, Brought::Late);
         let Snapshot { standing, values } = match brought {
             Brought::Session(snapshot) => snapshot,
@@ -134,7 +161,7 @@ impl Draft {
             values,
             course: Course::Kept,
             changes: Vec::new(),
-            flash: Flash::new(),
+            flash: Flash::default(),
             is_id_used: false,
             token_cookie: None,
             other_cookies: Vec::new(),
@@ -145,117 +172,307 @@ impl Draft {
     }
 
     /// Whether nobody misses the session where it is not kept.
-    pub(crate) fn is_blank(&self) -> bool {
+    #[total]
+    pub(crate) fn is_blank(&self) -> bool
+        ensures { result ≡ specs.session_draft.is_blank self.now }
+    {
         let is_used = self.is_id_used || self.token_cookie.is_some();
         !is_used && self.standing.sign_in.is_none() && self.values.is_empty()
     }
 
-    /// Whether the values that the request brought are none of this session any more.
-    pub(crate) fn is_emptied(&self) -> bool {
-        matches!(self.course, Course::Ended | Course::Dropped)
-    }
-
     /// Whether the visitor needs the cookie of the token, and has none of this session.
-    pub(crate) fn lacks_token_cookie(&self) -> bool {
+    #[total]
+    pub(crate) fn lacks_token_cookie(&self) -> bool
+        ensures { result ≡ true ↔ specs.session_draft.LacksToken self.now }
+    {
         self.token_cookie.as_ref().is_some_and(|cookie| !cookie.holds_token_of(&self.standing.secret))
     }
 
     /// Whether the browser gets a cookie that is only good as long as the session stands.
-    pub(crate) fn gives_bound_cookie(&self) -> bool {
+    #[total]
+    pub(crate) fn gives_bound_cookie(&self) -> bool
+        ensures { result ≡ true ↔ specs.session_draft.GivesBound self.now }
+    {
         self.lacks_token_cookie() || self.other_cookies.iter().any(|other| other.is_bound)
     }
 
-    /// Sets a cookie in the place of one of its name.
-    pub(crate) fn set_cookie(&mut self, cookie: SetCookie, is_bound: bool) {
-        self.other_cookies.retain(|other| other.cookie.name() != cookie.name());
-        self.other_cookies.push(OtherCookie { cookie, is_bound });
+    /// Lets the visitor have the cookie of the token, under the id that the session has in the end.
+    #[total]
+    pub(crate) fn give_token_cookie(&mut self, cookie: TokenCookie)
+        ensures {
+            self.new ≡ specs.session_draft.after
+                (specs.session_draft.mark λ it. record it { token_cookie = Some cookie }) self.old
+        }
+    {
+        self.token_cookie = Some(cookie);
+    }
+
+    /// Puts a cookie in the place of one of its name.
+    fn put_cookie(&mut self, new: OtherCookie)
+        ensures {
+            self.new ≡ specs.session_draft.after
+                (specs.session_draft.mark λ it. record it {
+                  other_cookies = specs.session_draft.with_cookie new it.other_cookies
+                }) self.old
+        }
+    {
+        self.other_cookies.retain(|other| other.cookie.name().ne(new.cookie.name()));
+        self.other_cookies.push(new);
+    }
+
+    /// Sets a cookie that the browser gets whatever becomes of the session.
+    pub(crate) fn set_cookie(&mut self, cookie: SetCookie)
+        ensures {
+            self.new ≡ specs.session_draft.after
+                (specs.session_draft.mark λ it. record it {
+                  other_cookies = specs.session_draft.with_cookie
+                      (record { cookie = cookie; is_bound = false }) it.other_cookies
+                }) self.old
+        }
+    {
+        self.put_cookie(OtherCookie { cookie, is_bound: false });
+    }
+
+    /// Sets a cookie that is good only as long as the session stands, so the browser gets it only where that does.
+    /// `false` says that the sign in that it rests on stands no more, and then nothing is set.
+    pub(crate) fn set_bound_cookie(&mut self, sign_in: &SignIn, cookie: SetCookie) -> bool
+        ensures answer { result ≡ specs.session_draft.holds sign_in.now self.old.standing.sign_in }
+        ensures set {
+            self.new ≡ specs.session_draft.where_held sign_in.now
+                (specs.session_draft.mark λ it. record it {
+                  other_cookies = specs.session_draft.with_cookie
+                      (record { cookie = cookie; is_bound = true }) it.other_cookies
+                }) self.old
+        }
+    {
+        let stands = self.holds(sign_in);
+        if stands {
+            self.put_cookie(OtherCookie { cookie, is_bound: true });
+        }
+        stands
     }
 
     /// Takes back a value for the cookie of the name, so that the browser keeps the one that it has. A removal stays.
-    pub(crate) fn withdraw_cookie(&mut self, name: &str) {
-        self.other_cookies.retain(|other| other.cookie.name() != name || other.cookie.value().is_empty());
+    pub(crate) fn withdraw_cookie(&mut self, name: &str)
+        ensures {
+            self.new ≡ specs.session_draft.after
+                (specs.session_draft.mark λ it. record it {
+                  other_cookies = specs.session_draft.without_value name.now it.other_cookies
+                }) self.old
+        }
+    {
+        self.other_cookies.retain(|other| other.cookie.name().ne(name) || other.cookie.value().is_empty());
     }
 
     /// When the session ends if nobody uses it after `now`.
-    pub(crate) fn ends_at(&self, now: UnixMillis) -> UnixMillis {
-        self.standing.lifetime_ends_at.min(now.after(self.rules.idle))
+    #[total]
+    pub(crate) fn ends_at(&self, now: UnixMillis) -> UnixMillis
+        ensures { result.field-0 ≡ specs.session_draft.ends_at self.now now.field-0 }
+    {
+        let idle_ends_at = now.after(self.rules.idle);
+        if idle_ends_at.is_before(self.standing.lifetime_ends_at) {
+            idle_ends_at
+        } else {
+            self.standing.lifetime_ends_at
+        }
     }
 
-    /// Does the change.
-    pub(crate) fn apply(&mut self, change: Change) -> Result<(), SessionFault> {
+    /// The id, for a value that leaves the server and rests on it, so that the session has to be kept.
+    #[total]
+    pub(crate) fn use_id(&mut self) -> SecretBytes
+        ensures id { result ≡ self.old.standing.secret }
+        ensures used {
+            self.new ≡ specs.session_draft.after
+                (specs.session_draft.mark λ it. record it { is_id_used = true }) self.old
+        }
+    {
+        self.is_id_used = true;
+        self.standing.secret.clone()
+    }
+
+    /// Puts flash data in the place of those of the request so far.
+    #[total]
+    pub(crate) fn set_flash(&mut self, flash: Flash)
+        ensures {
+            self.new ≡ specs.session_draft.after
+                (specs.session_draft.put λ it. record it { flash = flash }) self.old
+        }
+    {
+        self.flash = flash;
+    }
+
+    /// Takes the flash data of the request so far, and leaves none.
+    pub(crate) fn take_flash(&mut self) -> Flash
+        ensures taken { result ≡ self.old.flash }
+        ensures left {
+            self.new ≡ specs.session_draft.after
+                (specs.session_draft.put λ it. record it { flash = specs.session_draft.no_flash }) self.old
+        }
+    {
+        std::mem::take(&mut self.flash)
+    }
+
+    /// Does the change. Where it fails, the draft stays as it was.
+    pub(crate) fn apply(&mut self, change: Change) -> Result<(), SessionFault>
+        ensures done {
+            result ≡ Ok tt → self.new ≡ specs.session_draft.after
+                (specs.session_draft.put λ it. record it {
+                  values = self.new.values; changes = it.changes ++ [ change ]
+                }) self.old
+        }
+        ensures failed { (fault : _) → result ≡ Err fault → self.new ≡ self.old }
+    {
         self.values = self.values.with(&change, self.rules.bound)?;
         self.changes.push(change);
         Ok(())
     }
 
-    /// Puts what `rewrite` made of `before`. `false` says that another one stands there by now.
+    /// Puts what `rewrite` made of `before` for that room. `false` says that another one stands there by now, or that
+    /// the entry has no room any more since there is less of it. Then, and where it fails, the draft stays as it was.
     pub(crate) fn update(
         &mut self,
         name: &'static str,
         before: Option<&Entry>,
+        room: usize,
         entry: Option<Entry>,
         rewrite: &Rewrite,
-    ) -> Result<bool, SessionFault> {
+    ) -> Result<bool, SessionFault>
+        ensures done {
+            let rewrite = rewrite.now in
+            result ≡ Ok true → self.new ≡ specs.session_draft.after
+                (specs.session_draft.put λ it. record it {
+                  values = self.new.values; changes = it.changes ++ [ Update name rewrite ]
+                }) self.old
+        }
+        ensures refused { result ≡ Ok false → self.new ≡ self.old }
+        ensures failed { (fault : _) → result ≡ Err fault → self.new ≡ self.old }
+    {
         if self.values.get(name) != before {
             return Ok(false);
         }
-        self.values = self.values.with(&Change::Write { name, entry }, self.rules.bound)?;
+        let bound = self.rules.bound;
+        match self.values.with(&Change::Write { name, entry }, bound) {
+            Err(SessionFault::TooLarge { .. }) if self.values.room_for(name, bound)? < room => return Ok(false),
+            values => self.values = values?,
+        }
         self.changes.push(Change::Update { name, rewrite: rewrite.clone() });
         Ok(true)
     }
 
     /// Goes on under a new id.
-    pub(crate) fn renew(&mut self, secret: SecretBytes) {
+    #[total]
+    pub(crate) fn renew(&mut self, secret: SecretBytes)
+        ensures { self.new ≡ specs.session_draft.after (specs.session_draft.renew secret) self.old }
+    {
         self.standing.secret = secret;
-        if self.course == Course::Kept {
+        if matches!(self.course, Course::Kept) {
             self.course = Course::Renewed;
         }
     }
 
-    /// Goes on under a new id with another stamp or another proof of whoever is signed in.
-    pub(crate) fn renew_with(&mut self, secret: SecretBytes, sign_in: SignIn) {
-        self.standing.sign_in = Some(sign_in);
+    /// Whether that sign in still stands: the same user under the same stamp. What was judged under one that does not
+    /// counts no more.
+    fn holds(&self, sign_in: &SignIn) -> bool
+        ensures { result ≡ specs.session_draft.holds sign_in.now self.now.standing.sign_in }
+    {
+        match &self.standing.sign_in {
+            Some(held) => held.owner.eq(&sign_in.owner) && held.stamp.eq(&sign_in.stamp),
+            None => false,
+        }
+    }
+
+    /// Goes on under a new id, with a proof from `proven_at` where the sign in that it was judged under still stands.
+    pub(crate) fn prove(&mut self, secret: SecretBytes, judged: &SignIn, proven_at: UnixMillis)
+        ensures {
+            self.new ≡ specs.session_draft.after (specs.session_draft.prove secret judged.now proven_at) self.old
+        }
+    {
+        if self.holds(judged) {
+            if let Some(held) = &mut self.standing.sign_in {
+                held.proven_at = Some(proven_at);
+            }
+        }
+        self.renew(secret);
+    }
+
+    /// Goes on under a new id, with the new stamp of the user where the sign in that had the one before still stands.
+    /// The last proof stays.
+    pub(crate) fn restamp(&mut self, secret: SecretBytes, before: &SignIn, stamp: Stamp)
+        ensures {
+            self.new ≡ specs.session_draft.after (specs.session_draft.restamp secret before.now stamp) self.old
+        }
+    {
+        if self.holds(before) {
+            if let Some(held) = &mut self.standing.sign_in {
+                held.stamp = stamp;
+            }
+        }
         self.renew(secret);
     }
 
     /// Goes on under a new id with a new lifetime for whoever has just signed in. The values of a guest come along, and
     /// so do those of the same user, but none of another one.
-    pub(crate) fn begin(&mut self, secret: SecretBytes, sign_in: SignIn) {
-        if self.standing.sign_in.as_ref().is_some_and(|before| before.owner != sign_in.owner) {
-            self.clear(Course::Ended);
-        } else if !self.is_emptied() {
-            self.course = Course::Begun;
+    pub(crate) fn begin(&mut self, secret: SecretBytes, sign_in: SignIn)
+        ensures { self.new ≡ specs.session_draft.after (specs.session_draft.begin secret sign_in) self.old }
+    {
+        if self.standing.sign_in.as_ref().is_some_and(|before| before.owner.ne(&sign_in.owner)) {
+            self.clear(self.course.unless_emptied(Course::Ended));
+        } else {
+            self.course = self.course.unless_emptied(Course::Begun);
         }
         self.stand_anew(secret, Some(sign_in));
     }
 
-    /// Goes on as a new guest without a value.
-    pub(crate) fn end(&mut self, secret: SecretBytes) {
+    /// Goes on as a new guest without a value. A session that was to be left alone ends too, since whoever signs out
+    /// wants no way back.
+    pub(crate) fn end(&mut self, secret: SecretBytes)
+        ensures { self.new ≡ specs.session_draft.after (specs.session_draft.end secret) self.old }
+    {
         self.clear(Course::Ended);
         self.stand_anew(secret, None);
     }
 
-    /// The same, and leaves the session that the request brought as it is.
-    pub(crate) fn drop_session(&mut self, secret: SecretBytes) {
-        self.clear(if self.course == Course::Ended { Course::Ended } else { Course::Dropped });
-        self.stand_anew(secret, None);
+    /// Goes on as a new guest without a value where that sign in still stands, which is good no more, and leaves the
+    /// session that the request brought as it is. So it does with the cookie of the browser, which may be a newer one
+    /// by now.
+    pub(crate) fn drop_session(&mut self, secret: SecretBytes, stale: &SignIn)
+        ensures {
+            self.new ≡ specs.session_draft.where_held stale.now (specs.session_draft.drop secret) self.old
+        }
+    {
+        if self.holds(stale) {
+            self.clear(self.course.unless_emptied(Course::Dropped));
+            self.stand_anew(secret, None);
+        }
     }
 
-    fn clear(&mut self, course: Course) {
+    // Not total: with a change goes a function that the application gave, and whatever that holds.
+    fn clear(&mut self, course: Course)
+        ensures { self.new ≡ specs.session_draft.cleared course self.old }
+    {
         self.values = SessionValues::default();
         self.changes.clear();
-        self.flash = Flash::new();
+        self.flash = Flash::default();
         self.course = course;
     }
 
-    fn stand_anew(&mut self, secret: SecretBytes, sign_in: Option<SignIn>) {
+    #[total]
+    fn stand_anew(&mut self, secret: SecretBytes, sign_in: Option<SignIn>)
+        ensures { self.new ≡ specs.session_draft.stood_anew secret sign_in self.old }
+    {
         self.is_id_used = false;
         self.standing = Standing { secret, sign_in, lifetime_ends_at: self.now.after(self.rules.lifetime) };
     }
 
     /// The draft as it is to be written. This one keeps its values, so that they can still be read, and lets go of the
     /// changes, whose functions may hold the session itself.
-    pub(crate) fn finish(&mut self) -> Draft {
+    pub(crate) fn finish(&mut self) -> Draft
+        ensures written { result ≡ self.old }
+        ensures left {
+            self.new ≡ specs.session_draft.after
+                (specs.session_draft.put λ it. record it { changes = [] }) self.old
+        }
+    {
         let changes = std::mem::take(&mut self.changes);
         Draft { changes, ..self.clone() }
     }

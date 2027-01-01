@@ -4,8 +4,10 @@ Who a request comes from, what its user may do, and what stays between two of th
 sessions, protection against forged forms, the sign in of users and of programs, their rights, the hashing of passwords,
 and encryption under a key of the application. It builds on [`rattlevel_app`][rattlevel_app], whose services it takes.
 
-Built without proofs so far: its functions are partial, so a `#[total]` caller cannot call them yet. Under 0.x a minor
-version may break the API.
+All of its public functions are partial, so a `#[total]` caller cannot call them yet, but for `UnixMillis::new`,
+`UnixMillis::as_u64`, `AppKeys::new`, `AppKeys::with_retired`, `AppKeys::url_signer`, `AppKeys::decrypt`,
+`Decrypted::value`, `Decrypted::into_value`, and `Decrypted::is_by_current_key`. [What is proven](#what-is-proven) says
+what holds inside. Under 0.x a minor version may break the API.
 
 ## Example
 
@@ -379,7 +381,8 @@ form comes from.
   comes back has proven nothing yet, so `confirmed_or_to` asks it for the password. A request that offers to speak
   another protocol, as a WebSocket begins, has the user for itself alone: it leaves the session as it is, and changes
   the token only where the answer is no 101.
-- What an action does shows in `SignedIn` and `Identity` from the next request on.
+- What an action does shows in `SignedIn` and `Identity` from the next request on. Where a handler begins an action
+  while another one runs, as by a `join` of both, it waits for that one.
 
 `beside` puts the text of the failure beside a field of the form, in the `FieldErrors` of the page and in the JSON of
 any other client. The status stays, and so does `retry-after`:
@@ -594,6 +597,8 @@ match passwords.verify(&password, &hash).await? {
 ## What an application has to know
 
 - **A panic ends the process**, as `rattlevel_http` says. A function that `update` takes is no exception.
+- **A function that `update` takes makes the value and changes nothing.** Where it changes that value through the session
+  each time it runs, the update gives up with a `SessionFault::Unsettled`.
 - Every end is judged by the clock of the machine. A machine whose clock cannot be read answers with a 500 rather than
   taking something for valid.
 - A `ProtectedCookie` is good for whoever has it until its end, any number of times. What must end earlier belongs into
@@ -604,6 +609,103 @@ match passwords.verify(&password, &hash).await? {
   nor a comparison. Nor have the arguments of a handler that hold these, such as `Auth`, and the middleware.
   `SignInFailure` has a `Debug` alone, since it holds an `Error`. The `Debug` of a `Record` leaves out its owner and its
   data.
+
+## What is proven
+
+`bell check`, the verified build of bell, proves this, and no proof takes an axiom. Each function that it speaks of
+always ends and never panics:
+
+- **What waits for a page leaves this site for no other.** A text names a page only where a browser that reads it by the
+  URL standard stays on the origin of the page it stands on, whatever the scheme of that one is, and so does the text
+  that is kept for the page. This holds for every text, with `//host`, a `\`, control characters, and percent escapes
+  among them.
+- **Two texts wait for the same page exactly where their paths and queries are the same** once the dot segments are
+  resolved, the escapes of letters, digits, and `-._~` are undone, all others are in upper case, and each byte that a
+  browser may escape has its escape, such as the `'` and a `%` that begins none. A fragment counts for nothing.
+- **Which page follows an answer**, from its status, its target, the page of the request, and whether the client loads
+  that page anew.
+- **A remembered browser has one good token at a time.** A change makes the next token the good one. For a minute the
+  one before it still leads to that one, and after that it counts as stolen, as does every token that is neither of the
+  two, at every time.
+- **What stands in a record in the place of a secret** is the SHA-256 of a remember token, and an HMAC-SHA-256 of the
+  state of the user under a token that is good once, as FIPS 180-4 and RFC 2104 state these. The text of a secret has 43
+  characters and gives its bytes back, and no other text reads as one.
+- **An end is never too early.** It comes less than a millisecond after the time that was asked for, unless that lies
+  beyond the last number of 64 bits, at which every later end stands.
+- **Where there is no room for all that waits for the next pages, the newest stay**, as many as fit together. The errors
+  of a form that is refused come last, so they are the newest: the first of what may stay of them that has room by
+  itself.
+- **`AppKeys::decrypt` gives back what a key of the application sealed for that purpose, and refuses every other text.**
+  It tries the current key before the older ones, gives the bytes that the first of them sealed into the text, and says
+  whether that was the current one. What the current key sealed opens to the same bytes, always. How a key seals follows
+  HKDF of RFC 5869 and ChaCha20-Poly1305 of RFC 8439.
+- **`AppKeys::url_signer` always gives a signer, and it has the keys for signed URLs.** It signs with the one derived
+  from the current key of the application, and also takes what those of the older keys signed. `rattlevel_http` proves
+  what its `UrlSigner` does with them.
+- **No two purposes are derived alike.** The text that a derivation is bound to differs wherever two purposes or two
+  seeds do, for names of less than 2^64 bytes, as every one in a real machine has. So a purpose of an application is
+  never one of this package, and the cookies, the signed URLs, and the counted tries have uses of their own.
+- **A token against forged forms** is taken exactly where its 64 bytes are any 32 and, hidden under these, the
+  HMAC-SHA-256 that the session has. So each token that the package makes is taken, whatever its random bytes are.
+- **What stands for an account in the store of the counted tries** is a key in hexadecimal digits, which HKDF derives
+  from the current key for that account.
+
+Of the following it proves what comes out, and not that each function behind them always ends:
+
+- **What a key encrypts is a text that opens to the same bytes**, whatever its random bytes are. Only what is longer
+  than the cipher takes is refused.
+- **The text of a protected cookie counts for its whole name alone.** A value comes only out of bytes that a key of the
+  application encrypted or signed for this name, and only before its end.
+- **Nothing of one user reaches another one within a request.** Whatever a request does with its session, and in
+  whichever order: once another user is signed in, or nobody, nothing in the session depends on the values and the flash
+  data from before, and the session of the first user goes on for nobody else.
+- **The user of a session changes only by a sign in, a sign out, or a sign in that is good no more**, and the session
+  then stands under the id that was drawn for that step. A value, flash data, or a cookie that a request puts beside its
+  session changes neither the user nor the id, and a change that fails leaves the session as it was.
+- **What was judged under a sign in counts only while that one stands**: the same user, still under the same stamp. That
+  holds for a new proof, a new stamp, the end of a sign in that is good no more, and the cookie that remembers the
+  browser. So none of them undoes a sign out, and neither a proof nor a new stamp takes the other back, whichever comes
+  first.
+- **A sign out has no way back.** The session that the request brought goes on under no id after it, whatever else the
+  request does. One whose sign in is good no more is left as it is, unless a sign out follows.
+- **A page gets what waits for it, once.** It gets all that is not over and is for it or for whichever page comes next,
+  and nothing else. What it took is gone for the next one, and what another request left in the meantime stays in its
+  order.
+
+`lemmas/Laws.antt` lists the laws. Those of a sealed text hold for each answer of `AppKeys::decrypt`. The others speak
+of types that are private to the package and can change with these, so they are no promise to the proofs of a caller.
+
+What it does not show:
+
+- That the words in `specs/` say what the URL standard and the RFCs say. They follow their sections, and the tests hold
+  examples.
+- That nobody guesses a secret, or finds two texts with one digest. That rests on the kernel, on SHA-256, and on HMAC.
+- That nobody makes a text that opens, or a signature, without a key, and that no two keys fit one text. That rests on
+  ChaCha20-Poly1305, on HMAC, and on HKDF.
+- That `AppKeys::encrypt`, `ProtectedCookie::write`, and `CsrfToken` draw good random bytes, what JSON makes of a value,
+  and that `Cookies::get` of `rattlevel_http` gives the cookie of the name. The proofs hold what is made of the bytes
+  once they are there, and the tests that a value comes back.
+- That the id of a record is the SHA-256 of its kind and the secret that opens it. The function that makes it states no
+  contract.
+- That `Redirect::to` of `rattlevel_http` takes the same texts for a path of this site. Both follow one spec, but
+  `Redirect::to` promises it to no caller, so a test holds both to the same answers.
+- What a store keeps, and what two requests at once leave there. The tests cover both. Two requests for one page at once
+  may both get what waits for it.
+- That what waits for a page reads back from the session as it was written. The claims speak of the lists between the
+  read and the write.
+- That what a request leaves goes behind what waits already, and that of a form the errors with the old input are the
+  first that may stay, and the errors alone the second. Both stand in the code alone.
+- Which values a change makes, and which flash data come of the ones before and a new one. Nothing else of the session
+  changes with them.
+- That `Session` and the middlewares, which do IO, change a session through the proven calls alone. The compiler does
+  not refuse a write into a field from another file.
+- That `Session` draws an id for each step, and that this is another one than the id before. The first stands in the
+  code alone, and the second rests on the random bytes of the kernel.
+- What a handler does with a value that it read itself. It can put one of the first user back for the next one.
+- Which of two that are the same a page took. Where two requests leave the same for one page in the same millisecond,
+  whoever takes the one takes both.
+- That the size of what waits is the one it takes in the session.
+- Anything that does not stand in the two lists above.
 
 ## Not here
 
