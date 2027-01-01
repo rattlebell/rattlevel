@@ -2,6 +2,15 @@
 
 What changed for a user of `rattlebell__rattlevel_view` in each release, the newest first.
 
+## 0.2.1
+
+### Fixes
+
+- follow a redirect whose location holds a blank or a character beyond ASCII (#147)
+- take a relative location such as `12:30` for a path (#147)
+- keep the flash data over a redirect to an address that `Redirect` does not take (#147)
+- keep two links of a head apart that had one key, by an escape of `:` and `%` in their `data-inertia` (#147)
+
 ## 0.2.0
 
 ### Breaking changes

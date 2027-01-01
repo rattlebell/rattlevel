@@ -2,6 +2,33 @@
 
 What changed for a user of `rattlebell__rattlevel_query` in each release, the newest first.
 
+## 0.2.1
+
+### Features
+
+- prove that a value is bound and a name and a text stay in their quotes (#124)
+
+### Fixes
+
+- refuse a name that MySQL or MariaDB takes for another one or not at all, by `BuildError::UnfitName` (#124)
+- refuse two pieces of raw SQL that make the mark of a parameter together, by `BuildError::ParameterMark` (#124)
+- keep a value or an expression apart from the raw SQL beside it, so `sql!({1} "0")` is `$1 0` and not `$10` (#124)
+- keep the numbers of `lag`, `lead`, `nth_value`, and `ntile` within the 2147483647 that PostgreSQL takes (#124)
+
+Three names are refused now, each of which a query could hold before:
+
+- A name with a character beyond U+FFFF, such as an emoji. MySQL put a `?` in its place, so a column made under such a
+  name is reached under the name with the `?`. MariaDB refused it.
+- On MariaDB a name that begins with `#mysql50#`. It opened the table `users` by the name `#mysql50#users`, so write
+  `users`.
+- On both the alias of a selected column that begins with a blank or a control character. They cut it off, so write the
+  alias without it.
+
+No server took one of these names as it was written, so to refuse them is a fix and no breaking change.
+
+Two pieces of raw SQL are refused now where they make a mark together, as one piece that holds the mark was before. On
+SQLite this counts the `:3` of `'12:` and `30'` too, though it stands in a literal. Bind such a literal as a value.
+
 ## 0.2.0
 
 ### Breaking changes

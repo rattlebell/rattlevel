@@ -2,6 +2,17 @@
 
 What changed for a user of `rattlebell__rattlevel_app` in each release, the newest first.
 
+## 0.2.1
+
+### Features
+
+- prove how many attempts pass and how long to wait (#148)
+
+### Fixes
+
+- tell of no more attempts left than a rate limit has, also where the application put its counter below zero (#148)
+- refuse every attempt at a limit of zero, also where the application put its counter below zero (#148)
+
 ## 0.2.0
 
 ### Breaking changes

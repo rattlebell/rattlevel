@@ -17,21 +17,34 @@ case "$1 $2" in
 esac
 `;
 
-// In place of the program, which it names with its arguments.
+// In place of the program, which it names with its arguments. As the server it ends once Vite runs, and fails where none
+// does: before that the shell of Vite still has the exit trap of dev.sh, and would run it too.
 const runProgram = `#!/usr/bin/env bash
 echo "program $*" >>"$COMMAND_LOG"
+[ "$#" -eq 1 ] || exit 0
+for _ in {1..300}; do
+  ! grep -q "^vite" "$COMMAND_LOG" || exit 0
+  sleep 0.01
+done
+echo "Vite does not run" >&2
+exit 1
+`;
+
+// Runs until somebody ends it.
+const vite = `#!/usr/bin/env bash
+echo "vite runs" >>"$COMMAND_LOG"
+exec sleep 60
 `;
 
 const nothing = '#!/usr/bin/env bash\n';
 
-// The checkout after a first start, whose server of Vite runs until somebody ends it.
+// The checkout after a first start, but for its settings and Vite.
 const files = {
   'bin/docker': docker,
   'bin/pnpm': nothing,
   'scripts/run-program.sh': runProgram,
   'examples/toolshed/dev.sh': devScript,
   'examples/toolshed/.rattlebell/build/toolshed': nothing,
-  'examples/toolshed/frontend/node_modules/.bin/vite': '#!/usr/bin/env bash\nexec sleep 60\n',
 };
 
 const POSTGRES_CONTAINER = 'toolshed-dev-postgres';
@@ -63,6 +76,15 @@ const cases = [
     commands: serverRuns,
   },
   {
+    name: 'fails with the server',
+    scriptArguments: [],
+    database: 'postgres',
+    runningContainer: POSTGRES_CONTAINER,
+    viteProgram: nothing,
+    commands: serverRuns,
+    exit: { status: 1, stderr: 'Vite does not run\n' },
+  },
+  {
     name: 'stops the container of PostgreSQL before that of MySQL starts',
     scriptArguments: ['workflow:list'],
     database: 'mysql',
@@ -78,22 +100,30 @@ const cases = [
   },
 ];
 
+const success = { status: 0, stderr: '' };
+
 describe('dev.sh of toolshed', () =>
 {
-  for (const { name, scriptArguments, database, runningContainer, commands } of cases)
+  for (const testCase of cases)
   {
-    it(name, async () =>
+    it(testCase.name, async () =>
     {
+      const caseFiles = {
+        ...files,
+        'examples/toolshed/.env': `DATABASE_URL=${testCase.database}://localhost/toolshed\n`,
+        'examples/toolshed/frontend/node_modules/.bin/vite': testCase.viteProgram ?? vite,
+      };
+
       await withTestScript(
-        { ...files, 'examples/toolshed/.env': `DATABASE_URL=${database}://localhost/toolshed\n` },
-        ['examples/toolshed/dev.sh', ...scriptArguments],
-        { RUNNING_CONTAINER: runningContainer },
+        caseFiles,
+        ['examples/toolshed/dev.sh', ...testCase.scriptArguments],
+        { RUNNING_CONTAINER: testCase.runningContainer },
         async ({ waitForExit, readCommands }) =>
         {
           const { status, stderr } = await waitForExit();
 
-          assert.deepEqual({ status, stderr }, { status: 0, stderr: '' });
-          assert.deepEqual(readCommands('start', 'program', 'stop'), commands);
+          assert.deepEqual({ status, stderr }, testCase.exit ?? success);
+          assert.deepEqual(readCommands('start', 'program', 'stop'), testCase.commands);
         },
       );
     });

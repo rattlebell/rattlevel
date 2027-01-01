@@ -2,6 +2,22 @@
 
 What changed for a user of `rattlebell__rattlevel_auth` in each release, the newest first.
 
+## 0.2.1
+
+### Features
+
+- prove the next page, the remember series, sessions, and encryption (#125)
+
+### Fixes
+
+- let the actions of `Auth` that a handler runs at once wait for each other, so that none undoes a sign out (#125)
+- give a 401 and no cookie by `Auth::remember` where the session ends meanwhile (#125)
+- leave a session whose sign in is good no more as it is, also where a request signs in several users in turn (#125)
+- drop what waits for the next page, in place of a 500, where two requests together fill a session (#125)
+- run the function of `Session::update` again where another value took the room of the one it made (#125)
+- end a `Session::update` whose function changes the value each time by the new `SessionFault::Unsettled` (#125)
+- take a lifetime above 584 years as it is (#125)
+
 ## 0.2.0
 
 ### Breaking changes

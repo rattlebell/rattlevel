@@ -1,6 +1,7 @@
 // What check-new-projects.mjs holds the frontend of a new project to, beside what it holds every project to.
 import { appendFileSync, mkdirSync, readFileSync, statSync, utimesSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
+import { setTimeout as sleep } from 'node:timers/promises';
 import { isDeepStrictEqual } from 'node:util';
 
 import { expectEnd, waitForConnection, waitForOutput, waitUntil } from './programs.mjs';
@@ -31,6 +32,9 @@ const image = {
   time: new Date('2001-01-01T00:00:00Z'),
   rule: 'main {\n  background: url("photo.png");\n}\n',
 };
+// Vite loses a file that comes into a new folder before it watches that folder. 100 ms between the two lost none, and a
+// busy machine may take longer.
+const NEW_FOLDER_LEAD_MS = 1_000;
 // pnpm and Vite start slowly beside the others on a small machine.
 const DEV_DEADLINE_MS = 60_000;
 // What the client of Inertia accepts. Without it the program takes the visitor for no browser, and leads nobody back.
@@ -232,9 +236,16 @@ const addLaterFiles = async (program, projectFolder, files, readStylesheet, abor
 {
   for (const { file, text, rule } of files)
   {
+    const path = join(projectFolder, file);
+    const createdFolder = mkdirSync(dirname(path), { recursive: true });
+
+    if (createdFolder !== undefined)
+    {
+      await sleep(NEW_FOLDER_LEAD_MS, undefined, { signal: abortSignal });
+    }
+
     program.output += `the check adds ${file} and waits for its class\n`;
-    mkdirSync(dirname(join(projectFolder, file)), { recursive: true });
-    writeFileSync(join(projectFolder, file), text);
+    writeFileSync(path, text);
     // The server of Vite writes a space that the build leaves out.
     await waitUntil(async () => (await readStylesheet()).replaceAll(': ', ':').includes(rule), abortSignal);
   }

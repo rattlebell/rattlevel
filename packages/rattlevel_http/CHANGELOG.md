@@ -2,6 +2,17 @@
 
 What changed for a user of `rattlebell__rattlevel_http` in each release, the newest first.
 
+## 0.2.1
+
+### Features
+
+- prove what the path, the signature, and the headers of a request can reach (#137)
+
+### Fixes
+
+- read an `accept` header right where a quoted text in it holds a comma or a semicolon (#137)
+- save a download named `.` or `..` as `_` or `__` (#137)
+
 ## 0.2.0
 
 ### Breaking changes
