@@ -2,6 +2,21 @@
 
 What changed for a user of `rattlebell__rattlevel_database` in each release, the newest first.
 
+## 0.2.1
+
+### Features
+
+- prove what a session decides and what a statement tells of its transactions (#131)
+
+### Fixes
+
+- run the work of `after_commit` whenever the server has committed, also where the call was dropped meanwhile (#131)
+- let `retry_transaction` judge a transaction by its own failure alone, also beside others in a test (#131)
+- give no `InnerTransactionOpen` for a `roll_back` where another transaction of a test begins meanwhile (#131)
+- give `DatabaseError::Ended` for a transaction that begins while its test ends (#131)
+- read a step of a transaction as the server does, also one with a comment right behind its first word (#131)
+- let `TransactionWatch::succeed` of a driver follow every statement of a call (#131)
+
 ## 0.2.0
 
 ### Breaking changes

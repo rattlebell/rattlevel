@@ -2,6 +2,17 @@
 
 What changed for a user of `rattlebell__rattlevel_broadcast` in each release, the newest first.
 
+## 0.2.1
+
+### Features
+
+- prove who may hear a channel (#149)
+
+### Fixes
+
+- show a page that joins a presence channel each user as the first connection of the user names them (#149)
+- give a page that joins a presence channel the members in the order of their ids, its own among them (#149)
+
 ## 0.2.0
 
 ### Breaking changes

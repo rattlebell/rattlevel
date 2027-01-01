@@ -2,6 +2,24 @@
 
 What changed for a user of `rattlebell__rattlevel_query` in each release, the newest first.
 
+## 0.2.1
+
+### Features
+
+- prove that a value is bound and a name and a text stay in their quotes (#124)
+
+### Fixes
+
+- refuse a name that MySQL or MariaDB takes for another one or not at all, by `BuildError::UnfitName` (#124)
+- refuse two pieces of raw SQL that make the mark of a parameter together, by `BuildError::ParameterMark` (#124)
+- keep a value or an expression apart from the raw SQL beside it, so `sql!({1} "0")` is `$1 0` and not `$10` (#124)
+- keep the numbers of `lag`, `lead`, `nth_value`, and `ntile` within the 2147483647 that PostgreSQL takes (#124)
+
+MySQL put a `?` in the place of a character beyond U+FFFF, such as an emoji, so a column made under such a name is
+reached under the name with the `?`. MariaDB opened the table `users` by the name `#mysql50#users`. Both cut a blank and
+a control character off the front of the alias of a selected column, so let none begin with one. Bind a literal such as
+`'12:30'` as a value in place of putting it together from two pieces of raw SQL.
+
 ## 0.2.0
 
 ### Breaking changes

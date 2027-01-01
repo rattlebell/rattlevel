@@ -2,6 +2,22 @@
 
 What changed for a user of `rattlebell__rattlevel_queue` in each release, the newest first.
 
+## 0.2.1
+
+### Features
+
+- prove what the end of an attempt does to a job and its batch (#146)
+
+### Fixes
+
+- refuse the dispatch of a job whose name no store takes (#126)
+- keep at most 4000 bytes of the error of a job, also of one with zero bytes (#146)
+- start `then` and `at_end` of a batch whose counts in the store do not add up only once its jobs are over (#146)
+- prune no batch that has an open job (#146)
+- count a job whose row has the weight 0 as one, so that its batch ends (#146)
+
+The name of a job has 1 to 100 bytes and no zero byte.
+
 ## 0.2.0
 
 ### Breaking changes
