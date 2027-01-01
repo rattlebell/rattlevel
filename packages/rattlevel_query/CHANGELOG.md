@@ -24,8 +24,10 @@ Three names are refused now, each of which a query could hold before:
 - On both the alias of a selected column that begins with a blank or a control character. They cut it off, so write the
   alias without it.
 
-Two pieces of raw SQL are refused now where they make a mark together, such as the `:3` of `'12:` and `30'`. Bind such a
-literal as a value.
+No server took one of these names as it was written, so to refuse them is a fix and no breaking change.
+
+Two pieces of raw SQL are refused now where they make a mark together, as one piece that holds the mark was before. On
+SQLite this counts the `:3` of `'12:` and `30'` too, though it stands in a literal. Bind such a literal as a value.
 
 ## 0.2.0
 
