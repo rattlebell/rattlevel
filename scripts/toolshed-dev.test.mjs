@@ -17,9 +17,16 @@ case "$1 $2" in
 esac
 `;
 
-// In place of the program, which it names with its arguments.
+// In place of the program, which it names with its arguments. As the server it ends once Vite runs: before that the
+// shell of Vite still has the exit trap of dev.sh, and would run it too.
 const runProgram = `#!/usr/bin/env bash
 echo "program $*" >>"$COMMAND_LOG"
+[ "$#" -gt 1 ] || until grep -q "^vite" "$COMMAND_LOG"; do sleep 0.01; done
+`;
+
+const vite = `#!/usr/bin/env bash
+echo "vite runs" >>"$COMMAND_LOG"
+exec sleep 60
 `;
 
 const nothing = '#!/usr/bin/env bash\n';
@@ -31,7 +38,7 @@ const files = {
   'scripts/run-program.sh': runProgram,
   'examples/toolshed/dev.sh': devScript,
   'examples/toolshed/.rattlebell/build/toolshed': nothing,
-  'examples/toolshed/frontend/node_modules/.bin/vite': '#!/usr/bin/env bash\nexec sleep 60\n',
+  'examples/toolshed/frontend/node_modules/.bin/vite': vite,
 };
 
 const POSTGRES_CONTAINER = 'toolshed-dev-postgres';
