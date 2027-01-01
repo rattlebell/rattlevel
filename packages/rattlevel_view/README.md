@@ -379,12 +379,13 @@ out of a request and write an answer have no contract, and nothing is proven of 
 **The part on a partial reload speaks of a value that is a JSON text of at most 128 levels.** Each value of a prop is
 one, since it was read from such a text, but no contract says so.
 
-**`rattlevel_http` states no contract so far**, so what stands between it and the functions above is tested and not
-proven: which header is read for what, the answer that a decision becomes, and that `Redirect::to` takes the paths of
-the own site alone. So it is tested too that a page whose path it refuses, such as one with a `\`, is loaded anew by the
-address `/`, and any other one by its own with one `/` in place of those at its start. The same holds for the few lines
-that load the props between the plan and the page. The merge of paths is stated in words of this package, and no law
-compares it with the package `url`.
+**What stands between `rattlevel_http` and the functions above is tested and not proven**, since what they call there
+states no contract: the headers and the path of a request, a response, and `Redirect::to`, whose check alone is proven
+in that package. So no proof says which header is read for what, which answer a decision becomes, or that a target of
+the own site is one. It is tested too that a page whose path `Redirect::to` refuses, such as one with a `\`, is loaded
+anew by the address `/`, and any other one by its own with one `/` in place of those at its start. The same holds for
+the few lines that load the props between the plan and the page. The merge of paths is stated in words of this package,
+and no law compares it with the package `url`.
 
 ## Not here
 
