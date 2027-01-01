@@ -1582,8 +1582,11 @@ the table as it is, and of what `rattlevel_query` tells of an object of the data
   and the first that fails is its error, so a scope whose value is missing is an error, whatever stands beside it. To
   join two conditions loses no part of either and keeps their order.
 
-**What stands around this is not proven**, since the packages and the library below state nothing of it:
+**What stands around this is not proven.** The first is a step of this package that states no contract. Of the others the
+packages and the library below state nothing:
 
+- that a query hands the scopes that it leaves out and the conditions that wait in it to what asks them, and each answer
+  to `filter`,
 - that a query is given the scopes of its model and the one of the soft deletion,
 - that two scopes have two `TypeId`s,
 - that `filter` of `rattlevel_query` adds each condition to the statement, and that its `all` and `any` keep the parts of
