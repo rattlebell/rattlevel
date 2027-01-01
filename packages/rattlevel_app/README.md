@@ -5,11 +5,9 @@ It reads the configuration, builds the services, opens the socket, writes a line
 and ends in order when the process is told to end. Its cache and its locks keep what many requests share, and its rate
 limit refuses those who ask too often. The same binary runs the commands of the application.
 
-All of its public functions are partial, so a `#[total]` caller cannot call them yet, but for `Limit::new`, `Limit::by`,
-`Standing::is_exceeded`, `Standing::limit`, `Standing::remaining`, `Standing::wait`, `Backoff::fixed`,
-`Backoff::doubling`, `Backoff::steps`, `Backoff::pause_after`, `Retry::of_answer`, `Retry::after_pause`, `Lottery::new`,
-`Lottery::always`, `Lottery::never`, `Exit::new`, and `Exit::code`. [What is proven](#what-is-proven) says what holds
-inside. Under 0.x a minor version may break the API.
+A public function is total where `#[total]` stands before it, as before most of those of `Limit`, `Standing`, `Backoff`,
+`Retry`, `Lottery`, and `Exit`. Every other one is partial, so a `#[total]` caller cannot call it yet.
+[What is proven](#what-is-proven) says what holds of them. Under 0.x a minor version may break the API.
 
 ## Example
 
@@ -782,13 +780,16 @@ out:
 - **How several limits stand together.** An attempt is one too many exactly where it is for one of them, and what is
   left is the fewest that one of them has left. Behind a limit that is exceeded no other changes that, so nothing is
   lost where the count ends there. `admit` is `Ok` exactly where none is exceeded.
+- **How long a client waits.** `wait` is the time that the store gives for the window of the limit that decides. It is
+  zero where no limit was asked, and where an attempt would be the first one of a window, unless the limit lets none
+  pass: then it is the whole window.
 - **Whose attempts count together.** Limits of one name and one window share a counter only where they were given the
   same keys in the same order. So no key that a client picks counts for another one, and none but a limit without a key
   is that for all. Limits of two names, or of two windows that differ in whole milliseconds, never share one.
 - **How long a pause is.** `Backoff::doubling` gives the first pause, twice as long for each further try, or the longest
   one where that is shorter. So no pause is above the longest, none is shorter than the one before it, and a first pause
-  of zero stays zero, however many tries there were. `steps` gives the pause at the place of the try, the last one
-  behind them all, and zero for an empty list.
+  of zero stays zero, however many tries there were. `fixed` gives its one pause after every try. `steps` gives the
+  pause at the place of the try, the last one behind them all, and zero for an empty list.
 - **When another try makes sense.** `Retry::of_answer` says that it can succeed exactly after a 408, a 425, a 429, and
   each status from 500 to 599. A `retry-after` of digits alone is the pause in seconds, and a day where it asks for
   more, however many digits it has. Every other text gives `Later`.
