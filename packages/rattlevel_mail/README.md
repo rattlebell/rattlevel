@@ -450,9 +450,9 @@ axiom:
 - **Credentials of a role are used before their end, and no longer.** From five minutes before it on the role is asked
   for new ones. A role that gave none is left alone for five seconds, and no longer, also where the clock of the machine
   was set back. Meanwhile what it gave before counts until its end, and not one second more.
-- **A token goes to a host that may have it.** A `ContainerEndpoint` holds as its invariant that its URL names a host and
-  no user, and goes there over `https`, or over `http` to the machine itself or to one of the three addresses where AWS
-  serves the credentials of a container.
+- **A token goes to a host that may have it.** A `ContainerEndpoint` holds as its invariant that its URL is one the client
+  of HTTP sends a request to, with a host and without a user, and that it goes there over `https`, or over `http` to the
+  machine itself or to one of the three addresses where AWS serves the credentials of a container.
 - **A region and the name of a role stay where they are put.** A region is one label of a host, so a mail to SES goes to
   `email.<region>.amazonaws.com` and to no other domain. The name of a role is one segment of a path, and neither `.`
   nor `..`.
@@ -469,9 +469,9 @@ axiom:
   template is written as and the text of its topic. A mail without an option for Resend is refused only where it goes to
   nobody in `to` or another provider makes its body.
 - **What always ends and never panics.** `#[total]` are every public function of an `Address`, its `FromStr` with them,
-  the getters of an `Attachment`, `header` and `tag` of a `Message`, `new` and `with_token` of `AwsCredentials` and of a
-  `ContainerEndpoint`, and of an `Email` `to_bytes`, `id`, `date`, `from`, `subject`, `reply_to`, `to`, `cc`, `bcc`,
-  `body`, `attachments`, `headers`, and `tags`.
+  the getters of an `Attachment`, `header` and `tag` of a `Message`, `new` and `with_token` of `AwsCredentials`,
+  `with_token` of a `ContainerEndpoint`, and of an `Email` `to_bytes`, `id`, `date`, `from`, `subject`, `reply_to`, `to`,
+  `cc`, `bcc`, `body`, `attachments`, `headers`, and `tags`.
 - **Laws for the proofs of a caller**, in `lemmas/Laws.antt`. Import them from
   `Rattle.rattlebell__rattlevel_mail.specs.Lemmas.Laws`: `mail_back` says that a reader gets a mail back that is under
   the rules of `IsSendable`, `sendable` that an `Email` with whole parts is under them, `email_back` both of an `Email`
