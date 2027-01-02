@@ -171,10 +171,16 @@ transaction.commit().await?;
 ## Lists of pages
 
 ```rust
+/// 15 users, or as many as the client asks for, up to 100.
+const PER_PAGE: PerPage = match PerPage::up_to(15, 100) {
+    Ok(size) => size,
+    Err(_) => panic!("the default is not from 1 to the max"),
+};
+
 async fn list_users(Service(database): Service<Database>, list: ListRequest) -> Result<Listing<ShownUser, Counted>> {
     let users = table(Users).order_by(Users::id());
     let list = list.keep(&["sort", "filter"]);
-    Ok(database.paginate::<User>(users, PerPage::up_to(15, 100), &list).await?.map(show_user))
+    Ok(database.paginate::<User>(users, PER_PAGE, &list).await?.map(show_user))
 }
 ```
 
@@ -201,9 +207,16 @@ each as a `Listing`, which is a response in JSON and a value to read:
   total, and `next_url`, `previous_url`, `url_of`, and `page_links` the links.
 - **The links repeat no parameter of the request but those that `keep` names**, so nothing that a client adds unasked
   goes on from page to page. `keep(&["filter"])` keeps `filter[city]` too.
-- **`per_page`** is a number of the program, or `PerPage::up_to(default, max)`, by which the parameter `per_page`
+- **`per_page`** is a number of the program, or a `PerPage::up_to(default, max)`, by which the parameter `per_page`
   chooses it. One above `max` is a 400 and is not cut to it, so nobody takes a short page for the last one. The links
-  repeat it.
+  repeat it. A plain number is taken as it is, so with a 0 each page is a 500.
+- **The `default` of `up_to` is from 1 to `max`**, or else `up_to` gives a `DatabaseError::UnfitPageSize`, for a `max`
+  of 0 always. In a constant, as above, the compiler finds it: the program does not build, and no request meets the
+  `panic!`. Where the numbers come from the configuration, call `up_to` at the start, such as in the function that makes
+  a service. By `?` in a handler the fault is a 500, since the client did nothing wrong.
+- **Each `PerPage` carries the proof that its default fits**, and for one in a constant of your program, `bell check`
+  asks your program for that proof. The default tactic finds it: `bell prove --default-tactic` writes the tactic into
+  `proofs/Lib.antt` of the program. `bell build` asks for no proof.
 - **`links`** holds the first page, the last one, and two on each side of the current one, each as
   `{"active":false,"page":3,"url":"/users?page=3"}`. Where pages are left out stands one entry whose `page` and `url`
   are null. They are nine at most. No entry has a label: how a number, a gap, or a word such as "Next" looks is up to
@@ -1599,11 +1612,13 @@ table and no model, so no scope holds there.
 
 ### What a client can ask of a list
 
-- **How large a page is**: the `default` of the program, or a number from 1 to `max` that the client says. Without a
-  `max` the client has no say. A 0, a number above `max`, all that is no number, and a parameter that stands twice are
-  refused. An empty one counts as one that was not sent.
-- **`default` is taken as it is**, so `PerPage::up_to` bounds the client and not the program. A `default` above `max`
-  is the size for a client that says nothing, and with one of 0 such a client gets a 500.
+- **Which sizes `PerPage::up_to` takes**: a `default` from 1 to `max`, and no other. Else its error holds the two
+  numbers as they were given. Each `PerPage` with a `max` has such a `default`, wherever it comes from.
+- **How large a page is**: the `default` of the program, or a number from 1 to `max` that the client says. So where a
+  `max` stands, the size is always from 1 to it, also for a client that says nothing. A 0, a number above `max`, all
+  that is no number, and a parameter that stands twice are refused. An empty one counts as one that was not sent.
+- **Without a `max`** the client has no say, and the size is the number of the program as it is. Of that nothing is
+  promised, and with a 0 each page is a 500.
 - **Which page is read**: that of the number that the client says, which is never 0, or else the first one. A page that
   lies too far for the database is refused, as is a `page` that is not a number from 1.
 - **Which numbers the links show**, for every page and every last page of 64 bits: nine entries at most, which rise
@@ -1619,10 +1634,10 @@ table and no model, so no scope holds there.
 - **`from` and `to`** are the places of the first and the last item on the `current_page` of the `per_page` that stand
   beside them, as far as 64 bits count. A page without an item has none.
 
-The private functions that read the parameters, and that choose the size, the numbers, and the parameters of a link, are
-`#[total]`: they always end and never panic, whatever the client sends. Those that write a link, cut a query into a
-page, or ask a page for its number are not, since they call functions of `url` and `rattlevel_query` that are not marked
-so.
+`PerPage::up_to` and the private functions that read the parameters, and that choose the size, the numbers, and the
+parameters of a link, are `#[total]`: they always end and never panic, whatever the client sends. Those that write a
+link, cut a query into a page, or ask a page for its number are not, since they call functions of `url` and
+`rattlevel_query` that are not marked so.
 
 **What stands around this is not proven**:
 
