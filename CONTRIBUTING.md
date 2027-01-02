@@ -304,7 +304,7 @@ the proofs do not support a part of the language yet. The packages below that cr
 nothing about them. Whoever raises the pin of bell or of the compiler probes the forms again. Each one below fails with
 `rattle-foundation@0.1.0-preview.4`, and in a small program, unless its entry says that a small case passes. An entry
 quotes the compiler. bell gives of it the first fault of a package, and where the proofs do not support a part of the
-language, only the word `language-feature`.
+language, only the word `language-feature`, or `include` for an `include_str!`.
 
 - **A library that names a socket future of `beasync`**, the one of `TcpStream::read`, `write`, and what calls them, and
   of `TcpListener::accept`. The log says "the MIR of" the crate "fails its type check". A program that names the same
