@@ -289,13 +289,12 @@ is no fault, since the compiler sees that bound and starts less at a time below 
 one below the test program. The header of `scripts/lay-out-package.mjs` says what the form of that proof is, and the one
 of `scripts/list-packages-to-prove.mjs` which packages a run takes.
 
-A proof writes up to 30 GB, and on a full disk it can end as if the package were at fault: the compiler names the error
-"no part of module … can be written: … No space left on device" and exits as it does for a refused crate. That is how
-rattlebell.com refused `rattlevel_sqlite` 0.1.0, as far as its answer tells: with enough disk the package is proved, and
-with 25 GB its proof ends at the crate the platform named. The answer keeps only the name of that crate, under
-`dependency-refused`. So where it names one that the platform accepted before, prove the package with
+A proof writes up to 30 GB, and rattlebell.com can refuse a package because its disk was full. That is how it refused
+`rattlevel_sqlite` 0.1.0, as far as its answer tells: with enough disk the package is proved, and with 25 GB its proof
+ends at the crate the platform named. The answer keeps only the name of that crate, under `dependency-refused`. So where
+it names one that the platform accepted before, prove the package with
 `GITHUB_REF_TYPE=tag scripts/check-verified-build.sh packages <name>`, which takes every dependency from the registry as
-the platform does, and look at the disk before you look for a fault in the package.
+the platform does, before you look for a fault in the package.
 
 A library that is accepted can still fail each program that uses it, since the build follows a program into every
 function it can reach. So a new form counts as accepted only once a program that calls it is.

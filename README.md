@@ -140,8 +140,10 @@ that is proved with the new release.
 ## Checking it on your machine
 
 You need Node.js and pnpm in the versions of `.tool-versions`. On x86-64 Linux, whose processor needs AVX2, the compiler
-and the programs run on the machine itself, the compiler in Docker where `python3` is missing or older than 3.11. On
-another machine, such as a Mac, both run in Docker. bell fetches the compiler that the lock names with the first build.
+and the programs run on the machine itself, the compiler in Docker where bell finds no Python it can use. On another
+machine, such as a Mac, both run in Docker.
+[Where the compiler runs](https://rattlebell.com/docs/building#where-the-compiler-runs) names the versions of Python.
+bell fetches the compiler that the lock names with the first build.
 
 ```sh
 pnpm install --frozen-lockfile
@@ -150,10 +152,10 @@ pnpm run check
 
 `pnpm-lock.yaml` holds the integrity of what `package.json` pins.
 
-`pnpm run check` is `scripts/check.sh`, whose steps say what it holds. bell runs no `#[test]` functions, so the tests
-are a program: the first failed assertion ends it. It opens sockets on the loopback interface alone. On another machine
-than x86-64 Linux, `scripts/check-processes.mjs`, `scripts/check-new-projects.mjs`, and `scripts/check-tour.mjs` are
-left out, and CI runs them.
+`pnpm run check` is `scripts/check.sh`, whose steps say what it holds. The tests are a program: the first failed
+assertion ends it. It opens sockets on the loopback interface alone. On another machine than x86-64 Linux,
+`scripts/check-processes.mjs`, `scripts/check-new-projects.mjs`, and `scripts/check-tour.mjs` are left out, and CI runs
+them.
 
 SQLite needs no server, so its driver passes the tests of every driver here, and with them the statements, migrations,
 models, and jobs of the other packages.
