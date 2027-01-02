@@ -395,9 +395,11 @@ assert_eq!(outbox.sent().of::<Welcome>().count(), 1);
 - **A panic ends the process**, with every request in it. A `Mailable` runs within the request that sends it, and so does
   a `Transport` of your own: neither calls `unwrap` on what a request brought or takes an index without a check.
 - **A provider that took a mail has not delivered it.** What comes later, such as a bounce, it tells by its own ways.
-- **The text out of an HTML hides what `hidden` or a `display` in a `style` hides, and nothing else.** No style sheet is
-  read, and no other property, such as a `font-size` of 0. A `display` that CSS does not know counts too, where a client
-  passes over it. The labels of an `svg` and the letters of a `math` are left out.
+- **The text out of an HTML hides what `hidden`, an `aria-hidden` of `true`, or a `display` in a `style` hides, and
+  nothing else.** A client still shows what an `aria-hidden` marks, since it is there for the eye alone. No style sheet
+  is read, and no other property, such as a `font-size` of 0. A `display` that CSS does not know counts too, where a
+  client passes over it, and a `/*` in an address or in quotes starts a comment like any other. The labels of an `svg`,
+  the letters of a `math`, and the content of an `xmp` are left out.
 - **That text follows the tags and builds no tree, so broken HTML can give another one than a client shows.** What a
   second `body` says of the first is not read, and a hidden `b` or `a` without an end tag ends with the block around it,
   where a client opens it again behind that. More is left out than in a client behind a `template`, a `plaintext`, an
@@ -480,10 +482,10 @@ answer, and no proof takes an axiom:
   HTML is lost between two tags. The result neither starts nor ends with a line break, no line ends in a blank, at most
   one empty line stands between two others, and no control character of ASCII but the line break is in it.
 - **What an HTML hides stays out of the text.** It hides a `head`, a `template`, an `svg`, a `math`, and every element
-  with a `hidden` or with a `display` of `none` in its `style`, where an `!important` one counts before a later one. The
-  tag of such an element starts the hiding, and nothing is written until that element ends, or one around it. What a tag
-  ends is the innermost element that the HTML standard lets it end, at most 500 open ones up. The proof says this of
-  each tag and each text, one after another.
+  with a `hidden`, an `aria-hidden` of `true`, or a `display` of `none` in its `style`, where an `!important` one counts
+  before a later one and a comment does not count. The tag of such an element starts the hiding, and nothing is written
+  until that element ends, or one around it. What a tag ends is the innermost element that the HTML standard lets it
+  end, at most 500 open ones up. The proof says this of each tag and each text, one after another.
 - **An address behind a link is one to follow.** It is that of an `http` or `https` as a whole, or what stands behind a
   `mailto:` or a `tel:`, and it has no line break in it. A link of any other scheme, such as `javascript:`, or without a
   scheme gives its words alone. The character references of a text and of an attribute are read as the HTML standard
