@@ -62,11 +62,17 @@ fn site(csrf: Csrf, spy: &Spy) -> Application {
         routes.get("/token", show_token);
         routes.get("/renew", renew);
         routes.any("/echo", echo);
+        routes.on(&[Method::Trace, purge()], "/echo", echo);
         routes.post("/orders", order);
         routes.post("/webhooks/pay", take_payment);
         routes.post("/webhooks-of-others", || async { "taken" });
     });
     routes.services(Services::new().value(Records::new(spy.clone())))
+}
+
+/// A method that HTTP does not name, so nothing says that it is safe.
+fn purge() -> Method {
+    Method::parse("PURGE").unwrap()
 }
 
 /// The protection of an application with a second host.
@@ -114,6 +120,9 @@ fn headers_of_a_browser() {
         ("sec-fetch-site: cross-site, origin: https://app.example.com", None),
         ("sec-fetch-site: cross-site, origin: http://app.example.com", foreign),
         ("sec-fetch-site: cross-site, origin: null", foreign),
+        // Of two with one name the first counts, which a page cannot put before that of its browser.
+        ("sec-fetch-site: cross-site, sec-fetch-site: same-origin", foreign),
+        ("origin: https://evil.example, origin: https://example.com", foreign),
         ("origin: https://example.com", None),
         ("origin: https://app.example.com", None),
         ("origin: https://example.com.evil.example", foreign),
@@ -143,10 +152,12 @@ fn methods_that_change_nothing() {
             (Method::Get, None),
             (Method::Head, None),
             (Method::Options, None),
+            (Method::Trace, None),
             (Method::Post, Some(CsrfFault::ForeignSite)),
             (Method::Put, Some(CsrfFault::ForeignSite)),
             (Method::Patch, Some(CsrfFault::ForeignSite)),
             (Method::Delete, Some(CsrfFault::ForeignSite)),
+            (purge(), Some(CsrfFault::ForeignSite)),
         ] {
             let request = Request::builder(method.clone(), "/echo").header("sec-fetch-site", "cross-site");
             assert_eq!(fault_of(&send_as_it_stands(&browser, request).await), fault, "{:?}", method);
@@ -160,11 +171,17 @@ fn exceptions() {
         assert_eq!(send_as_it_stands(&browser, post("/webhooks/pay")).await.text().unwrap(), "taken");
         // A prefix ends where a segment does.
         assert_eq!(fault_of(&send_as_it_stands(&browser, post("/webhooks-of-others")).await), Some(CsrfFault::NoToken));
-        // No page of another site sets this header.
-        let foreign = post("/orders").header("sec-fetch-site", "cross-site");
-        assert_eq!(fault_of(&send_as_it_stands(&browser, foreign.header("authorization", "Bearer abc")).await), None);
-        let basic = post("/orders").header("authorization", "Basic YTpi");
-        assert_eq!(fault_of(&send_as_it_stands(&browser, basic).await), Some(CsrfFault::NoToken));
+        // No page of another site sets this header. Its scheme counts in any case, and also with nothing behind it.
+        for bearer in ["Bearer abc", "bearer abc", "BEARER  abc", "Bearer", "Bearer a b"] {
+            let foreign = post("/orders").header("sec-fetch-site", "cross-site").header("authorization", bearer);
+            assert_eq!(fault_of(&send_as_it_stands(&browser, foreign).await), None, "{}", bearer);
+        }
+        for other in ["Basic YTpi", "Bearerabc", "Bearer\tabc", "", "abc Bearer"] {
+            let request = post("/orders").header("authorization", other);
+            assert_eq!(fault_of(&send_as_it_stands(&browser, request).await), Some(CsrfFault::NoToken), "{}", other);
+        }
+        let both = post("/orders").header("authorization", "Basic YTpi").header("authorization", "Bearer abc");
+        assert_eq!(fault_of(&send_as_it_stands(&browser, both).await), None);
     });
 }
 
@@ -201,8 +218,19 @@ fn tokens_in_a_form() {
             let reply = send_as_it_stands(&browser, form(body)).await;
             assert_eq!((fault_of(&reply), reply.text().unwrap()), (None, "a"));
         }
-        for body in [format!("a_token={}", token), format!("_tokens={}", token), "item=_token".to_string()] {
+        for body in [
+            format!("a_token={}", token),
+            format!("_tokens={}", token),
+            "item=_token".to_string(),
+            "_token".to_string(),
+            "&&item=a&".to_string(),
+            String::new(),
+        ] {
             assert_eq!(fault_of(&send_as_it_stands(&browser, form(body)).await), Some(CsrfFault::NoToken));
+        }
+        // The value ends at the next field, and a `=` in it is a part of it.
+        for body in [format!("_token={}=", token), format!("_token=&_token={}", token)] {
+            assert_eq!(fault_of(&send_as_it_stands(&browser, form(body)).await), Some(CsrfFault::WrongToken));
         }
         let twice = format!("_token=a&_token={}", token);
         assert_eq!(fault_of(&send_as_it_stands(&browser, form(twice)).await), Some(CsrfFault::WrongToken));
