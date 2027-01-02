@@ -450,9 +450,9 @@ axiom:
 - **Credentials of a role are used before their end, and no longer.** From five minutes before it on the role is asked
   for new ones. A role that gave none is left alone for five seconds, and no longer, also where the clock of the machine
   was set back. Meanwhile what it gave before counts until its end, and not one second more.
-- **A token goes to a host that may have it.** A `ContainerEndpoint` holds as its invariant that its URL is one over
-  `https`, or one over `http` to the machine itself or to one of the three addresses where AWS serves the credentials of
-  a container.
+- **A token goes to a host that may have it.** A `ContainerEndpoint` holds as its invariant that its URL names a host and
+  no user, and goes there over `https`, or over `http` to the machine itself or to one of the three addresses where AWS
+  serves the credentials of a container.
 - **A region and the name of a role stay where they are put.** A region is one label of a host, so a mail to SES goes to
   `email.<region>.amazonaws.com` and to no other domain. The name of a role is one segment of a path, and neither `.`
   nor `..`.
@@ -460,10 +460,14 @@ axiom:
   letters, digits, `.`, `_`, and `-`, and is left out where the provider wrote anything else, so it is no address and no
   sentence. The code of a fault of AWS is exactly the part between the `#` and the `:`.
 - **Another try follows one table for each provider.** It says of each code and each status whether the mail is refused
-  for good. `SendError::retry` gives what the table says, and of several mailers that were asked the soonest try.
-- **A hidden recipient stands in one place.** For each mail there is one right body of the request to SES, and to Resend
-  one for each mail without a template. The one to SES names whom a mail hides in `Destination.BccAddresses`, and nothing
-  else in it changes with them. A mail whose body another provider makes is an `Unsupported`, and nothing is sent.
+  for good. Where AWS refuses the credentials, another try makes sense for those of a role alone. `SendError::retry`
+  gives what the table says, and of several mailers that were asked the soonest try.
+- **A hidden recipient stands in one place.** For each mail there is one right body of the request to SES. It names whom
+  the mail hides in `Destination.BccAddresses`, and nothing else in it changes with them. A mail whose body another
+  provider makes is an `Unsupported`, and nothing is sent.
+- **Resend is asked for the whole mail.** For each mail there is one right body of the request to Resend, given what its
+  template is written as and the text of its topic. A mail without an option for Resend is refused only where it goes to
+  nobody in `to` or another provider makes its body.
 - **What always ends and never panics.** `#[total]` are every public function of an `Address`, its `FromStr` with them,
   the getters of an `Attachment`, `header` and `tag` of a `Message`, `new` and `with_token` of `AwsCredentials` and of a
   `ContainerEndpoint`, and of an `Email` `to_bytes`, `id`, `date`, `from`, `subject`, `reply_to`, `to`, `cc`, `bcc`,
@@ -492,10 +496,15 @@ What it does not show:
   signed, to the host of its URL and to no other behind a redirect, is for the tests, and so is what the client of HTTP
   says of a request without an answer. A failover waits for each of its mailers before it asks the next, which has no
   contract, so the proof says which mailers a failover has and in which order, not that it asks them so.
+- **That no redirect stands behind a success.** An answer from another URL than the one that was asked is an
+  `Unanswered`. Where the client of an application follows redirects, one that leads back to the same URL cannot be told
+  from the answer of the provider, since the client names no redirect it followed. With `redirects: None` in its
+  `Settings` it follows none.
 - **That the secret and the token are those of the credentials.** `Secret` of `rattlevel_app` states no contract. So the
   proof of a signature, whose every step it says, holds for whatever text the `Secret` shows.
 - **What the lock of a role holds.** The rules of the credentials are proven of what one mail decides while it holds the
-  lock, not that no other mail changed it before. The time it decides by is from before its wait for the lock.
+  lock, not that no other mail changed it before. That the time it decides by is the one of the clock at that moment,
+  read again once the role has answered, is for the tests.
 - **What is read out of a body.** The derived readers state nothing. So whether the code of a fault, the credentials, or
   the id of a mail is the one that the JSON names is for the tests, and the proof says what becomes of whatever was
   read.
