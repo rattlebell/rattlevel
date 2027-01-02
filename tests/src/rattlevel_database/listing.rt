@@ -5,7 +5,7 @@ use std::ops::Range;
 use rattlebell__rattlevel_app::Service;
 use rattlebell__rattlevel_database::driver::Answer;
 use rattlebell__rattlevel_database::{
-    ConnectionSettings, Database, DatabaseSettings, FakeDriver, ListRequest, Listing, PageLink, PerPage,
+    ConnectionSettings, Database, DatabaseError, DatabaseSettings, FakeDriver, ListRequest, Listing, PageLink, PerPage,
 };
 use rattlebell__rattlevel_http::{Client, Extract, Reply, Result as HttpResult, Routes};
 use rattlebell__rattlevel_query::{table, Counted, Cursors, Dialect, Keyset, Numbered, Query, RowLock, Value};
@@ -27,7 +27,10 @@ pub fn run() {
     faults_of_the_program();
     kept_parameters();
     chosen_sizes();
+    defaults_within_the_max();
     defaults_out_of_bounds();
+    default_out_of_bounds_in_a_handler();
+    plain_number_of_zero();
     window();
     greatest_numbers();
     one_address();
@@ -76,7 +79,11 @@ async fn list_by_cursor(
 
 async fn list_chosen(Service(database): Service<Database>, list: ListRequest) -> HttpResult<Listing<Thing, Counted>> {
     let list = list.keep(&["sort", "filter", "page", "cursor"]);
-    Ok(database.paginate(in_order(), PerPage::up_to(2, 5), &list).await?.map(show))
+    Ok(database.paginate(in_order(), PerPage::up_to(2, 5)?, &list).await?.map(show))
+}
+
+async fn list_unfit(Service(database): Service<Database>, list: ListRequest) -> HttpResult<Listing<Thing, Counted>> {
+    Ok(database.paginate(in_order(), PerPage::up_to(7, 5)?, &list).await?.map(show))
 }
 
 fn define(routes: &mut Routes) {
@@ -84,6 +91,7 @@ fn define(routes: &mut Routes) {
     routes.get("/numbered", list_numbered);
     routes.get("/cursor", list_by_cursor);
     routes.get("/chosen", list_chosen);
+    routes.get("/unfit", list_unfit);
     routes.get("/any/{path*}", list_counted);
 }
 
@@ -382,23 +390,52 @@ fn chosen_sizes() {
     });
 }
 
-/// The bound is one on what a client chooses, and not on the default of the program: one above it is served, and one of
-/// 0 is an internal error at the first request that says nothing of the size.
-fn defaults_out_of_bounds() {
+/// Each default from 1 to the max is the size for a client that names none.
+fn defaults_within_the_max() {
     on_bench(Dialect::Postgres, |bench| async move {
         let (database, silent) = (bench.database(), asked("/things").await);
-        let none = database.paginate::<(i64,)>(in_order(), PerPage::up_to(0, 5), &silent).await.unwrap_err();
+        for (default, max) in [(1, 5), (5, 5), (1, 1)] {
+            bench.fake.reply(count(9));
+            bench.fake.reply(ids(1..i64::from(default) + 1));
+            let per_page = PerPage::up_to(default, max).unwrap();
+            let listing = database.paginate::<(i64,)>(in_order(), per_page, &silent).await.unwrap();
+            assert_eq!(listing.page().per_page(), default);
+        }
+    });
+}
+
+/// Every other default is refused before a request meets it, and where the max is 0, each one is.
+fn defaults_out_of_bounds() {
+    for (default, max) in [(0, 5), (7, 5), (0, 0), (1, 0)] {
+        let fault = PerPage::up_to(default, max).unwrap_err();
+        assert_eq!(fault, DatabaseError::UnfitPageSize { default, max });
+    }
+    let text = PerPage::up_to(7, 5).unwrap_err().log_text();
+    assert_eq!(text, "the default size of a page is 7, and has to be from 1 to the max, which is 5");
+}
+
+/// The client did nothing wrong, whatever it asks for. So the `?` of a handler makes an internal error of the fault.
+fn default_out_of_bounds_in_a_handler() {
+    on_bench(Dialect::Postgres, |bench| async move {
+        let client = bench.client(define).await;
+        for target in ["/unfit", "/unfit?per_page=3", "/unfit?per_page=7"] {
+            let reply = client.get(target).await.unwrap();
+            assert_eq!(refusal(&reply), (500, "Internal Server Error".to_string()), "{}", target);
+            let fault = DatabaseError::of(reply.error().unwrap());
+            assert_eq!(fault, Some(&DatabaseError::UnfitPageSize { default: 7, max: 5 }));
+        }
+        assert!(bench.fake.asked().is_empty());
+    });
+}
+
+/// A plain number has no max to be held to, so a 0 is an internal error at the first request.
+fn plain_number_of_zero() {
+    on_bench(Dialect::Postgres, |bench| async move {
+        let silent = asked("/things").await;
+        let none = bench.database().paginate::<(i64,)>(in_order(), 0, &silent).await.unwrap_err();
         assert_eq!((none.status().code(), none.message()), (500, "Internal Server Error"));
         assert!(none.detail().unwrap().starts_with("the query cannot be read in pages: "));
         assert!(bench.fake.asked().is_empty());
-
-        bench.fake.reply(count(9));
-        bench.fake.reply(ids(1..8));
-        let great = database.paginate::<(i64,)>(in_order(), PerPage::up_to(7, 5), &silent).await.unwrap();
-        assert_eq!(great.page().per_page(), 7);
-        let chosen = asked("/things?per_page=7").await;
-        let refused = database.paginate::<(i64,)>(in_order(), PerPage::up_to(7, 5), &chosen).await.unwrap_err();
-        assert_eq!(refused.message(), "The parameter `per_page` has to be a number from 1 to 5.");
     });
 }
 
@@ -504,7 +541,7 @@ fn laws_and_no_value() {
         let same = asked("/a?page=1&name=hunter2").await.keep(&["name"]);
         let great = asked("/b").await;
         assert!(holds_laws(&small, &same, &great));
-        assert!(holds_laws(&PerPage::from(1), &PerPage::from(1), &PerPage::up_to(2, 3)));
+        assert!(holds_laws(&PerPage::from(1), &PerPage::from(1), &PerPage::up_to(2, 3).unwrap()));
         let mut listings = Vec::new();
         for list in [&small, &same, &great] {
             bench.fake.reply(count(1));

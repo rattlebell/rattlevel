@@ -2,6 +2,15 @@
 
 What changed for a user of `rattlebell__rattlevel_database` in each release, the newest first.
 
+## 0.3.0
+
+### Breaking changes
+
+- refuse a default of `PerPage::up_to` that is not from 1 to its max, by `DatabaseError::UnfitPageSize` (#161)
+
+`PerPage::up_to` gives a `Result`: put a `?` behind it in a handler, or hold the size in a constant, as "Lists of pages"
+in the README shows.
+
 ## 0.2.1
 
 ### Features
