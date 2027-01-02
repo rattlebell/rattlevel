@@ -661,8 +661,9 @@ from `Rattle.rattlebell__rattlevel_query.specs.Lemmas.Laws`:
   both for `Pattern::containing`;
 - `uuid_reads_back`, `ulid_reads_back`, `later_uuid_is_greater`, `later_ulid_is_greater`, and `ulid_texts_in_order` of
   the keys;
-- `date_reads_back`, `time_reads_back`, and `parts_read_back` of the texts of a date, a time, and an instant, and
-  `cut_is_not_later`, `cut_is_greatest`, and `cut_twice` of the cut to microseconds;
+- `date_reads_back`, `time_reads_back`, and `parts_read_back` of the texts of a date, a time, and an instant,
+  `local_text_reads_back` and `instant_text_reads_back` of the text that SQLite holds of a `LocalDateTime` and of a
+  `DateTime`, and `cut_is_instant`, `cut_is_not_later`, `cut_is_greatest`, and `cut_twice` of the cut to microseconds;
 - `decimal_reads_back` of the text of a decimal, and `whole_reads_back` of one that is made of an integer;
 - of what `ToValue` writes and `FromValue` reads, `signed_comes_back` and `unsigned_comes_back` of an integer type with
   a sign and without, one of each other type, such as `uuid_comes_back` and `decimal_comes_back`, and
