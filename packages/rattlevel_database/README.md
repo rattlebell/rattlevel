@@ -1605,7 +1605,7 @@ table and no model, so no scope holds there.
 - **`default` is taken as it is**, so `PerPage::up_to` bounds the client and not the program. A `default` above `max`
   is the size for a client that says nothing, and with one of 0 such a client gets a 500.
 - **Which page is read**: that of the number that the client says, which is never 0, or else the first one. A page that
-  lies too far for the database is refused, as is every number that is none from 1.
+  lies too far for the database is refused, as is a `page` that is not a number from 1.
 - **Which numbers the links show**, for every page and every last page of 64 bits: nine entries at most, which rise
   from 1 to the last page, with the two on each side of the current one. A gap stands exactly where two pages or more
   are left out.
