@@ -2,6 +2,9 @@
 
 //! A mail that was checked, as a transport sends it and as a queue carries it.
 
+ghost { from Prim.Native.Nat use min };
+ghost { from std.Option use map };
+
 use std::any::{type_name, Any};
 use std::fmt;
 use std::lang::rust::native::{Eq, Hash, Ord, PartialEq, PartialOrd};
@@ -13,10 +16,10 @@ use rattlebell__serialize::{Deserialize, Error, Serialize, Sink, Source};
 use crate::address::Address;
 use crate::attachment::{Attachment, MAX_BYTES};
 use crate::error::SendError;
-use crate::message::{Content, Message};
+use crate::message::{is_same_header, is_same_option, is_same_tag, Content, Message};
 use crate::option::{StoredOption, TransportOption};
 use crate::plain_text::plain_text;
-use crate::text_rule::is_line;
+use crate::text_rule::{is_line, is_same_text};
 
 /// The most entries of each list of a mail but its recipients, which is the limit of SES for its tags.
 const MAX_ENTRIES: usize = 50;
@@ -88,6 +91,10 @@ pub struct Email {
     mailable: String,
     body: EmailBody,
     content: Content,
+    ghost well_formed: {
+        specs.email.IsWellFormed
+            (record { id = id; date = date; «from» = «from»; mailable = mailable; body = body; content = content; })
+    },
 }
 
 /// What an `Email` says.
@@ -117,30 +124,16 @@ impl Email {
     pub const MAX_RECIPIENTS: usize = 50;
 
     /// Checks the message, which has its id and its sender by now, and tells every fault at once.
-    pub(crate) fn compose(message: Message, date: DateTime, mailable: String) -> Result<Email, Faults<MessageFault>> {
+    pub(crate) fn compose(message: Message, date: DateTime, mailable: String) -> Result<Email, Faults<MessageFault>>
+        ensures { specs.email.Composes message date mailable result }
+    {
         let Message { from, id, html, text, content } = message;
-        let id = id.unwrap_or_default();
         let from = from.ok_or(MessageFault::NoSender);
+        let id = id.unwrap_or_default();
         let body = EmailBody::of(html, text, &content.options);
-
-        let mut faults = Vec::new();
-        faults.extend(from.as_ref().err());
-        faults.extend(body.as_ref().err());
-        if !is_word(&id, ID_MAX_BYTES, WORD_MARKS) {
-            faults.push(MessageFault::InvalidId);
-        }
-        // Errors and the log show it, so one that somebody wrote into a store holds no address and no sentence.
-        if !is_word(&mailable, MAILABLE_MAX_BYTES, MAILABLE_MARKS) {
-            faults.push(MessageFault::InvalidMailableName);
-        }
-        let is_written = !matches!(body, Ok(EmailBody::ByTransport { .. }));
-        collect_faults(&content, is_written, &mut faults);
-        if body.as_ref().is_ok_and(|body| count_bytes(body, &content) > MAX_BYTES) {
-            faults.push(MessageFault::TooLarge);
-        }
-        Faults::check(faults)?;
         // A header says no more than the second, and the time of a mail is the same wherever it was.
         let date = DateTime::from_unix(date.unix_seconds(), 0).unwrap_or(date);
+        Faults::check(email_faults(&from, &body, &id, &mailable, &content))?;
         Ok(Email { id, date, from: from?, mailable, body: body?, content })
     }
 
@@ -279,14 +272,26 @@ impl EmailBody {
         html: Option<Html<String>>,
         text: Option<String>,
         options: &[StoredOption],
-    ) -> Result<EmailBody, MessageFault> {
-        let mut bringing = options.iter().filter(|option| option.brings_body);
-        if let Some(option) = bringing.next() {
-            if html.is_some() || text.is_some() || bringing.next().is_some() {
-                return Err(MessageFault::TwoBodies);
-            }
-            return Ok(EmailBody::ByTransport { option: option.name.clone() });
+    ) -> Result<EmailBody, MessageFault>
+        ensures {
+            (made : List ℕ)
+            × (result ≡ specs.email.body_of made (map (λ html. html.field-0) html) text options.now)
         }
+    {
+        let bringing: Vec<&StoredOption> = options.iter().filter(|option| option.brings_body).collect();
+        match bringing.as_slice() {
+            [] => EmailBody::of_written(html, text),
+            [option] if html.is_none() && text.is_none() => Ok(EmailBody::ByTransport { option: option.name.clone() }),
+            _ => Err(MessageFault::TwoBodies),
+        }
+    }
+
+    /// The body that the application wrote.
+    fn of_written(html: Option<Html<String>>, text: Option<String>) -> Result<EmailBody, MessageFault>
+        ensures {
+            (made : List ℕ) × (result ≡ specs.email.written_body made (map (λ html. html.field-0) html) text)
+        }
+    {
         let html = html.filter(|Html(html)| !is_blank(html));
         let text = text.or_else(|| html.as_ref().map(|Html(html)| plain_text(html)));
         // A blank text is an empty one, so that no transport sends blanks where another one leaves the text out.
@@ -314,12 +319,52 @@ impl EmailBody {
     }
 }
 
-fn is_blank(text: &str) -> bool {
-    text.trim().is_empty()
+#[total]
+fn is_blank(text: &str) -> bool
+    ensures { result ≡ specs.email.says_nothing text.now }
+{
+    text.chars().all(char::is_whitespace)
 }
 
-/// Adds what does not hold of the parts that a message and an email share.
-fn collect_faults(content: &Content, is_written: bool, faults: &mut Vec<MessageFault>) {
+/// What does not hold of the parts of an email, where the sender or the body may be missing.
+#[total]
+fn email_faults(
+    sender: &Result<Address, MessageFault>,
+    body: &Result<EmailBody, MessageFault>,
+    id: &str,
+    mailable: &str,
+    content: &Content,
+) -> Vec<MessageFault>
+    ensures { result ≡ specs.email.faults sender.now body.now id.now mailable.now content.now }
+{
+    let mut faults = Vec::new();
+    if let Err(fault) = sender {
+        faults.push(*fault);
+    }
+    if let Err(fault) = body {
+        faults.push(*fault);
+    }
+    if !is_word(id, ID_MAX_BYTES, WORD_MARKS) {
+        faults.push(MessageFault::InvalidId);
+    }
+    // Errors and the log show it, so one that somebody wrote into a store holds no address and no sentence.
+    if !is_word(mailable, MAILABLE_MAX_BYTES, MAILABLE_MARKS) {
+        faults.push(MessageFault::InvalidMailableName);
+    }
+    let is_written = !matches!(body, Ok(EmailBody::ByTransport { .. }));
+    faults.extend(content_faults(content, is_written));
+    if count_bytes(body, content) > MAX_BYTES {
+        faults.push(MessageFault::TooLarge);
+    }
+    faults
+}
+
+/// What does not hold of the parts that a message and an email share.
+#[total]
+fn content_faults(content: &Content, is_written: bool) -> Vec<MessageFault>
+    ensures { result ≡ specs.email.content_faults is_written content.now }
+{
+    let mut faults = Vec::new();
     let subject = &content.subject;
     if is_written && is_blank(subject) {
         faults.push(MessageFault::NoSubject);
@@ -327,88 +372,159 @@ fn collect_faults(content: &Content, is_written: bool, faults: &mut Vec<MessageF
     if !is_line(subject, LINE_MAX_BYTES) {
         faults.push(MessageFault::InvalidSubject);
     }
-    let recipients = content.to.len() + content.cc.len() + content.bcc.len();
+    let recipients = content.to.len().saturating_add(content.cc.len()).saturating_add(content.bcc.len());
     if recipients == 0 {
         faults.push(MessageFault::NoRecipient);
     }
-    let counts = [
-        ("recipients", recipients, Email::MAX_RECIPIENTS),
-        ("addresses to answer to", content.reply_to.len(), MAX_ENTRIES),
-        ("attachments", content.attachments.len(), MAX_ENTRIES),
-        ("headers", content.headers.len(), MAX_ENTRIES),
-        ("tags", content.tags.len(), MAX_ENTRIES),
-        ("options", content.options.len(), MAX_ENTRIES),
-    ];
-    let count_faults = counts.into_iter().filter(|(_, count, limit)| count > limit);
-    let count_before = faults.len();
-    faults.extend(count_faults.map(|(what, _, limit)| MessageFault::TooMany { what, limit }));
-    if faults.len() > count_before {
-        // Such a list is not looked through, so a check does little work for each byte it is given.
-        return;
+    if recipients > Email::MAX_RECIPIENTS {
+        faults.push(MessageFault::TooMany { what: "recipients", limit: Email::MAX_RECIPIENTS });
     }
-    for (position, (name, value)) in numbered(&content.headers) {
-        if !is_word(name, HEADER_NAME_MAX_BYTES, WORD_MARKS) {
-            faults.push(MessageFault::InvalidHeaderName { position });
-        } else if is_taken(name) {
-            faults.push(MessageFault::TakenHeader { position });
-        }
-        if !is_line(value, HEADER_VALUE_MAX_BYTES) {
-            faults.push(MessageFault::InvalidHeaderValue { position });
-        }
-        if has_earlier(&content.headers, position, |(earlier, _)| earlier.eq_ignore_ascii_case(name)) {
-            faults.push(MessageFault::RepeatedName { what: "header", position });
-        }
+    faults.extend(list_faults("addresses to answer to", &content.reply_to, |_, _, _| Vec::new()));
+    faults.extend(list_faults("headers", &content.headers, header_faults));
+    faults.extend(list_faults("tags", &content.tags, tag_faults));
+    faults.extend(list_faults("attachments", &content.attachments, attachment_faults));
+    faults.extend(list_faults("options", &content.options, option_faults));
+    faults
+}
+
+/// That the list has too many entries, or what does not hold of each, which `judge` tells from those before it, the entry
+/// itself, and its place, counted from 1. A list that is too long is not looked through, so a check does little work for
+/// each byte it is given.
+#[total]
+fn list_faults<T, F: Fn(&[T], &T, usize) -> Vec<MessageFault>>(
+    what: &'static str,
+    entries: &[T],
+    judge: F,
+) -> Vec<MessageFault>
+    requires {
+        (earlier : List T) (entry : T) (position : ℕ)
+        → F-Fn.pre judge (record { now = earlier }, record { now = entry }, position)
     }
-    for (position, (name, value)) in numbered(&content.tags) {
-        if !is_word(name, TAG_MAX_BYTES, WORD_MARKS) || !is_word(value, TAG_MAX_BYTES, WORD_MARKS) {
-            faults.push(MessageFault::InvalidTag { position });
-        }
-        if has_earlier(&content.tags, position, |(earlier, _)| earlier == name) {
-            faults.push(MessageFault::RepeatedName { what: "tag", position });
-        }
+    ensures {
+        (faults_of : specs.email.Judging T)
+            → ((earlier : List T) (entry : T) (position : ℕ) (faults : List types.email-MessageFault)
+                → F-Fn.post judge (record { now = earlier }, record { now = entry }, position) faults
+                → faults ≡ faults_of earlier entry position)
+            → result ≡ specs.email.list_faults what.now faults_of entries.now
     }
-    let attachments = &content.attachments;
-    for (position, attachment) in numbered(attachments) {
-        if !attachment.has_valid_type() {
-            faults.push(MessageFault::InvalidMediaType { position });
-        }
-        let content_id = attachment.content_id();
-        let is_repeated = has_earlier(attachments, position, |earlier| earlier.content_id() == content_id);
-        if !attachment.has_valid_content_id() || content_id.is_some() && is_repeated {
-            faults.push(MessageFault::InvalidContentId { position });
-        }
+{
+    if entries.len() > MAX_ENTRIES {
+        return vec![MessageFault::TooMany { what, limit: MAX_ENTRIES }];
     }
-    for (position, option) in numbered(&content.options) {
-        if !is_word(&option.name, OPTION_NAME_MAX_BYTES, OPTION_NAME_MARKS) {
-            faults.push(MessageFault::InvalidOptionName { position });
-        }
-        if option.json.is_none() {
-            faults.push(MessageFault::InvalidOption { position });
-        }
-        if has_earlier(&content.options, position, |earlier| earlier.name == option.name) {
-            faults.push(MessageFault::RepeatedName { what: "option", position });
-        }
+    let mut faults = Vec::new();
+    for (index, entry) in entries.iter().enumerate() {
+        let (earlier, _) = entries.split_at(index);
+        faults.extend(judge(earlier, entry, index + 1));
+    }
+    faults
+}
+
+#[total]
+fn header_faults(earlier: &[(String, String)], header: &(String, String), position: usize) -> Vec<MessageFault>
+    ensures { result ≡ specs.email.header_faults earlier.now header.now position }
+{
+    let (name, value) = header;
+    let mut faults = Vec::new();
+    if !is_word(name, HEADER_NAME_MAX_BYTES, WORD_MARKS) {
+        faults.push(MessageFault::InvalidHeaderName { position });
+    } else if is_taken(name) {
+        faults.push(MessageFault::TakenHeader { position });
+    }
+    if !is_line(value, HEADER_VALUE_MAX_BYTES) {
+        faults.push(MessageFault::InvalidHeaderValue { position });
+    }
+    if earlier.iter().any(|earlier| is_same_header(earlier, header)) {
+        faults.push(MessageFault::RepeatedName { what: "header", position });
+    }
+    faults
+}
+
+#[total]
+fn tag_faults(earlier: &[(String, String)], tag: &(String, String), position: usize) -> Vec<MessageFault>
+    ensures { result ≡ specs.email.tag_faults earlier.now tag.now position }
+{
+    let (name, value) = tag;
+    let mut faults = Vec::new();
+    if !is_word(name, TAG_MAX_BYTES, WORD_MARKS) || !is_word(value, TAG_MAX_BYTES, WORD_MARKS) {
+        faults.push(MessageFault::InvalidTag { position });
+    }
+    if earlier.iter().any(|earlier| is_same_tag(earlier, tag)) {
+        faults.push(MessageFault::RepeatedName { what: "tag", position });
+    }
+    faults
+}
+
+#[total]
+fn attachment_faults(earlier: &[Attachment], attachment: &Attachment, position: usize) -> Vec<MessageFault>
+    ensures { result ≡ specs.email.attachment_faults earlier.now attachment.now position }
+{
+    let mut faults = Vec::new();
+    if !attachment.has_valid_type() {
+        faults.push(MessageFault::InvalidMediaType { position });
+    }
+    let is_repeated = earlier.iter().any(|earlier| is_same_id(earlier, attachment));
+    if !attachment.has_valid_content_id() || is_repeated {
+        faults.push(MessageFault::InvalidContentId { position });
+    }
+    faults
+}
+
+/// Whether the HTML would name both files by one id. Two files without an id have none in common.
+#[total]
+fn is_same_id(one: &Attachment, other: &Attachment) -> bool
+    ensures { result ≡ specs.email.is_same_id one.now.content_id other.now.content_id }
+{
+    match (one.content_id(), other.content_id()) {
+        (Some(one), Some(other)) => is_same_text(one, other),
+        _ => false,
     }
 }
 
-/// The entries with their places, counted from 1.
-fn numbered<T>(entries: &[T]) -> impl Iterator<Item = (usize, &T)> {
-    (1..).zip(entries)
+#[total]
+fn option_faults(earlier: &[StoredOption], option: &StoredOption, position: usize) -> Vec<MessageFault>
+    ensures { result ≡ specs.email.option_faults earlier.now option.now position }
+{
+    let mut faults = Vec::new();
+    if !is_word(&option.name, OPTION_NAME_MAX_BYTES, OPTION_NAME_MARKS) {
+        faults.push(MessageFault::InvalidOptionName { position });
+    }
+    if option.json.is_none() {
+        faults.push(MessageFault::InvalidOption { position });
+    }
+    if earlier.iter().any(|earlier| is_same_option(earlier, option)) {
+        faults.push(MessageFault::RepeatedName { what: "option", position });
+    }
+    faults
 }
 
-/// Whether `is_same` holds for an entry before the one at the place.
-fn has_earlier<T>(entries: &[T], position: usize, is_same: impl Fn(&T) -> bool) -> bool {
-    entries.iter().take(position.saturating_sub(1)).any(is_same)
+/// The bytes of the bodies and the files together, or the most that the type holds where there are more. A body that
+/// does not hold counts as none, since nobody knows which one stays, and files too large alone are so beside any body.
+#[total]
+fn count_bytes(body: &Result<EmailBody, MessageFault>, content: &Content) -> usize
+    ensures {
+        let size = specs.email.body_size body.now + specs.email.files_size content.now.attachments in
+        result ≡ min size (2 ^ usize_bits - 1)
+    }
+{
+    let mut count = match body {
+        Ok(EmailBody::Written { html: Some(Html(html)), text }) => html.len().saturating_add(text.len()),
+        Ok(EmailBody::Written { html: None, text }) => text.len(),
+        Ok(EmailBody::ByTransport { .. }) | Err(_) => 0,
+    };
+    for attachment in &content.attachments {
+        count = count.saturating_add(attachment.bytes().len());
+    }
+    count
 }
 
-fn count_bytes(body: &EmailBody, content: &Content) -> usize {
-    let written = body.written().map_or(0, |(html, text)| html.map_or(0, str::len).saturating_add(text.len()));
-    content.attachments.iter().fold(written, |count, attachment| count.saturating_add(attachment.bytes().len()))
-}
-
-fn is_taken(name: &str) -> bool {
+#[total]
+fn is_taken(name: &str) -> bool
+    ensures { result ≡ specs.email.is_taken name.now }
+{
     let name = name.to_ascii_lowercase();
-    TAKEN_HEADERS.contains(&name.as_str()) || TAKEN_HEADER_STARTS.iter().any(|start| name.starts_with(start))
+    let is_listed = TAKEN_HEADERS.iter().any(|taken| is_same_text(&name, taken));
+    let has_start = TAKEN_HEADER_STARTS.iter().any(|start| name.starts_with(*start));
+    is_listed || has_start
 }
 
 impl_debug!(Email { mailable });
