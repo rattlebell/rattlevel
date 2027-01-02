@@ -6,8 +6,9 @@ and encryption under a key of the application. It builds on [`rattlevel_app`][ra
 
 All of its public functions are partial, so a `#[total]` caller cannot call them yet, but for `UnixMillis::new`,
 `UnixMillis::as_u64`, `AppKeys::new`, `AppKeys::with_retired`, `AppKeys::url_signer`, `AppKeys::decrypt`,
-`Decrypted::value`, `Decrypted::into_value`, and `Decrypted::is_by_current_key`. [What is proven](#what-is-proven) says
-what holds inside. Under 0.x a minor version may break the API.
+`Decrypted::value`, `Decrypted::into_value`, `Decrypted::is_by_current_key`, those of `RecordKind` and `Owner`, and the
+`parse` of these two and of `RecordId`. [What is proven](#what-is-proven) says what holds inside. Under 0.x a minor
+version may break the API.
 
 ## Example
 
@@ -630,8 +631,18 @@ always ends and never panics:
 - **What stands in a record in the place of a secret** is the SHA-256 of a remember token, and an HMAC-SHA-256 of the
   state of the user under a token that is good once, as FIPS 180-4 and RFC 2104 state these. The text of a secret has 43
   characters and gives its bytes back, and no other text reads as one.
+- **A record is named by its kind and its secret alone.** Its id is the SHA-256 of the kind, a colon, and the secret,
+  and no two pairs of these are hashed as one text. So a token of one kind names no record of another, unless two texts
+  have one SHA-256.
+- **A `RecordId`, a `RecordKind`, and an `Owner` are read from exactly the texts that their docs name.** Every other
+  text is refused with the one `RecordFault` of that type, and the text of a value reads back as that value. An `Owner`
+  that is made of the users and an id gives both back, also where the id holds a colon. The name that an application
+  chose for a kind passes the start exactly where it is not empty and makes a `RecordKind` behind the prefix that the
+  package puts before it.
 - **An end is never too early.** It comes less than a millisecond after the time that was asked for, unless that lies
-  beyond the last number of 64 bits, at which every later end stands.
+  beyond the last number of 64 bits, at which every later end stands. It is never before its start, and after it for
+  every duration above zero, unless the start is that last number. The seconds until an end are rounded up, so there is
+  at least one.
 - **Where there is no room for all that waits for the next pages, the newest stay**, as many as fit together. The errors
   of a form that is refused come last, so they are the newest: the first of what may stay of them that has room by
   itself.
@@ -671,9 +682,22 @@ Of the following it proves what comes out, and not that each function behind the
 - **A page gets what waits for it, once.** It gets all that is not over and is for it or for whichever page comes next,
   and nothing else. What it took is gone for the next one, and what another request left in the meantime stays in its
   order.
+- **A write to the records in memory is made exactly where it read the version that stands there, and has room.** Its
+  version is then one more than the one that is stored, or 1 where none is. Every other write is a `false`, or an `Err`
+  where the room alone is missing, and both leave all records as they were. So of two writes that read the same version,
+  one at most is made, unless the record went in between: what is written after that starts again at 1. A removal takes
+  exactly the version that it names, and no other record.
+- **Nobody who is signed in makes room for somebody else.** A write that has no room drives out records without an owner
+  alone, those that end soonest first and by their ids where they end at once, and no more than it needs. A record with
+  an owner goes only by a write or a removal of its own, or once it is over.
+- **The records in memory never take more than their bound**, where each counts with its texts and 256 bytes more.
+- **A list holds exactly the records of its kind and its owner**, and `remove_ended` removes exactly those that are over
+  and gives how many they were.
 
-`lemmas/Laws.antt` lists the laws. Those of a sealed text hold for each answer of `AppKeys::decrypt`. The others speak
-of types that are private to the package and can change with these, so they are no promise to the proofs of a caller.
+`lemmas/Laws.antt` lists the laws. Those of a sealed text hold for each answer of `AppKeys::decrypt`, and those of the
+text of an id, a kind, and an owner for each `parse` and for `Owner::new`. The others speak of types that are private to
+the package, or of what its private functions do, such as a write to the records in memory. They can change with these,
+so they are no promise to the proofs of a caller.
 
 What it does not show:
 
@@ -685,12 +709,16 @@ What it does not show:
 - That `AppKeys::encrypt`, `ProtectedCookie::write`, and `CsrfToken` draw good random bytes, what JSON makes of a value,
   and that `Cookies::get` of `rattlevel_http` gives the cookie of the name. The proofs hold what is made of the bytes
   once they are there, and the tests that a value comes back.
-- That the id of a record is the SHA-256 of its kind and the secret that opens it. The function that makes it states no
+- That an id and an owner are written into JSON and read from it by the texts above. A macro does both, and states no
   contract.
 - That `Redirect::to` of `rattlevel_http` takes the same texts for a path of this site. Both follow one spec, but
   `Redirect::to` promises it to no caller, so a test holds both to the same answers.
-- What a store keeps, and what two requests at once leave there. The tests cover both. Two requests for one page at once
-  may both get what waits for it.
+- That `MemoryRecords` hands each call on to the proven functions under a lock that it holds until the end of the call.
+  That stands in the code alone, since a contract says nothing of the future that a `RecordStore` gives. What another
+  store does is held by its tests.
+- That the package writes a record as the version after the one that it read, and takes none that is over or of another
+  kind. Both stand in the code alone.
+- That one request alone gets what waits for a page. Two for the same page at once may both get it.
 - That what waits for a page reads back from the session as it was written. The claims speak of the lists between the
   read and the write.
 - That what a request leaves goes behind what waits already, and that of a form the errors with the old input are the
