@@ -460,7 +460,8 @@ What it does not show:
   mail holds the invariant of its type, and that each text is made of bytes (`HasWholeParts`). Both are so of every
   value, but the checker tells it only of one that the code takes out of its list.
 - **That no two mailers have one name.** `check_names` of `rattlevel_http` tells it and has no contract, so the proof
-  holds for whatever faults it tells.
+  holds for whatever it tells. A `Mailers::build` that gives no mailer may thus tell any fault of a name, and only each
+  other fault is proven to be one of the definitions.
 - **Which text is made out of an HTML, and which option `Message::with` stores.** Of the first the proof says where it
   goes, of the second what it replaces.
 - **What a transport sends, and how a failover asks.** `Resend` gets the parts of a mail as JSON, the envelope of a mail
