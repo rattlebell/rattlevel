@@ -1616,8 +1616,8 @@ table and no model, so no scope holds there.
 - **Where the links beside a page with a number lead**: the one back to the page before, or to the last page from behind
   it, and never to the page 0. The one forward stands exactly where another page follows.
 - **`page_links()`** has the link to each page that is shown, in their order, and an entry without one for each gap.
-- **`from` and `to`** are the places of the first and the last item, as far as 64 bits count. A page without an item has
-  none.
+- **`from` and `to`** are the places of the first and the last item on the `current_page` of the `per_page` that stand
+  beside them, as far as 64 bits count. A page without an item has none.
 
 The private functions that read the parameters, and that choose the size, the numbers, and the parameters of a link, are
 `#[total]`: they always end and never panic, whatever the client sends. Those that write a link, cut a query into a
