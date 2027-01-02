@@ -293,8 +293,6 @@ What an application notices that moves here from [`rattlevel_postgres`][rattleve
 - One text has one statement, but for `run_script`.
 - The client is slower than SQLite in C where a statement computes, and about as fast where a commit waits for the disk,
   as its README measures.
-- **A condition on a query behind `from` is not taken into that so far**, so the inner query runs whole: a row of
-  100,000 comes by its key at once, and behind `from` in a tenth of a second. Write the condition into the inner query.
 
 ## What only a server shows
 
