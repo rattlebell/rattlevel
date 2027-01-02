@@ -401,10 +401,11 @@ assert_eq!(outbox.sent().of::<Welcome>().count(), 1);
   client passes over it, and a `/*` in an address or in quotes starts a comment like any other. The labels of an `svg`,
   the letters of a `math`, and the content of an `xmp` are left out.
 - **That text follows the tags and builds no tree, so broken HTML can give another one than a client shows.** What a
-  second `body` says of the first is not read, and a hidden `b` or `a` without an end tag ends with the block around it,
-  where a client opens it again behind that. More is left out than in a client behind a `template`, a `plaintext`, an
-  `svg`, or a `math` without an end tag, where nothing more is read, in a `table` behind a hidden `p` without one, and
-  behind the end of an element in which a hidden `button` has none.
+  second `body` says of the first is not read, and a link whose end tag stands in a hidden block goes on behind that
+  block. More is left out than in a client behind a `template`, a `plaintext`, an `svg`, or a `math` without an end tag,
+  where nothing more is read, in a `table` or a `form` behind a hidden `p` without one, and behind a hidden `b` whose
+  end tag stands in another block. A hidden element without an end tag in another hidden one, or in an `svg`, ends with
+  that, where a client can leave it open and hide what follows.
 - A header in ASCII goes out as it is, so a text such as `=?utf-8?…?=` in one is read as an encoded word.
 - `Resend` needs a recipient in `to`. A mail with a body the provider makes, such as a `ResendTemplate`, is one that no
   other transport can send, so a failover to another provider does not help it.
@@ -484,8 +485,9 @@ answer, and no proof takes an axiom:
 - **What an HTML hides stays out of the text.** It hides a `head`, a `template`, an `svg`, a `math`, and every element
   with a `hidden`, an `aria-hidden` of `true`, or a `display` of `none` in its `style`, where an `!important` one counts
   before a later one and a comment does not count. The tag of such an element starts the hiding, and nothing is written
-  until that element ends, or one around it. What a tag ends is the innermost element that the HTML standard lets it
-  end, at most 500 open ones up. The proof says this of each tag and each text, one after another.
+  until that element ends, or one around it. A hidden `a` or `b` goes on behind the end of the block around it, since a
+  browser opens it again there. What a tag ends is the innermost element that the HTML standard lets it end, at most 500
+  open ones up. The proof says this of each tag and each text, one after another.
 - **An address behind a link is one to follow.** It is that of an `http` or `https` as a whole, or what stands behind a
   `mailto:` or a `tel:`, and it has no line break in it. A link of any other scheme, such as `javascript:`, or without a
   scheme gives its words alone. The character references of a text and of an attribute are read as the HTML standard

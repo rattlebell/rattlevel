@@ -1,0 +1,551 @@
+#![dialect(Rust)]
+
+//! The elements that are open around the place that is read: what a tag ends, what is left out, and what of both shows
+//! in the lines. The rules are those by which a browser builds its page, section 13.2.6 of the HTML standard, as far as
+//! they change the text. Where they leave a doubt, what is left out stays so, but of several such elements in one
+//! another the outermost alone counts.
+
+use std::lang::rust::native::PartialEq;
+
+use crate::plain_text::line::{Lines, Margin, Style};
+use crate::plain_text::link::LinkAddress;
+use crate::plain_text::reference::decode;
+use crate::plain_text::token::{Name, Tag};
+
+/// The most open elements that one search goes up, so that a deep HTML is read as fast as a flat one. A tag ends none
+/// that stands further up.
+const MAX_REACH: usize = 500;
+
+/// An element that is open.
+struct Element {
+    name: Name,
+    /// How it stands to what follows.
+    margin: Margin,
+    /// How long the text was at its start.
+    start: usize,
+    /// The number of the next entry of an ordered list.
+    next_number: Option<u32>,
+    is_layout: bool,
+    /// The style around it.
+    outer_style: Style,
+}
+
+/// The elements around the place that is read, and the lines written so far.
+#[total]
+#[derive(Default)]
+pub(crate) struct Page {
+    open: Vec<Element>,
+    /// The place in `open` of the outermost element that is left out.
+    hidden_from: Option<usize>,
+    lines: Lines,
+    ghost hides: { (place : ℕ) → hidden_from ≡ Some place → place < length «open» },
+}
+
+impl Page {
+    /// Writes a text, where no element around it is left out.
+    #[total]
+    pub(crate) fn write(&mut self, text: &str)
+        ensures opens {
+            specs.plain_text_page.opened self.new ≡ specs.plain_text_page.opened self.old
+        }
+        ensures waits { (place : ℕ) → self.old.hidden_from ≡ Some place → self.new.lines ≡ self.old.lines }
+    {
+        if self.hidden_from.is_none() {
+            self.lines.write(&decode(text));
+        }
+    }
+
+    /// Goes on behind a start tag. While an element is left out, the lines wait.
+    #[total]
+    pub(crate) fn start(&mut self, tag: &Tag<'_>)
+        ensures opens {
+            specs.plain_text_page.opened self.new
+              ≡ specs.plain_text_page.after_start tag.now (specs.plain_text_page.opened self.old)
+        }
+        ensures waits {
+            (place : ℕ) → self.old.hidden_from ≡ Some place → self.new.hidden_from ≡ Some place
+            → self.new.lines ≡ self.old.lines
+        }
+    {
+        if self.is_in_drawing() && !is_drawing(&tag.name) {
+            return;
+        }
+        if !self.make_room(&tag.name) {
+            return;
+        }
+        let is_shown = self.hidden_from.is_none() && !tag.is_left_out();
+        match tag.name {
+            Name::Br if is_shown => self.lines.break_line(),
+            Name::Hr if is_shown => self.lines.part(Margin::AfterEmptyLine),
+            Name::Img if is_shown => self.write(tag.attributes.alt.unwrap_or("")),
+            _ => {}
+        }
+        if has_no_content(tag) {
+            return;
+        }
+        let mut element = Element {
+            name: tag.name.clone(),
+            margin: self.margin_here(&tag.name),
+            start: self.lines.length(),
+            next_number: None,
+            is_layout: tag.attributes.is_layout(),
+            outer_style: self.lines.style,
+        };
+        if is_shown {
+            self.enter(tag, &mut element);
+        } else if self.hidden_from.is_none() {
+            self.hidden_from = Some(self.open.len());
+        }
+        self.open.push(element);
+    }
+
+    /// Ends what an element of the name cannot stand in, and says whether it has a place then. A part of a table has
+    /// none outside of one, where a browser ignores its tag.
+    #[total]
+    fn make_room(&mut self, name: &Name) -> bool
+        ensures opens {
+            specs.plain_text_page.opened self.new
+              ≡ specs.plain_text_page.before_start name.now (specs.plain_text_page.opened self.old)
+        }
+        ensures has_place {
+            result ≡ specs.plain_text_page.has_place name.now (specs.plain_text_page.opened self.old)
+        }
+        ensures waits {
+            specs.plain_text_page.shown (specs.plain_text_page.opened self.old) ≤ length self.new.open
+            → self.new.lines ≡ self.old.lines
+        }
+    {
+        self.end_head(name);
+        let (first, second) = ended_by(name);
+        self.close(first);
+        self.close(second);
+        let Some(parent) = parent_of(name) else { return true };
+        let Some(place) = self.find(&parent) else { return false };
+        if !self.hides_beyond(place) {
+            self.close_to(place + 1);
+        }
+        true
+    }
+
+    /// Ends the head where the element cannot stand in it.
+    #[total]
+    fn end_head(&mut self, name: &Name)
+        ensures opens {
+            specs.plain_text_page.opened self.new
+              ≡ specs.plain_text_page.out_of_head name.now (specs.plain_text_page.opened self.old)
+        }
+        ensures waits {
+            specs.plain_text_page.shown (specs.plain_text_page.opened self.old) ≤ length self.new.open
+            → self.new.lines ≡ self.old.lines
+        }
+    {
+        if matches!(self.open.last(), Some(Element { name: Name::Head, .. })) && !stands_in_head(name) {
+            self.close_to(self.open.len().saturating_sub(1));
+        }
+    }
+
+    /// Writes what the start of an element makes of the lines.
+    #[total]
+    fn enter(&mut self, tag: &Tag<'_>, element: &mut Element)
+        ensures opens {
+            specs.plain_text_page.opened self.new ≡ specs.plain_text_page.opened self.old
+        }
+        ensures name { element.new.name ≡ element.old.name }
+    {
+        let mut marker = None;
+        match tag.name {
+            Name::A => self.lines.start_link(tag.attributes.href.and_then(LinkAddress::of)),
+            Name::Pre => self.lines.style.is_pre = true,
+            Name::Ol => {
+                let start = tag.attributes.start.and_then(|start| start.trim().parse().ok());
+                element.next_number = Some(start.unwrap_or(1));
+            }
+            Name::Li => marker = Some(self.next_marker()),
+            Name::Td | Name::Th if self.is_in_data() => {
+                if let Some(row) = self.find(&Target::One(&Name::Tr)) {
+                    element.margin = Margin::SameLine;
+                    self.lines.start_cell(self.open[row].start < self.lines.length());
+                }
+            }
+            _ => {}
+        }
+        self.lines.part(element.margin);
+        if let Some(marker) = marker {
+            self.lines.start_entry(marker);
+        }
+    }
+
+    /// Goes on behind an end tag. That of a line break makes one, and so does that of a paragraph which finds none.
+    #[total]
+    pub(crate) fn end(&mut self, name: &Name)
+        ensures opens {
+            specs.plain_text_page.opened self.new
+              ≡ specs.plain_text_page.after_end name.now (specs.plain_text_page.opened self.old)
+        }
+        ensures waits {
+            (place : ℕ) → self.old.hidden_from ≡ Some place → self.new.hidden_from ≡ Some place
+            → self.new.lines ≡ self.old.lines
+        }
+    {
+        if self.hidden_from.is_none() {
+            match name {
+                Name::Br => self.lines.break_line(),
+                Name::P if self.find(&Target::One(name)).is_none() => self.lines.part(Margin::AfterEmptyLine),
+                _ => {}
+            }
+        }
+        self.close(closed_by(name));
+    }
+
+    /// The margin of the element at this place: a list in a list follows its entry without an empty line.
+    #[total]
+    fn margin_here(&self, name: &Name) -> Margin {
+        match name {
+            Name::Ul | Name::Ol if self.lines.style.indent > 0 => Margin::NextLine,
+            _ => margin_of(name),
+        }
+    }
+
+    /// Ends the element that the target finds, and those in it.
+    #[total]
+    fn close(&mut self, target: Option<Target<'_>>)
+        ensures opens {
+            specs.plain_text_page.opened self.new
+              ≡ specs.plain_text_page.without target (specs.plain_text_page.opened self.old)
+        }
+        ensures waits {
+            specs.plain_text_page.shown (specs.plain_text_page.opened self.old) ≤ length self.new.open
+            → self.new.lines ≡ self.old.lines
+        }
+    {
+        let Some(target) = target else { return };
+        let Some(place) = self.find(&target) else { return };
+        if !self.stays_open(&target, place) {
+            self.close_to(place);
+        }
+    }
+
+    /// Whether the tag ends nothing, though its target is open at the place.
+    #[total]
+    fn stays_open(&self, target: &Target<'_>, place: usize) -> bool
+        requires { place < length self.now.open }
+        ensures { result ≡ specs.plain_text_page.stays_open target.now place (specs.plain_text_page.opened self.now) }
+    {
+        if self.hides_beyond(place) {
+            return true;
+        }
+        match target {
+            Target::One(Name::A) => self.hides_block_in(place),
+            // A group of options stands in another one outside of a `select`.
+            Target::Last(Name::OptGroup) => self.find(&Target::One(&Name::Select)).is_none(),
+            _ => false,
+        }
+    }
+
+    /// Whether what is left out in the element at the place goes on behind its end, because a browser opens it again
+    /// there, until its own end tag.
+    #[total]
+    fn hides_beyond(&self, place: usize) -> bool
+        ensures { result ≡ specs.plain_text_page.hides_beyond place (specs.plain_text_page.opened self.now) }
+    {
+        match self.hidden_from {
+            Some(hidden) if hidden > place => {
+                matches!(self.open[hidden].name, Name::A | Name::Formatting(_))
+                    && !self.open[place..hidden].iter().any(|element| is_marker(&element.name))
+            }
+            _ => false,
+        }
+    }
+
+    /// Whether what is left out stands in an element of the link that is no phrase, or is one. A browser ends the link
+    /// alone then, and goes on in that element. Here the link goes on too, to the end of the block around it.
+    #[total]
+    fn hides_block_in(&self, link: usize) -> bool
+        ensures { result ≡ specs.plain_text_page.hides_block_in link (specs.plain_text_page.opened self.now) }
+    {
+        match self.hidden_from {
+            Some(hidden) if hidden > link => {
+                self.open[link + 1..hidden + 1].iter().any(|element| !is_phrase(&element.name))
+            }
+            _ => false,
+        }
+    }
+
+    /// The place of the innermost open element of the target. There is none where one that keeps the target stands in
+    /// it, or where it is out of reach.
+    #[total]
+    fn find(&self, target: &Target<'_>) -> Option<usize>
+        ensures finds {
+            result ≡ specs.plain_text_page.innermost target.now (specs.plain_text_page.names self.now.open)
+        }
+        ensures in_list { (place : ℕ) → result ≡ Some place → place < length self.now.open }
+    {
+        let passed = self.open.iter().rev().take(MAX_REACH)
+            .position(|element| target.takes(&element.name) || target.is_kept_by(&element.name))?;
+        let place = self.open.len() - 1 - passed;
+        target.takes(&self.open[place].name).then_some(place)
+    }
+
+    /// Ends the innermost elements until `count` are left.
+    #[total]
+    fn close_to(&mut self, count: usize)
+        ensures left { self.new.open ≡ take count self.old.open }
+        ensures hidden { self.new.hidden_from ≡ specs.plain_text_page.still count self.old.hidden_from }
+        ensures waits {
+            specs.plain_text_page.shown (specs.plain_text_page.opened self.old) ≤ count
+            → self.new.lines ≡ self.old.lines
+        }
+    {
+        while self.open.len() > count {
+            let Some(element) = self.open.pop() else { return };
+            match self.hidden_from {
+                Some(index) if index < self.open.len() => {}
+                Some(_) => self.hidden_from = None,
+                None => self.leave(&element),
+            }
+        }
+    }
+
+    /// Writes what the end of an element makes of the lines.
+    #[total]
+    fn leave(&mut self, element: &Element)
+        ensures { (self.new.open ≡ self.old.open) × (self.new.hidden_from ≡ self.old.hidden_from) }
+    {
+        let has_text = self.lines.length() > element.start;
+        self.lines.style = element.outer_style;
+        match element.name {
+            Name::A => self.lines.end_link(),
+            Name::Heading(1) if has_text && !self.is_in_data() => self.lines.underline('='),
+            Name::Heading(2) if has_text && !self.is_in_data() => self.lines.underline('-'),
+            Name::Li => self.lines.end_entry(),
+            Name::Tr if self.is_in_data() => self.lines.end_row(has_text),
+            _ => {}
+        }
+        self.lines.part(element.margin);
+    }
+
+    /// The text of the lines, once the HTML has ended.
+    #[total]
+    pub(crate) fn into_text(mut self) -> String
+        ensures { specs.plain_text_line.is_tidy result ≡ true }
+    {
+        self.close_to(0);
+        self.lines.into_text()
+    }
+
+    #[total]
+    pub(crate) fn is_in_drawing(&self) -> bool
+        ensures { result ≡ specs.plain_text_page.is_in_drawing (specs.plain_text_page.opened self.now) }
+    {
+        self.open.last().is_some_and(|element| is_drawing(&element.name))
+    }
+
+    /// Whether the innermost table says something by its rows.
+    #[total]
+    fn is_in_data(&self) -> bool {
+        match self.find(&Target::One(&Name::Table)) {
+            Some(table) => !self.open[table].is_layout,
+            None => false,
+        }
+    }
+
+    /// What stands before the next entry of the innermost list.
+    #[total]
+    fn next_marker(&mut self) -> String
+        ensures opens {
+            specs.plain_text_page.opened self.new ≡ specs.plain_text_page.opened self.old
+        }
+        ensures plain { specs.plain_text_line.is_plain result ≡ true }
+    {
+        let Some(list) = self.find(&Target::List) else { return "- ".to_string() };
+        let Some(next_number) = &mut self.open[list].next_number else { return "- ".to_string() };
+        let number = *next_number;
+        *next_number = number.saturating_add(1);
+        format!("{}. ", number)
+    }
+}
+
+/// What a search over the open elements looks for: the innermost one of these.
+enum Target<'a> {
+    /// What a cell stands in: a row, or a group of rows or a table where there is no row.
+    CellParent,
+    /// An entry of a list, by the start of the next one.
+    Entry,
+    Heading,
+    /// A heading that no other element stands in.
+    LastHeading,
+    List,
+    /// What a row stands in: a group of rows, or a table where there is none.
+    RowParent,
+    /// `dd` and `dt`, by the start of the next one.
+    Term,
+    /// An element of the name that no other one stands in.
+    Last(&'a Name),
+    One(&'a Name),
+}
+
+impl Target<'_> {
+    /// Whether the open element is one of these.
+    #[total]
+    fn takes(&self, open: &Name) -> bool
+        ensures { result ≡ specs.plain_text_page.takes self.now open.now }
+    {
+        match self {
+            Target::CellParent => matches!(open, Name::Tr | Name::RowGroup(_) | Name::Table),
+            Target::Entry => matches!(open, Name::Li),
+            Target::Heading | Target::LastHeading => matches!(open, Name::Heading(_)),
+            Target::List => matches!(open, Name::Ul | Name::Ol),
+            Target::RowParent => matches!(open, Name::RowGroup(_) | Name::Table),
+            Target::Term => matches!(open, Name::Dd | Name::Dt),
+            Target::Last(name) | Target::One(name) => open.eq(name),
+        }
+    }
+
+    /// Whether the search stops at the open element, because a tag in it ends none of these around it. These are the
+    /// scopes of the HTML standard, so that a tag ends nothing that it leaves open in a browser.
+    #[total]
+    fn is_kept_by(&self, open: &Name) -> bool
+        ensures { result ≡ specs.plain_text_page.keeps self.now open.now }
+    {
+        // No tag in one of these ends anything around it.
+        if matches!(open, Name::Plaintext | Name::Template | Name::Drawing(_)) {
+            return true;
+        }
+        match self {
+            Target::CellParent | Target::RowParent | Target::One(Name::Template) => false,
+            // A group of columns ends before whatever stands in it and is no column.
+            Target::LastHeading | Target::Last(_) | Target::One(Name::ColGroup) => true,
+            Target::List | Target::One(Name::Table | Name::Tr | Name::Td | Name::Th) => matches!(open, Name::Table),
+            Target::One(Name::Caption | Name::RowGroup(_)) => matches!(open, Name::Table),
+            Target::Entry | Target::Term => match open {
+                Name::A | Name::P => false,
+                Name::Block(name) => !matches!(name.as_str(), "address" | "div"),
+                _ => !is_phrase(open),
+            },
+            Target::One(Name::Li) => matches!(open, Name::Ul | Name::Ol) || is_scope(open),
+            // A form ends the `p` that it stands in, unless it stands in another form, where a browser ignores it.
+            Target::One(Name::P) => matches!(open, Name::Button | Name::Form) || is_scope(open),
+            // A browser takes a form away and leaves what is open in it, but for what needs no end tag.
+            Target::One(Name::Form) => {
+                !matches!(open, Name::P | Name::Li | Name::Dd | Name::Dt | Name::OptGroup | Name::Option)
+            }
+            Target::One(Name::Noscript | Name::Legend | Name::OptGroup | Name::Option) => !is_phrase(open),
+            Target::One(Name::Formatting(_) | Name::Other(_)) => !is_phrase(open),
+            Target::Heading | Target::One(_) => is_scope(open),
+        }
+    }
+}
+
+/// Whether a tag in the element ends nothing around it but a table and its parts.
+#[total]
+fn is_scope(name: &Name) -> bool
+    ensures { result ≡ specs.plain_text_page.is_scope name.now }
+{
+    matches!(name, Name::Select | Name::Table | Name::Td | Name::Th | Name::Enclosing(_))
+}
+
+/// Whether a link and the formatting in the element end with it, so that a browser does not open them again behind it.
+#[total]
+fn is_marker(name: &Name) -> bool
+    ensures { result ≡ specs.plain_text_page.is_marker name.now }
+{
+    matches!(name, Name::Caption | Name::Td | Name::Template | Name::Th | Name::Enclosing(_))
+}
+
+/// Whether the end tag of any element around it ends the element too. A link is none of these: a browser opens it again
+/// behind that end tag, as it does a formatting element, but a link shows in the text.
+#[total]
+fn is_phrase(name: &Name) -> bool
+    ensures { result ≡ specs.plain_text_page.is_phrase name.now }
+{
+    matches!(name, Name::Legend | Name::OptGroup | Name::Option | Name::Formatting(_) | Name::Other(_))
+}
+
+/// What the end tag of the name ends. One of a heading ends each of them.
+#[total]
+fn closed_by(name: &Name) -> Option<Target<'_>>
+    ensures { result ≡ specs.plain_text_page.closed_by name.now }
+{
+    match name {
+        Name::Root | Name::Plaintext => None,
+        Name::Heading(_) => Some(Target::Heading),
+        _ => Some(Target::One(name)),
+    }
+}
+
+/// What ends where an element of the name starts, one after the other. A part of a table ends what `parent_of` says.
+#[total]
+fn ended_by(name: &Name) -> (Option<Target<'_>>, Option<Target<'_>>)
+    ensures { result ≡ specs.plain_text_page.ended_by name.now }
+{
+    let paragraph = Some(Target::One(&Name::P));
+    match name {
+        Name::Li => (Some(Target::Entry), paragraph),
+        Name::Dd | Name::Dt => (Some(Target::Term), paragraph),
+        Name::Heading(_) => (paragraph, Some(Target::LastHeading)),
+        Name::P | Name::Hr | Name::Plaintext | Name::Ul | Name::Ol | Name::Dl | Name::Pre => (paragraph, None),
+        Name::Block(_) | Name::SpacedBlock(_) => (paragraph, None),
+        Name::Option => (Some(Target::Last(name)), None),
+        Name::OptGroup => (Some(Target::Last(&Name::Option)), Some(Target::Last(name))),
+        Name::A | Name::Button => (Some(Target::One(name)), None),
+        // A table ends no `p` in a page without a doctype, and a browser ignores a form in another one, even where that
+        // one was left open.
+        Name::Table | Name::Form => (None, None),
+        Name::Caption | Name::ColGroup | Name::RowGroup(_) | Name::Tr | Name::Td | Name::Th => (None, None),
+        Name::Br | Name::Head | Name::Img | Name::Legend | Name::Meta | Name::Noscript | Name::Root => (None, None),
+        Name::Select | Name::Template | Name::Void | Name::Enclosing(_) | Name::Drawing(_) => (None, None),
+        Name::Formatting(_) | Name::Other(_) => (None, None),
+    }
+}
+
+/// What a part of a table stands in. Its start ends all that is open in that.
+#[total]
+fn parent_of(name: &Name) -> Option<Target<'_>>
+    ensures { result ≡ specs.plain_text_page.parent_of name.now }
+{
+    match name {
+        Name::Td | Name::Th => Some(Target::CellParent),
+        Name::Tr => Some(Target::RowParent),
+        Name::Caption | Name::ColGroup | Name::RowGroup(_) => Some(Target::One(&Name::Table)),
+        _ => None,
+    }
+}
+
+/// Whether the element has no content, and so no end.
+#[total]
+fn has_no_content(tag: &Tag<'_>) -> bool
+    ensures { result ≡ specs.plain_text_page.is_empty tag.now }
+{
+    matches!(tag.name, Name::Br | Name::Hr | Name::Img | Name::Meta | Name::Void)
+        || tag.attributes.closes_itself && is_drawing(&tag.name)
+}
+
+#[total]
+fn is_drawing(name: &Name) -> bool
+    ensures { result ≡ specs.plain_text_page.is_drawing name.now }
+{
+    matches!(name, Name::Drawing(_))
+}
+
+/// Whether the element goes on with a head. Every other one ends it, as in a browser.
+#[total]
+fn stands_in_head(name: &Name) -> bool
+    ensures { result ≡ specs.plain_text_page.stands_in_head name.now }
+{
+    matches!(name, Name::Meta | Name::Noscript | Name::Template)
+}
+
+/// How an element stands to what is around it.
+#[total]
+fn margin_of(name: &Name) -> Margin {
+    match name {
+        Name::P | Name::Heading(_) | Name::Table | Name::Ul | Name::Ol | Name::Dl | Name::Pre => Margin::AfterEmptyLine,
+        Name::SpacedBlock(_) => Margin::AfterEmptyLine,
+        Name::Li | Name::Dd | Name::Dt | Name::Td | Name::Th | Name::Tr | Name::Caption => Margin::NextLine,
+        Name::Root | Name::Form | Name::Legend | Name::OptGroup | Name::Option | Name::Block(_) => Margin::NextLine,
+        Name::A | Name::Br | Name::Head | Name::Hr | Name::Img | Name::Meta | Name::Noscript => Margin::SameLine,
+        Name::Button | Name::ColGroup | Name::Plaintext | Name::Select => Margin::SameLine,
+        Name::Template | Name::Void | Name::RowGroup(_) | Name::Enclosing(_) | Name::Drawing(_) => Margin::SameLine,
+        Name::Formatting(_) | Name::Other(_) => Margin::SameLine,
+    }
+}
