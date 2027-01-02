@@ -656,6 +656,16 @@ always ends and never panics:
 - **No two purposes are derived alike.** The text that a derivation is bound to differs wherever two purposes or two
   seeds do, for names of less than 2^64 bytes, as every one in a real machine has. So a purpose of an application is
   never one of this package, and the cookies, the signed URLs, and the counted tries have uses of their own.
+- **No request passes as one of this site where its headers name a page of another one that nobody trusts.** Where a
+  request has `sec-fetch-site`, it passes for `same-origin`, for `none`, and for a trusted origin. Where it has none, it
+  passes for the origin of this site and for a trusted one. Every other request that names its page is refused, and no
+  token helps it. A token is asked for only where there is no `sec-fetch-site` and the origin is missing or `null`.
+- **Nothing else passes unjudged but a request that changes nothing or comes from no browser**: one by `GET`, `HEAD`,
+  `OPTIONS`, or `TRACE`, one for a path that is, or lies below, a prefix that `Csrf::except` took, and one with a bearer
+  token.
+- **A request has a bearer token exactly where a header `authorization` has the scheme `bearer`**, in any case and also
+  with nothing behind it. `Csrf` and `Guard` ask one function, so neither takes a broken token for none.
+- **The token of a form is the value of its first field `_token`**, whatever bytes the form is made of.
 - **A token against forged forms** is taken exactly where its 64 bytes are any 32 and, hidden under these, the
   HMAC-SHA-256 that the session has. So each token that the package makes is taken, whatever its random bytes are.
 - **What stands for an account in the store of the counted tries** is a key in hexadecimal digits, which HKDF derives
@@ -665,6 +675,11 @@ Of the following it proves what comes out, and not that each function behind the
 
 - **What a key encrypts is a text that opens to the same bytes**, whatever its random bytes are. Only what is longer
   than the cipher takes is refused.
+- **A browser is asked to keep each protected cookie close.** The header that sets one says `HttpOnly`, `SameSite=Lax`,
+  and `Path=/`, and the seconds until its end. It says `Secure` and has a prefix unless the policy is that of
+  `CookiePolicy::for_plain_http`, and it names a domain only under `CookiePolicy::for_domain`. It says nothing else,
+  whatever the name and the value are. So it is with the cookie of a session, also of one in records. A removal names
+  the same cookie. `XSRF-TOKEN` is there for a script, so it has neither `HttpOnly` nor a prefix.
 - **The text of a protected cookie counts for its whole name alone.** A value comes only out of bytes that a key of the
   application encrypted or signed for this name, and only before its end.
 - **Nothing of one user reaches another one within a request.** Whatever a request does with its session, and in
@@ -703,6 +718,12 @@ What it does not show:
 
 - That the words in `specs/` say what the URL standard and the RFCs say. They follow their sections, and the tests hold
   examples.
+- That a browser sends `sec-fetch-site` and `origin` truthfully, adds no `authorization` for a page of another site, and
+  holds a cookie as its attributes ask.
+- That `Csrf` is told rightly whether an origin is that of this site or a trusted one. `Origin::is_site_of` and
+  `PageOrigins::admits` of `rattlevel_http` answer that and state no contract, so the proofs take each answer as it is.
+- That `Csrf` judges the headers, the method, and the path of the request that it has before it, and refuses by the
+  verdict. It does IO, so that stands in the code alone, and the tests hold it.
 - That nobody guesses a secret, or finds two texts with one digest. That rests on the kernel, on SHA-256, and on HMAC.
 - That nobody makes a text that opens, or a signature, without a key, and that no two keys fit one text. That rests on
   ChaCha20-Poly1305, on HMAC, and on HKDF.
