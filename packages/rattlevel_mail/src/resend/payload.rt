@@ -2,138 +2,115 @@
 
 //! A mail as the body of a request to Resend.
 
-ghost { from Rattle.rattlebell__serialize.specs.Writing use GivesIfAny, member_written, text_tree };
 ghost { from std.List use map };
 
 use rattlebell__base64 as base64;
-use rattlebell__serialize::{Error, Patch, Serialize, Sink};
+use rattlebell__json::Value;
+use rattlebell__rattlevel_http::to_json_value;
 
-use crate::address::to_texts;
+use crate::address::{to_texts, Address};
 use crate::attachment::Attachment;
 use crate::email::Email;
 use crate::error::SendError;
-use crate::payload::{present, unless_empty, write_json};
-use crate::resend::option::{template_name, topic_name, ResendTemplate, ResendTopic};
-
-/// The body of the request, by the names that Resend has for the parts of a mail. A part the mail has not is left out.
-#[derive(Serialize)]
-struct Payload<'a> {
-    from: String,
-    to: Vec<String>,
-    cc: Patch<Vec<String>>,
-    bcc: Patch<Vec<String>>,
-    reply_to: Patch<Vec<String>>,
-    subject: Patch<&'a str>,
-    html: Patch<&'a str>,
-    text: Patch<&'a str>,
-    headers: Patch<Headers<'a>>,
-    attachments: Patch<Vec<File<'a>>>,
-    tags: Patch<Vec<Tag<'a>>>,
-    template: Patch<ResendTemplate>,
-    topic_id: Patch<String>,
-}
-
-/// Headers as an object of their names.
-struct Headers<'a>(&'a [(String, String)]);
-
-impl Serialize for Headers<'_> {
-    ghost tree = { λ headers. Some (specs.resend_payload.headers_tree headers.field-0.now) };
-
-    fn serialize<K: Sink>(&self, sink: &mut K) -> Result<(), Error> {
-        sink.begin_map()?;
-        for (name, value) in self.0 {
-            write_header(sink, name, value)?;
-        }
-        sink.end_map()
-    }
-}
-
-fn write_header<K: Sink>(sink: &mut K, name: &str, value: &str) -> Result<(), Error>
-    ensures {
-        GivesIfAny (member_written K-Sink.takes name.now (Some false) (Some (text_tree value.now)) sink.old) result sink.new
-    }
-{
-    sink.write_key(name)?;
-    sink.write_text(value).map_err(|error| error.in_key(name))
-}
-
-#[derive(Serialize)]
-struct File<'a> {
-    filename: &'a str,
-    content_type: &'a str,
-    content_id: Patch<&'a str>,
-    /// The base64 of the bytes.
-    content: String,
-}
-
-#[derive(Serialize)]
-struct Tag<'a> {
-    name: &'a str,
-    value: &'a str,
-}
+use crate::payload::{list, object, text};
+use crate::resend::option::{ResendTemplate, ResendTopic};
 
 /// The body of the request that sends the mail.
 pub(crate) fn write_payload(email: &Email) -> Result<String, SendError>
     ensures { specs.resend_payload.Sends email.now result }
 {
-    write_json(&payload_of(email)?)
+    Ok(payload_of(email)?.to_string())
 }
 
-fn payload_of(email: &Email) -> Result<Payload<'_>, SendError>
-    ensures { specs.resend_payload.Makes email.now result }
+/// The body by the names that Resend has for the parts of a mail.
+fn payload_of(email: &Email) -> Result<Value, SendError>
+    ensures { specs.resend_payload.Asks email.now result }
 {
     if email.to().is_empty() {
         return Err(SendError::Unsupported { reason: "Resend sends no mail without a recipient in `to`".to_string() });
     }
-    let template = email.option_named::<ResendTemplate>(template_name())?;
-    let (html, text) = match email.body().written() {
+    let template = match ResendTemplate::of(email)? {
+        Some(template) => Some(write_template(&template)?),
+        None => None,
+    };
+    let (html, plain) = match email.body().written() {
         // Resend makes a text of its own from the HTML, unless it is told an empty one.
-        Ok((html, text)) => (html, Some(text)),
+        Ok((html, plain)) => (html, Some(plain)),
         Err(_) if template.is_some() => (None, None),
         Err(option) => {
             return Err(SendError::Unsupported { reason: format!("Resend reads no option {}", option) });
         }
     };
-    let topic = email.option_named::<ResendTopic>(topic_name())?;
-    // Without one, the template brings its own.
-    let subject = if email.subject().is_empty() { None } else { Some(email.subject()) };
-    let headers = if email.headers().is_empty() { None } else { Some(Headers(email.headers())) };
-    Ok(Payload {
-        from: email.from().to_text(),
-        to: to_texts(email.to()),
-        cc: unless_empty(to_texts(email.cc())),
-        bcc: unless_empty(to_texts(email.bcc())),
-        reply_to: unless_empty(to_texts(email.reply_to())),
-        subject: present(subject),
-        html: present(html),
-        text: present(text),
-        headers: present(headers),
-        attachments: unless_empty(files_of(email.attachments())),
-        tags: unless_empty(tags_of(email.tags())),
-        template: present(template),
-        topic_id: present(topic.map(|topic| topic.id)),
+    let topic = ResendTopic::of(email)?;
+    Ok(object(vec![
+        ("from", Some(Value::String(email.from().to_text()))),
+        ("to", Some(Value::Array(mailboxes(email.to())))),
+        ("cc", list(mailboxes(email.cc()))),
+        ("bcc", list(mailboxes(email.bcc()))),
+        ("reply_to", list(mailboxes(email.reply_to()))),
+        ("subject", subject_of(email)),
+        ("html", html.map(text)),
+        ("text", plain.map(text)),
+        ("headers", headers_of(email.headers())),
+        ("attachments", list(files_of(email.attachments()))),
+        ("tags", list(tags_of(email.tags()))),
+        ("template", template),
+        ("topic_id", topic.map(|topic| Value::String(topic.id))),
+    ]))
+}
+
+fn write_template(template: &ResendTemplate) -> Result<Value, SendError>
+    ensures { elim result [ Ok _ ↦ ⊤ | Err error ↦ specs.error.IsUnsupported error ] }
+{
+    to_json_value(template).map_err(|fault| SendError::Unsupported {
+        reason: format!("the template cannot be written as JSON: {}", fault),
     })
 }
 
-fn files_of(attachments: &[Attachment]) -> Vec<File<'_>>
-    ensures { map specs.resend_payload.file_tree result ≡ map specs.resend_payload.file attachments.now }
+fn mailboxes(addresses: &[Address]) -> Vec<Value>
+    ensures { result ≡ map specs.resend_payload.mailbox addresses.now }
+{
+    to_texts(addresses).iter().map(|mailbox| text(mailbox)).collect()
+}
+
+/// The subject, or `None` where it is empty, since the template then brings its own.
+fn subject_of(email: &Email) -> Option<Value>
+    ensures { result ≡ specs.payload.if_any specs.payload.text email.now.content.subject }
+{
+    if email.subject().is_empty() {
+        return None;
+    }
+    Some(text(email.subject()))
+}
+
+fn headers_of(headers: &[(String, String)]) -> Option<Value>
+    ensures { result ≡ specs.payload.if_any specs.resend_payload.headers headers.now }
+{
+    if headers.is_empty() {
+        return None;
+    }
+    Some(object(headers.iter().map(|(name, value)| (name.as_str(), Some(text(value)))).collect()))
+}
+
+fn files_of(attachments: &[Attachment]) -> Vec<Value>
+    ensures { result ≡ map specs.resend_payload.file attachments.now }
 {
     attachments.iter().map(write_file).collect()
 }
 
-fn tags_of(tags: &[(String, String)]) -> Vec<Tag<'_>>
-    ensures { map specs.resend_payload.tag_tree result ≡ map specs.resend_payload.tag tags.now }
+fn write_file(attachment: &Attachment) -> Value
+    ensures { result ≡ specs.resend_payload.file attachment.now }
 {
-    tags.iter().map(|(name, value)| Tag { name, value }).collect()
+    object(vec![
+        ("filename", Some(text(attachment.name()))),
+        ("content_type", Some(text(attachment.media_type()))),
+        ("content_id", attachment.content_id().map(text)),
+        ("content", Some(Value::String(base64::encode(attachment.bytes())))),
+    ])
 }
 
-fn write_file(attachment: &Attachment) -> File<'_>
-    ensures { result ≡ specs.resend_payload.lent_file attachment.now }
+fn tags_of(tags: &[(String, String)]) -> Vec<Value>
+    ensures { result ≡ map specs.resend_payload.tag tags.now }
 {
-    File {
-        filename: attachment.name(),
-        content_type: attachment.media_type(),
-        content_id: present(attachment.content_id()),
-        content: base64::encode(attachment.bytes()),
-    }
+    tags.iter().map(|(name, value)| object(vec![("name", Some(text(name))), ("value", Some(text(value)))])).collect()
 }
