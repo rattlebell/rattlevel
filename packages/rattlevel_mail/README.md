@@ -407,8 +407,8 @@ assert_eq!(outbox.sent().of::<Welcome>().count(), 1);
 
 ## What is proven
 
-`bell check`, the verified build of bell, proves this of an `Address` and of the bytes of a mail, and no proof takes an
-axiom:
+`bell check`, the verified build of bell, proves this of an `Address`, of an `Email` and its bytes, and of the `Mailers`
+of an application, and no proof takes an axiom:
 
 - **A reader finds what the application meant, and nothing else.** `Email::to_bytes` has one right answer for each mail,
   stated to the byte. Who reads these bytes by the RFCs 5322, 2045 to 2047, 2183, and 2231 gets the headers of the mail
@@ -421,26 +421,44 @@ axiom:
   it, or at its end, whatever a form put into a name, a subject, a header of the application, or the name of a file.
 - **The bytes name no hidden recipient.** They are made of what the readers of the mail may see, which has no place for
   a `bcc`. So two mails that differ in it alone have the same bytes.
-- **No line of a body ends a part.** A boundary starts by `=_`, and no line of a text or a file starts by `--=_`. Such a
-  line has at most 76 characters and ends in no blank, and a word that encodes a part of a header has at most 75 and
-  holds whole characters, so a server on the way has nothing to cut or to strip.
+- **No line of a body ends a part.** A boundary starts by `=_`, and no line of a text or a file starts by `--=_`. Each
+  line of a text or a file has at most 76 characters and ends in no blank, and a word that encodes a part of a header
+  has at most 75 and holds whole characters, so a server on the way has nothing to cut or to strip.
+- **An `Email` breaks no rule of "Messages".** A message that breaks none makes the mail of its parts, and any other one
+  gives each of its faults, in the order in which they are told. The type holds as its invariant that its own parts make
+  the same mail when they are composed anew. So this is true of a mail out of a queue as well, whatever somebody wrote
+  into the store.
+- **A later entry counts.** A header, a tag, and an option each take the place of the earlier one of their name, or
+  stand behind all others.
+- **What a file is called.** The name of an `Attachment` is not empty and not made of dots alone, has at most 200 bytes,
+  and holds no slash, no blank around it, and no character that nobody sees or that turns the direction of the text. A
+  name that is so already stays as it is.
+- **`Mailers::build` leaves no definition out.** It gives a mailer only where the default one is defined and each
+  failover names mailers that are defined and are no failover. Then `Mailer::via` leads from each name to the transport
+  of its definition, for a failover to one that asks several, and a name without a definition is a fault.
 - **What an address is.** `Address::parse` and `with_name` have one right answer for each text: the address, or the
   first rule that the text breaks as its fault. The type holds as its invariant that the address stands in its one form,
   with its domain in lower case, and that the name has at most 255 bytes, no control character, and no blank around it.
   Parsing what `to_text` gives is the same address again.
 - **What always ends and never panics.** `#[total]` are every public function of an `Address`, its `FromStr` with them,
-  the getters of an `Attachment`, and of an `Email` `to_bytes`, `id`, `date`, `from`, `subject`, `reply_to`, `to`, `cc`,
-  `body`, `attachments`, and `headers`.
+  the getters of an `Attachment`, `header` and `tag` of a `Message`, and of an `Email` `to_bytes`, `id`, `date`, `from`,
+  `subject`, `reply_to`, `to`, `cc`, `body`, `attachments`, and `headers`.
 - **Laws for the proofs of a caller**, in `lemmas/Laws.antt`. Import them from
-  `Rattle.rattlebell__rattlevel_mail.specs.Lemmas.Laws`: `mail_back` says that a reader gets the mail back, and
-  `hidden_changes_nothing` that the hidden recipients leave no trace. `address_back`, `addresses_back`, `headers_back`,
-  `subject_back`, `encoded_back`, `words_are_whole`, `file_name_back`, `text_body_back`, and `file_body_back` say the
-  same of one part each, and `each_fact` says what holds of each line of a body.
+  `Rattle.rattlebell__rattlevel_mail.specs.Lemmas.Laws`: `mail_back` says that a reader gets the mail back, `email_back`
+  says it of an `Email`, and `hidden_changes_nothing` that the hidden recipients leave no trace. `address_back`,
+  `addresses_back`, `headers_back`, `subject_back`, `encoded_back`, `words_are_whole`, `file_name_back`,
+  `text_body_back`, and `file_body_back` say the same of one part each, and `each_fact` says what holds of each line of
+  a body. `entry_found` and `names_apart` say that a header, a tag, or an option is found by its name and stands once.
 
 What it does not show:
 
-- **That each `Email` is under the rules of "Messages".** The proof takes them as given, but for those of an address.
-  `Mailer::compose` checks them, and so does the read of a queued mail, which tests hold and no proof does.
+- **That `email_back` needs nothing of its caller.** It takes as given that each address and each file in a list of the
+  mail holds the invariant of its type, and that each text is made of bytes (`HasWholeParts`). Both are so of every
+  value, but the checker tells it only of one that the code takes out of its list.
+- **That no two mailers have one name.** `check_names` of `rattlevel_http` tells it and has no contract, so the proof
+  holds for whatever faults it tells.
+- **Which text is made out of an HTML, and which option `Message::with` stores.** Of the first the proof says where it
+  goes, of the second what it replaces.
 - **What a transport sends.** `Resend` gets the parts of a mail as JSON, and the envelope of a mail is for the transport
   to write. Neither has a contract.
 - **How a client of mail shows it.** Some read more than the RFCs ask, such as an encoded word within quotes. And a
