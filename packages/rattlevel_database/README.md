@@ -1613,30 +1613,38 @@ table and no model, so no scope holds there.
   or the cursor behind them. It repeats those that `keep` names, and `per_page` where a `max` stands, but never `page`
   or `cursor`, also where `keep` names these. Behind a path with neither a `?` nor a `#`, the query of a link reads back
   as exactly these pairs, so no value of a client adds a parameter or ends the query.
-- **Where the links beside a page lead**: the one back to the page before, or to the last page from behind it, and
-  never to the page 0. The one forward stands exactly where another page follows.
+- **Where the links beside a page with a number lead**: the one back to the page before, or to the last page from behind
+  it, and never to the page 0. The one forward stands exactly where another page follows.
+- **`page_links()`** has the link to each page that is shown, in their order, and an entry without one for each gap.
 - **`from` and `to`** are the places of the first and the last item, as far as 64 bits count. A page without an item has
   none.
 
-The private functions that read the parameters, and that choose the size, the numbers, and the parameters of a link,
-always end and never panic, whatever the client sends.
+The private functions that read the parameters, and that choose the size, the numbers, and the parameters of a link, are
+`#[total]`: they always end and never panic, whatever the client sends. Those that write a link, cut a query into a
+page, or ask a page for its number are not, since they call functions of `url` and `rattlevel_query` that are not marked
+so.
 
 **What stands around this is not proven**:
 
 - that each refusal is a 400, whose text names the parameter and not its value: an `Error` of `rattlevel_http` states
   nothing of what it holds,
 - that `read_pairs` of `rattlevel_http` gives the pairs that stand in the query,
-- that the path of a request holds neither of these two, since its parser cuts it at the one and refuses the other,
+- that the path of a request holds neither a `?` nor a `#`, since its parser cuts it at the `?` and refuses the `#`,
+- that `paginate` and `simple_paginate` send the query of the page that is proven here, and that `cursor_paginate` cuts
+  its query by the size that is chosen,
 - that `page()` and `per_page()` of a `Page` of `rattlevel_query` tell what the page was asked for, and so that the
   number from which the links and the places are told is that of the page,
-- which page a token leads to, since nothing is stated of the way from the token to the rows.
+- which page a token leads to, and that the links beside a page that is read by a token stand exactly where it has a
+  token for them,
+- that the JSON of a page holds these numbers and links.
 
 The tests hold these too.
 
 ### Which words a search looks for
 
-- **A `Lookup` has one word at least and 16 at most**, and they have 256 characters together at most. None is empty,
-  and none holds a blank or a control character, so none holds a zero byte either.
+- **A `Lookup` has one word at least and 16 at most**, and they have 256 characters together at most. Each has a letter
+  or a digit of ASCII, or a character beyond ASCII, so none is empty. None holds a blank or a control character, so none
+  holds a zero byte either.
 - **They are the words of the text in their order**, up to the first one with which they are too many or too long. A
   word ends at each blank and each control character, and what has neither a letter nor a digit is none.
 - **`Lookup::text()` has one blank between each two**, and split there it gives the same words again.
