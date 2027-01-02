@@ -395,6 +395,14 @@ assert_eq!(outbox.sent().of::<Welcome>().count(), 1);
 - **A panic ends the process**, with every request in it. A `Mailable` runs within the request that sends it, and so does
   a `Transport` of your own: neither calls `unwrap` on what a request brought or takes an index without a check.
 - **A provider that took a mail has not delivered it.** What comes later, such as a bounce, it tells by its own ways.
+- **The text out of an HTML hides what `hidden` or a `display` in a `style` hides, and nothing else.** No style sheet is
+  read, and no other property, such as a `font-size` of 0. A `display` that CSS does not know counts too, where a client
+  passes over it. The labels of an `svg` and the letters of a `math` are left out.
+- **That text follows the tags and builds no tree, so broken HTML can give another one than a client shows.** What a
+  second `body` says of the first is not read, and a hidden `b` or `a` without an end tag ends with the block around it,
+  where a client opens it again behind that. More is left out than in a client behind a `template`, a `plaintext`, an
+  `svg`, or a `math` without an end tag, where nothing more is read, in a `table` behind a hidden `p` without one, and
+  behind the end of an element in which a hidden `button` has none.
 - A header in ASCII goes out as it is, so a text such as `=?utf-8?…?=` in one is read as an encoded word.
 - `Resend` needs a recipient in `to`. A mail with a body the provider makes, such as a `ResendTemplate`, is one that no
   other transport can send, so a failover to another provider does not help it.
@@ -407,9 +415,9 @@ assert_eq!(outbox.sent().of::<Welcome>().count(), 1);
 
 ## What is proven
 
-`bell check`, the verified build of bell, proves this of an `Address`, of an `Email` and its bytes, of the `Mailers` of
-an application, and of what `Ses` and `Resend` say to their provider and take from its answer, and no proof takes an
-axiom:
+`bell check`, the verified build of bell, proves this of an `Address`, of an `Email` and its bytes, of the text made out
+of an HTML, of the `Mailers` of an application, and of what `Ses` and `Resend` say to their provider and take from its
+answer, and no proof takes an axiom:
 
 - **A reader finds what the application meant, and nothing else.** `Email::to_bytes` has one right answer for each mail,
   stated to the byte. Who reads these bytes by the RFCs 5322, 2045 to 2047, 2183, and 2231 gets the headers of the mail
@@ -468,6 +476,18 @@ axiom:
 - **Resend is asked for the whole mail.** For each mail there is one right body of the request to Resend, given what its
   template is written as and the text of its topic. A mail without an option for Resend is refused only where it goes to
   nobody in `to` or another provider makes its body.
+- **The text out of an HTML is tidy, whatever the HTML is.** Making it always ends and never panics, and no text of the
+  HTML is lost between two tags. The result neither starts nor ends with a line break, no line ends in a blank, at most
+  one empty line stands between two others, and no control character of ASCII but the line break is in it.
+- **What an HTML hides stays out of the text.** It hides a `head`, a `template`, an `svg`, a `math`, and every element
+  with a `hidden` or with a `display` of `none` in its `style`, where an `!important` one counts before a later one. The
+  tag of such an element starts the hiding, and nothing is written until that element ends, or one around it. What a tag
+  ends is the innermost element that the HTML standard lets it end, at most 500 open ones up. The proof says this of
+  each tag and each text, one after another.
+- **An address behind a link is one to follow.** It is that of an `http` or `https` as a whole, or what stands behind a
+  `mailto:` or a `tel:`, and it has no line break in it. A link of any other scheme, such as `javascript:`, or without a
+  scheme gives its words alone. The character references of a text and of an attribute are read as the HTML standard
+  says, each number and the names of a table for mails. Any other `&` stays as it is.
 - **What always ends and never panics.** `#[total]` are every public function of an `Address`, its `FromStr` with them,
   the getters of an `Attachment`, `header` and `tag` of a `Message`, `new` and `with_token` of `AwsCredentials`,
   `with_token` of a `ContainerEndpoint`, and of an `Email` `to_bytes`, `id`, `date`, `from`, `subject`, `reply_to`, `to`,
@@ -480,7 +500,8 @@ axiom:
   `file_body_back` say of one part each that a reader gets it back, and `each_fact` says what holds of each line of a
   body. `entry_found` and `names_apart` say that a header, a tag, or an option is found by its name and stands once.
   `hidden_stand_in_bcc_alone`, `host_below_aws`, `role_is_one_segment`, and `code_alone` say of a request to AWS what
-  stands above, and `word_lacks` that a word of `is_word` holds no other mark.
+  stands above, and `word_lacks` that a word of `is_word` holds no other mark. `line_ends` says what stands around each
+  line break of a tidy text, and `decoded_no_longer` that reading its character references makes no text longer.
 
 What it does not show:
 
@@ -490,8 +511,11 @@ What it does not show:
 - **That no two mailers have one name.** `check_names` of `rattlevel_http` tells it and has no contract, so the proof
   holds for whatever it tells. A `Mailers::build` that gives no mailer may thus tell any fault of a name, and only each
   other fault is proven to be one of the definitions.
-- **Which text is made out of an HTML, and which option `Message::with` stores.** Of the first the proof says where it
-  goes, of the second what it replaces.
+- **That the text out of an HTML is what a client of mail shows.** The proof says what it looks like and what it leaves
+  out, not which words stand in it, nor where a list, a table, or a heading breaks a line. What a tag is called, which
+  attributes it has, where it, a comment, and a `script` end, and that none of these is read as a text, is for the
+  tests. The text may start with blanks, as a `pre` can.
+- **Which option `Message::with` stores.** The proof says what it replaces.
 - **What goes over the wire, and how a failover asks.** That a request is sent with the very body and headers that were
   signed, to the host of its URL and to no other behind a redirect, is for the tests, and so is what the client of HTTP
   says of a request without an answer. A failover waits for each of its mailers before it asks the next, which has no
