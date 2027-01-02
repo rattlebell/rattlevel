@@ -7,9 +7,9 @@ part of the text of a query, a name is always quoted, and what a database cannot
 that does something else.
 
 That a value is bound, that each placeholder reads the value of its place, that a name and a text cannot leave their
-quotes, that the text of a user holds no wildcard, that no row is lost between two pages, and that a key, a date, a
-time, and a decimal read back from their texts is proven, as "What is proven" says. Of the public functions these alone
-are total so far:
+quotes, that the text of a user holds no wildcard, that no row is lost between two pages, that a key, a date, a time,
+and a decimal read back from their texts, and that a type reads back what it writes is proven, as "What is proven" says.
+Of the public functions these alone are total so far:
 
 - `quote_text`; `dialect`, `text`, `parameters`, and `into_parts` of a `Statement`; `len` and `is_empty` of its
   `Parameters`; `items` and `has_more` of a `Page`, and `last_page` of one with a count; `Columns::new` and
@@ -18,8 +18,7 @@ are total so far:
   keys, `Uuid::version_4`, `Uuid::version_7`, and `Ulid::of_time`; `from_f64`, `to_f64`, and `scale` of a `Decimal`, and
   its `From` of an `i16`, an `i32`, an `i64`, and a `u64`; `new` of a `Date` and of a `Time`, what tells their fields,
   such as `year` and `hour`, `Date::of`, and `cut_instant`;
-- `Value::is_stored_as`;
-- `kind`, `wrong_kind`, and `unfit` of a `Value`.
+- `kind`, `is_stored_as`, `wrong_kind`, and `unfit` of a `Value`.
 
 A `#[total]` caller cannot call the others yet.
 
@@ -632,13 +631,15 @@ And of the values:
   it is a whole number of an `i64`.
 - **A number that does not fit is refused and never cut.** A `u64` beyond an `i64` is `BeyondBigInt` on SQLite, and a
   decimal of over 65 digits `TooManyDigits` on MySQL and MariaDB. An integer that the type it is read as does not hold
-  is `Unfit`. The one exception is a decimal that SQLite gets as a float: see "Not proven" below.
+  is `Unfit`. Only a float is rounded, where SQLite gets a decimal as one or a number is read as one: see "Not proven"
+  below.
 - **What a type writes, it reads back as the same value.** `ToValue` and `FromValue` of the integers, `bool`, `String`,
-  bytes, `Uuid`, `Ulid`, `Date`, `Time`, `LocalDateTime`, `DateTime`, and `Decimal`, and of an `Option` of each, state
-  which `Value` the type becomes, from which kinds it is read, and as what. Every other kind is `WrongKind`.
+  bytes, `Uuid`, `Ulid`, `Date`, `Time`, `LocalDateTime`, `DateTime`, `Decimal`, and a document of `rattlebell__json`,
+  and of an `Option` of each, state which `Value` the type becomes, from which kinds it is read, and as what. Every
+  other kind is `WrongKind`, and a value of the right kind that the type does not hold is `Unfit`.
 - **`Value::is_stored_as` tells what a column holds as one**: two integers of one number whatever their width, two
-  decimals of one number whatever their scale, two times with one cut, and else two values that are the same. Of a float
-  it states nothing.
+  decimals of one number whatever their scale, two times with one cut, and else two values that are the same. Of two
+  floats it states nothing.
 
 The contracts stand beside the functions in `src/`, in the words of `specs/`: what a statement is made of in
 `Writer.antt`, what a value becomes in `ValueParameter.antt`, which text a database reads as a parameter in
@@ -660,7 +661,10 @@ from `Rattle.rattlebell__rattlevel_query.specs.Lemmas.Laws`:
   the keys;
 - `date_reads_back`, `time_reads_back`, and `parts_read_back` of the texts of a date, a time, and an instant, and
   `cut_is_not_later`, `cut_is_greatest`, and `cut_twice` of the cut to microseconds;
-- `decimal_reads_back` of the text of a decimal, and `whole_reads_back` of one that is made of an integer.
+- `decimal_reads_back` of the text of a decimal, and `whole_reads_back` of one that is made of an integer;
+- of what `ToValue` writes and `FromValue` reads, `signed_comes_back` and `unsigned_comes_back` of an integer type with
+  a sign and without, one of each other type, such as `uuid_comes_back` and `decimal_comes_back`, and
+  `option_comes_back`.
 
 The other laws there are for a reader alone. They speak of types and words that are private to the package, and can
 change with them. The main ones are `all_means`, `one_means`, and `among_means` of a list, `behind_means` of the
@@ -689,8 +693,8 @@ Not proven:
   either, so nothing at all is said of it there. For the same reason no proof says which number `Decimal::from_f64`,
   `to_f64`, and a decimal that is read from a float give, nor which float SQLite gets for a decimal that is no whole
   number of an `i64`: only that it gets a float or that the decimal is `TooManyDigits`. The tests hold both.
-- As which number an `f32` or an `f64` is read. The proofs say only from which kinds they are, and with which error one
-  is refused.
+- As which number an `f32` or an `f64` is read, but for an `f64` out of a `Double`, which is the same one. The proofs
+  say only from which kinds they are, and with which error one is refused.
 - That a token gives back a float, a decimal, a UUID, a date, or a time as the value of the row. The proofs say how each
   is written there, and the tests hold that it is read as the same value.
 - What `FromValue` and `ToValue` of a type of the application make of a value, and those of `Json<T>` and of an enum
