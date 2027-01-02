@@ -2,18 +2,21 @@
 
 //! The values of a session, and how the changes of two requests come together. Nothing here does IO.
 
-use std::collections::BTreeSet;
-use std::lang::rust::native::{BTreeMap, Eq, PartialEq};
+use std::lang::rust::native::{BTreeMap, BTreeSet, Eq, PartialEq};
 use std::sync::Arc;
 
-use rattlebell__serialize::{json, Deserialize, Serialize};
+use rattlebell__serialize::{json, Deserialize, Error, Serialize, Sink};
 
 use crate::clock::UnixMillis;
 use crate::session::fault::SessionFault;
 
+ghost { from Prim.Native.Nat use ℕ };
+ghost { from native.List use length };
+ghost { from std.List use List, [], ◌∷◌ };
+
 /// The values under their names. Each stands as a text of JSON, so that one is read as its type only where a handler
 /// asks for it.
-#[derive(Clone, Default, Serialize, Deserialize)]
+#[derive(Clone, Default, Deserialize)]
 pub(crate) struct SessionValues(BTreeMap<String, Entry>);
 
 /// A value as it stands in a session.
@@ -22,6 +25,19 @@ pub(crate) struct Entry {
     json: String,
     /// The time from which the value counts as gone.
     pub ends_at: Option<UnixMillis>,
+}
+
+impl Serialize for SessionValues {
+    ghost tree = { λ values. Some (specs.session_values.values_tree values) };
+
+    fn serialize<K: Sink>(&self, sink: &mut K) -> Result<(), Error> {
+        sink.begin_map()?;
+        for (name, entry) in &self.0 {
+            sink.write_key(name)?;
+            entry.serialize(sink).map_err(|error| error.in_key(name))?;
+        }
+        sink.end_map()
+    }
 }
 
 impl Entry {
@@ -34,6 +50,13 @@ impl Entry {
         json::from_str(&self.json).ok()
     }
 
+    /// Whether the value counts at the time.
+    fn is_alive(&self, now: UnixMillis) -> bool
+        ensures { result ≡ specs.session_values.is_alive now self.now }
+    {
+        self.ends_at.is_none_or(|ends_at| now.is_before(ends_at))
+    }
+
     /// How many bytes it takes in its session, without its name. They are more than those of its JSON, which stands
     /// there as a text.
     pub(crate) fn size(&self) -> Result<usize, SessionFault> {
@@ -41,7 +64,26 @@ impl Entry {
     }
 }
 
-fn size_of<T: Serialize>(part: &T) -> Result<usize, SessionFault> {
+/// Whether another request wrote the value: it is there, and is not the one that stood there before.
+fn is_newer(known: Option<&Entry>, theirs: Option<&Entry>) -> bool
+    ensures { result ≡ specs.session_values.is_newer (specs.seen known) (specs.seen theirs) }
+{
+    match (known, theirs) {
+        (_, None) => false,
+        (None, Some(_)) => true,
+        (Some(known), Some(theirs)) => !theirs.eq(known),
+    }
+}
+
+fn size_of<T: Serialize>(part: &T) -> Result<usize, SessionFault>
+    ensures {
+        (size : ℕ) → result ≡ Ok size
+        → elim (T-Serialize.tree part.now) [
+              None ↦ ⊤
+            | Some tree ↦ (text : List ℕ) × (specs.session_values.compact_text tree ≡ Ok text) × (size ≡ length text)
+            ]
+    }
+{
     Ok(json::to_string(part).map_err(|_| SessionFault::Unwritable)?.len())
 }
 
@@ -75,13 +117,17 @@ impl SessionValues {
     }
 
     /// The value under the name.
-    pub(crate) fn get(&self, name: &str) -> Option<&Entry> {
+    pub(crate) fn get(&self, name: &str) -> Option<&Entry>
+        ensures { specs.seen result ≡ specs.session_values.entry_at name.now self.now }
+    {
         self.0.get(name)
     }
 
     /// The same values without those that are over.
-    pub(crate) fn without_ended(mut self, now: UnixMillis) -> SessionValues {
-        self.0.retain(|_, entry| entry.ends_at.is_none_or(|ends_at| now.is_before(ends_at)));
+    pub(crate) fn without_ended(mut self, now: UnixMillis) -> SessionValues
+        ensures { result ≡ specs.session_values.without_ended now self }
+    {
+        self.0.retain(|_, entry| entry.is_alive(now));
         self
     }
 
@@ -96,7 +142,15 @@ impl SessionValues {
     }
 
     /// The values after one more change, which fails where they would take more bytes of JSON than the bound.
-    pub(crate) fn with(&self, change: &Change, bound: usize) -> Result<SessionValues, SessionFault> {
+    pub(crate) fn with(&self, change: &Change, bound: usize) -> Result<SessionValues, SessionFault>
+        ensures {
+            elim result [
+              | Ok values ↦ specs.session_values.Changes (change.now ∷ []) self.now values
+                  × specs.session_values.TakesAtMost bound values
+              | Err _ ↦ ⊤
+            ]
+        }
+    {
         let mut values = self.clone();
         values.apply(change, bound)?;
         values.judge_size(bound)?;
@@ -109,13 +163,22 @@ impl SessionValues {
         known: &SessionValues,
         changes: &[Change],
         bound: usize,
-    ) -> Result<Merged, SessionFault> {
+    ) -> Result<Merged, SessionFault>
+        ensures {
+            elim result [
+              | Ok merged ↦ specs.session_values.Changes changes.now self.now merged.values
+                  × ((name : List ℕ) → specs.session_values.names name merged.overwritten
+                      ≡ specs.session_values.puts_away known.now self.now changes.now name)
+                  × specs.session_values.TakesAtMost bound merged.values
+              | Err _ ↦ ⊤
+            ]
+        }
+    {
         let mut values = self.clone();
         let mut overwritten = BTreeSet::new();
         for change in changes {
             if let Change::Write { name, .. } = change {
-                let other = self.0.get(*name);
-                if other.is_some() && other != known.0.get(*name) {
+                if is_newer(known.0.get(*name), self.0.get(*name)) {
                     overwritten.insert(*name);
                 }
             }
@@ -125,7 +188,9 @@ impl SessionValues {
         Ok(Merged { values, overwritten })
     }
 
-    fn apply(&mut self, change: &Change, bound: usize) -> Result<(), SessionFault> {
+    fn apply(&mut self, change: &Change, bound: usize) -> Result<(), SessionFault>
+        ensures { result ≡ Ok tt → specs.session_values.Changes (change.now ∷ []) self.old self.new }
+    {
         let (name, entry) = match change {
             Change::Write { name, entry } => (*name, entry.clone()),
             Change::Update { name, rewrite } => (*name, rewrite(self.get(name), self.room_for(name, bound)?)?),
@@ -137,7 +202,9 @@ impl SessionValues {
         Ok(())
     }
 
-    fn judge_size(&self, bound: usize) -> Result<(), SessionFault> {
+    fn judge_size(&self, bound: usize) -> Result<(), SessionFault>
+        ensures { result ≡ Ok tt → specs.session_values.TakesAtMost bound self.now }
+    {
         if size_of(self)? > bound {
             return Err(SessionFault::TooLarge { bound });
         }
