@@ -7,11 +7,21 @@ part of the text of a query, a name is always quoted, and what a database cannot
 that does something else.
 
 That a value is bound, that each placeholder reads the value of its place, that a name and a text cannot leave their
-quotes, that the text of a user holds no wildcard, and that no row is lost between two pages is proven, as "What is
-proven" says. Of the public functions these alone are total so far: `quote_text`; `dialect`, `text`, `parameters`, and
-`into_parts` of a `Statement`; `len` and `is_empty` of its `Parameters`; `items` and `has_more` of a `Page`, and
-`last_page` of one with a count; `Columns::new` and `Row::value`; `new`, `any`, and `one` of a `Pattern`; and `parts` of
-a `Name`. A `#[total]` caller cannot call the others yet.
+quotes, that the text of a user holds no wildcard, that no row is lost between two pages, and that a key, a date, a
+time, and a decimal read back from their texts is proven, as "What is proven" says. Of the public functions these alone
+are total so far:
+
+- `quote_text`; `dialect`, `text`, `parameters`, and `into_parts` of a `Statement`; `len` and `is_empty` of its
+  `Parameters`; `items` and `has_more` of a `Page`, and `last_page` of one with a count; `Columns::new` and
+  `Row::value`; `new`, `any`, and `one` of a `Pattern`; and `parts` of a `Name`;
+- `parse` and the `Display` of a `Uuid`, a `Ulid`, a `Decimal`, a `Date`, and a `Time`; `from_bytes` and `bytes` of both
+  keys, `Uuid::version_4`, `Uuid::version_7`, and `Ulid::of_time`; `from_f64`, `to_f64`, and `scale` of a `Decimal`, and
+  its `From` of an `i16`, an `i32`, an `i64`, and a `u64`; `new` of a `Date` and of a `Time`, what tells their fields,
+  such as `year` and `hour`, `Date::of`, and `cut_instant`;
+- `Value::is_stored_as`;
+- `kind`, `wrong_kind`, and `unfit` of a `Value`.
+
+A `#[total]` caller cannot call the others yet.
 
 ## Example
 
@@ -547,9 +557,9 @@ A public type that is a value derives `PartialEq`, `Eq`, `PartialOrd`, `Ord`, an
   as none, as one word or number, as one operator or the begin of a comment, or as one text or name in quotes. So a
   placeholder stays the one it is, whatever stands beside it.
 - **Raw SQL makes no parameter.** A mark in it is `ParameterMark`, so raw SQL shifts no value.
-- **In a definition a value is a literal**, and the statement has no parameter. For NULL, a boolean, an integer, a
-  decimal, a text, a document, and bytes it is exactly the one that `specs/Literal.antt` states. A date, a time, a UUID,
-  and on PostgreSQL a float are a text in its quotes.
+- **In a definition a value is a literal**, and the statement has no parameter. Of each value but a float it is exactly
+  the one that `specs/Literal.antt` states: a date, a time, and a UUID are their own text in its quotes, on PostgreSQL
+  with a cast to their type. A float is some text in its quotes there.
 
 And of the names and the texts in quotes:
 
@@ -602,12 +612,42 @@ And of the conditions of a query:
 - **The depth of a tree is its true height**, of an expression and of a query within one, and 256 at most. A deeper one
   is `TooDeep`. What a loop joins with `&`, `|`, or `concat` gets longer and not deeper.
 
+And of the values:
+
+- **A key, a decimal, a date, and a time read back as themselves.** What `Display` writes of a `Uuid`, a `Ulid`, a
+  `Decimal`, a `Date`, or a `Time`, its `parse` reads as the same value: a decimal with its sign, each digit, and its
+  scale, so `1.10` stays `1.10`. For every other text there is one right answer too, and an `Err` only for one that is
+  the text of no such value. A key is read in upper and in lower case, and a decimal with zeros in front.
+- **A later key is greater.** That holds for `Uuid::version_7` where the times differ by the 4,096th part of a
+  millisecond, and for `Ulid::of_time` where they differ by a millisecond, whatever the random bytes are, in the order
+  of the 16 bytes. A time before 1970 counts as 1970. The texts of two ULIDs have the order of the ULIDs. The version
+  and the variant of a UUID stand where RFC 9562 puts them, and `version_4` keeps every other bit it got.
+- **A date and a time hold what they were made of.** `new` gives the fields it got, or the error of the first one out of
+  its range, and `Date::of` the day of an instant in UTC.
+- **A time is cut to its microsecond, and nothing else of it changes.** What `cut_instant` gives, and what each database
+  gets of an instant, a local date and time, or a time, is the last whole microsecond that is not after it, also before
+  1970. A second cut changes nothing.
+- **Each value is bound as "Values" says**, and the contract names the parameter: the text of a UUID on MySQL, MariaDB,
+  and SQLite, and the one of a date, a time, and an instant on SQLite. A decimal is an integer on SQLite exactly where
+  it is a whole number of an `i64`.
+- **A number that does not fit is refused and never cut.** A `u64` beyond an `i64` is `BeyondBigInt` on SQLite, and a
+  decimal of over 65 digits `TooManyDigits` on MySQL and MariaDB. An integer that the type it is read as does not hold
+  is `Unfit`. The one exception is a decimal that SQLite gets as a float: see "Not proven" below.
+- **What a type writes, it reads back as the same value.** `ToValue` and `FromValue` of the integers, `bool`, `String`,
+  bytes, `Uuid`, `Ulid`, `Date`, `Time`, `LocalDateTime`, `DateTime`, and `Decimal`, and of an `Option` of each, state
+  which `Value` the type becomes, from which kinds it is read, and as what. Every other kind is `WrongKind`.
+- **`Value::is_stored_as` tells what a column holds as one**: two integers of one number whatever their width, two
+  decimals of one number whatever their scale, two times with one cut, and else two values that are the same. Of a float
+  it states nothing.
+
 The contracts stand beside the functions in `src/`, in the words of `specs/`: what a statement is made of in
 `Writer.antt`, what a value becomes in `ValueParameter.antt`, which text a database reads as a parameter in
 `Dialect.antt`, how it reads a name and a text in quotes in `Lexer.antt`, which texts it takes for a pattern in
-`TreePattern.antt`, for which rows a condition holds in `Condition.antt`, and what a token is in `PageToken.antt`.
-`lemmas/Laws.antt` holds what follows for the proofs of a caller. Import it from
-`Rattle.rattlebell__rattlevel_query.specs.Lemmas.Laws`:
+`TreePattern.antt`, for which rows a condition holds in `Condition.antt`, and what a token is in `PageToken.antt`. Of
+the values, the keys stand in `ValueKeyType.antt`, `ValueUuid.antt`, and `ValueUlid.antt`, a date, a time, and the cut
+in `ValueDate.antt`, a decimal in `ValueDecimal.antt`, what a type writes and reads in `ValueConvert.antt`, and when two
+values are stored as one in `Value.antt`. `lemmas/Laws.antt` holds what follows for the proofs of a caller. Import it
+from `Rattle.rattlebell__rattlevel_query.specs.Lemmas.Laws`:
 
 - `placeholder_for_each`, `placeholders_in_order`, and `placeholder_stands` of the parameters, and `no_other_mark` of
   the SQL between them;
@@ -615,12 +655,18 @@ The contracts stand beside the functions in `src/`, in the words of `specs/`: wh
 - `name_reads_back`, `column_alias_reads_back`, and `text_reads_back` of what stands in quotes;
 - `like_means_its_parts` and `glob_means_its_parts` of each written pattern, `containing_holds`, `starting_with_starts`,
   and `ending_with_ends` of the texts that the parts of these three take, and `like_finds_held` and `glob_finds_held` of
-  both for `Pattern::containing`.
+  both for `Pattern::containing`;
+- `uuid_reads_back`, `ulid_reads_back`, `later_uuid_is_greater`, `later_ulid_is_greater`, and `ulid_texts_in_order` of
+  the keys;
+- `date_reads_back`, `time_reads_back`, and `parts_read_back` of the texts of a date, a time, and an instant, and
+  `cut_is_not_later`, `cut_is_greatest`, and `cut_twice` of the cut to microseconds;
+- `decimal_reads_back` of the text of a decimal, and `whole_reads_back` of one that is made of an integer.
 
-The other laws there are for a reader alone. They speak of types that are private to the package, and can change with
-them. The main ones are `all_means`, `one_means`, and `among_means` of a list, `behind_means` of the condition behind a
-token, `next_page` and `previous_page` of the rows on both sides of it, `next_goes_on` and `previous_goes_back` of the
-row that the token of a page comes from, and `reads_what_was_written` and `same_keys` of the token.
+The other laws there are for a reader alone. They speak of types and words that are private to the package, and can
+change with them. The main ones are `all_means`, `one_means`, and `among_means` of a list, `behind_means` of the
+condition behind a token, `next_page` and `previous_page` of the rows on both sides of it, `next_goes_on` and
+`previous_goes_back` of the row that the token of a page comes from, `reads_what_was_written` and `same_keys` of the
+token, and `shortest_same` of a decimal without the zeros at its end.
 
 Not proven:
 
@@ -639,13 +685,20 @@ Not proven:
   a literal must not begin with one.
 - What the text of a definition holds as a whole. To build a table anew on SQLite, it takes the definitions as SQLite
   wrote them, and `drop_objects` the arguments of a routine as PostgreSQL wrote them. Both stand as they are.
-- The literal of a float in a definition on MySQL, MariaDB, and SQLite, which has no quotes, since std states nothing of
-  the text of a float.
-- Which text a date, a time, or a UUID becomes, how a time is cut to microseconds, and which number a decimal becomes on
-  SQLite. So for these, and for a decimal or a float in a token, the proofs say only how each is written. The tests hold
-  that it is read as the same value, and the literal of a float.
-- What `FromValue` and `ToValue` of the type of a column make of a value, such as the ones they refuse, and that they
-  end and do not panic. Each value of a token goes through them. All that takes the token apart before them is total.
+- Which text a float has in a definition, since std states nothing of it. On MySQL, MariaDB, and SQLite it has no quotes
+  either, so nothing at all is said of it there. For the same reason no proof says which number `Decimal::from_f64`,
+  `to_f64`, and a decimal that is read from a float give, nor which float SQLite gets for a decimal that is no whole
+  number of an `i64`: only that it gets a float or that the decimal is `TooManyDigits`. The tests hold both.
+- As which number an `f32` or an `f64` is read. The proofs say only from which kinds they are, and with which error one
+  is refused.
+- That a token gives back a float, a decimal, a UUID, a date, or a time as the value of the row. The proofs say how each
+  is written there, and the tests hold that it is read as the same value.
+- What `FromValue` and `ToValue` of a type of the application make of a value, and those of `Json<T>` and of an enum
+  with `#[derive(DatabaseEnum)]`, which rest on the `Serialize`, the `Deserialize`, and the variants of the application.
+  Nor that a `to_value` or a `from_value` ends and does not panic, which the traits do not ask, since an application
+  fills them in. Each value of a token goes through them. All that takes the token apart before them is total.
+- The form of a `Uuid`, a `Ulid`, a `Decimal`, a `Date`, and a `Time` in a document, by their `Serialize` and
+  `Deserialize`.
 - That a database answers the rows of a page in the order of the keys, that its comparison of two values turns around
   where they change places, and that its `order by` and its `<` agree, which they do not for an `enum` column of MySQL
   and MariaDB. The laws on two pages start from there. What a collation takes for the same character, they leave to it.
