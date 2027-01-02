@@ -140,8 +140,10 @@ that is proved with the new release.
 ## Checking it on your machine
 
 You need Node.js and pnpm in the versions of `.tool-versions`. On x86-64 Linux, whose processor needs AVX2, the compiler
-and the programs run on the machine itself, the compiler in Docker where `python3` is missing or older than 3.11. On
-another machine, such as a Mac, both run in Docker. bell fetches the compiler that the lock names with the first build.
+and the programs run on the machine itself, the compiler in Docker where bell finds no Python it can use. On another
+machine, such as a Mac, both run in Docker.
+[Where the compiler runs](https://rattlebell.com/docs/building#where-the-compiler-runs) names the versions of Python.
+bell fetches the compiler that the lock names with the first build.
 
 ```sh
 pnpm install --frozen-lockfile
@@ -150,10 +152,10 @@ pnpm run check
 
 `pnpm-lock.yaml` holds the integrity of what `package.json` pins.
 
-`pnpm run check` is `scripts/check.sh`, whose steps say what it holds. bell runs no `#[test]` functions, so the tests
-are a program: the first failed assertion ends it. It opens sockets on the loopback interface alone. On another machine
-than x86-64 Linux, `scripts/check-processes.mjs`, `scripts/check-new-projects.mjs`, and `scripts/check-tour.mjs` are
-left out, and CI runs them.
+`pnpm run check` is `scripts/check.sh`, whose steps say what it holds. The tests are one program, so that the verified
+build below proves the packages in a program that calls them. The first failed assertion ends it, and it opens sockets
+on the loopback interface alone. On another machine than x86-64 Linux, the check names the scripts it leaves out, and
+CI runs them.
 
 SQLite needs no server, so its driver passes the tests of every driver here, and with them the statements, migrations,
 models, and jobs of the other packages.
@@ -189,9 +191,10 @@ In the place of the name it takes several, or a share of all tests, such as `1/9
 `scripts/check-verified-build.sh programs examples/hello` proves an example, and a program of a package in the same way.
 The header of the script says more. It needs what a build needs, and the proof kit of the compiler, which bell fetches
 with the first proof: the two take 3.3 GB of disk, once for all programs. A proof of the test program with the tests of
-one package takes 40 to 60 minutes on four cores, and some 30 GB beside them while it runs. A machine with 16 GB of
-memory has enough for a share of CI. Where GNU time is installed, the script prints the seconds and the memory each
-program took, as in the log of CI. The run of CI on your pull request gives the verdict on every share.
+one package takes 40 to 60 minutes on four cores, and some 30 GB beside them while it runs. On a full disk it ends
+undecided, which says nothing about the package. A machine with 16 GB of memory has enough for a share of CI. Where GNU
+time is installed, the script prints the seconds and the memory each program took, as in the log of CI. The run of CI on
+your pull request gives the verdict on every share.
 
 `GITHUB_REF_TYPE=tag scripts/check-verified-build.sh packages rattlevel_sqlite` proves a package the way rattlebell.com
 proves a published version, from the registry alone, which shows before a release what the platform would refuse.
