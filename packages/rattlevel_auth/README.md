@@ -141,7 +141,8 @@ prefix `__Host-`. A browser takes `http://localhost` for secure too; for another
 - **Nothing is written before the response is made**, and then everything at once, also where the response is an error.
   A handler that hands its `Session` to a task gets `SessionFault::Closed` from a change after that.
 - **No shared cache keeps the page of a visitor.** A response that sets any cookie, or says nothing of caches, gets
-  `cache-control: private, no-cache`.
+  `cache-control: private, no-cache`. One that names `private` or `no-store` before the first quotation mark of its
+  `cache-control` keeps its own, and one with such a mark that does not gets `private, no-store`.
 - **No cookie goes with an answer that takes the connection over**, such as that to a WebSocket. Its handler reads the
   session and knows its user. But a new id or a sign in there never reaches the browser, and neither does a value of a
   session that stands in a cookie.
@@ -696,8 +697,9 @@ Of the following it proves what comes out, and not that each function behind the
 - **The values of a session take no more bytes of JSON than their bound** after a change and after such a merge. Where
   those that are over go, all others stay.
 - **No cache that visitors share is given a response that sets a cookie, or one that says nothing of caches.** It leaves
-  with `private` or `no-store` among the directives of its `cache-control`. One that sets no cookie and names its
-  caching keeps all of its headers, and no other header ever changes.
+  with `private` or `no-store` among the directives of its `cache-control`, before the first quotation mark, since what
+  follows may stand in a quoted string. One that sets no cookie and names its caching keeps all of its headers, and no
+  other header ever changes.
 - **The user of a session changes only by a sign in, a sign out, or a sign in that is good no more**, and the session
   then stands under the id that was drawn for that step. A value, flash data, or a cookie that a request puts beside its
   session changes neither the user nor the id, and a change that fails leaves the session as it was.
@@ -762,8 +764,6 @@ What it does not show:
 - That the functions which decide whose values go on, and how those of two requests come together, are told rightly what
   the other request left, and what two requests do between a read of the records and a write. That is IO, so it stands
   in the code alone, and the tests hold it.
-- That a `cache-control` is read right where a quoted string in it holds commas: `public, x="a, private, b"` counts as
-  `private` and leaves as it is. Only the application itself writes such a header.
 - That a session in a cookie stays within the 4096 bytes that a browser keeps. A test holds it for the longest owner, a
   name of 64 bytes, and as many values as fit, and a longer one would be an error and never a cookie.
 - That `Session` and the middlewares, which do IO, change a session through the proven calls alone. The compiler does
