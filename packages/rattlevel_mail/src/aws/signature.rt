@@ -2,12 +2,15 @@
 
 //! The signature version 4 of AWS, for a POST without a query.
 
+use std::lang::rust::native::Ord;
+
 use rattlebell__datetime::DateTime;
 use rattlebell__hex as hex;
 use rattlebell__hmac::Hmac;
 use rattlebell__sha2::{Digest, Sha256};
 
 use crate::aws::credentials::AwsCredentials;
+use crate::digits::{four_digits, two_digits};
 
 const ALGORITHM: &str = "AWS4-HMAC-SHA256";
 
@@ -17,7 +20,10 @@ const SCOPE_END: &str = "aws4_request";
 /// Signs what goes to one service in one region at one time, by the
 /// [signature version 4](https://docs.aws.amazon.com/IAM/latest/UserGuide/reference_sigv-create-signed-request.html).
 pub(crate) struct Signer<'a> {
-    credentials: &'a AwsCredentials,
+    id: &'a str,
+    secret: &'a str,
+    /// The token of the session, where AWS gave the key for a while.
+    token: Option<&'a str>,
     region: &'a str,
     service: &'a str,
     /// Such as `20150830`.
@@ -33,14 +39,29 @@ impl<'a> Signer<'a> {
         region: &'a str,
         service: &'a str,
         time: DateTime,
-    ) -> Signer<'a> {
-        let date = format!("{:04}{:02}{:02}", time.year(), time.month(), time.day());
-        let time = format!("{}T{:02}{:02}{:02}Z", date, time.hour(), time.minute(), time.second());
-        Signer { credentials, region, service, date, time }
+    ) -> Signer<'a>
+        ensures { result.id.now ≡ credentials.now.id }
+        ensures { result.region ≡ region }
+        ensures { result.service ≡ service }
+        ensures { result.date ≡ specs.aws_signature.date_text time }
+        ensures { result.time ≡ specs.aws_signature.time_text time }
+    {
+        let date = date_of(time);
+        Signer {
+            id: credentials.id(),
+            secret: credentials.secret().expose(),
+            token: credentials.token().map(|token| token.expose().as_str()),
+            region,
+            service,
+            time: [&date, "T", &clock_of(time), "Z"].concat(),
+            date,
+        }
     }
 
     /// What the request says in its header `x-amz-date`.
-    pub(crate) fn time(&self) -> &str {
+    pub(crate) fn time(&self) -> &str
+        ensures { result.now ≡ self.now.time }
+    {
         &self.time
     }
 
@@ -49,37 +70,98 @@ impl<'a> Signer<'a> {
     /// The signature covers the headers, among which `host` has to be. It covers `x-amz-date` too, and the token of the
     /// credentials in `x-amz-security-token`, so the request holds both and `headers` neither. AWS signs the names in
     /// lower case and the values with single blanks, so they have to come so.
-    pub(crate) fn sign(&self, path: &str, headers: &[(&str, &str)], body: &[u8]) -> String {
-        let mut headers = headers.to_vec();
-        headers.push(("x-amz-date", self.time.as_str()));
-        if let Some(token) = self.credentials.token() {
-            headers.push(("x-amz-security-token", token.expose().as_str()));
+    pub(crate) fn sign(&self, path: &str, headers: &[(&str, &str)], body: &[u8]) -> String
+        ensures {
+            (signed : _)
+            × specs.aws_signature.InOrder
+                (specs.aws_signature.with_own self.now.time self.now.token headers.now) signed
+            × (result ≡ specs.aws_signature.authorization self.now.id.now self.now.secret.now self.now.time
+                (specs.aws_signature.scope self.now.date self.now.region.now self.now.service.now) path.now signed
+                body.now)
         }
-        headers.sort();
-        let lines: String = headers.iter().map(|(name, value)| format!("{}:{}\n", name, value)).collect();
-        let names = headers.iter().map(|(name, _)| *name).collect::<Vec<_>>().join(";");
+    {
+        let headers = in_order(self.with_own(headers));
+        let names = names_of(&headers);
         // The empty line is the query.
-        let request = format!("POST\n{}\n\n{}\n{}\n{}", path, lines, names, hash(body));
-
+        let request = ["POST\n", path, "\n\n", &lines_of(&headers), "\n", &names, "\n", &hash(body)].concat();
         let scope = [&self.date, self.region, self.service, SCOPE_END].join("/");
         let statement = [ALGORITHM, &self.time, &scope, &hash(request.as_bytes())].join("\n");
         let signature = hex::encode(&mac(&self.key(), &statement));
-        let id = self.credentials.id();
-        format!("{} Credential={}/{}, SignedHeaders={}, Signature={}", ALGORITHM, id, scope, names, signature)
+        [ALGORITHM, " Credential=", self.id, "/", &scope, ", SignedHeaders=", &names, ", Signature=", &signature].concat()
+    }
+
+    /// The headers with those that the signer itself knows.
+    fn with_own<'b>(&'b self, headers: &[(&'b str, &'b str)]) -> Vec<(&'b str, &'b str)>
+        ensures { result ≡ specs.aws_signature.with_own self.now.time self.now.token headers.now }
+    {
+        let mut all = headers.to_vec();
+        all.push(("x-amz-date", self.time.as_str()));
+        if let Some(token) = self.token {
+            all.push(("x-amz-security-token", token));
+        }
+        all
     }
 
     /// The key that signs in this scope alone.
-    fn key(&self) -> [u8; 32] {
-        let secret = format!("AWS4{}", self.credentials.secret().expose());
-        let of_date = mac(secret.as_bytes(), &self.date);
-        [self.region, self.service, SCOPE_END].iter().fold(of_date, |key, part| mac(&key, part))
+    fn key(&self) -> [u8; 32]
+        ensures {
+            result ≡ specs.aws_signature.signing_key self.now.secret.now
+                (specs.aws_signature.scope self.now.date self.now.region.now self.now.service.now)
+        }
+    {
+        let of_date = mac(["AWS4", self.secret].concat().as_bytes(), &self.date);
+        let of_region = mac(&of_date, self.region);
+        let of_service = mac(&of_region, self.service);
+        mac(&of_service, SCOPE_END)
     }
 }
 
-fn hash(bytes: &[u8]) -> String {
+/// Such as `20150830`.
+#[total]
+fn date_of(time: DateTime) -> String
+    ensures { result ≡ specs.aws_signature.date_text time }
+{
+    [four_digits(time.year()), two_digits(time.month().into()), two_digits(time.day().into())].concat()
+}
+
+/// Such as `123600`.
+#[total]
+fn clock_of(time: DateTime) -> String
+    ensures { result ≡ specs.aws_signature.clock_text time }
+{
+    [two_digits(time.hour().into()), two_digits(time.minute().into()), two_digits(time.second().into())].concat()
+}
+
+/// The headers by their names. Those of one name stay in the order they came in.
+fn in_order<'a>(mut headers: Vec<(&'a str, &'a str)>) -> Vec<(&'a str, &'a str)>
+    ensures { specs.aws_signature.InOrder headers result }
+{
+    headers.sort_by(|one, other| Ord::cmp(&one.0, &other.0));
+    headers
+}
+
+/// Each header in a line of its own.
+fn lines_of(headers: &[(&str, &str)]) -> String
+    ensures { result ≡ specs.aws_signature.lines headers.now }
+{
+    headers.iter().map(|(name, value)| [*name, ":", *value, "\n"].concat()).collect()
+}
+
+/// The names of the headers, which say what the signature covers.
+fn names_of(headers: &[(&str, &str)]) -> String
+    ensures { result ≡ specs.aws_signature.names headers.now }
+{
+    headers.iter().map(|(name, _)| *name).collect::<Vec<_>>().join(";")
+}
+
+fn hash(bytes: &[u8]) -> String
+    ensures { result ≡ specs.aws_signature.hex_hash bytes.now }
+{
     hex::encode(&Sha256::digest(bytes))
 }
 
-fn mac(key: &[u8], text: &str) -> [u8; 32] {
+fn mac(key: &[u8], text: &str) -> [u8; 32]
+    ensures { result ≡ specs.aws_signature.mac key.now text.now }
+{
     Hmac::<Sha256>::mac(key, text.as_bytes())
 }
