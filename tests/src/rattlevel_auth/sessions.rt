@@ -2,7 +2,8 @@
 
 use std::collections::BTreeMap;
 use std::future::Future;
-use std::sync::{Arc, Mutex};
+use std::sync::{mpsc, Arc, Mutex};
+use std::thread;
 use std::time::Duration;
 
 use beasync::time::{sleep, timeout};
@@ -12,7 +13,7 @@ use rattlebell__rattlevel_auth::{
     UnixMillis,
 };
 use rattlebell__rattlevel_http::{Browser, Error, IntoResponse, Path, Response, Result, Routes, Status};
-use rattlebell__serialize::json;
+use rattlebell__serialize::{json, Deserialize, Error as Fault, Serialize, Sink, Source};
 
 use super::encryption::new_keys;
 use super::support::{
@@ -41,6 +42,7 @@ pub fn run() {
     updates_that_lose_their_room();
     updates_that_never_settle();
     updates_that_hold_the_session();
+    values_that_use_the_session();
     errors_keep_the_changes();
     closed();
     caches();
@@ -63,6 +65,24 @@ session_keys! {
     Number: u64 = "text";
     Ratio: f64 = "ratio";
     Note: String = "note";
+    Seen: CountSeen = "seen";
+}
+
+/// A value that reads the count of the session while it is written.
+struct CountSeen {
+    session: Option<Session>,
+}
+
+impl Serialize for CountSeen {
+    fn serialize<K: Sink>(&self, sink: &mut K) -> Result<(), Fault> {
+        self.session.as_ref().and_then(|session| session.get(Count)).serialize(sink)
+    }
+}
+
+impl Deserialize for CountSeen {
+    fn deserialize<S: Source>(source: S) -> Result<Self, Fault> {
+        Option::<u64>::deserialize(source).map(|_| CountSeen { session: None })
+    }
 }
 
 /// A session that a handler leaves for a test to look at.
@@ -216,6 +236,17 @@ async fn hold(
     Ok(())
 }
 
+/// Leaves a value that uses the session, in the way that the path names.
+async fn leave_count_seen(session: Session, Path(way): Path<String>) -> Result<()> {
+    let value = CountSeen { session: Some(session.clone()) };
+    match way.as_str() {
+        "put" => session.put(Seen, &value)?,
+        "put-for" => session.put_for(Seen, &value, Duration::from_secs(60))?,
+        _ => session.flash("seen", &value)?,
+    }
+    Ok(())
+}
+
 /// A page with the header `cache-control` that the path names.
 async fn page(session: Session, Path((change, control)): Path<(String, String)>) -> Result<Response> {
     let response = "page".into_response().with_header("cache-control", control.replace('_', " "))?;
@@ -244,6 +275,7 @@ fn define(routes: &mut Routes) {
     routes.get("/two", update_of_two);
     routes.get("/beside", update_beside_another);
     routes.get("/without-end", update_without_end);
+    routes.get("/leave/{way}", leave_count_seen);
     routes.get("/page/{change}/{control}", page);
 }
 
@@ -580,6 +612,21 @@ fn updates_that_hold_the_session() {
         until(&site.handle, "the end of the request", move || steps.text() == "begin end").await;
         assert_eq!(Arc::strong_count(&kept.value), before);
     });
+}
+
+/// A value may use the session that it is put into while it is written. Where it waits for itself the site never
+/// answers again, so it runs on a thread of its own.
+fn values_that_use_the_session() {
+    for way in ["put", "put-for", "flash"] {
+        let (sender, told) = mpsc::channel();
+        thread::spawn(move || {
+            in_both(|site| async move {
+                assert!(is_success(&get(&site.browser(), &format!("/leave/{}", way)).await));
+            });
+            sender.send(())
+        });
+        assert_eq!(told.recv_timeout(Duration::from_secs(10)), Ok(()), "{}", way);
+    }
 }
 
 fn errors_keep_the_changes() {
