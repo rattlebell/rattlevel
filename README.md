@@ -153,9 +153,8 @@ pnpm run check
 `pnpm-lock.yaml` holds the integrity of what `package.json` pins.
 
 `pnpm run check` is `scripts/check.sh`, whose steps say what it holds. The tests are a program: the first failed
-assertion ends it. It opens sockets on the loopback interface alone. On another machine than x86-64 Linux,
-`scripts/check-processes.mjs`, `scripts/check-new-projects.mjs`, and `scripts/check-tour.mjs` are left out, and CI runs
-them.
+assertion ends it. It opens sockets on the loopback interface alone. On another machine than x86-64 Linux, the check
+names the scripts it leaves out, and CI runs them.
 
 SQLite needs no server, so its driver passes the tests of every driver here, and with them the statements, migrations,
 models, and jobs of the other packages.
