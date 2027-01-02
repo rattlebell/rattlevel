@@ -5,14 +5,12 @@
 use std::fmt;
 use std::lang::rust::native::{Eq, Hash, Ord, PartialEq, PartialOrd};
 
-use rattlebell__rattlevel_http::{
-    parse_digits, read_pairs, Error, Extract, Redirect, Request, Result as HttpResult, Status,
-};
+use rattlebell__rattlevel_http::{read_pairs, Error, Extract, Redirect, Request, Result as HttpResult, Status};
+use rattlebell__rattlevel_query::{Numbered, PageError, Pages, Query, ToCount};
 
-use crate::listing::response::{Links, CURSOR, PAGE};
-
-/// The parameter by which a client chooses how many items a page has.
-const PER_PAGE: &str = "per_page";
+use crate::error::DatabaseError;
+use crate::listing::links::Links;
+use crate::listing::parameter::{read_number, read_text, Parameter, Refusal};
 
 /// What a request says of the page of a list it wants: its path, and the parameters `page` and `cursor`.
 ///
@@ -34,9 +32,63 @@ pub struct ListRequest {
     parameters: Vec<(String, String)>,
     /// The names of those that the links repeat.
     kept: Vec<String>,
+    ghost counts_from_one: { specs.listing_request.CountsFromOne page },
+}
+
+/// Why a query has no page for a request.
+#[derive(Debug)]
+pub(crate) enum PageFault {
+    /// What the client sent is refused.
+    Refused(Refusal),
+    /// The query, or the size that the program gave, is at fault.
+    Unfit(PageError),
+}
+
+impl From<Refusal> for PageFault {
+    ghost from_gives = { λ refusal result. result ≡ types.listing-request-PageFault.Refused refusal };
+
+    #[total]
+    fn from(refusal: Refusal) -> PageFault {
+        PageFault::Refused(refusal)
+    }
+}
+
+/// A page or a token that leads nowhere is the word of the client, and all else that keeps a query from its pages is a
+/// fault of the program.
+impl From<PageError> for PageFault {
+    ghost from_gives = { λ error result. result ≡ specs.listing_request.fault_of error };
+
+    #[total]
+    fn from(error: PageError) -> PageFault {
+        match error {
+            PageError::PageZero | PageError::PageTooFar => PageFault::Refused(Refusal::NoSuchPage),
+            PageError::InvalidToken => PageFault::Refused(Refusal::NoSuchToken),
+            other => PageFault::Unfit(other),
+        }
+    }
+}
+
+/// A 400 for what the client sent, and an internal error for all else.
+impl From<PageFault> for Error {
+    fn from(fault: PageFault) -> Error {
+        match fault {
+            PageFault::Refused(refusal) => refusal.into(),
+            PageFault::Unfit(error) => DatabaseError::Page(error).into(),
+        }
+    }
 }
 
 impl ListRequest {
+    /// What the parameters of a query say, for a list with this path.
+    #[total]
+    fn read(path: &str, parameters: Vec<(String, String)>) -> Result<ListRequest, Refusal>
+        ensures { specs.listing_request.IsRead path.now parameters result }
+    {
+        let page = read_number(&parameters, Parameter::Page, None)?;
+        let cursor = read_text(&parameters, Parameter::Cursor)?.map(|token| token.to_string());
+        Ok(ListRequest { path: path.to_string(), page, cursor, parameters, kept: Vec::new() })
+    }
+
     /// The same request whose links repeat these parameters of its query, with the keys in brackets behind the names:
     /// `filter` keeps `filter[city]` too. The links hold no parameter that is not named here, since one that nobody
     /// expects would else go on from page to page.
@@ -45,8 +97,27 @@ impl ListRequest {
         self
     }
 
+    /// The page of the query that the request asks for, with the count of all items.
+    pub(crate) fn paginate(&self, query: Query, per_page: PerPage) -> Result<Pages<ToCount>, PageFault>
+        ensures { specs.listing_request.ArePagesFor self.now per_page 0 query (λ place. place.page) result }
+    {
+        let size = per_page.choose(self)?;
+        Ok(query.paginate(self.page(), size)?)
+    }
+
+    /// The same without the count, for which the query reads a row more than the page has.
+    pub(crate) fn simple_paginate(&self, query: Query, per_page: PerPage) -> Result<Pages<Numbered>, PageFault>
+        ensures { specs.listing_request.ArePagesFor self.now per_page 1 query (λ place. place.page) result }
+    {
+        let size = per_page.choose(self)?;
+        Ok(query.simple_paginate(self.page(), size)?)
+    }
+
     /// The number of the page, which is the first one unless the client says another.
-    pub(crate) fn page(&self) -> u64 {
+    #[total]
+    fn page(&self) -> u64
+        ensures { result ≡ specs.listing_request.page_of self.now }
+    {
         self.page.unwrap_or(1)
     }
 
@@ -56,19 +127,35 @@ impl ListRequest {
     }
 
     /// The links of a list whose pages have a size of this kind.
-    pub(crate) fn links(&self, per_page: PerPage) -> Links {
-        let is_repeated = |name: &str| self.is_kept(name) || (per_page.max.is_some() && name == PER_PAGE);
-        let kept = self.parameters.iter().filter(|(name, _)| is_repeated(name)).cloned();
-        Links::new(&self.path, &kept.collect::<Vec<(String, String)>>())
+    #[total]
+    pub(crate) fn links(&self, per_page: PerPage) -> Links
+        ensures { result ≡ specs.listing_request.links_of self.now per_page }
+    {
+        let kept = self.parameters.iter().filter(|(name, _)| self.is_repeated(name, per_page));
+        Links::new(&self.path, kept.map(|(name, text)| (name.clone(), text.clone())).collect())
     }
 
-    fn is_kept(&self, parameter: &str) -> bool {
-        let is_own = parameter == PAGE || parameter == CURSOR;
-        let is_named = |name: &String| match parameter.strip_prefix(name.as_str()) {
-            Some(rest) => rest.is_empty() || rest.starts_with('['),
-            None => false,
-        };
-        !is_own && self.kept.iter().any(is_named)
+    /// Whether the links repeat the parameters of this name: one that the program named, or the size of a page where
+    /// the client chooses it, and never the page that it came from.
+    #[total]
+    fn is_repeated(&self, name: &str, per_page: PerPage) -> bool
+        ensures { result ≡ specs.listing_request.is_repeated self.now per_page name.now }
+    {
+        let is_named_as = |parameter: Parameter| PartialEq::eq(name, parameter.name());
+        let is_kept = self.kept.iter().any(|kept| is_kept_by(name, kept));
+        let is_size = per_page.max.is_some() && is_named_as(Parameter::PerPage);
+        !is_named_as(Parameter::Page) && !is_named_as(Parameter::Cursor) && (is_kept || is_size)
+    }
+}
+
+/// Whether `keep` with the name keeps the parameter: the name itself, or the name with keys in brackets behind it.
+#[total]
+fn is_kept_by(parameter: &str, name: &str) -> bool
+    ensures { result ≡ specs.listing_request.is_kept_by parameter.now name.now }
+{
+    match parameter.strip_prefix(name) {
+        Some(keys) => matches!(keys.as_bytes().first(), None | Some(b'[')),
+        None => false,
     }
 }
 
@@ -88,13 +175,7 @@ impl Extract for ListRequest {
             return Err(Error::new(Status::BAD_REQUEST, "The path of the request cannot stand in a link."));
         }
         let parameters = read_pairs(request.query().unwrap_or(""))?;
-        let read_page = |text: &str| {
-            let number = parse_digits::<u64>(text).filter(|number| *number > 0);
-            number.ok_or_else(|| refuse(PAGE, "has to be a number from 1"))
-        };
-        let page = single(&parameters, PAGE)?.map(read_page).transpose()?;
-        let cursor = single(&parameters, CURSOR)?.map(str::to_string);
-        Ok(ListRequest { path: path.to_string(), page, cursor, parameters, kept: Vec::new() })
+        Ok(ListRequest::read(path, parameters)?)
     }
 }
 
@@ -113,40 +194,37 @@ pub struct PerPage {
 impl PerPage {
     /// What the parameter `per_page` of the request says, from 1 to `max`, or `default` where it says nothing. Any
     /// other value is a 400. The links repeat the parameter, so that each page of a list has the same size.
-    pub fn up_to(default: u32, max: u32) -> PerPage {
+    ///
+    /// `default` is taken as it is. One above `max` is the size for a client that says nothing, and with one of 0 such
+    /// a client gets an internal error.
+    #[total]
+    pub fn up_to(default: u32, max: u32) -> PerPage
+        ensures { result ≡ record { default = default; max = Some max } }
+    {
         PerPage { default, max: Some(max) }
     }
 
     /// The size of the pages for the request.
-    pub(crate) fn choose(self, request: &ListRequest) -> HttpResult<u32> {
+    #[total]
+    pub(crate) fn choose(self, request: &ListRequest) -> Result<u32, Refusal>
+        ensures { result ≡ specs.listing_request.size_for self request.now.parameters }
+    {
         let Some(max) = self.max else {
             return Ok(self.default);
         };
-        let Some(text) = single(&request.parameters, PER_PAGE)? else {
-            return Ok(self.default);
-        };
-        let chosen = parse_digits::<u32>(text).filter(|number| *number > 0 && *number <= max);
-        chosen.ok_or_else(|| refuse(PER_PAGE, &format!("has to be a number from 1 to {}", max)))
+        match read_number(&request.parameters, Parameter::PerPage, Some(u64::from(max)))? {
+            // A number that gets here is no greater than `max`, so it always fits.
+            Some(size) => Ok(u32::try_from(size).unwrap_or(max)),
+            None => Ok(self.default),
+        }
     }
 }
 
 impl From<u32> for PerPage {
+    ghost from_gives = { λ size result. result ≡ record { default = size; max = None } };
+
+    #[total]
     fn from(size: u32) -> PerPage {
         PerPage { default: size, max: None }
     }
-}
-
-/// The one text of a parameter, or `None` where there is none or an empty one.
-fn single<'a>(parameters: &'a [(String, String)], name: &str) -> HttpResult<Option<&'a str>> {
-    let mut texts = parameters.iter().filter(|parameter| parameter.0 == name).map(|parameter| parameter.1.as_str());
-    let first = texts.next();
-    if texts.next().is_some() {
-        return Err(refuse(name, "stands twice"));
-    }
-    Ok(first.filter(|text| !text.is_empty()))
-}
-
-/// The 400 for a parameter, which names no value.
-pub(crate) fn refuse(parameter: &str, words: &str) -> Error {
-    Error::new(Status::BAD_REQUEST, &format!("The parameter `{}` {}.", parameter, words))
 }

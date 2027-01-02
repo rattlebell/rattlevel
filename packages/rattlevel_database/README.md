@@ -1489,7 +1489,8 @@ leaves its text out, which came from a client.
 ## What is proven
 
 `bell check`, the verified build of bell, proves what the text of a statement tells, what a session decides, what a
-command of the migrations does, and what a query of a model asks for, and no proof takes an axiom.
+command of the migrations does, what a query of a model asks for, and what a client can ask of a list and of a search,
+and no proof takes an axiom.
 
 ### What the text of a statement tells
 
@@ -1595,6 +1596,63 @@ the packages and the library below state nothing:
 
 The tests hold these too. What an application writes in a `Scope` is up to it. The rules `unique` and `exists` ask a
 table and no model, so no scope holds there.
+
+### What a client can ask of a list
+
+- **How large a page is**: the `default` of the program, or a number from 1 to `max` that the client says. Without a
+  `max` the client has no say. A 0, a number above `max`, all that is no number, and a parameter that stands twice are
+  refused. An empty one counts as one that was not sent.
+- **`default` is taken as it is**, so `PerPage::up_to` bounds the client and not the program. A `default` above `max`
+  is the size for a client that says nothing, and with one of 0 such a client gets a 500.
+- **Which page is read**: that of the number that the client says, which is never 0, or else the first one. A page that
+  lies too far for the database is refused, as is a `page` that is not a number from 1.
+- **Which numbers the links show**, for every page and every last page of 64 bits: nine entries at most, which rise
+  from 1 to the last page, with the two on each side of the current one. A gap stands exactly where two pages or more
+  are left out.
+- **What a link holds**: the path, a `?`, and a form with the parameters that it repeats, in their order, and the page
+  or the cursor behind them. It repeats those that `keep` names, and `per_page` where a `max` stands, but never `page`
+  or `cursor`, also where `keep` names these. Behind a path with neither a `?` nor a `#`, the query of a link reads back
+  as exactly these pairs, so no value of a client adds a parameter or ends the query.
+- **Where the links beside a page with a number lead**: the one back to the page before, or to the last page from behind
+  it, and never to the page 0. The one forward stands exactly where another page follows.
+- **`page_links()`** has the link to each page that is shown, in their order, and an entry without one for each gap.
+- **`from` and `to`** are the places of the first and the last item on the `current_page` of the `per_page` that stand
+  beside them, as far as 64 bits count. A page without an item has none.
+
+The private functions that read the parameters, and that choose the size, the numbers, and the parameters of a link, are
+`#[total]`: they always end and never panic, whatever the client sends. Those that write a link, cut a query into a
+page, or ask a page for its number are not, since they call functions of `url` and `rattlevel_query` that are not marked
+so.
+
+**What stands around this is not proven**:
+
+- that each refusal is a 400, whose text names the parameter and not its value: an `Error` of `rattlevel_http` states
+  nothing of what it holds,
+- that `read_pairs` of `rattlevel_http` gives the pairs that stand in the query,
+- that the path of a request holds neither a `?` nor a `#`, since its parser cuts it at the `?` and refuses the `#`,
+- that `paginate` and `simple_paginate` send the query of the page that is proven here, and that `cursor_paginate` cuts
+  its query by the size that is chosen,
+- that `page()` and `per_page()` of a `Page` of `rattlevel_query` tell what the page was asked for, and so that the
+  number from which the links and the places are told is that of the page,
+- which page a token leads to, and that the links beside a page that is read by a token stand exactly where it has a
+  token for them,
+- that the JSON of a page holds these numbers and links.
+
+The tests hold these too.
+
+### Which words a search looks for
+
+- **A `Lookup` has one word at least and 16 at most**, and they have 256 characters together at most. Each has a letter
+  or a digit of ASCII, or a character beyond ASCII, so none is empty. None holds a blank or a control character, so none
+  holds a zero byte either.
+- **They are the words of the text in their order**, up to the first one with which they are too many or too long. A
+  word ends at each blank and each control character, and what has neither a letter nor a digit is none.
+- **`Lookup::text()` has one blank between each two**, and split there it gives the same words again.
+
+A `SearchEngine` can build on these: `text()` has them in its contract, and the last one stands in `lemmas/Laws.antt`.
+
+**Which characters beyond ASCII are a letter or a digit is not proven**, since the standard library states it for those
+of ASCII alone. So where such a character stands among marks alone, the contract leaves open whether that is a word.
 
 ## Not here
 
