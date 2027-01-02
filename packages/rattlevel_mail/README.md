@@ -407,8 +407,9 @@ assert_eq!(outbox.sent().of::<Welcome>().count(), 1);
 
 ## What is proven
 
-`bell check`, the verified build of bell, proves this of an `Address`, of an `Email` and its bytes, and of the `Mailers`
-of an application, and no proof takes an axiom:
+`bell check`, the verified build of bell, proves this of an `Address`, of an `Email` and its bytes, of the `Mailers` of
+an application, and of what `Ses` and `Resend` say to their provider and take from its answer, and no proof takes an
+axiom:
 
 - **A reader finds what the application meant, and nothing else.** `Email::to_bytes` has one right answer for each mail,
   stated to the byte. Who reads these bytes by the RFCs 5322, 2045 to 2047, 2183, and 2231 gets the headers of the mail
@@ -443,9 +444,32 @@ of an application, and no proof takes an axiom:
   first rule that the text breaks as its fault. The type holds as its invariant that the address stands in its one form,
   with its domain in lower case, and that the name has at most 255 bytes, no control character, and no blank around it.
   Parsing what `to_text` gives is the same address again.
+- **A request to SES is signed as AWS documents it.** The header `authorization` is to the byte the one of Signature
+  Version 4 for the time, the region, the path, and the body of the request. It covers each header that the request gives
+  the signer, `x-amz-date`, and the token of a session where the credentials have one, in the order of their names.
+- **Credentials of a role are used before their end, and no longer.** From five minutes before it on the role is asked
+  for new ones. A role that gave none is left alone for five seconds, and no longer, also where the clock of the machine
+  was set back. Meanwhile what it gave before counts until its end, and not one second more.
+- **A token goes to a host that may have it.** A `ContainerEndpoint` holds as its invariant that its URL is one over
+  `https`, or one over `http` to the machine itself or to one of the three addresses where AWS serves the credentials of
+  a container.
+- **A region and the name of a role stay where they are put.** A region is one label of a host, so a mail to SES goes to
+  `email.<region>.amazonaws.com` and to no other domain. The name of a role is one segment of a path, and neither `.`
+  nor `..`.
+- **Of what a provider wrote, an error holds one word.** The `code` of a `SendError::Refused` is a word of at most 128
+  letters, digits, `.`, `_`, and `-`, and is left out where the provider wrote anything else, so it is no address and no
+  sentence. The code of a fault of AWS is exactly the part between the `#` and the `:`.
+- **Another try follows one table for each provider.** It says of each code and each status whether the mail is refused
+  for good. `SendError::retry` gives what the table says, and of several mailers that were asked the soonest try.
+- **A hidden recipient stands in one place.** For each mail there is one right body of the request to SES, and to Resend
+  one for each mail without a template. The one to SES names whom a mail hides in `Destination.BccAddresses`, and nothing
+  else in it changes with them. A mail whose body another provider makes is an `Unsupported`, and nothing is sent.
+- **Whether an option was given.** `Email::option` gives one exactly where the mail has one of that name, or the
+  `Unsupported` of one that cannot be read.
 - **What always ends and never panics.** `#[total]` are every public function of an `Address`, its `FromStr` with them,
-  the getters of an `Attachment`, `header` and `tag` of a `Message`, and of an `Email` `to_bytes`, `id`, `date`, `from`,
-  `subject`, `reply_to`, `to`, `cc`, `body`, `attachments`, and `headers`.
+  the getters of an `Attachment`, `header` and `tag` of a `Message`, `new` and `with_token` of `AwsCredentials` and of a
+  `ContainerEndpoint`, and of an `Email` `to_bytes`, `id`, `date`, `from`, `subject`, `reply_to`, `to`, `cc`, `bcc`,
+  `body`, `attachments`, `headers`, and `tags`.
 - **Laws for the proofs of a caller**, in `lemmas/Laws.antt`. Import them from
   `Rattle.rattlebell__rattlevel_mail.specs.Lemmas.Laws`: `mail_back` says that a reader gets a mail back that is under
   the rules of `IsSendable`, `sendable` that an `Email` with whole parts is under them, `email_back` both of an `Email`
@@ -453,6 +477,8 @@ of an application, and no proof takes an axiom:
   `headers_back`, `subject_back`, `encoded_back`, `words_are_whole`, `file_name_back`, `text_body_back`, and
   `file_body_back` say of one part each that a reader gets it back, and `each_fact` says what holds of each line of a
   body. `entry_found` and `names_apart` say that a header, a tag, or an option is found by its name and stands once.
+  `hidden_stand_in_bcc_alone`, `host_below_aws`, `role_is_one_segment`, and `code_alone` say of a request to AWS what
+  stands above, and `word_lacks` that a word of `is_word` holds no other mark.
 
 What it does not show:
 
@@ -464,9 +490,19 @@ What it does not show:
   other fault is proven to be one of the definitions.
 - **Which text is made out of an HTML, and which option `Message::with` stores.** Of the first the proof says where it
   goes, of the second what it replaces.
-- **What a transport sends, and how a failover asks.** `Resend` gets the parts of a mail as JSON, the envelope of a mail
-  is for the transport to write, and a failover waits for each of its mailers before it asks the next. None of these
-  has a contract, so the proof says which mailers a failover has and in which order, not that it asks them so.
+- **What goes over the wire, and how a failover asks.** That a request is sent with the very body and headers that were
+  signed, to the host of its URL and to no other behind a redirect, is for the tests, and so is what the client of HTTP
+  says of a request without an answer. A failover waits for each of its mailers before it asks the next, which has no
+  contract, so the proof says which mailers a failover has and in which order, not that it asks them so.
+- **That the secret and the token are those of the credentials.** `Secret` of `rattlevel_app` states no contract. So the
+  proof of a signature, whose every step it says, holds for whatever text the `Secret` shows.
+- **What the lock of a role holds.** The rules of the credentials are proven of what one mail decides while it holds the
+  lock, not that no other mail changed it before. The time it decides by is from before its wait for the lock.
+- **What is read out of a body.** The derived readers state nothing. So whether the code of a fault, the credentials, or
+  the id of a mail is the one that the JSON names is for the tests, and the proof says what becomes of whatever was
+  read.
+- **What an option says.** That one was given is proven, not its content: neither what a template of Resend is written
+  as, with its variables, nor which topic the request names.
 - **How a client of mail shows it.** Some read more than the RFCs ask, such as an encoded word within quotes. And a
   header in ASCII comes back as it went in, which a client may read as an encoded word.
 
