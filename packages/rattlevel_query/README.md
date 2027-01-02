@@ -691,8 +691,9 @@ Not proven:
   wrote them, and `drop_objects` the arguments of a routine as PostgreSQL wrote them. Both stand as they are.
 - Which text a float has in a definition, since std states nothing of it. On MySQL, MariaDB, and SQLite it has no quotes
   either, so nothing at all is said of it there. For the same reason no proof says which number `Decimal::from_f64`,
-  `to_f64`, and a decimal that is read from a float give, nor which float SQLite gets for a decimal that is no whole
-  number of an `i64`: only that it gets a float or that the decimal is `TooManyDigits`. The tests hold both.
+  `to_f64`, and a decimal that is read from a float give, only that NaN and the infinities give no decimal. Nor does one
+  say which float SQLite gets for a decimal that is no whole number of an `i64`: only that it gets a float or that the
+  decimal is `TooManyDigits`. The tests hold both.
 - As which number an `f32` or an `f64` is read, but for an `f64` out of a `Double`, which is the same one. The proofs
   say only from which kinds they are, and with which error one is refused.
 - That a token gives back a float, a decimal, a UUID, a date, or a time as the value of the row. The proofs say how each
