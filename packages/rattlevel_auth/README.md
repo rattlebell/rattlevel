@@ -694,8 +694,8 @@ Of the following it proves what comes out, and not that each function behind the
 - **Where two requests change one session, the last change under each name stands**, and every other name keeps what the
   other request left. The names that the log calls overwritten are exactly those under which a change put away a value
   that the other request had written.
-- **The values of a session take no more bytes of JSON than their bound** after a change and after such a merge. Where
-  those that are over go, all others stay.
+- **The values of a session take no more bytes of JSON than their bound** after a change and after such a merge.
+- **A value whose end has passed takes no other one along.** Where such values are taken out, all others stay.
 - **No cache that visitors share is given a response that sets a cookie, or one that says nothing of caches.** It leaves
   with `private` or `no-store` among the directives of its `cache-control`, before the first quotation mark, since what
   follows may stand in a quoted string. One that sets no cookie and names its caching keeps all of its headers, and no
