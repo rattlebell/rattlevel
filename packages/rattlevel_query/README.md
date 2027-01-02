@@ -636,7 +636,9 @@ And of the values:
 - **What a type writes, it reads back as the same value.** `ToValue` and `FromValue` of the integers, `bool`, `String`,
   bytes, `Uuid`, `Ulid`, `Date`, `Time`, `LocalDateTime`, `DateTime`, `Decimal`, and a document of `rattlebell__json`,
   and of an `Option` of each, state which `Value` the type becomes, from which kinds it is read, and as what. Every
-  other kind is `WrongKind`, and a value of the right kind that the type does not hold is `Unfit`.
+  other kind is `WrongKind`, and a value of the right kind that the type does not hold is `Unfit`. A document that nests
+  deeper than 128 could not be read again, so it is `BuildError::InvalidValue` where it is written. The laws on a
+  document ask that it is valid, as each one is that `rattlebell__json` parses or builds.
 - **`Value::is_stored_as` tells what a column holds as one**: two integers of one number whatever their width, two
   decimals of one number whatever their scale, two times with one cut, and else two values that are the same. Of two
   floats it states nothing.
@@ -664,7 +666,7 @@ from `Rattle.rattlebell__rattlevel_query.specs.Lemmas.Laws`:
 - `decimal_reads_back` of the text of a decimal, and `whole_reads_back` of one that is made of an integer;
 - of what `ToValue` writes and `FromValue` reads, `signed_comes_back` and `unsigned_comes_back` of an integer type with
   a sign and without, one of each other type, such as `uuid_comes_back` and `decimal_comes_back`, and
-  `option_comes_back`.
+  `option_comes_back`, with `document_is_written` of the depth up to which a document is written.
 
 The other laws there are for a reader alone. They speak of types and words that are private to the package, and can
 change with them. The main ones are `all_means`, `one_means`, and `among_means` of a list, `behind_means` of the
@@ -701,7 +703,8 @@ Not proven:
 - What `FromValue` and `ToValue` of a type of the application make of a value, and those of `Json<T>` and of an enum
   with `#[derive(DatabaseEnum)]`, which rest on the `Serialize`, the `Deserialize`, and the variants of the application.
   Nor that a `to_value` or a `from_value` ends and does not panic, which the traits do not ask, since an application
-  fills them in. Each value of a token goes through them. All that takes the token apart before them is total.
+  fills them in. Each value of a token goes through them. All that takes the token apart before them is total. That a
+  `Json<T>` of 128 levels comes back and a deeper one is `InvalidValue`, the tests hold.
 - The form of a `Uuid`, a `Ulid`, a `Decimal`, a `Date`, and a `Time` in a document, by their `Serialize` and
   `Deserialize`.
 - That a database answers the rows of a page in the order of the keys, that its comparison of two values turns around
