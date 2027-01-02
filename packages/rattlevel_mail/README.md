@@ -431,11 +431,14 @@ of an application, and no proof takes an axiom:
 - **A later entry counts.** A header, a tag, and an option each take the place of the earlier one of their name, or
   stand behind all others.
 - **What a file is called.** The name of an `Attachment` is not empty and not made of dots alone, has at most 200 bytes,
-  and holds no slash, no blank around it, and no character that nobody sees or that turns the direction of the text. A
-  name that is so already stays as it is.
+  and holds no `/`, no `\`, and no blank around it. Every character of it is one a reader sees: none is a control
+  character, ends a line or a paragraph, or has the property `Default_Ignorable_Code_Point` of Unicode 17, as those have
+  that turn the direction of the text. A name that is so already stays as it is.
 - **`Mailers::build` leaves no definition out.** It gives a mailer only where the default one is defined and each
-  failover names mailers that are defined and are no failover. Then `Mailer::via` leads from each name to the transport
-  of its definition, for a failover to one that asks several, and a name without a definition is a fault.
+  failover names mailers that are defined and are no failover. Then `Mailer::via` leads from each name to what its
+  definition says: to its transport, or for a failover to exactly the mailers it names, in their order. A name without a
+  definition is a fault. Where it gives no mailer, it tells each fault of the definitions in its order, or, where they
+  have none, that the templates of this package do not hold.
 - **What an address is.** `Address::parse` and `with_name` have one right answer for each text: the address, or the
   first rule that the text breaks as its fault. The type holds as its invariant that the address stands in its one form,
   with its domain in lower case, and that the name has at most 255 bytes, no control character, and no blank around it.
@@ -444,11 +447,12 @@ of an application, and no proof takes an axiom:
   the getters of an `Attachment`, `header` and `tag` of a `Message`, and of an `Email` `to_bytes`, `id`, `date`, `from`,
   `subject`, `reply_to`, `to`, `cc`, `body`, `attachments`, and `headers`.
 - **Laws for the proofs of a caller**, in `lemmas/Laws.antt`. Import them from
-  `Rattle.rattlebell__rattlevel_mail.specs.Lemmas.Laws`: `mail_back` says that a reader gets the mail back, `email_back`
-  says it of an `Email`, and `hidden_changes_nothing` that the hidden recipients leave no trace. `address_back`,
-  `addresses_back`, `headers_back`, `subject_back`, `encoded_back`, `words_are_whole`, `file_name_back`,
-  `text_body_back`, and `file_body_back` say the same of one part each, and `each_fact` says what holds of each line of
-  a body. `entry_found` and `names_apart` say that a header, a tag, or an option is found by its name and stands once.
+  `Rattle.rattlebell__rattlevel_mail.specs.Lemmas.Laws`: `mail_back` says that a reader gets a mail back that is under
+  the rules of `IsSendable`, `sendable` that an `Email` with whole parts is under them, `email_back` both of an `Email`
+  at once, and `hidden_changes_nothing` that the hidden recipients leave no trace. `address_back`, `addresses_back`,
+  `headers_back`, `subject_back`, `encoded_back`, `words_are_whole`, `file_name_back`, `text_body_back`, and
+  `file_body_back` say of one part each that a reader gets it back, and `each_fact` says what holds of each line of a
+  body. `entry_found` and `names_apart` say that a header, a tag, or an option is found by its name and stands once.
 
 What it does not show:
 
@@ -459,8 +463,9 @@ What it does not show:
   holds for whatever faults it tells.
 - **Which text is made out of an HTML, and which option `Message::with` stores.** Of the first the proof says where it
   goes, of the second what it replaces.
-- **What a transport sends.** `Resend` gets the parts of a mail as JSON, and the envelope of a mail is for the transport
-  to write. Neither has a contract.
+- **What a transport sends, and how a failover asks.** `Resend` gets the parts of a mail as JSON, the envelope of a mail
+  is for the transport to write, and a failover waits for each of its mailers before it asks the next. None of these
+  has a contract, so the proof says which mailers a failover has and in which order, not that it asks them so.
 - **How a client of mail shows it.** Some read more than the RFCs ask, such as an encoded word within quotes. And a
   header in ASCII comes back as it went in, which a client may read as an encoded word.
 
