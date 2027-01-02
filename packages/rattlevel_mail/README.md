@@ -4,8 +4,8 @@ The mail of the web framework rattlevel: what an application says in a mail, how
 provider. A mail is a type of the application, its HTML comes from templates with a layout for the clients of mail, and
 Resend or Amazon SES takes it.
 
-Built without proofs so far: its functions are partial, so a `#[total]` caller cannot call them yet. Under 0.x a minor
-version may break the API.
+A public function is `#[total]` only where "What is proven" says so. Every other one is partial, and a `#[total]` caller
+cannot call it yet. Under 0.x a minor version may break the API.
 
 ## Example
 
@@ -404,6 +404,47 @@ assert_eq!(outbox.sent().of::<Welcome>().count(), 1);
   test compares values and prints none. `AwsCredentials`, `ContainerEndpoint`, and `MailConfig` hold secrets, so they have no
   comparison, and the first two have no `Debug` either. The types that hold a client, a log, a transport, or parsed
   templates, such as `Mailer`, `Outbox`, and `MailTemplates`, are no values, so they have neither.
+
+## What is proven
+
+`bell check`, the verified build of bell, proves this of an `Address` and of the bytes of a mail, and no proof takes an
+axiom:
+
+- **A reader finds what the application meant, and nothing else.** `Email::to_bytes` has one right answer for each mail,
+  stated to the byte. Who reads these bytes by the RFCs 5322, 2045 to 2047, 2183, and 2231 gets the headers of the mail
+  in their order and no other, each with the text or the addresses that went in, then each body and each file once and
+  in its place, with its type, its name, and its bytes. A file comes back with its content id where the mail has an
+  HTML, which shows it; any other file stands there as an attachment without one. A line break of any form in a body
+  comes back as CRLF, and the blanks around the `;` of a content type are not told apart. It holds for each mail under
+  the rules of "Messages".
+- **No text starts a header of its own.** What one header writes has a line break only before the blank that continues
+  it, or at its end, whatever a form put into a name, a subject, a header of the application, or the name of a file.
+- **The bytes name no hidden recipient.** They are made of what the readers of the mail may see, which has no place for
+  a `bcc`. So two mails that differ in it alone have the same bytes.
+- **No line of a body ends a part.** A boundary starts by `=_`, and no line of a text or a file starts by `--=_`. Such a
+  line has at most 76 characters and ends in no blank, and a word that encodes a part of a header has at most 75 and
+  holds whole characters, so a server on the way has nothing to cut or to strip.
+- **What an address is.** `Address::parse` and `with_name` have one right answer for each text: the address, or the
+  first rule that the text breaks as its fault. The type holds as its invariant that the address stands in its one form,
+  with its domain in lower case, and that the name has at most 255 bytes, no control character, and no blank around it.
+  Parsing what `to_text` gives is the same address again.
+- **What always ends and never panics.** `#[total]` are every public function of an `Address`, its `FromStr` with them,
+  the getters of an `Attachment`, and of an `Email` `to_bytes`, `id`, `date`, `from`, `subject`, `reply_to`, `to`, `cc`,
+  `body`, `attachments`, and `headers`.
+- **Laws for the proofs of a caller**, in `lemmas/Laws.antt`. Import them from
+  `Rattle.rattlebell__rattlevel_mail.specs.Lemmas.Laws`: `mail_back` says that a reader gets the mail back, and
+  `hidden_changes_nothing` that the hidden recipients leave no trace. `address_back`, `addresses_back`, `headers_back`,
+  `subject_back`, `encoded_back`, `words_are_whole`, `file_name_back`, `text_body_back`, and `file_body_back` say the
+  same of one part each, and `each_fact` says what holds of each line of a body.
+
+What it does not show:
+
+- **That each `Email` is under the rules of "Messages".** The proof takes them as given, but for those of an address.
+  `Mailer::compose` checks them, and so does the read of a queued mail, which tests hold and no proof does.
+- **What a transport sends.** `Resend` gets the parts of a mail as JSON, and the envelope of a mail is for the transport
+  to write. Neither has a contract.
+- **How a client of mail shows it.** Some read more than the RFCs ask, such as an encoded word within quotes. And a
+  header in ASCII comes back as it went in, which a client may read as an encoded word.
 
 ## Not here
 
