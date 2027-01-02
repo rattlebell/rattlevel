@@ -656,11 +656,11 @@ always ends and never panics:
 - **No two purposes are derived alike.** The text that a derivation is bound to differs wherever two purposes or two
   seeds do, for names of less than 2^64 bytes, as every one in a real machine has. So a purpose of an application is
   never one of this package, and the cookies, the signed URLs, and the counted tries have uses of their own.
-- **No request passes as one of this site where its headers name a page of another one that nobody trusts.** Where a
+- **No request that `Csrf` judges passes where its headers name a page of another site that nobody trusts.** Where a
   request has `sec-fetch-site`, it passes for `same-origin`, for `none`, and for a trusted origin. Where it has none, it
   passes for the origin of this site and for a trusted one. Every other request that names its page is refused, and no
   token helps it. A token is asked for only where there is no `sec-fetch-site` and the origin is missing or `null`.
-- **Nothing else passes unjudged but a request that changes nothing or comes from no browser**: one by `GET`, `HEAD`,
+- **`Csrf` judges every request but three kinds**, which pass whatever their headers name: one by `GET`, `HEAD`,
   `OPTIONS`, or `TRACE`, one for a path that is, or lies below, a prefix that `Csrf::except` took, and one with a bearer
   token.
 - **A request has a bearer token exactly where a header `authorization` has the scheme `bearer`**, in any case and also
