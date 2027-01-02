@@ -141,7 +141,8 @@ prefix `__Host-`. A browser takes `http://localhost` for secure too; for another
 - **Nothing is written before the response is made**, and then everything at once, also where the response is an error.
   A handler that hands its `Session` to a task gets `SessionFault::Closed` from a change after that.
 - **No shared cache keeps the page of a visitor.** A response that sets any cookie, or says nothing of caches, gets
-  `cache-control: private, no-cache`.
+  `cache-control: private, no-cache`. One that names `private` or `no-store` before the first quotation mark of its
+  `cache-control` keeps its own, and one with such a mark that does not gets `private, no-store`.
 - **No cookie goes with an answer that takes the connection over**, such as that to a WebSocket. Its handler reads the
   session and knows its user. But a new id or a sign in there never reaches the browser, and neither does a value of a
   session that stands in a cookie.
@@ -676,15 +677,29 @@ Of the following it proves what comes out, and not that each function behind the
 - **What a key encrypts is a text that opens to the same bytes**, whatever its random bytes are. Only what is longer
   than the cipher takes is refused.
 - **A browser is asked to keep each protected cookie close.** The header that sets one says `HttpOnly`, `SameSite=Lax`,
-  and `Path=/`, and the seconds until its end. It says `Secure` and has a prefix unless the policy is that of
-  `CookiePolicy::for_plain_http`, and it names a domain only under `CookiePolicy::for_domain`. It says nothing else,
-  whatever the name and the value are. So it is with the cookie of a session, also of one in records. A removal names
-  the same cookie. `XSRF-TOKEN` is there for a script, so it has neither `HttpOnly` nor a prefix.
+  and `Path=/`, and the seconds until its end, which are rounded up, so there is at least one. It says `Secure` and has
+  a prefix unless the policy is that of `CookiePolicy::for_plain_http`, and it names a domain only under
+  `CookiePolicy::for_domain`. It says nothing else, whatever the name and the value are. So it is with the cookie of a
+  session, also of one in records. A removal names the same cookie. `XSRF-TOKEN` is there for a script, so it has
+  neither `HttpOnly` nor a prefix.
 - **The text of a protected cookie counts for its whole name alone.** A value comes only out of bytes that a key of the
   application encrypted or signed for this name, and only before its end.
 - **Nothing of one user reaches another one within a request.** Whatever a request does with its session, and in
   whichever order: once another user is signed in, or nobody, nothing in the session depends on the values and the flash
   data from before, and the session of the first user goes on for nobody else.
+- **Where a sign in meets another request of its session, no value of one user goes on for another.** What the session
+  holds by then goes on only where its owner is the one who signed in, or where it is still that of the guest under the
+  id that the request brought. Where the guest has another id by then, what this request knew goes on, and of the
+  session of anybody else, as of one that has ended, nothing does.
+- **Where two requests change one session, the last change under each name stands**, and every other name keeps what the
+  other request left. The names that the log calls overwritten are exactly those under which a change put away a value
+  that the other request had written.
+- **The values of a session take no more bytes of JSON than their bound** after a change and after such a merge.
+- **A value whose end has passed takes no other one along.** Where such values are taken out, all others stay.
+- **No cache that visitors share is given a response that sets a cookie, or one that says nothing of caches.** It leaves
+  with `private` or `no-store` among the directives of its `cache-control`, before the first quotation mark, since what
+  follows may stand in a quoted string. One that sets no cookie and names its caching keeps all of its headers, and no
+  other header ever changes.
 - **The user of a session changes only by a sign in, a sign out, or a sign in that is good no more**, and the session
   then stands under the id that was drawn for that step. A value, flash data, or a cookie that a request puts beside its
   session changes neither the user nor the id, and a change that fails leaves the session as it was.
@@ -744,8 +759,13 @@ What it does not show:
   read and the write.
 - That what a request leaves goes behind what waits already, and that of a form the errors with the old input are the
   first that may stay, and the errors alone the second. Both stand in the code alone.
-- Which values a change makes, and which flash data come of the ones before and a new one. Nothing else of the session
-  changes with them.
+- What the function of an `update` makes of a value, and which flash data come of the ones before and a new one. Nothing
+  else of the session changes with them.
+- That the functions which decide whose values go on, and how those of two requests come together, are told rightly what
+  the other request left, and what two requests do between a read of the records and a write. That is IO, so it stands
+  in the code alone, and the tests hold it.
+- That a session in a cookie stays within the 4096 bytes that a browser keeps. A test holds it for the longest owner, a
+  name of 64 bytes, and as many values as fit, and a longer one would be an error and never a cookie.
 - That `Session` and the middlewares, which do IO, change a session through the proven calls alone. The compiler does
   not refuse a write into a field from another file.
 - That `Session` draws an id for each step, and that this is another one than the id before. The first stands in the

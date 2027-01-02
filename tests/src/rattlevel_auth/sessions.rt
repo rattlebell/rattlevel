@@ -2,7 +2,9 @@
 
 use std::collections::BTreeMap;
 use std::future::Future;
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{mpsc, Arc, Barrier, Mutex};
+use std::thread;
 use std::time::Duration;
 
 use beasync::time::{sleep, timeout};
@@ -12,7 +14,7 @@ use rattlebell__rattlevel_auth::{
     UnixMillis,
 };
 use rattlebell__rattlevel_http::{Browser, Error, IntoResponse, Path, Response, Result, Routes, Status};
-use rattlebell__serialize::json;
+use rattlebell__serialize::{json, Deserialize, Error as Fault, Serialize, Sink, Source};
 
 use super::encryption::new_keys;
 use super::support::{
@@ -34,6 +36,8 @@ pub fn run() {
     lifetime();
     refreshes();
     values_go();
+    values_taken_at_once();
+    values_in_the_store();
     times_of_values();
     types_of_values();
     bounds();
@@ -41,6 +45,7 @@ pub fn run() {
     updates_that_lose_their_room();
     updates_that_never_settle();
     updates_that_hold_the_session();
+    values_that_use_the_session();
     errors_keep_the_changes();
     closed();
     caches();
@@ -63,6 +68,24 @@ session_keys! {
     Number: u64 = "text";
     Ratio: f64 = "ratio";
     Note: String = "note";
+    Seen: CountSeen = "seen";
+}
+
+/// A value that reads the count of the session while it is written.
+struct CountSeen {
+    session: Option<Session>,
+}
+
+impl Serialize for CountSeen {
+    fn serialize<K: Sink>(&self, sink: &mut K) -> Result<(), Fault> {
+        self.session.as_ref().and_then(|session| session.get(Count)).serialize(sink)
+    }
+}
+
+impl Deserialize for CountSeen {
+    fn deserialize<S: Source>(source: S) -> Result<Self, Fault> {
+        Option::<u64>::deserialize(source).map(|_| CountSeen { session: None })
+    }
 }
 
 /// A session that a handler leaves for a test to look at.
@@ -103,10 +126,40 @@ async fn take_text(session: Session) -> Result<String> {
     Ok(text.unwrap_or("none".to_string()))
 }
 
+/// Two threads take the same value at once, over and over. Gives how many of the rounds did not give it to just one.
+async fn take_at_once(session: Session) -> String {
+    let (meeting, ready) = (Arc::new(Barrier::new(2)), Arc::new(AtomicUsize::new(0)));
+    let takers = [(); 2].map(|()| {
+        let (session, meeting, ready) = (session.clone(), meeting.clone(), ready.clone());
+        thread::spawn(move || {
+            let take_one = |round: usize| {
+                if meeting.wait().is_leader() {
+                    session.put(Text, &"one".to_string()).unwrap();
+                }
+                // Both are awake behind this, where a barrier wakes one of them later than the other.
+                ready.fetch_add(1, Ordering::SeqCst);
+                while ready.load(Ordering::SeqCst) < 2 * (round + 1) {
+                    thread::yield_now();
+                }
+                session.take(Text).unwrap().is_some()
+            };
+            (0..2_000).map(take_one).collect::<Vec<_>>()
+        })
+    });
+    let [one, other] = takers.map(|taker| taker.join().unwrap());
+    one.iter().zip(&other).filter(|(one, other)| one == other).count().to_string()
+}
+
 async fn put_for_a_moment(session: Session) -> Result<()> {
     session.put_for(Text, &"short".to_string(), Duration::from_millis(20))?;
     // An update keeps the end.
     Ok(session.update(Text, |text| text.unwrap_or_default() + "er")?)
+}
+
+/// Works for longer than the value stays that it then puts.
+async fn put_after_work(session: Session) -> Result<()> {
+    thread::sleep(Duration::from_millis(1_000));
+    Ok(session.put_for(Text, &"fresh".to_string(), Duration::from_millis(900))?)
 }
 
 async fn show_text(session: Session) -> String {
@@ -216,6 +269,17 @@ async fn hold(
     Ok(())
 }
 
+/// Leaves a value that uses the session, in the way that the path names.
+async fn leave_count_seen(session: Session, Path(way): Path<String>) -> Result<()> {
+    let value = CountSeen { session: Some(session.clone()) };
+    match way.as_str() {
+        "put" => session.put(Seen, &value)?,
+        "put-for" => session.put_for(Seen, &value, Duration::from_secs(60))?,
+        _ => session.flash("seen", &value)?,
+    }
+    Ok(())
+}
+
 /// A page with the header `cache-control` that the path names.
 async fn page(session: Session, Path((change, control)): Path<(String, String)>) -> Result<Response> {
     let response = "page".into_response().with_header("cache-control", control.replace('_', " "))?;
@@ -235,7 +299,9 @@ fn define(routes: &mut Routes) {
     routes.get("/end", end);
     routes.get("/end-and-begin", end_and_begin);
     routes.get("/take", take_text);
+    routes.get("/take-at-once", take_at_once);
     routes.get("/moment", put_for_a_moment);
+    routes.get("/after-work", put_after_work);
     routes.get("/text", show_text);
     routes.get("/forget", forget_text);
     routes.get("/fill/{length}", fill);
@@ -244,6 +310,7 @@ fn define(routes: &mut Routes) {
     routes.get("/two", update_of_two);
     routes.get("/beside", update_beside_another);
     routes.get("/without-end", update_without_end);
+    routes.get("/leave/{way}", leave_count_seen);
     routes.get("/page/{change}/{control}", page);
 }
 
@@ -506,6 +573,28 @@ fn values_go() {
     });
 }
 
+/// Of two tasks of a request that take one value, one alone gets it.
+fn values_taken_at_once() {
+    in_both(|site| async move {
+        assert_eq!(read(&site.browser(), "/take-at-once").await, "0");
+    });
+}
+
+/// The values stand in a record in the form that they always had, since sessions from before a release live on.
+fn values_in_the_store() {
+    let spy = Spy::new();
+    let store = spy.clone();
+    on_site(in_records(Sessions::in_records(), &spy, &Output::new()), |site| async move {
+        let browser = site.browser();
+        read(&browser, "/count").await;
+        read(&browser, "/moment").await;
+        let data = store.last().data;
+        let values = r#""values":{"count":{"json":"1","ends_at":null},"text":{"json":"\"shorter\"","ends_at":"#;
+        let (end, _) = data.split_once(values).unwrap().1.split_once("}}").unwrap();
+        assert!(end.parse::<u64>().is_ok(), "{}", end);
+    });
+}
+
 fn times_of_values() {
     in_both(|site| async move {
         let browser = site.browser();
@@ -514,6 +603,12 @@ fn times_of_values() {
         sleep(&site.handle, Duration::from_millis(40)).await;
         assert_eq!(read(&browser, "/text").await, "none");
         assert_eq!(read(&browser, "/show").await, "1");
+    });
+    // The time of a value begins when it is put, however long the request has run by then.
+    on_site(in_records(Sessions::in_records(), &Spy::new(), &Output::new()), |site| async move {
+        let browser = site.browser();
+        assert!(is_success(&get(&browser, "/after-work").await));
+        assert_eq!(read(&browser, "/text").await, "fresh");
     });
 }
 
@@ -582,6 +677,21 @@ fn updates_that_hold_the_session() {
     });
 }
 
+/// A value may use the session that it is put into while it is written. Where it waits for itself the site never
+/// answers again, so it runs on a thread of its own.
+fn values_that_use_the_session() {
+    for way in ["put", "put-for", "flash"] {
+        let (sender, told) = mpsc::channel();
+        thread::spawn(move || {
+            in_both(|site| async move {
+                assert!(is_success(&get(&site.browser(), &format!("/leave/{}", way)).await));
+            });
+            sender.send(())
+        });
+        assert_eq!(told.recv_timeout(Duration::from_secs(10)), Ok(()), "{}", way);
+    }
+}
+
 fn errors_keep_the_changes() {
     in_both(|site| async move {
         let browser = site.browser();
@@ -602,6 +712,7 @@ fn closed() {
         let session = left.session.lock().unwrap().take().unwrap();
         assert_eq!(session.get(Text).as_deref(), Some("left"));
         assert_eq!(session.put(Text, &String::new()), Err(SessionFault::Closed));
+        assert_eq!(session.put_for(Text, &String::new(), Duration::from_secs(60)), Err(SessionFault::Closed));
         assert_eq!(session.forget(Text), Err(SessionFault::Closed));
         assert_eq!(session.take(Text), Err(SessionFault::Closed));
         assert_eq!(session.update(Count, |_| 1), Err(SessionFault::Closed));
@@ -622,7 +733,13 @@ fn caches() {
             ("/page/renew/max-age=60", "private, no-cache"),
             ("/page/renew/Private,_max-age=60", "Private, max-age=60"),
             ("/page/renew/no-cache,_no-store", "no-cache, no-store"),
+            ("/page/renew/max-age=60,,__NO-STORE_,", "max-age=60,,  NO-STORE ,"),
             ("/page/renew/privately", "private, no-cache"),
+            ("/page/renew/,", "private, no-cache"),
+            // What stands behind a quotation mark is no directive for sure.
+            ("/page/renew/public,_x=%22a,_private,_b%22", "private, no-store"),
+            ("/page/renew/x=%22a%22,_no-store", "private, no-store"),
+            ("/page/renew/private,_x=%22a%22", "private, x=\"a\""),
         ] {
             let reply = get(&browser, path).await;
             assert_eq!(texts_of(reply.headers(), "cache-control"), [control], "{}", path);
@@ -662,6 +779,7 @@ fn broken_store() {
         for (browser, path) in [(&browser, "/show"), (&site.browser(), "/count")] {
             let reply = get(&browser, path).await;
             assert_eq!(reply.status().code(), 500);
+            assert_eq!(texts_of(reply.headers(), "cache-control"), ["private, no-cache"], "{}", path);
             assert!(!reply.text().unwrap().contains("the store is down"));
         }
         // Nobody loses the cookie of a session that still stands.

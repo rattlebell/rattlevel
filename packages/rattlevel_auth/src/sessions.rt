@@ -13,6 +13,7 @@ use rattlebell__rattlevel_http::{
 use crate::clock::now;
 use crate::cookies::CookiePolicy;
 use crate::csrf_token::TokenCookie;
+use crate::cut::{is_same_name, split_before, trimmed};
 use crate::keys::AppKeys;
 use crate::next_page::Visit;
 use crate::records::Records;
@@ -48,7 +49,8 @@ const CACHE_CONTROL: &str = "cache-control";
 ///
 /// The cookie is `__Host-session` unless a name or a `CookiePolicy` is set. A response that sets any cookie, or that
 /// says nothing of caches, gets `cache-control: private, no-cache`, so that no cache gives the page of one visitor to
-/// another.
+/// another. One that names `private` or `no-store` before the first quotation mark of its `cache-control` keeps its
+/// own, and one with such a mark that does not gets `private, no-store`.
 ///
 /// A browser whose form is refused goes back to the page of the form, which takes what was wrong as `FieldErrors` and
 /// what stood in it as `old_input` of its `Flash`, beside what `Session::flash` left. This goes for each response with
@@ -166,7 +168,6 @@ impl Sessions {
                 response = response.with_cookie(cookie)?;
             }
         }
-        keep_private(response.headers_mut())?;
         Ok(response)
     }
 }
@@ -194,22 +195,76 @@ impl Middleware for Sessions {
 
     #[unconfined]
     async fn handle(&self, request: Request, next: Next) -> Response {
-        self.answer(request, next).await.unwrap_or_else(|error| error.into_response())
+        let mut response = self.answer(request, next).await.unwrap_or_else(|error| error.into_response());
+        match keep_private(response.headers_mut()) {
+            Ok(()) => response,
+            Err(error) => error.into_response(),
+        }
     }
 }
 
 /// Lets no cache but that of the browser keep a response that sets a cookie or says nothing of caches.
-fn keep_private(headers: &mut Headers) -> Result<()> {
+fn keep_private(headers: &mut Headers) -> Result<()>
+    ensures { result ≡ Ok tt → specs.sessions.KeepsPrivate headers.old headers.new }
+{
     let is_free = headers.get(CACHE_CONTROL).is_some() && headers.get("set-cookie").is_none();
-    let is_private = headers.all(CACHE_CONTROL).iter().any(|value| {
-        value.split(|byte| *byte == b',').any(|directive| {
-            let directive = directive.trim_ascii();
-            directive.eq_ignore_ascii_case(b"private") || directive.eq_ignore_ascii_case(b"no-store")
-        })
-    });
-    if !is_free && !is_private {
-        headers.remove(CACHE_CONTROL);
-        headers.append(CACHE_CONTROL, "private, no-cache")?;
+    if is_free || is_kept_private(headers) {
+        return Ok(());
     }
+    let control = private_control(headers);
+    headers.set(CACHE_CONTROL, control)?;
     Ok(())
+}
+
+/// The `cache-control` that takes the place of the one in the headers.
+#[total]
+fn private_control(headers: &Headers) -> &'static str
+    ensures { specs.sessions.IsPrivateControl result.now }
+{
+    // A `no-store` may stand behind the quotation mark, and no response leaves with less than it asked for.
+    if headers.all(CACHE_CONTROL).iter().any(|value| value.contains(&b'"')) {
+        "private, no-store"
+    } else {
+        "private, no-cache"
+    }
+}
+
+/// Whether its `cache-control` keeps a response from each cache that visitors share.
+#[total]
+fn is_kept_private(headers: &Headers) -> bool
+    ensures { result ≡ specs.sessions.is_kept_private headers.now }
+{
+    for value in headers.all(CACHE_CONTROL) {
+        if is_private(value) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Whether one of the directives before the first quotation mark is `private` or `no-store`. Behind it each may stand
+/// in a quoted string, where it is none.
+#[total]
+fn is_private(value: &[u8]) -> bool
+    ensures { result ≡ specs.sessions.is_private value.now }
+{
+    let (mut rest, _) = split_before(value, b'"');
+    loop {
+        let (directive, after) = split_before(rest, b',');
+        if is_private_directive(directive) {
+            return true;
+        }
+        let [_, later @ ..] = after else {
+            return false;
+        };
+        rest = later;
+    }
+}
+
+#[total]
+fn is_private_directive(directive: &[u8]) -> bool
+    ensures { result ≡ specs.sessions.is_private_directive directive.now }
+{
+    let name = trimmed(directive);
+    is_same_name(name, b"private") || is_same_name(name, b"no-store")
 }
