@@ -214,8 +214,9 @@ each as a `Listing`, which is a response in JSON and a value to read:
   of 0 always. In a constant, as above, the compiler finds it: the program does not build, and no request meets the
   `panic!`. Where the numbers come from the configuration, call `up_to` at the start, such as in the function that makes
   a service. By `?` in a handler the fault is a 500, since the client did nothing wrong.
-- A program that holds a `PerPage` in a constant owes `bell check` a proof that its default fits, which takes the file
-  `proofs/Lib.antt`. `bell prove --default-tactic` writes it. `bell build` asks for none.
+- **Each `PerPage` carries the proof that its default fits**, and for one in a constant of your program, `bell check`
+  asks your program for that proof. The default tactic finds it: `bell prove --default-tactic` writes the tactic into
+  `proofs/Lib.antt` of the program. `bell build` asks for no proof.
 - **`links`** holds the first page, the last one, and two on each side of the current one, each as
   `{"active":false,"page":3,"url":"/users?page=3"}`. Where pages are left out stands one entry whose `page` and `url`
   are null. They are nine at most. No entry has a label: how a number, a gap, or a word such as "Next" looks is up to
